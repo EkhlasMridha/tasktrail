@@ -40,7 +40,7 @@ impl Daemon {
                 self.find_project(client, path, Some(profile));
                 Ok(())
             }
-            ClientMsg::SetProjectSettings { project, settings } => self.set_settings(&project, *settings),
+            ClientMsg::SetProjectSettings { project, settings } => self.set_settings(client, &project, *settings),
             ClientMsg::ApplyProfile { project, profile } => self.apply_profile(&project, &profile),
             ClientMsg::GetConfig => self.send_config(Some(client)),
             ClientMsg::SetGlobalSettings { settings } => {
@@ -59,6 +59,14 @@ impl Daemon {
                 self.on_merge_message(client, msg);
                 Ok(())
             }
+            msg @ (ClientMsg::FetchCard { .. }
+            | ClientMsg::MakeTrackerTask { .. }
+            | ClientMsg::CommitAndLog { .. }
+            | ClientMsg::GetStatusRules { .. }
+            | ClientMsg::SaveStatusRule { .. }) => {
+                self.on_tracker_message(client, msg);
+                Ok(())
+            }
             msg @ (ClientMsg::StartAgent { .. } | ClientMsg::SetCardModel { .. }) => {
                 self.on_agent_message(client, msg);
                 Ok(())
@@ -75,6 +83,7 @@ impl Daemon {
                 self.unsubscribe(client, &project);
                 Ok(())
             }
+            ClientMsg::CreateCard { project, title, story } if self.uses_vivaos(&project) => self.create_vivaos_card(client, &project, &title, &story),
             ClientMsg::CreateCard { project, title, story } => self.create_card(&project, &title, &story),
             ClientMsg::UpdateCard { project, card, title, story } => {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
@@ -181,6 +190,9 @@ impl Daemon {
                 };
                 if created {
                     info!(project = meta.id, path = meta.repo_path, "project created");
+                    if meta.settings.adapter == tasktrail_core::settings::Adapter::Vivaos {
+                        self.mirror_repo(Some(client), meta.repo_path.clone().into());
+                    }
                 }
                 self.send(client, &DaemonMsg::ProjectInitialized { project: meta, created });
             }
@@ -338,12 +350,16 @@ impl Daemon {
         Ok(())
     }
 
-    fn set_settings(&mut self, project: &str, settings: tasktrail_core::settings::ProjectSettings) -> Result<()> {
+    fn set_settings(&mut self, client: ClientId, project: &str, settings: tasktrail_core::settings::ProjectSettings) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
+        let was = p.state.meta.settings.adapter;
         p.state.set_settings(settings)?;
         store.save_meta(&p.state.meta)?;
         let meta = p.state.meta.clone();
+        if was != meta.settings.adapter && meta.settings.adapter == tasktrail_core::settings::Adapter::Vivaos {
+            self.mirror_repo(Some(client), meta.repo_path.clone().into());
+        }
         self.notify(project, &[DaemonMsg::ProjectChanged { project: meta }]);
         Ok(())
     }

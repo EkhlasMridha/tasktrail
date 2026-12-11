@@ -27,6 +27,8 @@ pub struct Column {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardRow {
     pub id: CardId,
+    /// What to show: the tracker's code, else the id.
+    pub code: String,
     pub title: String,
     /// The task has a workspace, on this port.
     pub workspace: bool,
@@ -79,6 +81,7 @@ impl ProjectModel {
                     .filter(|c| filter.keeps(c))
                     .map(|c| CardRow {
                         id: c.id.clone(),
+                        code: c.code().to_string(),
                         title: c.title.clone(),
                         workspace: c.workspace.is_some(),
                         port: c.workspace.as_ref().and_then(|w| w.port),
@@ -132,7 +135,7 @@ impl Filter {
 
     pub fn keeps(&self, c: &CardMeta) -> bool {
         let is_in = |b: &String| c.placement(b).is_some_and(|p| p.state.is_in());
-        (self.text.is_empty() || c.title.to_lowercase().contains(&self.text) || c.id.to_lowercase().contains(&self.text))
+        (self.text.is_empty() || c.title.to_lowercase().contains(&self.text) || c.tags().iter().any(|t| t.to_lowercase().contains(&self.text)))
             && self.inside.iter().all(is_in)
             && !self.outside.iter().any(is_in)
     }

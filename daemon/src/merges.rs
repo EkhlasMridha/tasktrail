@@ -97,7 +97,7 @@ impl Daemon {
             bail!("the Worker is still working on {card}: wait for it, or stop it (c, then Ctrl+C), then move the card again");
         }
         let ctx = self.merge_ctx(project)?;
-        let tags: Vec<String> = std::iter::once(c.id.clone()).chain(c.aliases.iter().cloned()).collect();
+        let tags = c.tags();
         let fork = ws.fork_point.as_ref().map(|f| f.commit.clone());
         if mode.is_none() {
             match merge::incoming(&ctx.primary, &ws.branch, &into, &tags, fork.as_deref()) {

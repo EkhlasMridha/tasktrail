@@ -130,6 +130,7 @@ impl Daemon {
         };
         let events = self.events.clone();
         let tasktrail_exe = tasktrail_core::paths::sibling_exe("tasktrail");
+        let worktree_card = self.worktree_card_job(&project, &card);
         tokio::task::spawn_blocking(move || {
             let mut progress = |text: &str| {
                 let _ = events.blocking_send(Event::Work(WorkEvent::Progress {
@@ -145,6 +146,14 @@ impl Daemon {
                     match commit_hook::install(&ctx.primary, &tasktrail_exe) {
                         Ok(note) => notes.extend(note),
                         Err(e) => notes.push(format!("commit tagging not set up: {e:#}")),
+                    }
+                }
+                // vivasync tags commits from the branch name, else from the worktree's card.
+                if let Some((viva, code)) = &worktree_card {
+                    if !ws.branch.to_uppercase().contains(code.as_str()) {
+                        if let Err(e) = viva.set_worktree_card(std::path::Path::new(&ws.worktree), code) {
+                            notes.push(format!("commits here may not be tagged with {code}: {e:#}"));
+                        }
                     }
                 }
                 (ws, notes)

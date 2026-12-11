@@ -15,6 +15,7 @@ mod server;
 mod agents;
 mod merges;
 mod state;
+mod tracker;
 mod work;
 
 use std::time::Duration;

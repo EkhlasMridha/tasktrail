@@ -131,6 +131,57 @@ pub struct CardMeta {
     /// The destination branches the task is in, or being merged into (PLAN.md, Step 7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<Placement>,
+    /// The task in a tracker, when the project has an adapter (PLAN.md, Step 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracker: Option<Tracker>,
+}
+
+/// Where a card lives in a tracker. The core knows no tracker: this is only a reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tracker {
+    /// The adapter, e.g. `vivaos`.
+    pub adapter: String,
+    /// The tracker's code, e.g. `ST-0050`.
+    pub code: String,
+    /// The tracker's project.
+    pub project: String,
+    #[serde(default)]
+    pub kind: TaskKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    #[default]
+    Task,
+    Issue,
+}
+
+impl TaskKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskKind::Task => "task",
+            TaskKind::Issue => "issue",
+        }
+    }
+}
+
+impl CardMeta {
+    /// The code to show and to tag new commits with: the tracker's, else the local id.
+    pub fn code(&self) -> &str {
+        self.tracker.as_ref().map(|t| t.code.as_str()).unwrap_or(&self.id)
+    }
+
+    /// Every id the task's commits may be tagged with: its code, its id, older ids.
+    pub fn tags(&self) -> Vec<String> {
+        let mut out = vec![self.code().to_string()];
+        for t in std::iter::once(&self.id).chain(&self.aliases) {
+            if !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
 }
 
 /// The task in one destination branch.

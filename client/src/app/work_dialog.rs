@@ -14,7 +14,13 @@ impl App {
             self.message = Some(format!("{card}'s workspace is being made"));
             return vec![];
         }
-        let title = m.cards.get(&card).map(|c| c.title.clone()).unwrap_or_default();
+        // With the VivaOS adapter the suggested feature name starts with the card's code,
+        // so vivasync tags commits from the branch name (PLAN.md, Step 8).
+        let title = match m.cards.get(&card) {
+            Some(c) if m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos => format!("{} {}", c.code(), c.title),
+            Some(c) => c.title.clone(),
+            None => String::new(),
+        };
         let form = WorkForm::new(card.clone(), &title, m.meta.last_prefix.as_deref(), &m.meta.settings.branch_pattern);
         self.dialog = Some(Dialog::Work(Box::new(form)));
         vec![Effect::Send(ClientMsg::GetBranches { project, card })]

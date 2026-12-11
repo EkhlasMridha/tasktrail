@@ -14,6 +14,7 @@ mod agents;
 mod merges;
 mod filters;
 mod resolver;
+pub mod tracker;
 pub use agents::MODELS;
 pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
@@ -99,6 +100,12 @@ pub enum Dialog {
     Work(Box<crate::work::WorkForm>),
     /// Choosing the model of a card's agent.
     PickModel { card: CardId, role: tasktrail_proto::AgentRole, index: usize },
+    /// A VivaOS card's code to fetch (`i`).
+    Fetch { code: TextInput },
+    /// A destination branch's VivaOS status rule (`v`).
+    StatusRule(Box<tracker::RuleForm>),
+    /// Making a local task a VivaOS story (`T`).
+    MakeTask(Box<tracker::MakeTaskForm>),
     /// A merge would bring other tasks' commits: the whole branch (0) or only the task's own (1).
     MergeChoice {
         card: CardId,
@@ -167,6 +174,8 @@ pub struct App {
     pub settings: SettingsView,
     /// The built-in conflict resolver, while it is open.
     pub resolver: Option<Box<ResolverView>>,
+    /// The VivaOS status rules, once asked for.
+    pub status_rules: Option<tasktrail_proto::StatusRules>,
 
     // --- agent sessions ---
     pub sessions: Vec<SessionInfo>,
@@ -377,6 +386,7 @@ impl App {
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
+            msg @ DaemonMsg::StatusRules { .. } => self.on_tracker_daemon(msg),
             DaemonMsg::MergeChoice { project, card, board, branch, own, other } => {
                 if self.project_id().as_deref() == Some(project.as_str()) {
                     let index = if own.is_empty() { 0 } else { 1 };
@@ -551,6 +561,8 @@ impl App {
             }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('f') => self.waiting_filter(),
+            KeyCode::Char('i') => self.open_fetch(),
+            KeyCode::Char('v') => return self.open_status_rule(),
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
@@ -699,6 +711,18 @@ impl App {
                     self.pick_model(id);
                 }
             }
+            KeyCode::Char('L') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.commit_and_log(id);
+                }
+            }
+            KeyCode::Char('T') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_make_task(id);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(v) = &mut self.card {
                     v.scroll = v.scroll.saturating_sub(1);
@@ -788,9 +812,12 @@ impl App {
         if matches!(self.dialog, Some(Dialog::MergeChoice { .. })) {
             return self.on_key_merge_choice(key);
         }
+        if matches!(self.dialog, Some(Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_))) {
+            return self.on_key_tracker_dialog(key);
+        }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_) => {}
             Dialog::Help => {
                 self.dialog = None;
             }
@@ -911,6 +938,7 @@ impl App {
                 Field::Story => form.story.insert_str(&text),
             },
             Some(Dialog::AddBoard { branch, .. }) => branch.insert_str(text.trim()),
+            Some(Dialog::Fetch { code }) => code.insert_str(text.trim()),
             Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
             _ if self.filtering => {
                 self.filter.insert_str(&text);
@@ -1064,6 +1092,9 @@ impl App {
             Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
+            Some(Dialog::Fetch { .. }) => return "type the VivaOS code (ST-0050) · Enter fetch · Esc cancel",
+            Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
+            Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
                     crate::work::WorkTab::New => "Tab existing branch · ↑↓ field · ←→ choose · Enter create · Esc cancel",
@@ -1122,6 +1153,10 @@ pub const HELP: &[(&str, &str)] = &[
     ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
     ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
     ("f  (destination board)", "what is in this branch but not yet in the next stage's (again: clear)"),
+    ("i", "VivaOS adapter: fetch a card by its code onto Planning"),
+    ("v  (destination board)", "VivaOS adapter: the status cards move to when work lands here"),
+    ("L  (card)", "Commit & log: the project's log action (/commit-log) in the Worker"),
+    ("T  (card)", "VivaOS adapter: make the local task a VivaOS story"),
     ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
     ("b / B", "add a destination board / remove this one"),
     ("R", "rename the project"),

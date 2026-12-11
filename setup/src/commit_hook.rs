@@ -53,13 +53,13 @@ pub fn install(primary: &Path, tasktrail_exe: &Path) -> Result<Option<String>> {
 pub fn task_for<'a>(cards: impl Iterator<Item = &'a CardMeta> + Clone, branch: Option<&str>, worktree: &str) -> Option<String> {
     if let Some(b) = branch {
         let upper = b.to_uppercase();
-        let by_name = cards.clone().find(|c| std::iter::once(&c.id).chain(&c.aliases).any(|id| upper.contains(&id.to_uppercase())));
+        let by_name = cards.clone().find(|c| c.tags().iter().any(|id| upper.contains(&id.to_uppercase())));
         if let Some(c) = by_name {
-            return Some(c.id.clone());
+            return Some(c.code().to_string());
         }
     }
     let want = norm(worktree);
-    cards.into_iter().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want)).map(|c| c.id.clone())
+    cards.into_iter().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want)).map(|c| c.code().to_string())
 }
 
 fn norm(p: &str) -> String {
@@ -120,6 +120,7 @@ mod tests {
             agents: vec![],
             models: Default::default(),
             placements: vec![],
+            tracker: None,
         }
     }
 

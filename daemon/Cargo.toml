@@ -14,6 +14,7 @@ tasktrail-proto.workspace = true
 tasktrail-core.workspace = true
 tasktrail-setup.workspace = true
 tasktrail-resolver.workspace = true
+tasktrail-vivaos.workspace = true
 anyhow.workspace = true
 interprocess.workspace = true
 portable-pty.workspace = true

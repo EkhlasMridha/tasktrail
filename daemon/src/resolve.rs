@@ -32,7 +32,7 @@ fn run_key(project: &str, card: &str, branch: &str) -> String {
 }
 
 /// The `claude` program for a resolve run (`TASKTRAIL_CLAUDE` overrides it, as for agents).
-fn claude_process() -> std::process::Command {
+pub(crate) fn claude_process() -> std::process::Command {
     let program = std::env::var("TASKTRAIL_CLAUDE").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
     let lower = program.to_lowercase();
     if lower.ends_with(".cmd") || lower.ends_with(".bat") {

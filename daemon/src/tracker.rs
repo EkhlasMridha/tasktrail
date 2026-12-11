@@ -1,0 +1,356 @@
+//! The VivaOS adapter in the daemon (PLAN.md, Step 8; build step 9): `NV-` ids for local
+//! tasks, cards fetched from VivaOS, "make it a VivaOS task", "Commit & log", the status
+//! rules of destination branches and the repo list in vivasync's `config.json`.
+//!
+//! Projects without the adapter only use "Commit & log" (when they set a log action).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use tasktrail_core::model::{now, TaskKind, Tracker};
+use tasktrail_core::settings::Adapter;
+use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, StatusRule};
+use tasktrail_vivaos::{rules, tracker, Fetched, NewStory, Vivasync, ADAPTER};
+use tracing::{info, warn};
+
+use crate::projects::timeline;
+use crate::state::{ClaudeLaunch, ClientId, Daemon, Event, SessionExtra};
+
+pub enum TrackerEvent {
+    /// A local task's id came back (from vivasync, or made here when it failed).
+    LocalId { client: ClientId, project: ProjectId, title: String, story: String, id: String, note: Option<String> },
+    Fetched { client: ClientId, project: ProjectId, result: Result<(Fetched, Vec<String>), String> },
+    /// A local task is now a VivaOS story with this code.
+    Made { client: ClientId, project: ProjectId, card: CardId, tracker_project: String, result: Result<(String, Vec<String>), String> },
+    /// The status rules were saved (notes), or refused.
+    RulesSaved { client: ClientId, project: ProjectId, result: Result<Vec<String>, String> },
+    /// Something done in the background has a note for the user.
+    Notes { client: Option<ClientId>, notes: Vec<String> },
+}
+
+/// A local `NV-` id when vivasync can't make one.
+fn local_task_id() -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("NV-{}", hex[..6].to_ascii_uppercase())
+}
+
+impl Daemon {
+    pub(crate) fn on_tracker_message(&mut self, client: ClientId, msg: ClientMsg) {
+        let result = match msg {
+            ClientMsg::FetchCard { project, code } => self.fetch_card(client, &project, &code),
+            ClientMsg::MakeTrackerTask { project, card, tracker_project, status } => self.make_tracker_task(client, &project, &card, tracker_project, status),
+            ClientMsg::CommitAndLog { project, card, cols, rows } => self.commit_and_log(client, &project, &card, cols, rows),
+            ClientMsg::GetStatusRules { project } => self.send_status_rules(client, &project),
+            ClientMsg::SaveStatusRule { project, branch, rule } => self.save_status_rule(client, &project, branch, rule),
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
+        }
+    }
+
+    /// The project uses the VivaOS adapter.
+    pub(crate) fn uses_vivaos(&mut self, project: &str) -> bool {
+        self.project_mut(project).is_ok_and(|p| p.state.meta.settings.adapter == Adapter::Vivaos)
+    }
+
+    /// vivasync, when the integration is on and it can be found.
+    pub(crate) fn vivasync(&self) -> Option<Vivasync> {
+        let global = self.store.global_settings();
+        if !global.integrations.vivasync {
+            return None;
+        }
+        Vivasync::find(global.vivasync_config_path().as_deref())
+    }
+
+    fn need_vivaos(&mut self, project: &str) -> Result<()> {
+        if !self.uses_vivaos(project) {
+            bail!("this project doesn't use the VivaOS adapter (Settings → adapter)");
+        }
+        Ok(())
+    }
+
+    fn repo_of(&mut self, project: &str) -> Result<PathBuf> {
+        Ok(PathBuf::from(&self.project_mut(project)?.state.meta.repo_path))
+    }
+
+    /// A new local task with the adapter: its `NV-` id comes from vivasync's work log.
+    pub(crate) fn create_vivaos_card(&mut self, client: ClientId, project: &str, title: &str, story: &str) -> Result<()> {
+        if title.trim().is_empty() {
+            bail!("a card needs a title");
+        }
+        let repo = self.repo_of(project)?;
+        let viva = self.vivasync();
+        let events = self.events.clone();
+        let (project, title, story) = (project.to_string(), title.trim().to_string(), story.to_string());
+        tokio::task::spawn_blocking(move || {
+            let (id, note) = match viva.map(|v| v.new_task(&repo, &title)) {
+                Some(Ok(id)) => (id, None),
+                Some(Err(e)) => (local_task_id(), Some(format!("not in the work log ({e:#}); the id was made here"))),
+                None => (local_task_id(), None),
+            };
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::LocalId { client, project, title, story, id, note }));
+        });
+        Ok(())
+    }
+
+    fn fetch_card(&mut self, client: ClientId, project: &str, code: &str) -> Result<()> {
+        self.need_vivaos(project)?;
+        let code = code.trim().to_uppercase();
+        if !tasktrail_vivaos::is_code(&code) {
+            bail!("\"{code}\" is not a VivaOS code (like ST-0050)");
+        }
+        if let Some(c) = self.project_mut(project)?.state.cards.values().find(|c| c.tags().contains(&code)) {
+            bail!("{code} is already on the board ({})", c.title);
+        }
+        let repo = self.repo_of(project)?;
+        let model = self.store.global_settings().models.fetcher;
+        let viva = self.vivasync();
+        let events = self.events.clone();
+        let project = project.to_string();
+        self.send(client, &DaemonMsg::Notice { text: format!("Fetching {code} from VivaOS…") });
+        tokio::task::spawn_blocking(move || {
+            let result = tracker::fetch(crate::resolve::claude_process(), &repo, &code, None, &model)
+                .map(|f| {
+                    let mut notes = Vec::new();
+                    if let Some(v) = &viva {
+                        if let Err(e) = v.classify(&repo, &f.code, &f.project, &f.title) {
+                            notes.push(format!("{} is not in vivasync's card list: {e:#}", f.code));
+                        }
+                    }
+                    (f, notes)
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project, result }));
+        });
+        Ok(())
+    }
+
+    fn make_tracker_task(&mut self, client: ClientId, project: &str, card: &str, tracker_project: String, status: String) -> Result<()> {
+        self.need_vivaos(project)?;
+        if tracker_project.trim().is_empty() || status.trim().is_empty() {
+            bail!("choose the VivaOS project and status");
+        }
+        let store = self.store.clone();
+        let meta = self.project_mut(project)?.state.cards.get(card).cloned().with_context(|| format!("no card {card}"))?;
+        if let Some(t) = &meta.tracker {
+            bail!("{card} is already VivaOS {}", t.code);
+        }
+        let body = store.read_plan(project, card).filter(|p| !p.trim().is_empty()).unwrap_or_else(|| store.read_story(project, card));
+        let story = NewStory { project: tracker_project.clone(), status, title: meta.title.clone(), story: body };
+        let repo = self.repo_of(project)?;
+        let worktree = meta.workspace.as_ref().map(|w| PathBuf::from(&w.worktree)).filter(|p| p.exists());
+        let model = self.store.global_settings().models.fetcher;
+        let viva = self.vivasync();
+        let events = self.events.clone();
+        let (project, card) = (project.to_string(), card.to_string());
+        self.send(client, &DaemonMsg::Notice { text: format!("Creating {card} in VivaOS ({tracker_project})…") });
+        tokio::task::spawn_blocking(move || {
+            let result = tracker::create(crate::resolve::claude_process(), &repo, &story, &model)
+                .map(|code| {
+                    let mut notes = Vec::new();
+                    if let Some(v) = &viva {
+                        if let Err(e) = v.classify(&repo, &code, &story.project, &story.title) {
+                            notes.push(format!("{code} is not in vivasync's card list: {e:#}"));
+                        }
+                        // New commits in the worktree get the VivaOS code.
+                        if let Some(tree) = &worktree {
+                            if let Err(e) = v.set_worktree_card(tree, &code) {
+                                notes.push(format!("the worktree still tags commits with the old id: {e:#}"));
+                            }
+                        }
+                    }
+                    (code, notes)
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Made { client, project, card, tracker_project, result }));
+        });
+        Ok(())
+    }
+
+    /// "Commit & log" (PLAN.md, Step 8): only when the user asks. A Claude skill (`/name`)
+    /// goes to the card's running Worker, or to a short session in the worktree; any other
+    /// action runs as a command there.
+    fn commit_and_log(&mut self, client: ClientId, project: &str, card: &str, cols: u16, rows: u16) -> Result<()> {
+        let p = self.project_mut(project)?;
+        let action = p.state.meta.settings.commit.log_action.clone().filter(|a| !a.trim().is_empty());
+        let Some(action) = action else {
+            bail!("no \"Commit & log\" action is set for this project (Settings → commit)");
+        };
+        let meta = p.state.cards.get(card).cloned().with_context(|| format!("no card {card}"))?;
+        let Some(ws) = meta.workspace.clone().filter(|w| Path::new(&w.worktree).exists()) else {
+            bail!("{card} has no worktree: move it to Work in Progress first");
+        };
+        let store = self.store.clone();
+        let action = action.trim().to_string();
+        let what = format!("Commit & log: {action}");
+        timeline(&store, project, card, now(), "commit-log", &what);
+        if action.starts_with('/') {
+            if let Some(session) = self.agent_session(card, tasktrail_core::model::AgentRole::Worker) {
+                if let Some(pty) = self.sessions.get(&session).and_then(|s| s.pty.as_ref()) {
+                    let _ = pty.input.send(action.clone().into_bytes());
+                    let _ = pty.input.send(b"\r".to_vec());
+                }
+                info!(project, card, session, "commit & log sent to the Worker");
+                self.send(client, &DaemonMsg::OpenSession { session });
+                return Ok(());
+            }
+            let model = meta.models.get(&tasktrail_core::model::AgentRole::Worker).cloned().unwrap_or_else(|| self.store.global_settings().models.worker);
+            let extra = SessionExtra {
+                env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
+                card: Some(card.to_string()),
+                role: None,
+                claude: Some(ClaudeLaunch { session_id: uuid::Uuid::new_v4().to_string(), resume: false, args: vec!["--model".into(), model, action] }),
+            };
+            let id = self.start_session(None, Some(ws.worktree.clone()), format!("{} Commit & log · {}", meta.code(), meta.title), cols, rows, extra)?;
+            let info = self.sessions[&id].info.clone();
+            self.send(client, &DaemonMsg::SessionStarted { info });
+            return Ok(());
+        }
+        let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action];
+        let extra = SessionExtra { env: vec![("TASKTRAIL_CARD".into(), meta.code().to_string())], card: Some(card.to_string()), role: None, claude: None };
+        let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{} Commit & log", meta.code()), cols, rows, extra)?;
+        let info = self.sessions[&id].info.clone();
+        self.send(client, &DaemonMsg::SessionStarted { info });
+        Ok(())
+    }
+
+    fn rules_path(&self) -> Result<PathBuf> {
+        self.store.global_settings().vivasync_config_path().context("vivasync's config.json can't be found (no home folder)")
+    }
+
+    fn send_status_rules(&mut self, client: ClientId, project: &str) -> Result<()> {
+        self.need_vivaos(project)?;
+        let repo = self.repo_of(project)?;
+        let rules = rules::read(&self.rules_path()?, &repo)?;
+        self.send(client, &DaemonMsg::StatusRules { project: project.into(), rules });
+        Ok(())
+    }
+
+    fn save_status_rule(&mut self, client: ClientId, project: &str, branch: String, rule: Option<StatusRule>) -> Result<()> {
+        self.need_vivaos(project)?;
+        let repo = self.repo_of(project)?;
+        let path = self.rules_path()?;
+        let viva = self.vivasync();
+        let events = self.events.clone();
+        let project = project.to_string();
+        tokio::task::spawn_blocking(move || {
+            let result = rules::save(&path, viva.as_ref(), |c| {
+                let key = rules::add_repo(c, &repo);
+                rules::set_rule(c, &key, &branch, rule.as_ref())
+            })
+            .map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::RulesSaved { client, project, result }));
+        });
+        Ok(())
+    }
+
+    /// A new project with the adapter goes into vivasync's repo list, so vivasync tags,
+    /// logs and tracks its commits too (PLAN.md, Step 8).
+    pub(crate) fn mirror_repo(&mut self, client: Option<ClientId>, repo: PathBuf) {
+        let Some(viva) = self.vivasync() else { return };
+        let Ok(path) = self.rules_path() else { return };
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let known = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok()).and_then(|v| rules::repo_key(&v, &repo));
+            if known.is_some() {
+                return;
+            }
+            let notes = match rules::save(&path, Some(&viva), |c| {
+                let key = rules::add_repo(c, &repo);
+                info!(key, "repo added to vivasync");
+                Ok(())
+            }) {
+                Ok(mut notes) => {
+                    notes.insert(0, "vivasync now tracks this repo too".into());
+                    notes
+                }
+                Err(e) => vec![format!("vivasync doesn't know this repo: {e:#}")],
+            };
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Notes { client, notes }));
+        });
+    }
+
+    /// The worktree's own card in vivasync, when the branch name doesn't carry the code.
+    pub(crate) fn worktree_card_job(&mut self, project: &str, card: &str) -> Option<(Vivasync, String)> {
+        if !self.uses_vivaos(project) {
+            return None;
+        }
+        let code = self.project_mut(project).ok()?.state.cards.get(card)?.code().to_string();
+        Some((self.vivasync()?, code))
+    }
+
+    pub(crate) fn on_tracker_event(&mut self, event: TrackerEvent) {
+        let (client, result) = match event {
+            TrackerEvent::LocalId { client, project, title, story, id, note } => {
+                let r = self.add_card(&project, &id, &title, &story, None, "local task").map(|()| note.into_iter().collect());
+                (Some(client), r)
+            }
+            TrackerEvent::Fetched { client, project, result } => {
+                let r = result.map_err(anyhow::Error::msg).and_then(|(f, notes)| {
+                    let kind = if f.kind.eq_ignore_ascii_case("issue") { TaskKind::Issue } else { TaskKind::Task };
+                    let t = Tracker { adapter: ADAPTER.into(), code: f.code.clone(), project: f.project.clone(), kind };
+                    let what = format!("from VivaOS: {} {} in {} ({})", kind.label(), f.code, f.project, f.status);
+                    self.add_card(&project, &f.code, &f.title, &f.story, Some(t), &what)?;
+                    Ok(notes)
+                });
+                (Some(client), r)
+            }
+            TrackerEvent::Made { client, project, card, tracker_project, result } => {
+                let r = result.map_err(anyhow::Error::msg).and_then(|(code, notes)| {
+                    self.set_tracker(&project, &card, Tracker { adapter: ADAPTER.into(), code, project: tracker_project, kind: TaskKind::Task })?;
+                    Ok(notes)
+                });
+                (Some(client), r)
+            }
+            TrackerEvent::RulesSaved { client, project, result } => {
+                let r = result.map_err(anyhow::Error::msg).and_then(|notes| {
+                    self.send_status_rules(client, &project)?;
+                    let mut out = vec!["Status rule saved in vivasync's config".to_string()];
+                    out.extend(notes);
+                    Ok(out)
+                });
+                (Some(client), r)
+            }
+            TrackerEvent::Notes { client, notes } => (client, Ok(notes)),
+        };
+        let Some(client) = client else { return };
+        match result {
+            Ok(notes) if !notes.is_empty() => self.send(client, &DaemonMsg::Notice { text: notes.join("; ") }),
+            Ok(_) => {}
+            Err(e) => {
+                warn!("tracker: {e:#}");
+                self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
+            }
+        }
+    }
+
+    fn add_card(&mut self, project: &str, id: &str, title: &str, story: &str, tracker: Option<Tracker>, what: &str) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let at = now();
+        let card = p.state.create_card_with_id(id, title, at, tracker)?;
+        store.save_card(project, &card)?;
+        store.write_story(project, &card.id, story)?;
+        store.save_boards(&p.state)?;
+        timeline(&store, project, &card.id, at, "created", what);
+        let boards = p.state.boards.clone();
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card }, DaemonMsg::BoardsChanged { project: project.into(), boards }]);
+        Ok(())
+    }
+
+    fn set_tracker(&mut self, project: &str, card: &str, t: Tracker) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let at = now();
+        let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
+        let detail = format!("now VivaOS {} in {}; commits tagged #{}: still count", t.code, t.project, c.id);
+        c.tracker = Some(t);
+        c.updated_at = at;
+        let meta = c.clone();
+        store.save_card(project, &meta)?;
+        timeline(&store, project, card, at, "tracker", &detail);
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        Ok(())
+    }
+}

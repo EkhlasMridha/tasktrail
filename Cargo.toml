@@ -23,6 +23,7 @@ tasktrail-setup = { path = "setup" }
 tasktrail-proto = { path = "proto" }
 tasktrail-client = { path = "client" }
 tasktrail-resolver = { path = "resolver" }
+tasktrail-vivaos = { path = "adapters/vivaos" }
 
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }

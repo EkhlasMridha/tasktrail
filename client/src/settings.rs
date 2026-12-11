@@ -54,7 +54,7 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     f("Git hooks during merges", "/merge/run_hooks", Kind::Bool, ""),
     f("Commit tag", "/commit/tag", Kind::Text, "put in front of commit messages; {id} is the task id"),
     f("Commit & log action", "/commit/log_action", Kind::OptText, "a command or a Claude skill (/name)"),
-    f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "vivaos: fetch cards, status updates (comes in build step 9)"),
+    f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "vivaos: fetch cards (i), NV- ids, status rules (v), make it a VivaOS task (T)"),
 ];
 
 pub const GLOBAL_FIELDS: &[FieldDef] = &[
@@ -66,7 +66,7 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Terminal", "/terminal", Kind::Text, "opens a new terminal window; the command is appended"),
     f("Port base", "/ports/base", Kind::Number, "first port for groups that don't set their own"),
     f("Ports per group", "/ports/span", Kind::Number, "how many ports a group spans"),
-    f("vivasync integration", "/integrations/vivasync", Kind::Bool, "part of the VivaOS adapter (build step 9)"),
+    f("vivasync integration", "/integrations/vivasync", Kind::Bool, "VivaOS adapter: NV- ids in the work log, status rules and repos in vivasync's config"),
     f("vivasync config", "/integrations/vivasync_config", Kind::OptText, "empty: %USERPROFILE%\\.claude\\vivaos\\config.json"),
 ];
 

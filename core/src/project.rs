@@ -52,10 +52,22 @@ impl ProjectState {
 
     /// Adds a local task at the bottom of Planning.
     pub fn create_card(&mut self, title: &str, at: u64) -> Result<CardMeta> {
-        let title = clean_title(title)?;
         let mut id = new_task_id();
         while self.cards.contains_key(&id) {
             id = new_task_id();
+        }
+        self.create_card_with_id(&id, title, at, None)
+    }
+
+    /// A card with a given id: an `NV-` id from vivasync, or a tracker card's code.
+    pub fn create_card_with_id(&mut self, id: &str, title: &str, at: u64, tracker: Option<crate::model::Tracker>) -> Result<CardMeta> {
+        let title = clean_title(title)?;
+        let id = id.trim().to_uppercase();
+        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            anyhow::bail!("\"{id}\" can't be a card id");
+        }
+        if self.cards.contains_key(&id) || self.cards.values().any(|c| c.tags().contains(&id)) {
+            anyhow::bail!("{id} is already on the board");
         }
         let card = CardMeta {
             id: id.clone(),
@@ -69,6 +81,7 @@ impl ProjectState {
             agents: Vec::new(),
             models: Default::default(),
             placements: Vec::new(),
+            tracker,
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());

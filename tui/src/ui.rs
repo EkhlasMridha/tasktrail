@@ -81,7 +81,7 @@ fn title(app: &App) -> String {
         Screen::Card => {
             let card = app.card.as_ref().and_then(|v| app.model()?.cards.get(&v.id));
             match card {
-                Some(c) => format!(" {project} ▸ {} {}", c.id, c.title),
+                Some(c) => format!(" {project} ▸ {} {}", c.code(), c.title),
                 None => format!(" {project}"),
             }
         }
@@ -151,7 +151,7 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         .cards
         .iter()
         .map(|card| {
-            let id = Span::styled(format!("{} ", card.id), Style::default().fg(DIM));
+            let id = Span::styled(format!("{} ", card.code), Style::default().fg(DIM));
             // ▶ dev server running, ⎇ has a workspace; ⋯ being set up.
             let (mark, mark_style) = if app.setting_up.as_ref() == Some(&card.id) {
                 ("⋯ ", Style::default().fg(Color::Yellow))
@@ -172,7 +172,7 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                 None => card.agent.as_ref().map(|(role, status)| agent_badge(*role, status)),
             };
             let badge_len = badge.as_ref().map_or(0, |(t, _)| t.chars().count());
-            let used = card.id.len() + 1 + mark.chars().count() + port.len() + badge_len;
+            let used = card.code.chars().count() + 1 + mark.chars().count() + port.len() + badge_len;
             let mut title = Span::raw(clip(&card.title, width.saturating_sub(used)));
             if moving == Some(&card.id) {
                 title = title.style(Style::default().fg(Color::Yellow));
@@ -237,10 +237,17 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
 
     let mut lines = vec![
         Line::from(vec![
-            Span::styled(format!(" {} ", card.id), Style::default().fg(DIM)),
+            Span::styled(format!(" {} ", card.code()), Style::default().fg(DIM)),
             Span::styled(card.title.clone(), Style::default().add_modifier(Modifier::BOLD)),
         ]),
-        Line::styled(format!(" on {}", board.map(|b| b.name.as_str()).unwrap_or("?")), Style::default().fg(DIM)),
+        Line::styled(
+            match &card.tracker {
+                Some(t) if t.code != card.id => format!(" on {} · VivaOS {} {} in {} · first logged as {}", board.map(|b| b.name.as_str()).unwrap_or("?"), t.kind.label(), t.code, t.project, card.id),
+                Some(t) => format!(" on {} · VivaOS {} in {}", board.map(|b| b.name.as_str()).unwrap_or("?"), t.kind.label(), t.project),
+                None => format!(" on {}", board.map(|b| b.name.as_str()).unwrap_or("?")),
+            },
+            Style::default().fg(DIM),
+        ),
         Line::raw(""),
         Line::styled(" Story", heading),
     ];
@@ -465,6 +472,56 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
         }
         Dialog::Work(form) => draw_work(frame, form, area),
+        Dialog::Fetch { code } => {
+            let rect = centered(area, 50, 5);
+            frame.render_widget(Clear, rect);
+            let block = dialog_block("Fetch a VivaOS card");
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            let [label, line, _] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
+            frame.render_widget(Paragraph::new(" Code (like ST-0050)"), label);
+            frame.render_widget(Paragraph::new(format!(" {}", code.text())).bg(SELECTED_BG), line);
+            set_cursor(frame, line, 1 + code.cursor() as u16, 0);
+        }
+        Dialog::StatusRule(f) => {
+            let rules = app.status_rules.clone().unwrap_or_default();
+            let loading = app.status_rules.is_none();
+            let project = rules.projects.get(f.project).cloned().unwrap_or_else(|| if loading { "…".into() } else { "(none in vivasync's config)".into() });
+            let task = App::rule_options(&rules, f.project, false).get(f.task).cloned().unwrap_or_default();
+            let issue = App::rule_options(&rules, f.project, true).get(f.issue).cloned().unwrap_or_default();
+            let rows = [
+                ("VivaOS project", project),
+                ("Tasks move to", task),
+                ("Issues move to", issue),
+                ("Only once pushed", if f.on_push { "yes".into() } else { "no".into() }),
+            ];
+            let mut lines = vec![Line::raw(format!(" When work lands on {}:", f.branch)), Line::raw("")];
+            for (i, (label, value)) in rows.into_iter().enumerate() {
+                let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                lines.push(Line::from(vec![Span::styled(format!(" {label:<18}"), Style::default().fg(DIM)), Span::styled(format!("‹ {value} ›"), style)]));
+            }
+            lines.push(Line::raw(""));
+            let key = rules.repo_key.clone().map(|k| format!("mainBranches.{k}.{}", f.branch)).unwrap_or_else(|| "a new repo entry".into());
+            lines.push(Line::styled(format!(" Saved in vivasync's config.json ({key}); vivasync moves the cards."), Style::default().fg(DIM)));
+            let rect = centered(area, 76, lines.len() as u16 + 2);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("VivaOS status rule")), rect);
+        }
+        Dialog::MakeTask(f) => {
+            let rules = app.status_rules.clone().unwrap_or_default();
+            let project = rules.projects.get(f.project).cloned().unwrap_or_else(|| "…".into());
+            let status = rules.workflow.get(&project).and_then(|w| w.task.get(f.status).cloned()).unwrap_or_else(|| "…".into());
+            let mut lines = vec![Line::raw(format!(" Create {} as a story in VivaOS, from its plan or story:", f.card)), Line::raw("")];
+            for (i, (label, value)) in [("VivaOS project", project), ("Status", status)].into_iter().enumerate() {
+                let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                lines.push(Line::from(vec![Span::styled(format!(" {label:<16}"), Style::default().fg(DIM)), Span::styled(format!("‹ {value} ›"), style)]));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(format!(" Its id {} stays: commits already tagged with it still count.", f.card), Style::default().fg(DIM)));
+            let rect = centered(area, 72, lines.len() as u16 + 2);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Make it a VivaOS task")), rect);
+        }
         Dialog::MergeChoice { card, branch, own, other, index, .. } => {
             let short = |c: &tasktrail_proto::CommitLine| format!("   {} {}", &c.hash[..c.hash.len().min(8)], clip(&c.subject, 70));
             let option = |i: usize, text: String, enabled: bool| {
@@ -1136,6 +1193,41 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
         let s = screen(&app, 120, 40);
         assert!(s.contains("dev ✓ develop → staging ⇄ main") && s.contains("conflicts (2)") && s.contains("R resolve"), "{s}");
+    }
+
+    #[test]
+    fn draws_vivaos_codes_and_the_status_rule() {
+        use tasktrail_proto::{Adapter, StatusRule, StatusRules, TaskKind, Tracker, Workflow};
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        p.meta.settings.adapter = Adapter::Vivaos;
+        p.add_destination("dev", Stage::Dev).unwrap();
+        let t = Tracker { adapter: "vivaos".into(), code: "ST-0099".into(), project: "Financfy".into(), kind: TaskKind::Task };
+        p.create_card_with_id("NV-0A1B2C", "Login page", 0, Some(t)).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 120, 20);
+        assert!(s.contains("ST-0099 Login page") && !s.contains("NV-0A1B2C"), "{s}");
+
+        app.col = 2;
+        app.on_key(Key::plain(KeyCode::Char('v')));
+        let mut rules = StatusRules { repo_key: Some("app".into()), projects: vec!["Financfy".into()], ..Default::default() };
+        rules.workflow.insert("Financfy".into(), Workflow { task: vec!["Test ready-Dev".into()], issue: vec!["Closed".into()] });
+        rules.rules.insert("dev".into(), StatusRule { project: "Financfy".into(), task: Some("Test ready-Dev".into()), on_push: true, ..Default::default() });
+        app.on_daemon(DaemonMsg::StatusRules { project: "p".into(), rules });
+        let s = screen(&app, 120, 24);
+        assert!(s.contains("When work lands on dev") && s.contains("‹ Financfy ›") && s.contains("‹ Test ready-Dev ›"), "{s}");
+        assert!(s.contains("‹ (leave it) ›") && s.contains("‹ yes ›") && s.contains("mainBranches.app.dev"), "{s}");
     }
 
     #[test]
