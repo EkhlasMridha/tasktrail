@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, Placement, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
@@ -103,6 +103,16 @@ pub enum ClientMsg {
     StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
     /// The card's model for a role (`None`: the default); it also becomes the default.
     SetCardModel { project: ProjectId, card: CardId, role: AgentRole, model: Option<String> },
+
+    // --- merges and placements (build step 6) ---
+    /// Commit an open merge whose conflicts are resolved (or whose hook passes now).
+    FinishMerge { project: ProjectId, card: CardId, branch: String },
+    /// Abort an open merge and remove its worktree.
+    CancelMerge { project: ProjectId, card: CardId, branch: String },
+    /// Open an open merge's worktree in the editor, to resolve its conflicts.
+    OpenMerge { project: ProjectId, card: CardId, branch: String },
+    /// Fetch, then check which branches every card is in.
+    Refresh { project: ProjectId },
 }
 
 /// Daemon → client.

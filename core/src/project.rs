@@ -68,6 +68,7 @@ impl ProjectState {
             workspace: None,
             agents: Vec::new(),
             models: Default::default(),
+            placements: Vec::new(),
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());

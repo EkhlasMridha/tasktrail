@@ -12,6 +12,7 @@ mod pty;
 mod replies;
 mod server;
 mod agents;
+mod merges;
 mod state;
 mod work;
 

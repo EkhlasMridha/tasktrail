@@ -88,6 +88,7 @@ pub fn start(
     let dir = &ctx.primary;
     let provider = ctx.settings.setup.provider;
     let mut notes = Vec::new();
+    let mut created = false;
     let (branch, origin, fork_point) = match choice {
         Choice::New { source, branch } => {
             if let Some(p) = naming::branch_problem(branch) {
@@ -102,6 +103,7 @@ pub fn start(
             let commit = g::commit_of(dir, &base)?;
             progress(&format!("Creating {branch} from {source}…"));
             create(ctx, branch, Some(&base))?;
+            created = true;
             let fork = ForkPoint { branch: source.clone(), commit };
             (branch.clone(), WorkspaceOrigin::NewFromSource { source: source.clone() }, Some(fork))
         }
@@ -117,6 +119,7 @@ pub fn start(
                 }
                 progress(&format!("Making a worktree for {branch}…"));
                 create(ctx, branch, None)?;
+                created = true;
             }
             let fork = g::fork_point(dir, branch, destinations).map(|(b, c)| ForkPoint { branch: b, commit: c });
             (branch.clone(), WorkspaceOrigin::Existing, fork)
@@ -136,6 +139,7 @@ pub fn start(
         provider,
         installed: provider == SetupProvider::Worktrunk,
         in_primary,
+        created,
     };
     progress("Setting up env files and ports…");
     notes.extend(refresh(ctx, &mut ws)?);

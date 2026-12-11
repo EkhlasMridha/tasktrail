@@ -7,7 +7,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use tasktrail_core::model::{now, ProjectMeta, TimelineEvent};
+use tasktrail_core::model::{now, BoardKind, ProjectMeta, TimelineEvent};
 use tasktrail_core::project::ProjectState;
 use tasktrail_core::{profiles, repo};
 use tasktrail_proto::{ClientMsg, DaemonMsg, ProfileInfo, ProjectId, ProjectView};
@@ -47,6 +47,13 @@ impl Daemon {
                 self.store.save_global_settings(&settings).and_then(|()| self.send_config(None))
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
+            msg @ (ClientMsg::FinishMerge { .. }
+            | ClientMsg::CancelMerge { .. }
+            | ClientMsg::OpenMerge { .. }
+            | ClientMsg::Refresh { .. }) => {
+                self.on_merge_message(client, msg);
+                Ok(())
+            }
             msg @ (ClientMsg::StartAgent { .. } | ClientMsg::SetCardModel { .. }) => {
                 self.on_agent_message(client, msg);
                 Ok(())
@@ -68,7 +75,17 @@ impl Daemon {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
             }
             ClientMsg::MoveCard { project, card, board, index } => {
-                self.move_card(&project, &card, &board, index.map(|i| i as usize))
+                // To a destination board: merge there (Step 6); elsewhere, or reordering
+                // on the board the card lives on: a move.
+                let to_destination = self.projects.get(&project).is_some_and(|p| {
+                    let home = p.state.cards.get(&card).map(|c| c.home_board.as_str());
+                    p.state.board(&board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board.as_str())
+                });
+                if to_destination {
+                    self.request_merge(client, &project, &card, &board)
+                } else {
+                    self.move_card(&project, &card, &board, index.map(|i| i as usize))
+                }
             }
             ClientMsg::DeleteCard { project, card } => self.delete_card(&project, &card),
             ClientMsg::GetCard { project, card } => self.card_detail(client, &project, &card),
@@ -164,6 +181,10 @@ impl Daemon {
                     cards: loaded.state.cards.values().cloned().collect(),
                 };
                 self.send(client, &DaemonMsg::ProjectOpened { project: view });
+                // Which branches the cards are in, as git says now (no fetch: that's F).
+                if let Err(e) = self.refresh_placements(None, &id, false) {
+                    warn!(project = id, "placements not checked: {e:#}");
+                }
             }
         }
     }
@@ -259,12 +280,17 @@ impl Daemon {
         }
         let boards = p.state.boards.clone();
         let to_wip = meta.stage == tasktrail_core::model::CardStage::WorkInProgress;
+        let to_planning = meta.stage == tasktrail_core::model::CardStage::Planning;
         self.notify(project, &[
             DaemonMsg::CardChanged { project: project.into(), card: meta },
             DaemonMsg::BoardsChanged { project: project.into(), boards },
         ]);
         if to_wip {
             self.hand_to_worker(project, card);
+        }
+        if to_planning {
+            // Back to planning: the Worker stops (it can be resumed later).
+            self.stop_agent(card, tasktrail_core::model::AgentRole::Worker);
         }
         Ok(())
     }

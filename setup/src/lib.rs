@@ -6,6 +6,7 @@ pub mod commit_hook;
 pub mod dev;
 pub mod envfiles;
 pub mod git;
+pub mod merge;
 pub mod ports;
 pub mod workspace;
 

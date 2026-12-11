@@ -195,16 +195,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Moving a card into Work in Progress hands it to the Worker (PLAN.md, Step 5): the
-    /// Planner stops (planning is locked) and the Worker starts.
-    pub(crate) fn hand_to_worker(&mut self, project: &str, card: &str) {
-        if let Some(id) = self.agent_session(card, AgentRole::Planner) {
+    /// Stops a card's running agent; its exit then counts as done, not failed.
+    pub(crate) fn stop_agent(&mut self, card: &str, role: AgentRole) {
+        if let Some(id) = self.agent_session(card, role) {
             if let Some(pty) = self.sessions.get_mut(&id).and_then(|s| s.pty.as_mut()) {
-                info!(card, session = id, "planning is over: stopping the Planner");
+                info!(card, session = id, role = role.name(), "stopping the agent");
                 let _ = pty.killer.kill();
                 self.stopped_agents.insert(id);
             }
         }
+    }
+
+    /// Moving a card into Work in Progress hands it to the Worker (PLAN.md, Step 5): the
+    /// Planner stops (planning is locked) and the Worker starts.
+    pub(crate) fn hand_to_worker(&mut self, project: &str, card: &str) {
+        self.stop_agent(card, AgentRole::Planner);
         let ready = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| {
             c.stage == CardStage::WorkInProgress && c.workspace.is_some() && c.agent(AgentRole::Worker).is_none()
         });

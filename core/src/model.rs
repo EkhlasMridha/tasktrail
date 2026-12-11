@@ -128,6 +128,74 @@ pub struct CardMeta {
     /// Models this card uses instead of the role defaults (PLAN.md, Step 9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<AgentRole, String>,
+    /// The destination branches the task is in, or being merged into (PLAN.md, Step 7).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<Placement>,
+}
+
+/// The task in one destination branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Placement {
+    pub branch: String,
+    pub state: PlacementState,
+    pub at: u64,
+    /// The temporary worktree of a merge that is still open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_worktree: Option<String>,
+    /// The destination's commit when the merge started; the branch only moves if it is
+    /// still there (6.1 #1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// The task branch has commits this branch doesn't have yet.
+    #[serde(default)]
+    pub newer_commits: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "s", rename_all = "snake_case")]
+pub enum PlacementState {
+    Merging,
+    /// Waiting for the user to resolve them.
+    Conflicts { count: u32 },
+    /// A git hook stopped the merge commit; the merge stays open.
+    HookFailed { output: String },
+    /// Merged, but the destination is checked out with uncommitted changes there.
+    Blocked { reason: String },
+    /// The merge commit is local, not on origin yet.
+    Merged { commit: String },
+    Pushed { commit: String },
+    /// The task's commits reached the branch some other way.
+    Found,
+}
+
+impl PlacementState {
+    /// The merge is still open (it has a temporary worktree).
+    pub fn is_open(&self) -> bool {
+        matches!(self, PlacementState::Merging | PlacementState::Conflicts { .. } | PlacementState::HookFailed { .. } | PlacementState::Blocked { .. })
+    }
+
+    /// The task's work is in the branch.
+    pub fn is_in(&self) -> bool {
+        matches!(self, PlacementState::Merged { .. } | PlacementState::Pushed { .. } | PlacementState::Found)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            PlacementState::Merging => "merging".into(),
+            PlacementState::Conflicts { count } => format!("conflicts ({count})"),
+            PlacementState::HookFailed { .. } => "hook failed".into(),
+            PlacementState::Blocked { .. } => "waiting for the checkout".into(),
+            PlacementState::Merged { .. } => "merged (local)".into(),
+            PlacementState::Pushed { .. } => "pushed".into(),
+            PlacementState::Found => "found in branch".into(),
+        }
+    }
+}
+
+impl CardMeta {
+    pub fn placement(&self, branch: &str) -> Option<&Placement> {
+        self.placements.iter().find(|p| p.branch == branch)
+    }
 }
 
 impl CardMeta {
@@ -224,6 +292,9 @@ pub struct Workspace {
     /// The task works in the user's own primary checkout.
     #[serde(default)]
     pub in_primary: bool,
+    /// TaskTrail made the worktree, so it may remove it after the first merge (6.1 #2).
+    #[serde(default)]
+    pub created: bool,
 }
 
 impl Workspace {

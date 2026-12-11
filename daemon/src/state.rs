@@ -36,6 +36,8 @@ pub enum Event {
     ProjectFound { client: ClientId, path: String, found: crate::projects::Found },
     /// Workspace and dev server work finished (or moved on) off the event loop.
     Work(crate::work::WorkEvent),
+    /// Merge and placement work finished (or moved on) off the event loop.
+    Merge(crate::merges::MergeEvent),
 }
 
 pub struct Config {
@@ -224,6 +226,7 @@ impl Daemon {
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
             Event::ProjectFound { client, path, found } => self.on_project_found(client, path, found),
             Event::Work(event) => self.on_work_event(event),
+            Event::Merge(event) => self.on_merge_event(event),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");

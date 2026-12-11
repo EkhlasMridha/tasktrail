@@ -115,9 +115,11 @@ mod tests {
                 provider: SetupProvider::Builtin,
                 installed: false,
                 in_primary: false,
+                created: false,
             }),
             agents: vec![],
             models: Default::default(),
+            placements: vec![],
         }
     }
 

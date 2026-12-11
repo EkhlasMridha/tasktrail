@@ -133,8 +133,9 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         };
         assert!(card.id.starts_with("TT-") && card.home_board == "planning");
 
-        // Free moves: Planning → develop → Work in Progress.
-        for board in ["dest:develop", "wip"] {
+        // Free moves: Planning → Work in Progress → Planning → Work in Progress. (Onto a
+        // destination board a card merges, which needs its branch: step 6.)
+        for board in ["wip", "planning", "wip"] {
             a.link.send(ClientMsg::MoveCard { project: p.clone(), card: card.id.clone(), board: board.into(), index: None });
             next(&mut b, "BoardsChanged", |m| matches!(m, DaemonMsg::BoardsChanged { boards, .. }
                 if boards.iter().any(|x| x.id == board && x.card_ids.contains(&card.id)))).await;
@@ -179,8 +180,8 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         };
         assert_eq!((card.title.as_str(), story.as_str()), ("Login page v2", "New story"));
         let kinds: Vec<&str> = timeline.iter().map(|e| e.kind.as_str()).collect();
-        assert_eq!(kinds, ["created", "moved", "moved", "renamed", "story edited"]);
-        assert_eq!(timeline[1].detail, "Planning → develop");
+        assert_eq!(kinds, ["created", "moved", "moved", "moved", "renamed", "story edited"]);
+        assert_eq!(timeline[1].detail, "Planning → Work in Progress");
     });
     drop(_daemon);
     let _ = std::fs::remove_dir_all(&root);

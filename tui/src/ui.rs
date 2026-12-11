@@ -9,7 +9,7 @@ use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP, STA
 use tasktrail_client::board::Column;
 use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
 use tasktrail_client::work::{NewField, WorkForm, WorkTab};
-use tasktrail_proto::AgentRole;
+use tasktrail_proto::{AgentRole, Placement, PlacementState};
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
@@ -161,12 +161,18 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                 (true, Some(p)) => format!(" :{p}"),
                 _ => String::new(),
             };
-            let badge = card.agent.as_ref().map(|(role, status)| agent_badge(*role, status));
+            // On a destination board the placement says more than the agent.
+            let badge = match &card.placement {
+                Some(p) => Some(placement_badge(p)),
+                None => card.agent.as_ref().map(|(role, status)| agent_badge(*role, status)),
+            };
             let badge_len = badge.as_ref().map_or(0, |(t, _)| t.chars().count());
             let used = card.id.len() + 1 + mark.chars().count() + port.len() + badge_len;
             let mut title = Span::raw(clip(&card.title, width.saturating_sub(used)));
             if moving == Some(&card.id) {
                 title = title.style(Style::default().fg(Color::Yellow));
+            } else if card.placed_only {
+                title = title.style(Style::default().fg(DIM));
             }
             let mut spans = vec![id, Span::styled(mark, mark_style), title, Span::styled(port, Style::default().fg(Color::Green))];
             if let Some((text, style)) = badge {
@@ -266,6 +272,51 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
                     Span::raw(url),
                     state,
                 ]));
+            }
+        }
+    }
+    let steps = app.progress(&card.id);
+    if !steps.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" Branches", heading));
+        // dev ✓ develop → staging … main → production … prod
+        let mut spans = vec![Span::raw(" ")];
+        for (i, s) in steps.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(" → ", Style::default().fg(DIM)));
+            }
+            let (mark, style) = match &s.placement {
+                Some(p) if p.state.is_in() && !p.newer_commits => ("✓", Style::default().fg(Color::Green)),
+                Some(p) if p.state.is_in() => ("+", Style::default().fg(Color::Yellow)),
+                Some(_) => ("⇄", Style::default().fg(Color::Yellow)),
+                None => ("…", Style::default().fg(DIM)),
+            };
+            spans.push(Span::styled(format!("{} {mark} ", s.stage.label()), style));
+            spans.push(Span::raw(s.branch.clone()));
+        }
+        lines.push(Line::from(spans));
+        for s in &steps {
+            let Some(p) = &s.placement else { continue };
+            let mut text = p.state.label();
+            if p.newer_commits {
+                text.push_str(" · has newer commits (move the card here again to merge them)");
+            }
+            let (_, style) = placement_badge(p);
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {:<12}", s.branch), Style::default().fg(DIM)),
+                Span::styled(text, style),
+            ]));
+            match &p.state {
+                PlacementState::Conflicts { .. } | PlacementState::HookFailed { .. } | PlacementState::Blocked { .. } => {
+                    let detail = match &p.state {
+                        PlacementState::HookFailed { output } => output.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string(),
+                        PlacementState::Blocked { reason } => reason.clone(),
+                        _ => format!("in {}", p.merge_worktree.as_deref().unwrap_or("?")),
+                    };
+                    lines.push(Line::styled(format!("              {}", clip(&detail, 80)), Style::default().fg(DIM)));
+                    lines.push(Line::styled("              R resolve in the editor · C commit · X cancel", Style::default().fg(DIM)));
+                }
+                _ => {}
             }
         }
     }
@@ -520,6 +571,21 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             }
         }
     }
+}
+
+/// A short placement badge for a destination board row.
+fn placement_badge(p: &Placement) -> (String, Style) {
+    let (text, color) = match &p.state {
+        PlacementState::Merging => ("⋯".to_string(), Color::Yellow),
+        PlacementState::Conflicts { count } => (format!("⇄{count}"), Color::Red),
+        PlacementState::HookFailed { .. } => ("hook✗".into(), Color::Red),
+        PlacementState::Blocked { .. } => ("⏸".into(), Color::Yellow),
+        PlacementState::Merged { .. } => ("✓".into(), Color::Cyan),
+        PlacementState::Pushed { .. } => ("⇡".into(), Color::Green),
+        PlacementState::Found => ("≈".into(), Color::Green),
+    };
+    let newer = if p.newer_commits { "+" } else { "" };
+    (format!(" {text}{newer}"), Style::default().fg(color))
 }
 
 /// A short agent badge for a board row: role letter and status.
@@ -962,6 +1028,7 @@ mod tests {
             provider: Default::default(),
             installed: false,
             in_primary: false,
+            created: false,
         };
         let card = p.set_workspace(&c.id, Some(ws), 1).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: card.clone() });
@@ -986,6 +1053,45 @@ mod tests {
         assert!(screen(&app, 100, 40).contains("waiting for you · May I?"));
         app.on_key(Key::plain(KeyCode::Esc));
         assert!(screen(&app, 100, 12).contains("P?"));
+    }
+
+    #[test]
+    fn draws_placements_and_the_progress_line() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        p.add_destination("develop", Stage::Dev).unwrap();
+        p.add_destination("main", Stage::Staging).unwrap();
+        let c = p.create_card("Login page", 0).unwrap();
+        let card = p.cards.get_mut(&c.id).unwrap();
+        let placement = |branch: &str, state| tasktrail_proto::Placement {
+            branch: branch.into(),
+            state,
+            at: 1,
+            merge_worktree: Some("D:/merges/x".into()),
+            base: None,
+            newer_commits: false,
+        };
+        card.placements.push(placement("develop", PlacementState::Pushed { commit: "abc".into() }));
+        card.placements.push(placement("main", PlacementState::Conflicts { count: 2 }));
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 140, 12);
+        assert!(s.contains("Login page ⇡") && s.contains("Login page ⇄2"), "{s}");
+        app.on_key(Key::plain(KeyCode::Enter));
+        let card = p.cards[&c.id].clone();
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("dev ✓ develop → staging ⇄ main") && s.contains("conflicts (2)") && s.contains("R resolve"), "{s}");
     }
 
     #[test]

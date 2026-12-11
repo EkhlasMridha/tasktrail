@@ -35,6 +35,10 @@ pub struct CardRow {
     pub running: bool,
     /// The card's agent to show: live if one runs, else the last one saved.
     pub agent: Option<(tasktrail_proto::AgentRole, tasktrail_proto::AgentStatus)>,
+    /// On a destination board: the card's placement in that branch.
+    pub placement: Option<tasktrail_proto::Placement>,
+    /// The card lives on another board and is only placed here.
+    pub placed_only: bool,
 }
 
 impl ProjectModel {
@@ -52,9 +56,25 @@ impl ProjectModel {
         self.boards
             .iter()
             .map(|b| {
-                let cards = b
-                    .card_ids
-                    .iter()
+                let branch = match &b.kind {
+                    BoardKind::Destination { branch, .. } => Some(branch.as_str()),
+                    _ => None,
+                };
+                // A destination board lists the cards living there, then the cards placed
+                // in its branch that live elsewhere (PLAN.md, 6.1 #4).
+                let mut ids: Vec<&CardId> = b.card_ids.iter().collect();
+                if let Some(branch) = branch {
+                    let mut placed: Vec<&CardMeta> = self
+                        .cards
+                        .values()
+                        .filter(|c| c.placement(branch).is_some() && !b.card_ids.contains(&c.id))
+                        .collect();
+                    placed.sort_by_key(|c| (c.placement(branch).map(|p| p.at), c.id.clone()));
+                    ids.extend(placed.into_iter().map(|c| &c.id));
+                }
+                let total = ids.len();
+                let cards = ids
+                    .into_iter()
                     .filter_map(|id| self.cards.get(id))
                     .filter(|c| {
                         filter.is_empty()
@@ -68,6 +88,8 @@ impl ProjectModel {
                         port: c.workspace.as_ref().and_then(|w| w.port),
                         running: false,
                         agent: c.agents.last().map(|a| (a.role, a.status.clone())),
+                        placement: branch.and_then(|br| c.placement(br).cloned()),
+                        placed_only: !b.card_ids.contains(&c.id),
                     })
                     .collect();
                 Column {
@@ -78,7 +100,7 @@ impl ProjectModel {
                         _ => None,
                     },
                     cards,
-                    total: b.card_ids.len(),
+                    total,
                 }
             })
             .collect()

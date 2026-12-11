@@ -11,7 +11,9 @@ use tasktrail_proto::{
 
 mod settings_screen;
 mod agents;
+mod merges;
 pub use agents::MODELS;
+pub use merges::StageStep;
 mod work_dialog;
 
 use crate::board::{Column, ProjectModel};
@@ -523,6 +525,7 @@ impl App {
                 }
             }
             KeyCode::Char('/') => self.filtering = true,
+            KeyCode::Char('F') => return self.refresh(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
                 self.fix_selection();
@@ -650,6 +653,8 @@ impl App {
                 }
             }
             KeyCode::Char('w' | 'r' | 'x' | 'o' | 'v' | 'l') => return self.on_key_workspace(key),
+            KeyCode::Char('R' | 'C' | 'X') => return self.on_key_merge(key),
+            KeyCode::Char('F') => return self.refresh(),
             KeyCode::Char('c') => {
                 if let Some(view) = &self.card {
                     let id = view.id.clone();
@@ -1035,7 +1040,7 @@ impl App {
         }
         match self.screen {
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
-            Screen::Card => "c agent · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · Esc back",
+            Screen::Card => "c agent · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R/C/X merge · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1068,6 +1073,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("w", "the card's branch and worktree (moving to Work in Progress asks too)"),
     ("c", "the card's agent: Planner on Planning, Worker after (starts, resumes or opens it)"),
     ("M  (card)", "the model of the card's agent; it becomes the role's default"),
+    ("move to a destination", "merges the task branch there (locally, never pushed)"),
+    ("R / C / X  (card)", "open merge: resolve in the editor / commit it / cancel it"),
+    ("F", "fetch, then check which branches each task is in (pushed, found)"),
     ("r / x  (card)", "run / stop the task's dev server"),
     ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
     ("/", "filter cards by title or id; Esc clears"),
@@ -1175,6 +1183,7 @@ pub(crate) mod tests {
             provider: Default::default(),
             installed: false,
             in_primary: false,
+            created: false,
         };
         let meta = p.set_workspace(card, Some(ws), 0).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });

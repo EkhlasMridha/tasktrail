@@ -1,0 +1,364 @@
+//! Merging a task branch into a destination branch (PLAN.md, Step 6 and 6.1 #1-#2), and
+//! checking which branches a task is in (Step 7).
+//!
+//! The merge runs in a detached temporary worktree at the destination's commit, so the
+//! user's checkouts are never touched; the destination branch is moved afterwards only
+//! if that is safe.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use tasktrail_core::proc::git;
+use tasktrail_core::settings::MergeSettings;
+
+use crate::git as g;
+
+/// What a merge needs to know.
+#[derive(Debug, Clone)]
+pub struct MergeCtx {
+    pub primary: PathBuf,
+    pub settings: MergeSettings,
+    /// Where the temporary merge worktrees go.
+    pub merges_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// The destination now has the merge commit.
+    Merged { commit: String, notes: Vec<String> },
+    /// The merge waits in `worktree` for the user to resolve `files`.
+    Conflicts { worktree: String, base: String, files: Vec<String> },
+    /// A git hook refused the merge commit; it waits in `worktree`.
+    HookFailed { worktree: String, base: String, output: String },
+    /// The merge commit is made, but the destination is checked out with uncommitted
+    /// changes: the user commits or stashes there, then finishes.
+    Blocked { worktree: String, base: String, reason: String },
+}
+
+/// Fetches the destination and fast-forwards it to `origin` (rule 1). A destination
+/// ahead of `origin` (local merges not pushed yet) is fine; one that has diverged stops.
+pub fn update_destination(dir: &Path, into: &str) -> Result<()> {
+    if !g::exists(dir, &format!("refs/heads/{into}")) {
+        if g::has_origin(dir) && git(dir, &["fetch", "--quiet", "origin", &format!("{into}:{into}")]).is_ok() {
+            return Ok(());
+        }
+        bail!("there is no branch {into}");
+    }
+    if !g::has_origin(dir) || git(dir, &["fetch", "--quiet", "origin", into]).is_err() {
+        return Ok(()); // Nothing to compare with: merge into it as it is.
+    }
+    let remote = format!("origin/{into}");
+    if !g::exists(dir, &format!("refs/remotes/{remote}")) {
+        return Ok(());
+    }
+    let local = g::commit_of(dir, into)?;
+    let theirs = g::commit_of(dir, &remote)?;
+    if local == theirs || is_ancestor(dir, &theirs, &local) {
+        return Ok(());
+    }
+    if !is_ancestor(dir, &local, &theirs) {
+        bail!("{into} has local commits that aren't on origin and origin has others: bring {into} up to date by hand first");
+    }
+    move_branch(dir, into, &theirs, &local)
+}
+
+/// Starts the merge of `task` into `into`. `task_worktree` gets the project's
+/// "files removed before a merge" deleted first (rule 2).
+pub fn start(ctx: &MergeCtx, task: &str, into: &str, task_worktree: Option<&Path>, progress: &mut dyn FnMut(&str)) -> Result<Outcome> {
+    let dir = &ctx.primary;
+    progress(&format!("Updating {into}…"));
+    update_destination(dir, into)?;
+    if let Some(tree) = task_worktree.filter(|t| t.exists()) {
+        for f in &ctx.settings.remove_files {
+            let path = tree.join(f);
+            if path.is_file() {
+                std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+            }
+        }
+    }
+    let base = g::commit_of(dir, into)?;
+    let task_tip = g::commit_of(dir, task).with_context(|| format!("there is no branch {task}"))?;
+    if is_ancestor(dir, &task_tip, &base) {
+        bail!("{into} already has everything in {task}");
+    }
+
+    progress("Making the merge worktree…");
+    let worktree = merge_worktree_path(ctx, task, into);
+    if worktree.exists() {
+        let _ = git(dir, &["worktree", "remove", "--force", &worktree.display().to_string()]);
+        let _ = std::fs::remove_dir_all(&worktree);
+    }
+    std::fs::create_dir_all(worktree.parent().expect("parent"))?;
+    let wt = worktree.display().to_string();
+    git(dir, &["worktree", "add", "--quiet", "--detach", &wt, &base])?;
+    if ctx.settings.link_node_modules {
+        link_node_modules(dir, &worktree);
+    }
+
+    progress(&format!("Merging {task} into {into}…"));
+    let message = format!("Merge branch '{task}' into {into}");
+    let mut args = vec!["merge", "--no-ff", "--no-edit", "-m", &message];
+    if !ctx.settings.run_hooks {
+        args.push("--no-verify");
+    }
+    args.push(task);
+    match git(&worktree, &args) {
+        Ok(_) => finish_commit(ctx, &worktree, into, &base),
+        Err(e) => {
+            let files = conflicted(&worktree);
+            if files.is_empty() {
+                Ok(Outcome::HookFailed { worktree: wt, base, output: e.to_string() })
+            } else {
+                Ok(Outcome::Conflicts { worktree: wt, base, files })
+            }
+        }
+    }
+}
+
+/// Commits a merge whose conflicts are resolved (or whose hook passes now) and moves the
+/// destination. Still-conflicted files keep it open.
+pub fn finish(ctx: &MergeCtx, worktree: &Path, into: &str, base: &str) -> Result<Outcome> {
+    let wt = worktree.display().to_string();
+    let files = conflicted(worktree);
+    if !files.is_empty() {
+        return Ok(Outcome::Conflicts { worktree: wt, base: base.into(), files });
+    }
+    // Merging: commit it; after a hook fix or a block the commit may already exist.
+    if g::exists(worktree, "MERGE_HEAD") || git(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        let mut args = vec!["commit", "--no-edit"];
+        if !ctx.settings.run_hooks {
+            args.push("--no-verify");
+        }
+        if let Err(e) = git(worktree, &args) {
+            return Ok(Outcome::HookFailed { worktree: wt, base: base.into(), output: e.to_string() });
+        }
+    }
+    finish_commit(ctx, worktree, into, base)
+}
+
+/// Moves the destination to the merge commit, then removes the merge worktree.
+fn finish_commit(ctx: &MergeCtx, worktree: &Path, into: &str, base: &str) -> Result<Outcome> {
+    let dir = &ctx.primary;
+    let commit = g::commit_of(worktree, "HEAD")?;
+    let mut notes = Vec::new();
+    match g::worktree_of(dir, into)? {
+        None => move_branch(dir, into, &commit, base)
+            .with_context(|| format!("{into} moved while merging: cancel and merge again"))?,
+        Some(t) => {
+            let path = Path::new(&t.path);
+            if !is_clean(path) {
+                let reason = format!("{into} is checked out in {} with uncommitted changes: commit or stash there, then finish", t.path);
+                return Ok(Outcome::Blocked { worktree: worktree.display().to_string(), base: base.into(), reason });
+            }
+            git(path, &["merge", "--ff-only", "--quiet", &commit])
+                .with_context(|| format!("{into} in {} can't move forward to the merge", t.path))?;
+            notes.push(format!("{} moved forward", t.path));
+        }
+    }
+    remove_worktree(dir, worktree);
+    Ok(Outcome::Merged { commit, notes })
+}
+
+/// Cancels an open merge: aborts it and removes its worktree.
+pub fn cancel(ctx: &MergeCtx, worktree: &Path) {
+    if worktree.exists() {
+        let _ = git(worktree, &["merge", "--abort"]);
+    }
+    remove_worktree(&ctx.primary, worktree);
+}
+
+/// After the first merge: removes the task's worktree, if TaskTrail made it and it has
+/// nothing uncommitted (rule 6, 6.1 #2). The branch stays.
+pub fn clean_up_task(dir: &Path, task_worktree: &Path) -> Option<String> {
+    if !task_worktree.exists() {
+        return None;
+    }
+    if !is_clean(task_worktree) {
+        return Some(format!("{} kept: it has uncommitted changes", task_worktree.display()));
+    }
+    let p = task_worktree.display().to_string();
+    match git(dir, &["worktree", "remove", &p]) {
+        Ok(_) => {
+            let _ = git(dir, &["worktree", "prune"]);
+            Some(format!("removed the worktree {p} (the branch stays)"))
+        }
+        Err(e) => Some(format!("{p} kept: {}", e.to_string().lines().next().unwrap_or_default())),
+    }
+}
+
+/// Files still in conflict.
+pub fn conflicted(worktree: &Path) -> Vec<String> {
+    git(worktree, &["diff", "--name-only", "--diff-filter=U"])
+        .map(|o| o.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Where a task's commits are, for each destination branch (PLAN.md, Step 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Presence {
+    /// The task's tip is in the local branch.
+    pub local: bool,
+    /// ... and in `origin/<branch>`.
+    pub origin: bool,
+}
+
+/// Fetches origin once (when there is one); notes problems instead of failing.
+pub fn fetch(dir: &Path) -> Option<String> {
+    if !g::has_origin(dir) {
+        return None;
+    }
+    git(dir, &["fetch", "--quiet", "origin"]).err().map(|e| format!("couldn't fetch: {}", e.to_string().lines().next().unwrap_or_default()))
+}
+
+/// Whether `task`'s tip is in each branch. `None` when the task has no commits of its
+/// own past `fork` (it would be "in" its source from the start).
+pub fn presence(dir: &Path, task: &str, fork: Option<&str>, branches: &[String]) -> Option<Vec<(String, Presence)>> {
+    let tip = g::commit_of(dir, task).ok()?;
+    if fork.is_some_and(|f| f == tip) {
+        return None;
+    }
+    Some(
+        branches
+            .iter()
+            .map(|b| {
+                let local = g::commit_of(dir, b).is_ok_and(|c| is_ancestor(dir, &tip, &c));
+                let origin = g::commit_of(dir, &format!("origin/{b}")).is_ok_and(|c| is_ancestor(dir, &tip, &c));
+                (b.clone(), Presence { local, origin })
+            })
+            .collect(),
+    )
+}
+
+/// Whether a commit is in `origin/<branch>`.
+pub fn on_origin(dir: &Path, commit: &str, branch: &str) -> bool {
+    g::commit_of(dir, &format!("origin/{branch}")).is_ok_and(|c| is_ancestor(dir, commit, &c))
+}
+
+fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
+    git(dir, &["merge-base", "--is-ancestor", a, b]).is_ok()
+}
+
+fn is_clean(dir: &Path) -> bool {
+    git(dir, &["status", "--porcelain", "--untracked-files=no"]).is_ok_and(|o| o.trim().is_empty())
+}
+
+/// `git update-ref` with the old value, so it fails if the branch moved meanwhile.
+fn move_branch(dir: &Path, branch: &str, to: &str, from: &str) -> Result<()> {
+    git(dir, &["update-ref", &format!("refs/heads/{branch}"), to, from])?;
+    Ok(())
+}
+
+fn merge_worktree_path(ctx: &MergeCtx, task: &str, into: &str) -> PathBuf {
+    let safe = |s: &str| s.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' }).collect::<String>();
+    ctx.merges_dir.join(format!("{}--{}", safe(task), safe(into)))
+}
+
+fn remove_worktree(dir: &Path, worktree: &Path) {
+    let _ = git(dir, &["worktree", "remove", "--force", &worktree.display().to_string()]);
+    let _ = std::fs::remove_dir_all(worktree);
+    let _ = git(dir, &["worktree", "prune"]);
+}
+
+/// So husky's hooks find their tools in the merge worktree (rule 5).
+fn link_node_modules(primary: &Path, worktree: &Path) {
+    let from = primary.join("node_modules");
+    let to = worktree.join("node_modules");
+    if !from.exists() || to.exists() {
+        return;
+    }
+    #[cfg(windows)]
+    let _ = tasktrail_core::proc::command("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(&to)
+        .arg(&from)
+        .output();
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&from, &to);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repo(root: &Path) -> PathBuf {
+        let dir = root.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]).unwrap();
+        git(&dir, &["config", "user.email", "t@example.com"]).unwrap();
+        git(&dir, &["config", "user.name", "t"]).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&dir, &["add", "."]).unwrap();
+        git(&dir, &["commit", "-q", "-m", "first"]).unwrap();
+        git(&dir, &["branch", "dev"]).unwrap();
+        dir
+    }
+
+    fn commit(dir: &Path, file: &str, text: &str, msg: &str) {
+        std::fs::write(dir.join(file), text).unwrap();
+        git(dir, &["add", file]).unwrap();
+        git(dir, &["commit", "-q", "-m", msg]).unwrap();
+    }
+
+    #[test]
+    fn merges_in_a_side_worktree_and_handles_conflicts() {
+        let root = std::env::temp_dir().join(format!("tt-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = repo(&root);
+        let ctx = MergeCtx { primary: dir.clone(), settings: MergeSettings::default(), merges_dir: root.join("merges") };
+        let task_tree = root.join("app.task");
+        git(&dir, &["worktree", "add", "-q", "-b", "feature/x", &task_tree.display().to_string(), "main"]).unwrap();
+        commit(&task_tree, "b.txt", "task\n", "task work");
+        std::fs::write(task_tree.join("tsconfig.tsbuildinfo"), "x").unwrap();
+        let mut ctx_rm = ctx.clone();
+        ctx_rm.settings.remove_files = vec!["tsconfig.tsbuildinfo".into()];
+
+        // dev isn't checked out anywhere: the ref moves; main (checked out, clean) isn't touched.
+        assert_eq!(presence(&dir, "feature/x", None, &["dev".into()]).unwrap()[0].1, Presence::default());
+        let Outcome::Merged { commit: m, .. } = start(&ctx_rm, "feature/x", "dev", Some(&task_tree), &mut |_| {}).unwrap() else { panic!() };
+        assert_eq!(g::commit_of(&dir, "dev").unwrap(), m);
+        assert!(!task_tree.join("tsconfig.tsbuildinfo").exists());
+        assert_eq!(git(&dir, &["log", "-1", "--format=%s", "dev"]).unwrap().trim(), "Merge branch 'feature/x' into dev");
+        assert!(presence(&dir, "feature/x", None, &["dev".into()]).unwrap()[0].1.local);
+        assert!(start(&ctx, "feature/x", "dev", None, &mut |_| {}).unwrap_err().to_string().contains("already has"));
+
+        // main is checked out in the primary checkout and clean: it moves forward there.
+        let Outcome::Merged { notes, .. } = start(&ctx, "feature/x", "main", None, &mut |_| {}).unwrap() else { panic!() };
+        assert!(notes[0].contains("moved forward"), "{notes:?}");
+        assert!(dir.join("b.txt").exists());
+
+        // A conflict: the merge waits; resolving and finishing commits it.
+        commit(&dir, "a.txt", "main side\n", "main change");
+        commit(&task_tree, "a.txt", "task side\n", "task change");
+        let Outcome::Conflicts { worktree, base, files } = start(&ctx, "feature/x", "main", None, &mut |_| {}).unwrap() else { panic!() };
+        assert_eq!(files, ["a.txt"]);
+        let wt = PathBuf::from(&worktree);
+        assert!(matches!(finish(&ctx, &wt, "main", &base).unwrap(), Outcome::Conflicts { .. }));
+        std::fs::write(wt.join("a.txt"), "both\n").unwrap();
+        git(&wt, &["add", "a.txt"]).unwrap();
+        // Uncommitted changes where main is checked out: blocked until they are gone.
+        std::fs::write(dir.join("a.txt"), "dirty\n").unwrap();
+        let Outcome::Blocked { .. } = finish(&ctx, &wt, "main", &base).unwrap() else { panic!() };
+        git(&dir, &["checkout", "--", "a.txt"]).unwrap();
+        let Outcome::Merged { .. } = finish(&ctx, &wt, "main", &base).unwrap() else { panic!() };
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap().replace('\r', ""), "both\n");
+        assert!(!wt.exists());
+
+        // Cancel leaves the destination alone.
+        commit(&task_tree, "a.txt", "task again\n", "more");
+        commit(&dir, "a.txt", "main again\n", "more main");
+        let before = g::commit_of(&dir, "main").unwrap();
+        let Outcome::Conflicts { worktree, .. } = start(&ctx, "feature/x", "main", None, &mut |_| {}).unwrap() else { panic!() };
+        cancel(&ctx, Path::new(&worktree));
+        assert_eq!(g::commit_of(&dir, "main").unwrap(), before);
+        assert!(!Path::new(&worktree).exists());
+
+        // Cleanup removes the task worktree only when it is clean; the branch stays.
+        std::fs::write(task_tree.join("a.txt"), "uncommitted\n").unwrap();
+        assert!(clean_up_task(&dir, &task_tree).unwrap().contains("kept"));
+        git(&task_tree, &["checkout", "--", "a.txt"]).unwrap();
+        assert!(clean_up_task(&dir, &task_tree).unwrap().contains("removed"));
+        assert!(!task_tree.exists() && g::exists(&dir, "refs/heads/feature/x"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
