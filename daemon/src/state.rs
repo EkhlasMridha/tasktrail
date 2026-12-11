@@ -1,0 +1,578 @@
+//! The daemon's event loop. One task owns all state (sessions, clients), so there are no
+//! locks: connections, pty threads, timers and notification clicks all send `Event`s here.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use portable_pty::{CommandBuilder, PtySize};
+use tasktrail_proto::{
+    self as proto, AgentStatus, ClientKind, ClientMsg, Cursor, DaemonMsg, DaemonStatus, Line,
+    RowUpdate, SessionId, SessionInfo,
+};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+use crate::{grid, hooks, mem, notify, pty, replies};
+
+pub type ClientId = u64;
+pub type Outbox = mpsc::Sender<Arc<[u8]>>;
+
+/// Output bursts are merged: at most one screen update per session every few ms. The
+/// first output after a quiet moment (a keypress echo) goes out at once.
+const FLUSH_DELAY: Duration = Duration::from_millis(8);
+
+pub enum Event {
+    Connected { client: ClientId, outbox: Outbox },
+    Message { client: ClientId, msg: ClientMsg },
+    Disconnected { client: ClientId },
+    PtyOutput { session: SessionId, bytes: Vec<u8> },
+    PtyExited { session: SessionId, code: u32 },
+    Flush { session: SessionId },
+    NotificationClicked { session: SessionId },
+    IdleCheck { generation: u64 },
+}
+
+pub struct Config {
+    /// Seconds to wait with nothing running before exiting (PLAN.md, Step 5).
+    pub idle_exit: Duration,
+    /// Screen rows kept in memory per session, beyond the visible screen.
+    pub scrollback: usize,
+}
+
+struct Client {
+    outbox: Outbox,
+    kind: ClientKind,
+    name: String,
+    focus: Option<SessionId>,
+    attached: HashSet<SessionId>,
+    last_active: Instant,
+}
+
+struct Session {
+    info: SessionInfo,
+    pty: Option<pty::Pty>,
+    parser: vt100::Parser,
+    /// What subscribers have been sent, to send only changed rows next time.
+    sent: Vec<Line>,
+    sent_cursor: Cursor,
+    flush_pending: bool,
+    last_flush: Instant,
+    subscribers: HashSet<ClientId>,
+}
+
+pub struct Daemon {
+    config: Config,
+    events: mpsc::Sender<Event>,
+    clients: HashMap<ClientId, Client>,
+    sessions: HashMap<SessionId, Session>,
+    /// Session ids in start order, for stable lists.
+    order: Vec<SessionId>,
+    next_session: u64,
+    idle_generation: u64,
+    started: Instant,
+}
+
+impl Daemon {
+    pub fn new(config: Config, events: mpsc::Sender<Event>) -> Self {
+        Daemon {
+            config,
+            events,
+            clients: HashMap::new(),
+            sessions: HashMap::new(),
+            order: Vec::new(),
+            next_session: 1,
+            idle_generation: 0,
+            started: Instant::now(),
+        }
+    }
+
+    /// Runs until the daemon should exit.
+    pub async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
+        self.schedule_idle_check();
+        while let Some(event) = rx.recv().await {
+            if self.handle(event).is_break() {
+                break;
+            }
+        }
+        self.kill_all();
+    }
+
+    fn handle(&mut self, event: Event) -> std::ops::ControlFlow<()> {
+        use std::ops::ControlFlow::*;
+        match event {
+            Event::Connected { client, outbox } => {
+                self.clients.insert(
+                    client,
+                    Client {
+                        outbox,
+                        kind: ClientKind::Tool,
+                        name: String::new(),
+                        focus: None,
+                        attached: HashSet::new(),
+                        last_active: Instant::now(),
+                    },
+                );
+            }
+            Event::Message { client, msg } => {
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.last_active = Instant::now();
+                }
+                return self.on_message(client, msg);
+            }
+            Event::Disconnected { client } => self.drop_client(client),
+            Event::PtyOutput { session, bytes } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    process_output(s, &bytes);
+                    if !s.flush_pending {
+                        s.flush_pending = true;
+                        let since = s.last_flush.elapsed();
+                        if since >= FLUSH_DELAY {
+                            // Quiet before: update right after the output already queued,
+                            // with no timer (Windows timers tick only every ~15.6 ms).
+                            if let Err(e) = self.events.try_send(Event::Flush { session }) {
+                                let events = self.events.clone();
+                                let event = match e {
+                                    mpsc::error::TrySendError::Full(ev)
+                                    | mpsc::error::TrySendError::Closed(ev) => ev,
+                                };
+                                tokio::spawn(async move {
+                                    let _ = events.send(event).await;
+                                });
+                            }
+                        } else {
+                            // A burst: merge it into one update a little later.
+                            let events = self.events.clone();
+                            let delay = FLUSH_DELAY - since;
+                            tokio::spawn(async move {
+                                tokio::time::sleep(delay).await;
+                                let _ = events.send(Event::Flush { session }).await;
+                            });
+                        }
+                    }
+                }
+            }
+            Event::Flush { session } => self.flush(&session),
+            Event::PtyExited { session, code } => {
+                self.flush(&session);
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    info!(session, code, "session exited");
+                    // Dropping the pty closes ConPTY, which ends the reader thread.
+                    s.pty = None;
+                    s.info.status = AgentStatus::Exited { code };
+                    let info = s.info.clone();
+                    self.broadcast_ui(&DaemonMsg::SessionChanged { info });
+                }
+                self.schedule_idle_check();
+            }
+            Event::NotificationClicked { session } => self.open_session_somewhere(session),
+            Event::IdleCheck { generation } => {
+                if generation == self.idle_generation && self.is_idle() {
+                    info!("nothing running, exiting");
+                    return Break(());
+                }
+            }
+        }
+        Continue(())
+    }
+
+    fn on_message(&mut self, client: ClientId, msg: ClientMsg) -> std::ops::ControlFlow<()> {
+        use std::ops::ControlFlow::*;
+        match msg {
+            ClientMsg::Hello { kind, name, version } => {
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.kind = kind;
+                    c.name = name;
+                }
+                if version != proto::PROTOCOL_VERSION {
+                    self.send(client, &DaemonMsg::Error {
+                        message: format!(
+                            "protocol {version} not supported (daemon speaks {}); restart the daemon",
+                            proto::PROTOCOL_VERSION
+                        ),
+                    });
+                }
+                self.send(client, &DaemonMsg::Welcome {
+                    pid: std::process::id(),
+                    version: proto::PROTOCOL_VERSION,
+                });
+                if kind == ClientKind::Ui {
+                    // A front end is open: cancel a pending idle exit.
+                    self.idle_generation += 1;
+                }
+            }
+            ClientMsg::ListSessions => {
+                let list = self.session_list();
+                self.send(client, &DaemonMsg::Sessions { list });
+            }
+            ClientMsg::StartSession { cmd, cwd, title, cols, rows } => {
+                match self.start_session(cmd, cwd, title, cols, rows) {
+                    Ok(id) => {
+                        // The asking front end opens it; the others just list it.
+                        let info = self.sessions[&id].info.clone();
+                        self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
+                        let others: Vec<ClientId> = self
+                            .clients
+                            .iter()
+                            .filter(|(id, c)| **id != client && c.kind == ClientKind::Ui)
+                            .map(|(id, _)| *id)
+                            .collect();
+                        self.send_to(&others, &DaemonMsg::SessionChanged { info });
+                    }
+                    Err(e) => self.send(client, &DaemonMsg::Error { message: format!("{e:#}") }),
+                }
+            }
+            ClientMsg::Attach { session } => self.attach(client, &session),
+            ClientMsg::Detach { session } => {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.subscribers.remove(&client);
+                }
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.attached.remove(&session);
+                }
+            }
+            ClientMsg::TermInput { session, data } => {
+                if let Some(pty) = self.sessions.get(&session).and_then(|s| s.pty.as_ref()) {
+                    let _ = pty.input.send(data.into_bytes());
+                }
+            }
+            ClientMsg::TermResize { session, cols, rows } => self.resize(&session, cols, rows),
+            ClientMsg::KillSession { session } => {
+                if let Some(pty) = self.sessions.get_mut(&session).and_then(|s| s.pty.as_mut()) {
+                    let _ = pty.killer.kill();
+                }
+            }
+            ClientMsg::Focus { session } => {
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.focus = session;
+                }
+            }
+            ClientMsg::HookEvent { session, event, payload } => {
+                self.on_hook(&session, &event, &payload)
+            }
+            ClientMsg::Ping { id } => self.send(client, &DaemonMsg::Pong { id }),
+            ClientMsg::Status => {
+                let status = self.status();
+                self.send(client, &DaemonMsg::Status(status));
+            }
+            ClientMsg::Shutdown => {
+                info!("shutdown requested");
+                return Break(());
+            }
+        }
+        Continue(())
+    }
+
+    // --- sessions -------------------------------------------------------------------
+
+    fn start_session(
+        &mut self,
+        cmd: Option<Vec<String>>,
+        cwd: Option<String>,
+        title: String,
+        cols: u16,
+        rows: u16,
+    ) -> Result<SessionId> {
+        let id = format!("s{}", self.next_session);
+        self.next_session += 1;
+        let (rows, cols) = (rows.max(2), cols.max(10));
+
+        let mut claude_session_id = None;
+        let mut builder = match cmd {
+            Some(argv) if !argv.is_empty() => {
+                let mut b = CommandBuilder::new(&argv[0]);
+                b.args(&argv[1..]);
+                b
+            }
+            _ => {
+                // Claude with TaskTrail's hooks, and a session id we choose so the
+                // session can always be resumed (PLAN.md, 6.1 #6).
+                let uuid = uuid::Uuid::new_v4().to_string();
+                let settings = hooks::write_settings(&id)?;
+                let mut b = CommandBuilder::new("claude");
+                b.arg("--settings");
+                b.arg(settings);
+                b.arg("--session-id");
+                b.arg(&uuid);
+                claude_session_id = Some(uuid);
+                b
+            }
+        };
+        if let Some(dir) = cwd {
+            builder.cwd(dir);
+        }
+        builder.env("TASKTRAIL_SESSION", &id);
+        builder.env("TASKTRAIL_PIPE", tasktrail_core::paths::pipe_name());
+        builder.env("TERM", "xterm-256color");
+        builder.env("COLORTERM", "truecolor");
+
+        let pty = pty::spawn(builder, rows, cols, id.clone(), self.events.clone())
+            .with_context(|| format!("starting session {id}"))?;
+        info!(session = id, pid = ?pty.pid, "session started");
+
+        let parser = vt100::Parser::new(rows, cols, self.config.scrollback);
+        self.sessions.insert(
+            id.clone(),
+            Session {
+                info: SessionInfo {
+                    id: id.clone(),
+                    title,
+                    status: AgentStatus::Working,
+                    last_event: None,
+                    claude_session_id,
+                },
+                pty: Some(pty),
+                parser,
+                sent: Vec::new(),
+                sent_cursor: Cursor::default(),
+                flush_pending: false,
+                last_flush: Instant::now() - FLUSH_DELAY,
+                subscribers: HashSet::new(),
+            },
+        );
+        self.order.push(id.clone());
+        self.idle_generation += 1;
+        Ok(id)
+    }
+
+    fn attach(&mut self, client: ClientId, session: &SessionId) {
+        // Bring the others up to date first: the full screen below resets what
+        // "already sent" means.
+        self.flush(session);
+        let Some(s) = self.sessions.get_mut(session) else {
+            self.send(client, &DaemonMsg::Error { message: format!("no session {session}") });
+            return;
+        };
+        s.subscribers.insert(client);
+        let msg = full_grid(s);
+        if let Some(c) = self.clients.get_mut(&client) {
+            c.attached.insert(session.clone());
+        }
+        self.send(client, &msg);
+    }
+
+    fn resize(&mut self, session: &SessionId, cols: u16, rows: u16) {
+        let Some(s) = self.sessions.get_mut(session) else { return };
+        let (rows, cols) = (rows.max(2), cols.max(10));
+        if s.parser.screen().size() == (rows, cols) {
+            return;
+        }
+        if let Some(pty) = &s.pty {
+            let _ = pty.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
+        }
+        s.parser.set_size(rows, cols);
+        let msg = full_grid(s);
+        let subscribers: Vec<ClientId> = s.subscribers.iter().copied().collect();
+        self.send_to(&subscribers, &msg);
+    }
+
+    /// Sends the rows that changed since the last update to everyone watching.
+    fn flush(&mut self, session: &SessionId) {
+        let Some(s) = self.sessions.get_mut(session) else { return };
+        s.flush_pending = false;
+        s.last_flush = Instant::now();
+        if s.subscribers.is_empty() {
+            // Nobody watching: the next attach sends a full screen anyway.
+            s.sent.clear();
+            return;
+        }
+        let screen = s.parser.screen();
+        let lines = grid::lines(screen);
+        let cursor = grid::cursor(screen);
+        let msg = if lines.len() != s.sent.len() {
+            let (rows, cols) = screen.size();
+            DaemonMsg::TermGrid {
+                session: session.clone(),
+                cols,
+                rows,
+                lines: lines.clone(),
+                cursor,
+            }
+        } else {
+            let rows: Vec<RowUpdate> = lines
+                .iter()
+                .zip(&s.sent)
+                .enumerate()
+                .filter(|(_, (new, old))| new != old)
+                .map(|(i, (new, _))| RowUpdate { row: i as u16, line: new.clone() })
+                .collect();
+            if rows.is_empty() && cursor == s.sent_cursor {
+                return;
+            }
+            DaemonMsg::TermRows { session: session.clone(), rows, cursor }
+        };
+        s.sent = lines;
+        s.sent_cursor = cursor;
+        let subscribers: Vec<ClientId> = s.subscribers.iter().copied().collect();
+        self.send_to(&subscribers, &msg);
+    }
+
+    fn session_list(&self) -> Vec<SessionInfo> {
+        self.order.iter().filter_map(|id| self.sessions.get(id)).map(|s| s.info.clone()).collect()
+    }
+
+    fn kill_all(&mut self) {
+        for s in self.sessions.values_mut() {
+            if let Some(pty) = s.pty.as_mut() {
+                let _ = pty.killer.kill();
+            }
+        }
+    }
+
+    // --- hooks and notifications -----------------------------------------------------
+
+    fn on_hook(&mut self, session: &SessionId, event: &str, payload: &serde_json::Value) {
+        let Some(s) = self.sessions.get_mut(session) else {
+            warn!(session, event, "hook for an unknown session");
+            return;
+        };
+        let mut notify_text = None;
+        match event {
+            "Notification" => {
+                s.info.status = AgentStatus::WaitingForInput;
+                let message = payload["message"].as_str().unwrap_or("needs your input").to_string();
+                s.info.last_event = Some(message.clone());
+                notify_text = Some(message);
+            }
+            "PreToolUse" => {
+                s.info.status = AgentStatus::Working;
+                s.info.last_event = Some(hooks::describe_tool(payload));
+            }
+            "PostToolUse" | "UserPromptSubmit" => s.info.status = AgentStatus::Working,
+            "Stop" => s.info.status = AgentStatus::Idle,
+            _ => {}
+        }
+        let info = s.info.clone();
+        self.broadcast_ui(&DaemonMsg::SessionChanged { info: info.clone() });
+
+        if let Some(text) = notify_text {
+            let watched = self.clients.values().any(|c| c.focus.as_deref() == Some(session.as_str()));
+            if watched {
+                info!(session, "notification skipped: the user is watching this session");
+            } else {
+                let events = self.events.clone();
+                let id = session.clone();
+                notify::show(&info.title, &text, move || {
+                    let _ = events.blocking_send(Event::NotificationClicked { session: id.clone() });
+                });
+            }
+        }
+    }
+
+    /// A notification was clicked: show the session in the most recently used front end,
+    /// or open a new terminal with `tasktrail open` on it.
+    fn open_session_somewhere(&mut self, session: SessionId) {
+        let target = self
+            .clients
+            .iter()
+            .filter(|(_, c)| c.kind == ClientKind::Ui)
+            .max_by_key(|(_, c)| c.last_active)
+            .map(|(id, _)| *id);
+        match target {
+            Some(client) => self.send(client, &DaemonMsg::OpenSession { session }),
+            None => notify::open_terminal_on(&format!("tasktrail://session/{session}")),
+        }
+    }
+
+    // --- clients ---------------------------------------------------------------------
+
+    fn send(&mut self, client: ClientId, msg: &DaemonMsg) {
+        let bytes: Arc<[u8]> = proto::encode(msg).into();
+        self.deliver(client, bytes);
+    }
+
+    fn send_to(&mut self, clients: &[ClientId], msg: &DaemonMsg) {
+        if clients.is_empty() {
+            return;
+        }
+        let bytes: Arc<[u8]> = proto::encode(msg).into();
+        for &c in clients {
+            self.deliver(c, bytes.clone());
+        }
+    }
+
+    fn broadcast_ui(&mut self, msg: &DaemonMsg) {
+        let ui: Vec<ClientId> =
+            self.clients.iter().filter(|(_, c)| c.kind == ClientKind::Ui).map(|(id, _)| *id).collect();
+        self.send_to(&ui, msg);
+    }
+
+    fn deliver(&mut self, client: ClientId, bytes: Arc<[u8]>) {
+        let Some(c) = self.clients.get(&client) else { return };
+        if c.outbox.try_send(bytes).is_err() {
+            // Too slow or gone: drop it rather than buffer without limit. It reconnects
+            // and gets a full screen again.
+            warn!(client, name = c.name, "client not keeping up, disconnecting");
+            self.drop_client(client);
+        }
+    }
+
+    fn drop_client(&mut self, client: ClientId) {
+        if let Some(c) = self.clients.remove(&client) {
+            for session in c.attached {
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.subscribers.remove(&client);
+                }
+            }
+        }
+        self.schedule_idle_check();
+    }
+
+    // --- lifetime --------------------------------------------------------------------
+
+    fn is_idle(&self) -> bool {
+        let ui = self.clients.values().any(|c| c.kind == ClientKind::Ui);
+        let running = self.sessions.values().any(|s| s.pty.is_some());
+        !ui && !running
+    }
+
+    fn schedule_idle_check(&mut self) {
+        if !self.is_idle() {
+            return;
+        }
+        self.idle_generation += 1;
+        let generation = self.idle_generation;
+        let delay = self.config.idle_exit;
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            let _ = events.send(Event::IdleCheck { generation }).await;
+        });
+    }
+
+    fn status(&self) -> DaemonStatus {
+        DaemonStatus {
+            pid: std::process::id(),
+            uptime_secs: self.started.elapsed().as_secs(),
+            ui_clients: self.clients.values().filter(|c| c.kind == ClientKind::Ui).count(),
+            sessions: self.sessions.values().filter(|s| s.pty.is_some()).count(),
+            memory_bytes: mem::working_set(),
+        }
+    }
+}
+
+/// Feeds program output to the screen copy, answering terminal queries on the way, each
+/// with the screen state at the point the query was made.
+fn process_output(s: &mut Session, bytes: &[u8]) {
+    let mut start = 0;
+    for (end, query) in replies::find(bytes) {
+        s.parser.process(&bytes[start..end]);
+        start = end;
+        if let Some(pty) = &s.pty {
+            let _ = pty.input.send(replies::reply(query, s.parser.screen()).into_bytes());
+        }
+    }
+    s.parser.process(&bytes[start..]);
+}
+
+fn full_grid(s: &mut Session) -> DaemonMsg {
+    let screen = s.parser.screen();
+    let (rows, cols) = screen.size();
+    let lines = grid::lines(screen);
+    let cursor = grid::cursor(screen);
+    // Keep `sent` in step so the next flush only sends what changed after this.
+    s.sent = lines.clone();
+    s.sent_cursor = cursor;
+    DaemonMsg::TermGrid { session: s.info.id.clone(), cols, rows, lines, cursor }
+}

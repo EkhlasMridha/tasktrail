@@ -1,0 +1,9 @@
+//! Front-end logic shared by the Ratatui TUI and a later GPUI app (PLAN.md, section 3).
+//!
+//! Nothing here depends on a UI library: front ends draw the state in [`app::App`] and turn
+//! their input into [`keys::Key`]s.
+
+pub mod app;
+pub mod conn;
+pub mod keys;
+pub mod term;

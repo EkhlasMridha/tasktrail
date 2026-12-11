@@ -1,0 +1,21 @@
+[package]
+name = "tasktrail-tui"
+description = "Ratatui front end. Only drawing and input mapping; behavior lives in tasktrail-client."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "tasktrail"
+path = "src/main.rs"
+
+[dependencies]
+tasktrail-client.workspace = true
+tasktrail-proto.workspace = true
+tasktrail-core.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

@@ -1,0 +1,106 @@
+//! `tasktraild`: the background daemon (PLAN.md, Step 5).
+//!
+//! One per user, for all repos. Started by `tasktrail` when needed, exits by itself once
+//! no front end is open and nothing is running.
+
+mod grid;
+mod hooks;
+mod mem;
+mod notify;
+mod pty;
+mod replies;
+mod server;
+mod state;
+
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tracing::{error, info};
+
+const DEFAULT_IDLE_EXIT_SECS: u64 = 30;
+/// About 2 MB at 120 columns (a cell is ~36 bytes); older lines will go to disk.
+const DEFAULT_SCROLLBACK: usize = 500;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let foreground = args.iter().any(|a| a == "--foreground");
+    let idle_exit = flag_value(&args, "--idle-exit")
+        .or_else(|| std::env::var("TASKTRAIL_IDLE_EXIT").ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_IDLE_EXIT_SECS);
+    let scrollback = std::env::var("TASKTRAIL_SCROLLBACK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_SCROLLBACK);
+
+    if let Err(e) = init_logging(foreground) {
+        eprintln!("tasktraild: logging unavailable: {e:#}");
+    }
+    let config = state::Config { idle_exit: Duration::from_secs(idle_exit), scrollback };
+    if let Err(e) = run(config) {
+        error!("daemon stopped: {e:#}");
+        eprintln!("tasktraild: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1).cloned())
+}
+
+fn run(config: state::Config) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tasktraild")
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let listener = match server::listen().await? {
+            Some(l) => l,
+            None => {
+                info!("another daemon is already running");
+                return Ok(());
+            }
+        };
+        write_pid_file();
+        info!(pid = std::process::id(), pipe = tasktrail_core::paths::pipe_name(), "daemon started");
+
+        // Large enough for bursts, small enough that a flood of pty output waits
+        // instead of growing memory.
+        let (tx, rx) = tokio::sync::mpsc::channel(1024);
+        tokio::spawn(server::accept_loop(listener, tx.clone()));
+        state::Daemon::new(config, tx).run(rx).await;
+        Ok::<_, anyhow::Error>(())
+    })?;
+    remove_pid_file();
+    info!("daemon exited");
+    // Pty reader threads may still be blocked in a read; don't wait for them.
+    std::process::exit(0);
+}
+
+fn init_logging(foreground: bool) -> Result<()> {
+    let builder = tracing_subscriber::fmt().with_ansi(false).with_target(false);
+    if foreground {
+        builder.with_writer(std::io::stderr).init();
+        return Ok(());
+    }
+    let dir = tasktrail_core::paths::daemon_dir();
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("daemon.log"))
+        .context("opening daemon.log")?;
+    builder.with_writer(std::sync::Mutex::new(file)).init();
+    Ok(())
+}
+
+fn write_pid_file() {
+    let dir = tasktrail_core::paths::daemon_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("daemon.pid"), std::process::id().to_string());
+}
+
+fn remove_pid_file() {
+    let _ = std::fs::remove_file(tasktrail_core::paths::daemon_dir().join("daemon.pid"));
+}

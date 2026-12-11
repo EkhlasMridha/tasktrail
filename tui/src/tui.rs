@@ -1,0 +1,157 @@
+//! The interactive front end: event loop, terminal setup, drawing on change only.
+
+use std::io::stdout;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::execute;
+use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
+use ratatui::backend::CrosstermBackend;
+use ratatui::Terminal;
+use tasktrail_client::app::{App, Effect};
+use tasktrail_client::conn::{self, Link};
+use tasktrail_proto::{ClientKind, SessionId};
+use tokio::sync::mpsc;
+
+use crate::{input, ui};
+
+/// At most one frame per 16 ms (PLAN.md, section 2: draw only on change, max 60 fps).
+const FRAME: Duration = Duration::from_millis(16);
+
+pub fn run(open: Option<SessionId>) -> Result<()> {
+    let rt = crate::runtime()?;
+    rt.block_on(async move {
+        let connected = conn::connect(ClientKind::Ui, "tui", true).await?;
+        let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
+        let mut app = App::new(cwd, open);
+        if connected.started_daemon {
+            app.message = Some("Started the TaskTrail daemon.".into());
+        }
+
+        let mut terminal = setup_terminal()?;
+        let result = event_loop(&mut terminal, &mut app, connected.link, connected.inbox).await;
+        restore_terminal();
+        result
+    })
+}
+
+type Term = Terminal<CrosstermBackend<std::io::Stdout>>;
+
+fn setup_terminal() -> Result<Term> {
+    enable_raw_mode()?;
+    execute!(stdout(), EnterAlternateScreen)?;
+    // Not every Windows console supports it; pasting still works without.
+    let _ = execute!(stdout(), EnableBracketedPaste);
+    // Leave the terminal usable even if we panic.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        hook(info);
+    }));
+    Ok(Terminal::new(CrosstermBackend::new(stdout()))?)
+}
+
+fn restore_terminal() {
+    let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+    let _ = disable_raw_mode();
+}
+
+async fn event_loop(
+    terminal: &mut Term,
+    app: &mut App,
+    link: Link,
+    mut inbox: mpsc::Receiver<tasktrail_proto::DaemonMsg>,
+) -> Result<()> {
+    // crossterm's reader blocks, so it gets its own thread.
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
+    std::thread::spawn(move || {
+        while let Ok(ev) = event::read() {
+            if input_tx.send(ev).is_err() {
+                break;
+            }
+        }
+    });
+
+    let size = terminal.size()?;
+    let area = ui::main_area(ratatui::layout::Rect::new(0, 0, size.width, size.height));
+    let mut effects = app.set_term_area(area.width, area.height);
+    effects.extend(app.on_connect());
+    if apply(&link, effects) {
+        return Ok(());
+    }
+
+    let mut dirty = true;
+    let mut last_draw = Instant::now() - FRAME;
+    loop {
+        if dirty && last_draw.elapsed() >= FRAME {
+            terminal.draw(|f| ui::draw(f, app))?;
+            last_draw = Instant::now();
+            dirty = false;
+        }
+        let next_frame = tokio::time::Instant::from_std(last_draw + FRAME);
+
+        tokio::select! {
+            ev = input_rx.recv() => {
+                let Some(ev) = ev else { return Ok(()) };
+                if handle_input(terminal, app, &link, ev)? { return Ok(()) }
+                dirty = true;
+            }
+            msg = inbox.recv() => {
+                let Some(msg) = msg else {
+                    anyhow::bail!("lost the connection to the daemon");
+                };
+                let (effects, changed) = app.on_daemon(msg);
+                dirty |= changed;
+                if apply(&link, effects) { return Ok(()) }
+            }
+            _ = tokio::time::sleep_until(next_frame), if dirty => {}
+        }
+
+        // Take everything else that is already waiting before drawing once.
+        while let Ok(ev) = input_rx.try_recv() {
+            if handle_input(terminal, app, &link, ev)? {
+                return Ok(());
+            }
+            dirty = true;
+        }
+        while let Ok(msg) = inbox.try_recv() {
+            let (effects, changed) = app.on_daemon(msg);
+            dirty |= changed;
+            if apply(&link, effects) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Returns true when the app should quit.
+fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, ev: Event) -> Result<bool> {
+    let effects = match ev {
+        Event::Key(k) => match input::key(k) {
+            Some(key) => app.on_key(key),
+            None => vec![],
+        },
+        Event::Paste(text) => app.on_paste(text),
+        Event::Resize(w, h) => {
+            terminal.autoresize()?;
+            let area = ui::main_area(ratatui::layout::Rect::new(0, 0, w, h));
+            app.set_term_area(area.width, area.height)
+        }
+        _ => vec![],
+    };
+    Ok(apply(link, effects))
+}
+
+/// Sends the messages; returns true on `Quit`.
+fn apply(link: &Link, effects: Vec<Effect>) -> bool {
+    for effect in effects {
+        match effect {
+            Effect::Send(msg) => {
+                link.send(msg);
+            }
+            Effect::Quit => return true,
+        }
+    }
+    false
+}

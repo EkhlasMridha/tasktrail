@@ -1,0 +1,9 @@
+[package]
+name = "tasktrail-vivaos"
+description = "Optional VivaOS adapter (with vivasync)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+

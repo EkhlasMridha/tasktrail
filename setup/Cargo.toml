@@ -1,0 +1,9 @@
+[package]
+name = "tasktrail-setup"
+description = "Built-in workspace setup engine: env files, ports, links."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+

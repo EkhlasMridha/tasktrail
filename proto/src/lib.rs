@@ -1,0 +1,221 @@
+//! Messages between front ends, hook processes and the daemon (PLAN.md, section 7).
+//!
+//! JSON lines over a local socket (a named pipe on Windows). No UI types here, so a
+//! Ratatui and a later GPUI front end speak the same protocol.
+
+use serde::{Deserialize, Serialize};
+
+/// Bumped when a message changes incompatibly.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Longest line accepted from the other side, so a broken peer can't make us
+/// buffer without limit.
+pub const MAX_LINE: usize = 8 * 1024 * 1024;
+
+pub type SessionId = String;
+
+/// What kind of program is on the other end of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientKind {
+    /// An interactive front end (TUI or GUI). Counts for the daemon's lifetime.
+    Ui,
+    /// A short-lived helper: hooks, `daemon status`, benchmarks.
+    Tool,
+}
+
+/// Client (front end, hook, tool) → daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello { kind: ClientKind, name: String, version: u32 },
+    ListSessions,
+    StartSession {
+        /// Program and arguments. `None` runs `claude` with TaskTrail's hooks.
+        cmd: Option<Vec<String>>,
+        cwd: Option<String>,
+        title: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Start receiving a session's screen: a full grid first, then changed rows.
+    Attach { session: SessionId },
+    Detach { session: SessionId },
+    TermInput { session: SessionId, data: String },
+    TermResize { session: SessionId, cols: u16, rows: u16 },
+    KillSession { session: SessionId },
+    /// Which session this front end is showing right now (skips notifications for it).
+    Focus { session: Option<SessionId> },
+    /// From `tasktrail hook`: a Claude Code hook fired in one of our sessions.
+    HookEvent { session: SessionId, event: String, payload: serde_json::Value },
+    Ping { id: u64 },
+    Status,
+    Shutdown,
+}
+
+/// Daemon → client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum DaemonMsg {
+    Welcome { pid: u32, version: u32 },
+    Sessions { list: Vec<SessionInfo> },
+    SessionChanged { info: SessionInfo },
+    SessionStarted { info: SessionInfo },
+    SessionGone { session: SessionId },
+    TermGrid { session: SessionId, cols: u16, rows: u16, lines: Vec<Line>, cursor: Cursor },
+    TermRows { session: SessionId, rows: Vec<RowUpdate>, cursor: Cursor },
+    /// A notification for this session was clicked: show it.
+    OpenSession { session: SessionId },
+    Pong { id: u64 },
+    Status(DaemonStatus),
+    Error { message: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    pub id: SessionId,
+    pub title: String,
+    pub status: AgentStatus,
+    /// Latest thing the agent did ("Edit src/main.rs"), from hooks.
+    pub last_event: Option<String>,
+    pub claude_session_id: Option<String>,
+}
+
+/// PLAN.md data model: `AgentStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "s", rename_all = "snake_case")]
+pub enum AgentStatus {
+    Queued,
+    Idle,
+    Working,
+    WaitingForInput,
+    Done,
+    Failed,
+    Interrupted,
+    Exited { code: u32 },
+}
+
+impl AgentStatus {
+    pub fn label(&self) -> String {
+        match self {
+            AgentStatus::Queued => "queued".into(),
+            AgentStatus::Idle => "idle".into(),
+            AgentStatus::Working => "working".into(),
+            AgentStatus::WaitingForInput => "waiting for you".into(),
+            AgentStatus::Done => "done".into(),
+            AgentStatus::Failed => "failed".into(),
+            AgentStatus::Interrupted => "interrupted".into(),
+            AgentStatus::Exited { code } => format!("exited ({code})"),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        !matches!(self, AgentStatus::Exited { .. } | AgentStatus::Interrupted)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStatus {
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub ui_clients: usize,
+    pub sessions: usize,
+    /// Working set of the daemon process, in bytes (0 when unknown).
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub row: u16,
+    pub col: u16,
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RowUpdate {
+    pub row: u16,
+    pub line: Line,
+}
+
+/// One screen row as runs of text with the same style. Trailing blanks are dropped.
+pub type Line = Vec<Span>;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub style: CellStyle,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CellStyle {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub fg: Color,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub bg: Color,
+    /// Bit flags: see the `BOLD` ... `INVERSE` constants.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub flags: u8,
+}
+
+impl CellStyle {
+    pub const BOLD: u8 = 1;
+    pub const ITALIC: u8 = 2;
+    pub const UNDERLINE: u8 = 4;
+    pub const INVERSE: u8 = 8;
+
+    pub fn has(&self, flag: u8) -> bool {
+        self.flags & flag != 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Color {
+    #[default]
+    Default,
+    /// 256-color palette index.
+    Idx(u8),
+    Rgb(u8, u8, u8),
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
+/// One message as a JSON line.
+pub fn encode<T: Serialize>(msg: &T) -> Vec<u8> {
+    let mut out = serde_json::to_vec(msg).expect("protocol messages always serialize");
+    out.push(b'\n');
+    out
+}
+
+pub fn decode<'a, T: Deserialize<'a>>(line: &'a str) -> serde_json::Result<T> {
+    serde_json::from_str(line.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn messages_round_trip() {
+        let msg = ClientMsg::TermInput { session: "s1".into(), data: "\u{1b}[A".into() };
+        let line = encode(&msg);
+        assert_eq!(*line.last().unwrap(), b'\n');
+        let back: ClientMsg = decode(std::str::from_utf8(&line).unwrap()).unwrap();
+        assert!(matches!(back, ClientMsg::TermInput { data, .. } if data == "\u{1b}[A"));
+    }
+
+    #[test]
+    fn default_styles_are_left_out() {
+        let span = Span { text: "hi".into(), style: CellStyle::default() };
+        assert_eq!(serde_json::to_string(&span).unwrap(), r#"{"text":"hi"}"#);
+        let red = Span {
+            text: "x".into(),
+            style: CellStyle { fg: Color::Idx(1), bg: Color::Rgb(1, 2, 3), flags: CellStyle::BOLD },
+        };
+        let json = serde_json::to_string(&red).unwrap();
+        assert_eq!(serde_json::from_str::<Span>(&json).unwrap(), red);
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "tasktrail-resolver"
+description = "Merge conflict resolver logic (copied from prdigger), no UI types."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+

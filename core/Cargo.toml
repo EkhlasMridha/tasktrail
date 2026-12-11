@@ -1,0 +1,9 @@
+[package]
+name = "tasktrail-core"
+description = "Projects, boards, cards, storage. No UI code, no adapters."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+

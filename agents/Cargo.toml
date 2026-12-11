@@ -1,0 +1,9 @@
+[package]
+name = "tasktrail-agents"
+description = "Agent sessions: Claude CLI in a pseudo-terminal, one-shot jobs."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
