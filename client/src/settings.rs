@@ -283,6 +283,7 @@ mod tests {
             created_at: 0,
             profile: None,
             settings: Default::default(),
+            last_prefix: None,
         };
         let (name, repo) = repo_entry(&meta);
         assert_eq!((name.as_str(), repo.remote.as_str(), repo.paths[0].as_str()), ("my-app", "my-app", "D:/code/my-app"));

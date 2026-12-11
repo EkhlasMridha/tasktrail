@@ -37,6 +37,39 @@ pub fn hook() -> Result<()> {
     Ok(())
 }
 
+/// git's `prepare-commit-msg` hook: puts the task id in front of the message
+/// (PLAN.md, Step 11). Reads the data folder only, so it works without the daemon, and
+/// never stops a commit.
+pub fn prepare_commit_msg(args: &[String]) -> Result<()> {
+    if let Err(e) = tag_commit(args) {
+        eprintln!("tasktrail: commit not tagged: {e:#}");
+    }
+    Ok(())
+}
+
+fn tag_commit(args: &[String]) -> Result<()> {
+    use tasktrail_setup::commit_hook;
+    let Some(file) = args.first() else { return Ok(()) };
+    let source = args.get(1).map(String::as_str);
+    let here = std::env::current_dir()?;
+    let repo = tasktrail_core::repo::discover(&here)?;
+    let store = tasktrail_core::store::Store::open_default();
+    if !store.exists(&repo.id) {
+        return Ok(());
+    }
+    let state = store.load(&repo.id)?;
+    let branch = tasktrail_core::proc::git(&repo.checkout, &["branch", "--show-current"]).ok();
+    let branch = branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
+    let checkout = repo.checkout.display().to_string();
+    let Some(id) = commit_hook::task_for(state.cards.values(), branch, &checkout) else { return Ok(()) };
+    let tag = state.meta.settings.commit.tag.replace("{id}", &id);
+    let message = std::fs::read_to_string(file)?;
+    if let Some(tagged) = commit_hook::tag_message(&message, source, &tag) {
+        std::fs::write(file, tagged)?;
+    }
+    Ok(())
+}
+
 pub fn daemon_status() -> Result<()> {
     let rt = crate::runtime()?;
     rt.block_on(async {

@@ -12,6 +12,7 @@ mod pty;
 mod replies;
 mod server;
 mod state;
+mod work;
 
 use std::time::Duration;
 

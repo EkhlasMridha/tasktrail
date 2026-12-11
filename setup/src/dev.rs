@@ -1,0 +1,177 @@
+//! Running a task's project (PLAN.md, Step 4, "How the project runs"): the dev command,
+//! whether its port answers, stopping what listens on it, and opening it.
+
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use tasktrail_core::model::Workspace;
+use tasktrail_core::proc;
+
+use crate::workspace::Ctx;
+
+/// The command that starts the dev server, with `{port}`, `{env}`, `{envfile}` filled in.
+/// Picked from: a `when_file` entry whose file exists, the linked group's command for
+/// this project (port appended), then the project's dev command.
+pub fn command(ctx: &Ctx, ws: &Workspace) -> Result<String> {
+    let s = &ctx.settings;
+    let tree = Path::new(&ws.worktree);
+    let primary = ctx.primary.display().to_string().replace('\\', "/");
+    let group_cmd = ctx.groups.find(ctx.origin.as_deref(), &primary).and_then(|(g, p)| {
+        let repo = ctx.groups.get(&g)?.repos.get(&p)?;
+        repo.dev.as_ref().filter(|d| !d.trim().is_empty()).map(|d| format!("{} {{port}}", d.trim()))
+    });
+    let template = s
+        .dev
+        .when_file
+        .iter()
+        .find(|(file, _)| tree.join(file).exists())
+        .map(|(_, c)| c.clone())
+        .or(group_cmd)
+        .or_else(|| s.dev.command.clone().filter(|c| !c.trim().is_empty()));
+    let Some(template) = template else {
+        bail!("no dev command: set one in the settings (s), for example \"npm run dev -- --port {{port}}\"");
+    };
+    let Some(port) = ws.port else { bail!("this task has no port (ports are off in the settings)") };
+    Ok(template
+        .replace("{port}", &port.to_string())
+        .replace("{env}", ws.env.as_deref().unwrap_or(""))
+        .replace("{envfile}", &env_file(ctx, ws)))
+}
+
+/// The env file the task uses: the environment's, else the fallback.
+pub fn env_file(ctx: &Ctx, ws: &Workspace) -> String {
+    let s = &ctx.settings.env;
+    match &ws.env {
+        Some(env) => {
+            let name = s.file.replace("{env}", env);
+            if Path::new(&ws.worktree).join(&name).exists() {
+                name
+            } else {
+                s.fallback.clone()
+            }
+        }
+        None => s.fallback.clone(),
+    }
+}
+
+/// Something answers on the port (IPv4 or IPv6 loopback).
+pub fn is_listening(port: u32) -> bool {
+    let Ok(port) = u16::try_from(port) else { return false };
+    ["127.0.0.1", "[::1]"].iter().any(|h| {
+        format!("{h}:{port}")
+            .parse::<SocketAddr>()
+            .is_ok_and(|a| TcpStream::connect_timeout(&a, Duration::from_millis(150)).is_ok())
+    })
+}
+
+/// Processes listening on the port (`netstat -ano`).
+pub fn pids_on_port(port: u32) -> Vec<u32> {
+    let Ok(out) = proc::command("netstat").args(["-ano", "-p", "tcp"]).output() else { return vec![] };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut v6 = proc::command("netstat").args(["-ano", "-p", "tcpv6"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    v6.push_str(&text);
+    parse_netstat(&v6, port)
+}
+
+fn parse_netstat(text: &str, port: u32) -> Vec<u32> {
+    let suffix = format!(":{port}");
+    let mut pids: Vec<u32> = text
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            // Proto, Local, Foreign, State, PID
+            (f.len() >= 5 && f[3] == "LISTENING" && f[1].ends_with(&suffix)).then(|| f[4].parse().ok()).flatten()
+        })
+        .filter(|p| *p != 0)
+        .collect();
+    pids.sort();
+    pids.dedup();
+    pids
+}
+
+/// Stops a process and everything it started (Windows doesn't do that by itself).
+pub fn kill_tree(pid: u32) {
+    if cfg!(windows) {
+        let _ = proc::command("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output();
+    } else {
+        let _ = proc::command("kill").args(["-TERM", &format!("-{pid}")]).output();
+    }
+}
+
+/// Stops whatever listens on the port (`wtk stop`); returns how many were stopped.
+pub fn stop_port(port: u32) -> usize {
+    let pids = pids_on_port(port);
+    for p in &pids {
+        kill_tree(*p);
+    }
+    pids.len()
+}
+
+/// The domain is in the hosts file.
+pub fn hosts_has(domain: &str) -> bool {
+    let path = if cfg!(windows) {
+        std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()) + "\\System32\\drivers\\etc\\hosts"
+    } else {
+        "/etc/hosts".into()
+    };
+    std::fs::read_to_string(path).is_ok_and(|t| {
+        t.lines()
+            .map(|l| l.split('#').next().unwrap_or(""))
+            .any(|l| l.split_whitespace().skip(1).any(|h| h.eq_ignore_ascii_case(domain)))
+    })
+}
+
+/// Opens a URL in the default browser. `TASKTRAIL_NO_OPEN` turns it off (tests).
+pub fn open_url(url: &str) -> Result<()> {
+    if std::env::var_os("TASKTRAIL_NO_OPEN").is_some() {
+        return Ok(());
+    }
+    let mut cmd = if cfg!(windows) {
+        let mut c = proc::command("explorer.exe");
+        c.arg(url);
+        c
+    } else {
+        let mut c = proc::command("xdg-open");
+        c.arg(url);
+        c
+    };
+    // explorer.exe exits with 1 even when it worked.
+    cmd.spawn()?;
+    Ok(())
+}
+
+/// Opens a folder with the editor command (`code -n {path}`).
+pub fn open_editor(template: &str, path: &str) -> Result<()> {
+    if std::env::var_os("TASKTRAIL_NO_OPEN").is_some() {
+        return Ok(());
+    }
+    let line = template.replace("{path}", &format!("\"{path}\""));
+    proc::shell(&line).spawn()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netstat_listeners() {
+        let text = "  Proto  Local Address          Foreign Address        State           PID\n\
+                    \x20 TCP    0.0.0.0:20221          0.0.0.0:0              LISTENING       4242\n\
+                    \x20 TCP    127.0.0.1:20221        127.0.0.1:50000        ESTABLISHED     4242\n\
+                    \x20 TCP    [::]:20221             [::]:0                 LISTENING       4243\n\
+                    \x20 TCP    0.0.0.0:202210         0.0.0.0:0              LISTENING       1\n";
+        assert_eq!(parse_netstat(text, 20221), [4242, 4243]);
+    }
+
+    #[test]
+    fn a_listener_is_seen() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port() as u32;
+        assert!(is_listening(port));
+        drop(l);
+        assert!(!is_listening(port));
+    }
+}

@@ -28,6 +28,11 @@ pub struct Column {
 pub struct CardRow {
     pub id: CardId,
     pub title: String,
+    /// The task has a workspace, on this port.
+    pub workspace: bool,
+    pub port: Option<u32>,
+    /// Its dev server runs (filled in by the app, which knows the sessions).
+    pub running: bool,
 }
 
 impl ProjectModel {
@@ -54,7 +59,13 @@ impl ProjectModel {
                             || c.title.to_lowercase().contains(&filter)
                             || c.id.to_lowercase().contains(&filter)
                     })
-                    .map(|c| CardRow { id: c.id.clone(), title: c.title.clone() })
+                    .map(|c| CardRow {
+                        id: c.id.clone(),
+                        title: c.title.clone(),
+                        workspace: c.workspace.is_some(),
+                        port: c.workspace.as_ref().and_then(|w| w.port),
+                        running: false,
+                    })
                     .collect();
                 Column {
                     board_id: b.id.clone(),
@@ -85,6 +96,7 @@ mod tests {
             created_at: 0,
             profile: None,
             settings: Default::default(),
+            last_prefix: None,
         });
         p.add_destination("financfy-dev", tasktrail_proto::Stage::Dev).unwrap();
         for i in 0..cards {

@@ -47,6 +47,14 @@ impl Daemon {
                 self.store.save_global_settings(&settings).and_then(|()| self.send_config(None))
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
+            msg @ (ClientMsg::GetBranches { .. }
+            | ClientMsg::StartWork { .. }
+            | ClientMsg::RunDev { .. }
+            | ClientMsg::StopDev { .. }
+            | ClientMsg::OpenWorkspace { .. }) => {
+                self.on_work_message(client, msg);
+                Ok(())
+            }
             ClientMsg::CloseProject { project } => {
                 self.unsubscribe(client, &project);
                 Ok(())
@@ -180,11 +188,11 @@ impl Daemon {
         }
     }
 
-    fn project_mut(&mut self, id: &str) -> Result<&mut Loaded> {
+    pub(crate) fn project_mut(&mut self, id: &str) -> Result<&mut Loaded> {
         self.projects.get_mut(id).with_context(|| format!("project {id} is not open"))
     }
 
-    fn notify(&mut self, project: &str, msgs: &[DaemonMsg]) {
+    pub(crate) fn notify(&mut self, project: &str, msgs: &[DaemonMsg]) {
         let Some(p) = self.projects.get(project) else { return };
         let subscribers: Vec<ClientId> = p.subscribers.iter().copied().collect();
         for m in msgs {
@@ -356,11 +364,12 @@ fn meta_of(info: &repo::RepoInfo) -> ProjectMeta {
         created_at: now(),
         profile: None,
         settings: Default::default(),
+        last_prefix: None,
     }
 }
 
 /// History is best effort: a failed write must not undo the change itself.
-fn timeline(store: &tasktrail_core::store::Store, project: &str, card: &str, at: u64, kind: &str, detail: &str) {
+pub(crate) fn timeline(store: &tasktrail_core::store::Store, project: &str, card: &str, at: u64, kind: &str, detail: &str) {
     let event = TimelineEvent { at, kind: kind.into(), detail: detail.into() };
     if let Err(e) = store.append_timeline(project, card, &event) {
         warn!(card, "timeline not written: {e:#}");

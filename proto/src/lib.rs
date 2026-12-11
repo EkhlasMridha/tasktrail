@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    Board, BoardId, BoardKind, CardId, CardMeta, CardStage, ProjectId, ProjectMeta, Stage, TimelineEvent,
+    Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
 
@@ -85,6 +86,16 @@ pub enum ClientMsg {
     SetGlobalSettings { settings: Box<GlobalSettings> },
     /// Replace the linked groups (checked before saving).
     SetGroups { groups: Groups },
+
+    // --- workspaces and dev servers (build step 4) ---
+    /// Branches to choose from for a card's workspace.
+    GetBranches { project: ProjectId, card: CardId },
+    /// Make the card's workspace; a card in Planning then moves to Work in Progress.
+    StartWork { project: ProjectId, card: CardId, choice: WorkChoice },
+    /// Start the card's dev server (or open it if its port already answers).
+    RunDev { project: ProjectId, card: CardId },
+    StopDev { project: ProjectId, card: CardId },
+    OpenWorkspace { project: ProjectId, card: CardId, target: OpenTarget },
 }
 
 /// Daemon → client.
@@ -113,11 +124,35 @@ pub enum DaemonMsg {
     BoardsChanged { project: ProjectId, boards: Vec<Board> },
     /// The project's info changed (it was renamed).
     ProjectChanged { project: ProjectMeta },
+    /// Branches for the workspace dialog.
+    Branches { project: ProjectId, card: CardId, list: BranchList },
+    /// A step of making a workspace, to show while it runs.
+    WorkProgress { project: ProjectId, card: CardId, text: String },
+    /// A workspace is ready (the card itself comes as CardChanged); notes to show.
+    WorkDone { project: ProjectId, card: CardId, notes: Vec<String> },
+    /// Something worth a line in the status bar.
+    Notice { text: String },
     /// Sent on GetConfig, and to every window when global settings or groups change.
     Config { settings: GlobalSettings, groups: Groups, profiles: Vec<ProfileInfo> },
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkChoice {
+    /// Option B: a new branch from a source branch; `prefix` is remembered for next time.
+    New { source: String, branch: String, prefix: String },
+    /// Option A: an existing branch; `use_primary` accepts the user's own checkout.
+    Existing { branch: String, use_primary: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenTarget {
+    Browser,
+    Editor,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +176,9 @@ pub struct SessionInfo {
     /// Latest thing the agent did ("Edit src/main.rs"), from hooks.
     pub last_event: Option<String>,
     pub claude_session_id: Option<String>,
+    /// The card whose dev server this is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<CardId>,
 }
 
 /// PLAN.md data model: `AgentStatus`.

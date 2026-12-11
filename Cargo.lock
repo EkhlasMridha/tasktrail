@@ -874,6 +874,7 @@ dependencies = [
  "serde_json",
  "tasktrail-core",
  "tasktrail-proto",
+ "tasktrail-setup",
  "tauri-winrt-notification",
  "tokio",
  "tracing",
@@ -900,6 +901,11 @@ version = "0.1.0"
 [[package]]
 name = "tasktrail-setup"
 version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tasktrail-core",
+ "tracing",
+]
 
 [[package]]
 name = "tasktrail-tui"
@@ -913,6 +919,7 @@ dependencies = [
  "tasktrail-client",
  "tasktrail-core",
  "tasktrail-proto",
+ "tasktrail-setup",
  "tokio",
 ]
 

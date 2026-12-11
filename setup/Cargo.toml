@@ -1,9 +1,11 @@
 [package]
 name = "tasktrail-setup"
-description = "Built-in workspace setup engine: env files, ports, links."
+description = "Workspaces: worktrees, env files, ports, dev servers, the commit-tag hook."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-
+tasktrail-core.workspace = true
+anyhow.workspace = true
+tracing.workspace = true

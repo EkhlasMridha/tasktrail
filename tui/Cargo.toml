@@ -13,6 +13,7 @@ path = "src/main.rs"
 tasktrail-client.workspace = true
 tasktrail-proto.workspace = true
 tasktrail-core.workspace = true
+tasktrail-setup.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true

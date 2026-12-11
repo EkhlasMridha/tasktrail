@@ -34,6 +34,8 @@ pub enum Event {
     IdleCheck { generation: u64 },
     /// A project was found (and read from disk) off the event loop.
     ProjectFound { client: ClientId, path: String, found: crate::projects::Found },
+    /// Workspace and dev server work finished (or moved on) off the event loop.
+    Work(crate::work::WorkEvent),
 }
 
 pub struct Config {
@@ -52,9 +54,17 @@ pub(crate) struct Client {
     last_active: Instant,
 }
 
-struct Session {
-    info: SessionInfo,
-    pty: Option<pty::Pty>,
+/// What a dev server session adds to a plain one.
+#[derive(Default)]
+pub(crate) struct SessionExtra {
+    pub env: Vec<(String, String)>,
+    /// The card whose dev server it is.
+    pub card: Option<tasktrail_proto::CardId>,
+}
+
+pub(crate) struct Session {
+    pub(crate) info: SessionInfo,
+    pub(crate) pty: Option<pty::Pty>,
     parser: vt100::Parser,
     /// What subscribers have been sent, to send only changed rows next time.
     sent: Vec<Line>,
@@ -70,7 +80,9 @@ pub struct Daemon {
     pub(crate) clients: HashMap<ClientId, Client>,
     pub(crate) projects: HashMap<tasktrail_proto::ProjectId, crate::projects::Loaded>,
     pub(crate) store: tasktrail_core::store::Store,
-    sessions: HashMap<SessionId, Session>,
+    /// Cards whose workspace is being made (`project/card`).
+    pub(crate) busy: HashSet<String>,
+    pub(crate) sessions: HashMap<SessionId, Session>,
     /// Session ids in start order, for stable lists.
     order: Vec<SessionId>,
     next_session: u64,
@@ -86,6 +98,7 @@ impl Daemon {
             clients: HashMap::new(),
             projects: HashMap::new(),
             store: tasktrail_core::store::Store::open_default(),
+            busy: HashSet::new(),
             sessions: HashMap::new(),
             order: Vec::new(),
             next_session: 1,
@@ -174,6 +187,7 @@ impl Daemon {
             }
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
             Event::ProjectFound { client, path, found } => self.on_project_found(client, path, found),
+            Event::Work(event) => self.on_work_event(event),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");
@@ -214,7 +228,7 @@ impl Daemon {
                 self.send(client, &DaemonMsg::Sessions { list });
             }
             ClientMsg::StartSession { cmd, cwd, title, cols, rows } => {
-                match self.start_session(cmd, cwd, title, cols, rows) {
+                match self.start_session(cmd, cwd, title, cols, rows, SessionExtra::default()) {
                     Ok(id) => {
                         // The asking front end opens it; the others just list it.
                         let info = self.sessions[&id].info.clone();
@@ -274,14 +288,16 @@ impl Daemon {
 
     // --- sessions -------------------------------------------------------------------
 
-    fn start_session(
+    pub(crate) fn start_session(
         &mut self,
         cmd: Option<Vec<String>>,
         cwd: Option<String>,
         title: String,
         cols: u16,
         rows: u16,
+        extra: SessionExtra,
     ) -> Result<SessionId> {
+        let SessionExtra { env, card } = extra;
         let id = format!("s{}", self.next_session);
         self.next_session += 1;
         let (rows, cols) = (rows.max(2), cols.max(10));
@@ -314,6 +330,9 @@ impl Daemon {
         builder.env("TASKTRAIL_PIPE", tasktrail_core::paths::pipe_name());
         builder.env("TERM", "xterm-256color");
         builder.env("COLORTERM", "truecolor");
+        for (k, v) in &env {
+            builder.env(k, v);
+        }
 
         let pty = pty::spawn(builder, rows, cols, id.clone(), self.events.clone())
             .with_context(|| format!("starting session {id}"))?;
@@ -329,6 +348,7 @@ impl Daemon {
                     status: AgentStatus::Working,
                     last_event: None,
                     claude_session_id,
+                    card,
                 },
                 pty: Some(pty),
                 parser,
@@ -500,7 +520,7 @@ impl Daemon {
         }
     }
 
-    fn broadcast_ui(&mut self, msg: &DaemonMsg) {
+    pub(crate) fn broadcast_ui(&mut self, msg: &DaemonMsg) {
         let ui: Vec<ClientId> =
             self.clients.iter().filter(|(_, c)| c.kind == ClientKind::Ui).map(|(id, _)| *id).collect();
         self.send_to(&ui, msg);

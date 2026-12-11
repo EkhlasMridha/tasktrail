@@ -10,6 +10,7 @@ use tasktrail_proto::{
 };
 
 mod settings_screen;
+mod work_dialog;
 
 use crate::board::{Column, ProjectModel};
 use crate::settings::{ConfigView, Tab};
@@ -85,6 +86,8 @@ pub enum Dialog {
     PickProfile { index: usize, for_init: bool },
     /// Removing a linked group, or one project from it.
     ConfirmGroupRemove { group: String, project: Option<String> },
+    /// Choosing a card's branch and worktree.
+    Work(Box<crate::work::WorkForm>),
     Help,
 }
 
@@ -139,6 +142,8 @@ pub struct App {
     pub card: Option<CardView>,
     /// Global settings, groups and profiles, once asked for.
     pub config: Option<ConfigView>,
+    /// The card whose workspace is being made.
+    pub setting_up: Option<CardId>,
     pub settings: SettingsView,
 
     // --- agent sessions ---
@@ -184,7 +189,16 @@ impl App {
 
     /// The board columns as they are drawn (filter applied).
     pub fn columns(&self) -> Vec<Column> {
-        self.model().map(|m| m.columns(&self.filter.text())).unwrap_or_default()
+        let mut cols = self.model().map(|m| m.columns(&self.filter.text())).unwrap_or_default();
+        for row in cols.iter_mut().flat_map(|c| c.cards.iter_mut()) {
+            row.running = self.dev_session(&row.id).is_some();
+        }
+        cols
+    }
+
+    /// The card's running dev server session.
+    pub fn dev_session(&self, card: &str) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|s| s.card.as_deref() == Some(card) && s.status.is_running())
     }
 
     /// Selected row in column `col`.
@@ -309,10 +323,34 @@ impl App {
             DaemonMsg::OpenSession { session } => effects.extend(self.open_session(session)),
             DaemonMsg::Error { message } => {
                 self.message = Some(message);
+                self.setting_up = None;
                 if let Some(Dialog::Task(form)) = &mut self.dialog {
                     form.loading = false;
                 }
             }
+            DaemonMsg::Branches { card, list, .. } => {
+                if let Some(Dialog::Work(form)) = &mut self.dialog {
+                    if form.card == card {
+                        form.list = Some(list);
+                    }
+                }
+            }
+            DaemonMsg::WorkProgress { card, text, .. } => self.message = Some(format!("{card}: {text}")),
+            DaemonMsg::WorkDone { card, notes, .. } => {
+                self.setting_up = None;
+                let ws = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.clone());
+                let mut text = match ws {
+                    Some(w) => format!("{card} works on {}{}", w.branch, w.port.map(|p| format!(" · port {p}")).unwrap_or_default()),
+                    None => format!("{card}'s workspace is ready"),
+                };
+                if !notes.is_empty() {
+                    text = format!("{text} · {}", notes.join(" · "));
+                }
+                self.message = Some(text);
+                self.focus = Some(card);
+                self.fix_selection();
+            }
+            DaemonMsg::Notice { text } => self.message = Some(text),
             DaemonMsg::Config { settings, groups, profiles } => {
                 self.config = Some(ConfigView { settings, groups, profiles });
                 self.clamp_settings_row();
@@ -461,6 +499,11 @@ impl App {
                     self.moving = Some(Moving { card, target: self.col });
                 }
             }
+            KeyCode::Char('w') => {
+                if let Some(card) = self.selected_card() {
+                    return self.open_work(card);
+                }
+            }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
@@ -519,6 +562,14 @@ impl App {
 
     fn move_to(&mut self, card: CardId, board: BoardId, index: Option<u32>) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
+        // To Work in Progress without a workspace: choose the branch first (PLAN.md, Step 2).
+        let needs_workspace = self.model().is_some_and(|m| {
+            m.boards.iter().any(|b| b.id == board && b.kind == tasktrail_proto::BoardKind::WorkInProgress)
+                && m.cards.get(&card).is_some_and(|c| c.workspace.is_none())
+        });
+        if needs_workspace {
+            return self.open_work(card);
+        }
         vec![Effect::Send(ClientMsg::MoveCard { project, card, board, index })]
     }
 
@@ -580,6 +631,7 @@ impl App {
                     self.moving = Some(Moving { card: view.id, target: self.col });
                 }
             }
+            KeyCode::Char('w' | 'r' | 'x' | 'o' | 'v' | 'l') => return self.on_key_workspace(key),
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(v) = &mut self.card {
                     v.scroll = v.scroll.saturating_sub(1);
@@ -660,9 +712,12 @@ impl App {
         ) {
             return self.on_key_settings_dialog(key);
         }
+        if matches!(self.dialog, Some(Dialog::Work(_))) {
+            return self.on_key_work_dialog(key);
+        }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) => {}
             Dialog::Help => {
                 self.dialog = None;
             }
@@ -930,6 +985,12 @@ impl App {
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
+            Some(Dialog::Work(f)) => {
+                return match f.tab {
+                    crate::work::WorkTab::New => "Tab existing branch · ↑↓ field · ←→ choose · Enter create · Esc cancel",
+                    crate::work::WorkTab::Existing => "Tab new branch · type to filter · ↑↓ select · Enter use it · Esc cancel",
+                }
+            }
             None => {}
         }
         if self.filtering {
@@ -940,7 +1001,7 @@ impl App {
         }
         match self.screen {
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
-            Screen::Card => "e edit · m move · d delete · ↑↓ scroll · Esc back",
+            Screen::Card => "e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -970,6 +1031,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("Shift+← → / H L", "move the card to the next board"),
     ("Shift+↑ ↓ / K J", "move the card up / down in its board"),
     ("d", "delete the card"),
+    ("w", "the card's branch and worktree (moving to Work in Progress asks too)"),
+    ("r / x  (card)", "run / stop the task's dev server"),
+    ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
     ("/", "filter cards by title or id; Esc clears"),
     ("b / B", "add a destination board / remove this one"),
     ("R", "rename the project"),
@@ -1008,6 +1072,7 @@ pub(crate) mod tests {
             status: AgentStatus::Working,
             last_event: None,
             claude_session_id: None,
+            card: None,
         }
     }
 
@@ -1020,6 +1085,7 @@ pub(crate) mod tests {
             created_at: 0,
             profile: None,
             settings: Default::default(),
+            last_prefix: None,
         });
         for c in cards {
             p.create_card(c, 0).unwrap();
@@ -1059,11 +1125,30 @@ pub(crate) mod tests {
         assert!(app.dialog.is_none());
     }
 
+    /// Gives a card a workspace, so moving it to Work in Progress doesn't ask for one.
+    fn with_workspace(app: &mut App, p: &mut ProjectState, card: &str) {
+        let ws = tasktrail_proto::Workspace {
+            branch: "feature/dev@x".into(),
+            worktree: "D:/x".into(),
+            origin: tasktrail_proto::WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: Some("dev".into()),
+            port: Some(20010),
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+        };
+        let meta = p.set_workspace(card, Some(ws), 0).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
+    }
+
     #[test]
     fn selection_follows_a_moved_card() {
         let (mut app, mut p) = open_app(&["a", "b"]);
         app.on_key(Key::plain(KeyCode::Down));
         let b = app.selected_card().unwrap();
+        with_workspace(&mut app, &mut p, &b);
         let effects = app.on_key(Key { code: KeyCode::Right, mods: crate::keys::Mods { shift: true, ..Default::default() } });
         let [ClientMsg::MoveCard { card, board, .. }] = sent(&effects)[..] else { panic!() };
         assert_eq!((card, board.as_str()), (&b, "wip"));
@@ -1077,7 +1162,9 @@ pub(crate) mod tests {
 
     #[test]
     fn move_mode_picks_a_board() {
-        let (mut app, _) = open_app(&["a"]);
+        let (mut app, mut p) = open_app(&["a"]);
+        let a = app.selected_card().unwrap();
+        with_workspace(&mut app, &mut p, &a);
         app.on_key(key('m'));
         app.on_key(Key::plain(KeyCode::Right));
         let effects = app.on_key(Key::plain(KeyCode::Enter));

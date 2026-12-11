@@ -317,7 +317,7 @@ mod tests {
     fn projects_round_trip_through_disk() {
         let dir = temp("rt");
         let store = Store::new(&dir);
-        let meta = ProjectMeta { id: "host-a-b".into(), name: "b".into(), repo_path: "D:/b".into(), origin: None, created_at: 1, profile: None, settings: Default::default() };
+        let meta = ProjectMeta { id: "host-a-b".into(), name: "b".into(), repo_path: "D:/b".into(), origin: None, created_at: 1, profile: None, settings: Default::default(), last_prefix: None };
         let mut p = ProjectState::new(meta);
         store.create(&p).unwrap();
         assert!(store.exists("host-a-b"));

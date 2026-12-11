@@ -62,12 +62,27 @@ impl SetupProvider {
     pub const ALL: [&'static str; 4] = ["builtin", "worktrunk", "script", "none"];
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SetupSettings {
     pub provider: SetupProvider,
     /// For `script`: `{branch} {worktree} {primary} {env}` are replaced.
     pub script: Option<String>,
+    /// Where new worktrees go (builtin, script, none): `{primary}`, `{repo}`, `{branch}`.
+    pub worktree_path: String,
+    /// The Worktrunk command, for the worktrunk provider.
+    pub worktrunk: String,
+}
+
+impl Default for SetupSettings {
+    fn default() -> Self {
+        SetupSettings {
+            provider: SetupProvider::Builtin,
+            script: None,
+            worktree_path: "{primary}/../{repo}.{branch}".into(),
+            worktrunk: "git-wt".into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -181,6 +196,9 @@ impl ProjectSettings {
         if self.env.file.trim().is_empty() {
             out.push("the env file can't be empty".into());
         }
+        if self.setup.provider != SetupProvider::Worktrunk && !self.setup.worktree_path.contains("{branch}") {
+            out.push("the worktree path needs {branch}".into());
+        }
         if self.setup.provider == SetupProvider::Script && blank(&self.setup.script) {
             out.push("the script setup provider needs a script".into());
         }
@@ -221,6 +239,9 @@ pub struct GlobalSettings {
     /// Opens a new terminal window; the command to run is appended.
     pub terminal: String,
     pub ports: PortDefaults,
+    /// The port block registry shared with Worktrunk's script; empty means
+    /// `%APPDATA%\worktrunk\port-blocks.txt`.
+    pub port_registry: Option<String>,
     pub integrations: Integrations,
 }
 
@@ -271,6 +292,7 @@ impl Default for GlobalSettings {
             editor: "code -n {path}".into(),
             terminal: "wt.exe -w new --".into(),
             ports: PortDefaults::default(),
+            port_registry: None,
             integrations: Integrations::default(),
         }
     }
@@ -296,6 +318,17 @@ impl GlobalSettings {
             out.push("default ports must stay between 1024 and 65535, spanning at least 10".into());
         }
         out
+    }
+
+    /// Where the port block registry is (`TASKTRAIL_PORT_REGISTRY` wins, for tests).
+    pub fn port_registry_path(&self) -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("TASKTRAIL_PORT_REGISTRY") {
+            return Some(p.into());
+        }
+        match &self.port_registry {
+            Some(p) if !p.trim().is_empty() => Some(p.into()),
+            _ => std::env::var_os("APPDATA").map(|a| std::path::PathBuf::from(a).join("worktrunk").join("port-blocks.txt")),
+        }
     }
 
     /// Where vivasync's config is.

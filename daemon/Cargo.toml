@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 tasktrail-proto.workspace = true
 tasktrail-core.workspace = true
+tasktrail-setup.workspace = true
 anyhow.workspace = true
 interprocess.workspace = true
 portable-pty.workspace = true

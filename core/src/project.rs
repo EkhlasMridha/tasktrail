@@ -65,6 +65,7 @@ impl ProjectState {
             created_at: at,
             updated_at: at,
             aliases: vec![],
+            workspace: None,
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());
@@ -78,6 +79,20 @@ impl ProjectState {
         card.title = title;
         card.updated_at = at;
         Ok(card.clone())
+    }
+
+    /// Gives a card its workspace. Returns the card.
+    pub fn set_workspace(&mut self, id: &str, workspace: Option<Workspace>, at: u64) -> Result<CardMeta> {
+        let card = self.card_mut(id)?;
+        card.workspace = workspace;
+        card.updated_at = at;
+        Ok(card.clone())
+    }
+
+    /// The card that works in a worktree, by folder.
+    pub fn card_in_worktree(&self, worktree: &str) -> Option<&CardMeta> {
+        let want = norm(worktree);
+        self.cards.values().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want))
     }
 
     /// Marks a card changed (its story was edited).
@@ -231,6 +246,10 @@ impl ProjectState {
     }
 }
 
+fn norm(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_lowercase()
+}
+
 fn clean_title(title: &str) -> Result<String> {
     let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
     if title.is_empty() {
@@ -252,6 +271,7 @@ mod tests {
             created_at: 0,
             profile: None,
             settings: Default::default(),
+            last_prefix: None,
         })
     }
 

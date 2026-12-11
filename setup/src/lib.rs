@@ -1,3 +1,12 @@
-//! Built-in workspace setup engine: env files, ports, links.
-//!
-//! Empty for now: filled in by a later build step (PLAN.md, section 6.4).
+//! Workspaces (PLAN.md, Steps 2, 4, 9–11): a task's branch and worktree, made by the
+//! project's setup provider; the builtin engine's env files and per-branch ports; the dev
+//! server; TaskTrail's commit-tag hook. No UI code.
+
+pub mod commit_hook;
+pub mod dev;
+pub mod envfiles;
+pub mod git;
+pub mod ports;
+pub mod workspace;
+
+pub use workspace::{branch_list, refresh, start, Choice, Ctx};

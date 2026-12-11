@@ -48,9 +48,13 @@ enum Command {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    /// Called by Claude Code hooks in TaskTrail's sessions (internal).
+    /// Called by Claude Code hooks in TaskTrail's sessions, and as git's
+    /// `prepare-commit-msg` hook (internal).
     #[command(hide = true)]
-    Hook,
+    Hook {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Measure the step 1 performance targets against a running or new daemon.
     Bench {
         /// Lines printed to fill the session's scrollback.
@@ -177,7 +181,10 @@ fn main() {
         },
         Some(Command::Daemon { action: DaemonAction::Status }) => tools::daemon_status(),
         Some(Command::Daemon { action: DaemonAction::Stop }) => tools::daemon_stop(),
-        Some(Command::Hook) => tools::hook(),
+        Some(Command::Hook { args }) => match args.split_first() {
+            Some((mode, rest)) if mode == "prepare-commit-msg" => tools::prepare_commit_msg(rest),
+            _ => tools::hook(),
+        },
         Some(Command::Bench { lines }) => bench::run(lines),
     };
     if let Err(e) = result {

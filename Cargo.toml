@@ -19,6 +19,7 @@ license = "MIT"
 
 [workspace.dependencies]
 tasktrail-core = { path = "core" }
+tasktrail-setup = { path = "setup" }
 tasktrail-proto = { path = "proto" }
 tasktrail-client = { path = "client" }
 

@@ -1,0 +1,372 @@
+//! Workspaces and dev servers in the daemon (PLAN.md, Steps 2 and 4).
+//!
+//! git, setup providers and port checks run on blocking threads; their results come
+//! back to the event loop as [`WorkEvent`]s, which change cards and tell the windows.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use tasktrail_core::model::{now, BoardKind, CardStage, Workspace, WIP};
+use tasktrail_proto::{
+    BranchList, CardId, ClientMsg, DaemonMsg, OpenTarget, ProjectId, SessionId, WorkChoice,
+};
+use tasktrail_setup::{commit_hook, dev, Choice, Ctx};
+use tracing::{info, warn};
+
+use crate::projects::timeline;
+use crate::state::{ClientId, Daemon, Event, SessionExtra};
+
+/// How long to wait for a new dev server's port before giving up on opening the browser.
+const DEV_START_WAIT: Duration = Duration::from_secs(180);
+
+pub enum WorkEvent {
+    Branches { client: ClientId, project: ProjectId, card: CardId, result: Result<BranchList, String> },
+    Progress { client: ClientId, project: ProjectId, card: CardId, text: String },
+    Started {
+        client: ClientId,
+        project: ProjectId,
+        card: CardId,
+        prefix: Option<String>,
+        result: Result<(Workspace, Vec<String>), String>,
+    },
+    DevReady { client: ClientId, project: ProjectId, card: CardId, result: Result<DevPlan, String> },
+    Notice { client: ClientId, text: String },
+}
+
+pub struct DevPlan {
+    ws: Workspace,
+    command: String,
+    notes: Vec<String>,
+    /// The port already answers: only the browser opens.
+    already: bool,
+}
+
+fn key(project: &str, card: &str) -> String {
+    format!("{project}/{card}")
+}
+
+impl Daemon {
+    pub(crate) fn on_work_message(&mut self, client: ClientId, msg: ClientMsg) {
+        let result = match msg {
+            ClientMsg::GetBranches { project, card } => self.get_branches(client, project, card),
+            ClientMsg::StartWork { project, card, choice } => self.start_work(client, project, card, choice),
+            ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
+            ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
+            ClientMsg::OpenWorkspace { project, card, target } => self.open_workspace(client, &project, &card, target),
+            _ => Ok(()),
+        };
+        if let Err(e) = result {
+            self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
+        }
+    }
+
+    /// What the setup engine needs: the project's settings, global settings and groups,
+    /// destination branches in board order, and which card works on which branch.
+    fn work_ctx(&mut self, project: &str) -> Result<(Ctx, Vec<String>, HashMap<String, CardId>)> {
+        let global = self.store.global_settings();
+        let groups = self.store.groups()?;
+        let p = self.project_mut(project)?;
+        let meta = &p.state.meta;
+        let ctx = Ctx {
+            primary: meta.repo_path.clone().into(),
+            origin: meta.origin.clone(),
+            settings: meta.settings.clone(),
+            global,
+            groups,
+        };
+        let destinations = p
+            .state
+            .boards
+            .iter()
+            .filter_map(|b| match &b.kind {
+                BoardKind::Destination { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .collect();
+        let linked = p
+            .state
+            .cards
+            .values()
+            .filter_map(|c| c.workspace.as_ref().map(|w| (w.branch.clone(), c.id.clone())))
+            .collect();
+        Ok((ctx, destinations, linked))
+    }
+
+    fn card_workspace(&mut self, project: &str, card: &str) -> Result<Workspace> {
+        let p = self.project_mut(project)?;
+        let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+        c.workspace.clone().with_context(|| format!("{card} has no workspace yet: move it to Work in Progress first"))
+    }
+
+    fn get_branches(&mut self, client: ClientId, project: ProjectId, card: CardId) -> Result<()> {
+        let (ctx, destinations, mut linked) = self.work_ctx(&project)?;
+        linked.retain(|_, c| *c != card);
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = tasktrail_setup::branch_list(&ctx, &linked, &destinations).map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Branches { client, project, card, result }));
+        });
+        Ok(())
+    }
+
+    fn start_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice) -> Result<()> {
+        if !self.busy.insert(key(&project, &card)) {
+            bail!("{card}'s workspace is already being made");
+        }
+        let made = self.work_ctx(&project);
+        let (ctx, destinations, _) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                self.busy.remove(&key(&project, &card));
+                return Err(e);
+            }
+        };
+        let (choice, prefix) = match choice {
+            WorkChoice::New { source, branch, prefix } => (Choice::New { source, branch }, Some(prefix)),
+            WorkChoice::Existing { branch, use_primary } => (Choice::Existing { branch, use_primary }, None),
+        };
+        let events = self.events.clone();
+        let tasktrail_exe = tasktrail_core::paths::sibling_exe("tasktrail");
+        tokio::task::spawn_blocking(move || {
+            let mut progress = |text: &str| {
+                let _ = events.blocking_send(Event::Work(WorkEvent::Progress {
+                    client,
+                    project: project.clone(),
+                    card: card.clone(),
+                    text: text.to_string(),
+                }));
+            };
+            let result = tasktrail_setup::start(&ctx, &choice, &destinations, &mut progress).map(|(ws, mut notes)| {
+                // Without vivasync, TaskTrail tags commits itself (PLAN.md, Step 11).
+                if !ctx.global.integrations.vivasync {
+                    match commit_hook::install(&ctx.primary, &tasktrail_exe) {
+                        Ok(note) => notes.extend(note),
+                        Err(e) => notes.push(format!("commit tagging not set up: {e:#}")),
+                    }
+                }
+                (ws, notes)
+            });
+            let result = result.map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, result }));
+        });
+        Ok(())
+    }
+
+    fn run_dev(&mut self, client: ClientId, project: ProjectId, card: CardId) -> Result<()> {
+        let ws = self.card_workspace(&project, &card)?;
+        if self.dev_session(&card).is_some() {
+            bail!("{card}'s dev server is already running (l shows its output)");
+        }
+        let (ctx, _, _) = self.work_ctx(&project)?;
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = (|| {
+                let mut ws = ws;
+                // Ports and env files again, as `wtk open` does.
+                let notes = tasktrail_setup::refresh(&ctx, &mut ws)?;
+                let command = dev::command(&ctx, &ws)?;
+                let already = ws.port.is_some_and(dev::is_listening);
+                let command = match (&ctx.settings.install, ws.installed) {
+                    (Some(install), false) if !install.trim().is_empty() => format!("{install} && {command}"),
+                    _ => command,
+                };
+                Ok::<_, anyhow::Error>(DevPlan { ws, command, notes, already })
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Work(WorkEvent::DevReady { client, project, card, result }));
+        });
+        Ok(())
+    }
+
+    /// The card's running dev server session.
+    fn dev_session(&self, card: &str) -> Option<SessionId> {
+        self.sessions
+            .iter()
+            .find(|(_, s)| s.info.card.as_deref() == Some(card) && s.pty.is_some())
+            .map(|(id, _)| id.clone())
+    }
+
+    fn stop_dev(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
+        let ws = self.card_workspace(project, card)?;
+        let mut pid = None;
+        if let Some(id) = self.dev_session(card) {
+            if let Some(pty) = self.sessions.get_mut(&id).and_then(|s| s.pty.as_mut()) {
+                pid = pty.pid;
+                let _ = pty.killer.kill();
+            }
+        }
+        let events = self.events.clone();
+        let card = card.to_string();
+        tokio::task::spawn_blocking(move || {
+            // The shell's children (node, ...) don't go with it on Windows.
+            if let Some(pid) = pid {
+                dev::kill_tree(pid);
+            }
+            let others = ws.port.map(dev::stop_port).unwrap_or(0);
+            let text = match (pid, others) {
+                (None, 0) => format!("{card}'s dev server wasn't running"),
+                _ => format!("{card}'s dev server stopped"),
+            };
+            let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
+        });
+        Ok(())
+    }
+
+    fn open_workspace(&mut self, client: ClientId, project: &str, card: &str, target: OpenTarget) -> Result<()> {
+        let ws = self.card_workspace(project, card)?;
+        match target {
+            OpenTarget::Browser => {
+                let url = ws.url().context("this task has no port")?;
+                dev::open_url(&url)?;
+                if !ws.port.is_some_and(dev::is_listening) {
+                    self.send(client, &DaemonMsg::Notice { text: format!("{url} opened; its dev server isn't running (r starts it)") });
+                }
+            }
+            OpenTarget::Editor => {
+                let editor = self.store.global_settings().editor;
+                dev::open_editor(&editor, &ws.worktree)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn on_work_event(&mut self, event: WorkEvent) {
+        match event {
+            WorkEvent::Branches { client, project, card, result } => match result {
+                Ok(list) => self.send(client, &DaemonMsg::Branches { project, card, list }),
+                Err(message) => self.send(client, &DaemonMsg::Error { message }),
+            },
+            WorkEvent::Progress { client, project, card, text } => {
+                self.send(client, &DaemonMsg::WorkProgress { project, card, text })
+            }
+            WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
+            WorkEvent::Started { client, project, card, prefix, result } => {
+                self.busy.remove(&key(&project, &card));
+                let outcome = result.map_err(anyhow::Error::msg).and_then(|(ws, notes)| {
+                    self.adopt_workspace(&project, &card, ws, prefix)?;
+                    Ok(notes)
+                });
+                match outcome {
+                    Ok(notes) => self.send(client, &DaemonMsg::WorkDone { project, card, notes }),
+                    Err(e) => self.send(client, &DaemonMsg::Error { message: format!("{e:#}") }),
+                }
+            }
+            WorkEvent::DevReady { client, project, card, result } => {
+                let outcome = result.map_err(anyhow::Error::msg).and_then(|plan| self.start_dev(client, &project, &card, plan));
+                if let Err(e) = outcome {
+                    self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
+                }
+            }
+        }
+    }
+
+    /// Saves a new workspace on the card; a card in Planning moves to Work in Progress.
+    fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let at = now();
+        let summary = format!(
+            "{} at {}{}",
+            ws.branch,
+            ws.worktree,
+            ws.port.map(|port| format!(", port {port}")).unwrap_or_default()
+        );
+        let mut meta = p.state.set_workspace(card, Some(ws), at)?;
+        let mut moved = false;
+        if meta.stage == CardStage::Planning {
+            meta = p.state.move_card(card, WIP, None, at)?.0;
+            moved = true;
+        }
+        let prefix_changed = prefix.is_some() && prefix != p.state.meta.last_prefix;
+        if prefix_changed {
+            p.state.meta.last_prefix = prefix;
+            store.save_meta(&p.state.meta)?;
+        }
+        store.save_card(project, &meta)?;
+        store.save_boards(&p.state)?;
+        timeline(&store, project, card, at, "workspace", &summary);
+        if moved {
+            timeline(&store, project, card, at, "moved", "Planning → Work in Progress");
+        }
+        info!(project, card, "workspace ready: {summary}");
+        let (boards, pmeta) = (p.state.boards.clone(), p.state.meta.clone());
+        let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta }];
+        if moved {
+            msgs.push(DaemonMsg::BoardsChanged { project: project.into(), boards });
+        }
+        if prefix_changed {
+            msgs.push(DaemonMsg::ProjectChanged { project: pmeta });
+        }
+        self.notify(project, &msgs);
+        Ok(())
+    }
+
+    fn start_dev(&mut self, client: ClientId, project: &str, card: &str, plan: DevPlan) -> Result<()> {
+        let DevPlan { mut ws, command, notes, already } = plan;
+        let url = ws.url();
+        if already {
+            self.save_workspace(project, card, ws)?;
+            if let Some(url) = &url {
+                let _ = dev::open_url(url);
+                self.send(client, &DaemonMsg::Notice { text: format!("Already running: {url} opened") });
+            }
+            return Ok(());
+        }
+        let argv = if cfg!(windows) {
+            vec!["cmd.exe".into(), "/d".into(), "/s".into(), "/c".into(), command.clone()]
+        } else {
+            vec!["sh".into(), "-c".into(), command.clone()]
+        };
+        let mut env = vec![("TASKTRAIL_CARD".to_string(), card.to_string())];
+        if let Some(port) = ws.port {
+            env.push(("PORT".into(), port.to_string()));
+        }
+        let title = format!("dev · {card}");
+        let extra = SessionExtra { env, card: Some(card.to_string()) };
+        let id = self.start_session(Some(argv), Some(ws.worktree.clone()), title, 120, 30, extra)?;
+        info!(project, card, session = id, command, "dev server started");
+        let info = self.sessions[&id].info.clone();
+        self.broadcast_ui(&DaemonMsg::SessionChanged { info });
+        ws.installed = true;
+        let port = ws.port;
+        self.save_workspace(project, card, ws)?;
+        let mut text = format!("Starting the dev server: {command}");
+        if let Some(n) = notes.first() {
+            text = format!("{text} ({n})");
+        }
+        self.send(client, &DaemonMsg::Notice { text });
+
+        // Open the browser once the port answers.
+        if let (Some(port), Some(url)) = (port, url) {
+            let events = self.events.clone();
+            tokio::task::spawn_blocking(move || {
+                let start = Instant::now();
+                while start.elapsed() < DEV_START_WAIT {
+                    if dev::is_listening(port) {
+                        let _ = dev::open_url(&url);
+                        let text = format!("Dev server up: {url}");
+                        let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                warn!(port, "dev server port never answered");
+            });
+        }
+        Ok(())
+    }
+
+    /// Saves a changed workspace (ports, env, installed) and tells the windows.
+    fn save_workspace(&mut self, project: &str, card: &str, ws: Workspace) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        if p.state.cards.get(card).and_then(|c| c.workspace.as_ref()) == Some(&ws) {
+            return Ok(());
+        }
+        let meta = p.state.set_workspace(card, Some(ws), now())?;
+        store.save_card(project, &meta)?;
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        Ok(())
+    }
+}

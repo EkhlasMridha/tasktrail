@@ -8,6 +8,7 @@ use ratatui::Frame;
 use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP, STAGES};
 use tasktrail_client::board::Column;
 use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
+use tasktrail_client::work::{NewField, WorkForm, WorkTab};
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
@@ -145,11 +146,31 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         .iter()
         .map(|card| {
             let id = Span::styled(format!("{} ", card.id), Style::default().fg(DIM));
-            let mut title = Span::raw(clip(&card.title, width.saturating_sub(card.id.len() + 1)));
+            // ▶ dev server running, ⎇ has a workspace; ⋯ being set up.
+            let (mark, mark_style) = if app.setting_up.as_ref() == Some(&card.id) {
+                ("⋯ ", Style::default().fg(Color::Yellow))
+            } else if card.running {
+                ("▶ ", Style::default().fg(Color::Green))
+            } else if card.workspace {
+                ("⎇ ", Style::default().fg(DIM))
+            } else {
+                ("", Style::default())
+            };
+            let port = match (card.running, card.port) {
+                (true, Some(p)) => format!(" :{p}"),
+                _ => String::new(),
+            };
+            let used = card.id.len() + 1 + mark.chars().count() + port.len();
+            let mut title = Span::raw(clip(&card.title, width.saturating_sub(used)));
             if moving == Some(&card.id) {
                 title = title.style(Style::default().fg(Color::Yellow));
             }
-            ListItem::new(Line::from(vec![id, title]))
+            ListItem::new(Line::from(vec![
+                id,
+                Span::styled(mark, mark_style),
+                title,
+                Span::styled(port, Style::default().fg(Color::Green)),
+            ]))
         })
         .collect();
     let mut state = ListState::default();
@@ -214,6 +235,37 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
         None => lines.push(Line::styled(" loading…", Style::default().fg(DIM))),
         Some(s) if s.trim().is_empty() => lines.push(Line::styled(" (none: press e to write one)", Style::default().fg(DIM))),
         Some(s) => lines.extend(s.lines().map(|l| Line::raw(format!(" {l}")))),
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(" Workspace", heading));
+    match &card.workspace {
+        None => lines.push(Line::styled(" none yet: w picks a branch (moving to Work in Progress asks too)", Style::default().fg(DIM))),
+        Some(w) => {
+            let row = |k: &str, v: String| {
+                Line::from(vec![Span::styled(format!(" {k:<12}"), Style::default().fg(DIM)), Span::raw(v)])
+            };
+            lines.push(row("branch", w.branch.clone()));
+            let mut place = w.worktree.clone();
+            if w.in_primary {
+                place.push_str("  (your primary checkout)");
+            }
+            lines.push(row("worktree", place));
+            if let Some(f) = &w.fork_point {
+                lines.push(row("started from", format!("{} at {}", f.branch, &f.commit[..f.commit.len().min(10)])));
+            }
+            lines.push(row("environment", w.env.clone().unwrap_or_else(|| "none (fallback env file)".into())));
+            if let Some(url) = w.url() {
+                let state = match app.dev_session(&card.id) {
+                    Some(_) => Span::styled("  running", Style::default().fg(Color::Green)),
+                    None => Span::styled("  stopped", Style::default().fg(DIM)),
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(format!(" {:<12}", "dev server"), Style::default().fg(DIM)),
+                    Span::raw(url),
+                    state,
+                ]));
+            }
+        }
     }
     if let Some(plan) = &view.plan {
         lines.push(Line::raw(""));
@@ -308,6 +360,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), line);
             set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
         }
+        Dialog::Work(form) => draw_work(frame, form, area),
         Dialog::PickProfile { index, for_init } => {
             let title = if *for_init { "Set this repo up from a profile" } else { "Apply a profile (replaces these settings)" };
             let profiles = app.config.as_ref().map(|c| c.profiles.clone()).unwrap_or_default();
@@ -412,6 +465,113 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             }
         }
     }
+}
+
+fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect) {
+    let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), area.height.saturating_sub(4).clamp(12, 26));
+    frame.render_widget(Clear, rect);
+    let title = format!("Where {} works", form.card);
+    let block = dialog_block(&title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [tabs, _, body, _, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let tab = |t: WorkTab, label: &'static str| {
+        if form.tab == t {
+            Span::styled(format!(" {label} "), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(format!(" {label} "), Style::default().fg(DIM))
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw(" "),
+            tab(WorkTab::New, "New branch"),
+            Span::raw(" "),
+            tab(WorkTab::Existing, "Existing branch"),
+        ])),
+        tabs,
+    );
+    let Some(list) = &form.list else {
+        frame.render_widget(Paragraph::new(" Reading the branches…").fg(DIM), body);
+        return;
+    };
+    match form.tab {
+        WorkTab::New => {
+            let field = |f: NewField, label: &str, value: String, hint: &str| {
+                let on = form.field == f;
+                Line::from(vec![
+                    Span::styled(format!(" {label:<10}"), if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() }),
+                    Span::styled(format!(" {value} "), if on { Style::default().bg(SELECTED_BG) } else { Style::default() }),
+                    Span::styled(format!("  {hint}"), Style::default().fg(DIM)),
+                ])
+            };
+            let matches = form.source_matches();
+            let source = form.chosen_source().unwrap_or_else(|| "(no match)".into());
+            let filter = form.source_filter.text();
+            let source_hint = if filter.is_empty() {
+                format!("←→ {} of {}", form.source + 1, matches.len())
+            } else {
+                format!("\"{filter}\" · ←→ {} of {}", form.source + 1, matches.len())
+            };
+            let env = form.chosen_env().unwrap_or_else(|| "none".into());
+            let env_hint = if list.environments.is_empty() {
+                "no env files in the primary checkout".to_string()
+            } else {
+                format!("←→ {}", list.environments.join(" "))
+            };
+            let lines = vec![
+                field(NewField::Source, "From", source, &source_hint),
+                field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
+                field(NewField::Env, "Env", env, &env_hint),
+                field(NewField::Feature, "Feature", form.feature.text(), ""),
+                Line::raw(""),
+                Line::from(vec![Span::styled(" Branch     ", Style::default().fg(DIM)), Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD))]),
+                Line::styled(" The most stable branch the task will reach keeps later merges clean.", Style::default().fg(DIM)),
+            ];
+            frame.render_widget(Paragraph::new(lines), body);
+        }
+        WorkTab::Existing => {
+            let [filter_line, rows] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+            frame.render_widget(Paragraph::new(format!(" Filter: {}▏", form.filter.text())), filter_line);
+            let items: Vec<ListItem> = form
+                .existing_matches()
+                .iter()
+                .map(|b| {
+                    let mut spans = vec![Span::raw(format!(" {}", b.name))];
+                    if b.remote_only {
+                        spans.push(Span::styled("  origin only", Style::default().fg(DIM)));
+                    }
+                    if b.in_primary {
+                        spans.push(Span::styled("  your checkout", Style::default().fg(Color::Yellow)));
+                    } else if b.worktree.is_some() {
+                        spans.push(Span::styled("  has a worktree", Style::default().fg(DIM)));
+                    }
+                    if let Some(c) = &b.card {
+                        spans.push(Span::styled(format!("  also {c}"), Style::default().fg(Color::Yellow)));
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect();
+            let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+            let mut state = ListState::default().with_selected(Some(form.selected));
+            frame.render_stateful_widget(l, rows, &mut state);
+        }
+    }
+    let foot_text = if form.confirm_primary {
+        Span::styled(" That's your own checkout: the agent would work in your files. Enter to accept, Esc to cancel.", Style::default().fg(Color::Yellow))
+    } else if let Some(p) = &form.problem {
+        Span::styled(format!(" {p}"), Style::default().fg(Color::Red))
+    } else {
+        Span::raw("")
+    };
+    frame.render_widget(Paragraph::new(foot_text), foot);
 }
 
 // --- settings --------------------------------------------------------------------------
@@ -633,6 +793,7 @@ mod tests {
             created_at: 0,
             profile: None,
             settings: Default::default(),
+            last_prefix: None,
         });
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
         let c = p.create_card("Login page", 0).unwrap();
@@ -671,6 +832,68 @@ mod tests {
     }
 
     #[test]
+    fn draws_the_workspace_dialog_and_section() {
+        let meta = ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: Some("fix".into()),
+        };
+        let mut p = ProjectState::new(meta);
+        let c = p.create_card("Login page", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_key(Key::plain(KeyCode::Char('w')));
+        assert!(screen(&app, 100, 24).contains("Reading the branches"));
+        let entry = |name: &str, in_primary: bool| tasktrail_proto::BranchEntry {
+            name: name.into(),
+            remote_only: false,
+            worktree: None,
+            in_primary,
+            card: None,
+        };
+        let list = tasktrail_proto::BranchList {
+            branches: vec![entry("main", true), entry("develop", false)],
+            environments: vec!["dev".into()],
+            sources: vec!["develop".into(), "main".into()],
+            primary_branch: Some("main".into()),
+        };
+        app.on_daemon(DaemonMsg::Branches { project: "p".into(), card: c.id.clone(), list });
+        let s = screen(&app, 100, 24);
+        assert!(s.contains("New branch") && s.contains("develop") && s.contains("fix/dev@login-page"), "{s}");
+        app.on_key(Key::plain(KeyCode::Tab));
+        app.on_key(Key::plain(KeyCode::Enter));
+        let s = screen(&app, 100, 24);
+        assert!(s.contains("your checkout") && s.contains("your own checkout"), "{s}");
+        app.on_key(Key::plain(KeyCode::Esc));
+
+        let ws = tasktrail_proto::Workspace {
+            branch: "fix/dev@login-page".into(),
+            worktree: "D:/code/my-repo.fix-dev-login-page".into(),
+            origin: tasktrail_proto::WorkspaceOrigin::NewFromSource { source: "develop".into() },
+            fork_point: Some(tasktrail_proto::ForkPoint { branch: "develop".into(), commit: "0123456789abcdef".into() }),
+            env: Some("dev".into()),
+            port: Some(20210),
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+        };
+        let card = p.set_workspace(&c.id, Some(ws), 1).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: card.clone() });
+        app.on_key(Key::plain(KeyCode::Enter));
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
+        let s = screen(&app, 100, 24);
+        assert!(s.contains("fix/dev@login-page") && s.contains("develop at 0123456789") && s.contains("http://localhost:20210") && s.contains("stopped"), "{s}");
+    }
+
+    #[test]
     fn draws_settings_and_groups() {
         use tasktrail_proto::{GlobalSettings, Groups, ProfileInfo};
         let p = ProjectState::new(ProjectMeta {
@@ -681,6 +904,7 @@ mod tests {
             created_at: 0,
             profile: None,
             settings: Default::default(),
+            last_prefix: None,
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
@@ -717,6 +941,7 @@ mod tests {
             status: AgentStatus::WaitingForInput,
             last_event: Some("Bash: cargo test".into()),
             claude_session_id: None,
+            card: None,
         };
         app.on_daemon(DaemonMsg::Sessions { list: vec![info] });
         app.on_key(Key::plain(KeyCode::Char('a')));

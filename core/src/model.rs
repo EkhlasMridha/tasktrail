@@ -24,6 +24,9 @@ pub struct ProjectMeta {
     pub profile: Option<String>,
     #[serde(default)]
     pub settings: crate::settings::ProjectSettings,
+    /// The branch prefix picked last, offered first next time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prefix: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +117,84 @@ pub struct CardMeta {
     /// Older ids that still count as this card's (PLAN.md, Step 8).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aliases: Vec<CardId>,
+    /// Where the task works, once it went to Work in Progress (PLAN.md, Step 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<Workspace>,
+}
+
+/// A task's branch and worktree, with its environment and port.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Workspace {
+    pub branch: String,
+    /// The worktree folder.
+    pub worktree: String,
+    pub origin: WorkspaceOrigin,
+    /// Where the task's work starts, to tell it from the rest (PLAN.md, Step 7).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_point: Option<ForkPoint>,
+    /// From the branch name; picks the env file and domain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub provider: crate::settings::SetupProvider,
+    /// The install command has run (or the setup provider does it).
+    #[serde(default)]
+    pub installed: bool,
+    /// The task works in the user's own primary checkout.
+    #[serde(default)]
+    pub in_primary: bool,
+}
+
+impl Workspace {
+    /// The dev server's address.
+    pub fn url(&self) -> Option<String> {
+        let port = self.port?;
+        Some(format!("http://{}:{port}", self.domain.as_deref().unwrap_or("localhost")))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WorkspaceOrigin {
+    /// An existing branch was picked (option A).
+    Existing,
+    /// A new branch made from a source branch (option B).
+    NewFromSource { source: String },
+}
+
+/// Branches to choose from when a task goes to Work in Progress.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct BranchList {
+    /// Every local branch, then remote-only ones.
+    pub branches: Vec<BranchEntry>,
+    /// From the env files in the primary checkout.
+    pub environments: Vec<String>,
+    /// Source branches to offer: destination branches first, then the rest.
+    pub sources: Vec<String>,
+    /// What the primary checkout has checked out.
+    pub primary_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BranchEntry {
+    pub name: String,
+    /// Only on `origin`; picking it makes a local branch tracking it.
+    pub remote_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<String>,
+    pub in_primary: bool,
+    /// Another card already works on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<CardId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkPoint {
+    pub branch: String,
+    pub commit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
