@@ -28,6 +28,8 @@ pub enum WorkEvent {
         project: ProjectId,
         card: CardId,
         prefix: Option<String>,
+        /// A merged card going back to Work in Progress (Step 7: reopen).
+        reopen: bool,
         result: Result<(Workspace, Vec<String>), String>,
     },
     DevReady { client: ClientId, project: ProjectId, card: CardId, result: Result<DevPlan, String> },
@@ -148,7 +150,40 @@ impl Daemon {
                 (ws, notes)
             });
             let result = result.map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, result }));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, reopen: false, result }));
+        });
+        Ok(())
+    }
+
+    /// Reopen: a merged card goes back to Work in Progress. Its worktree, removed after
+    /// the first merge, is made again from the task branch; the fork point stays.
+    pub(crate) fn reopen(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
+        let old = self.card_workspace(project, card)?;
+        if !self.busy.insert(key(project, card)) {
+            bail!("{card}'s workspace is already being made");
+        }
+        let made = self.work_ctx(project);
+        let (ctx, destinations, _) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                self.busy.remove(&key(project, card));
+                return Err(e);
+            }
+        };
+        let events = self.events.clone();
+        let (project, card) = (project.to_string(), card.to_string());
+        tokio::task::spawn_blocking(move || {
+            let mut progress = |text: &str| {
+                let _ = events.blocking_send(Event::Work(WorkEvent::Progress { client, project: project.clone(), card: card.clone(), text: text.to_string() }));
+            };
+            let choice = Choice::Existing { branch: old.branch.clone(), use_primary: false };
+            let result = tasktrail_setup::start(&ctx, &choice, &destinations, &mut progress)
+                .map(|(mut ws, notes)| {
+                    ws.fork_point = old.fork_point.clone().or(ws.fork_point);
+                    (ws, notes)
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix: None, reopen: true, result }));
         });
         Ok(())
     }
@@ -241,10 +276,10 @@ impl Daemon {
                 self.send(client, &DaemonMsg::WorkProgress { project, card, text })
             }
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
-            WorkEvent::Started { client, project, card, prefix, result } => {
+            WorkEvent::Started { client, project, card, prefix, reopen, result } => {
                 self.busy.remove(&key(&project, &card));
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|(ws, notes)| {
-                    self.adopt_workspace(&project, &card, ws, prefix)?;
+                    self.adopt_workspace(&project, &card, ws, prefix, reopen)?;
                     Ok(notes)
                 });
                 match outcome {
@@ -262,7 +297,7 @@ impl Daemon {
     }
 
     /// Saves a new workspace on the card; a card in Planning moves to Work in Progress.
-    fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>) -> Result<()> {
+    fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>, reopen: bool) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
@@ -273,10 +308,11 @@ impl Daemon {
             ws.port.map(|port| format!(", port {port}")).unwrap_or_default()
         );
         let mut meta = p.state.set_workspace(card, Some(ws), at)?;
-        let mut moved = false;
-        if meta.stage == CardStage::Planning {
-            meta = p.state.move_card(card, WIP, None, at)?.0;
-            moved = true;
+        let mut moved = None;
+        if meta.stage != CardStage::WorkInProgress {
+            let (m, from) = p.state.move_card(card, WIP, None, at)?;
+            meta = m;
+            moved = Some(p.state.board(&from).map(|b| b.name.clone()).unwrap_or(from));
         }
         let prefix_changed = prefix.is_some() && prefix != p.state.meta.last_prefix;
         if prefix_changed {
@@ -286,20 +322,23 @@ impl Daemon {
         store.save_card(project, &meta)?;
         store.save_boards(&p.state)?;
         timeline(&store, project, card, at, "workspace", &summary);
-        if moved {
-            timeline(&store, project, card, at, "moved", "Planning → Work in Progress");
+        if reopen {
+            timeline(&store, project, card, at, "reopened", "back to Work in Progress; the worktree was made again from the task branch");
+        }
+        if let Some(from) = &moved {
+            timeline(&store, project, card, at, "moved", &format!("{from} → Work in Progress"));
         }
         info!(project, card, "workspace ready: {summary}");
         let (boards, pmeta) = (p.state.boards.clone(), p.state.meta.clone());
         let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta }];
-        if moved {
+        if moved.is_some() {
             msgs.push(DaemonMsg::BoardsChanged { project: project.into(), boards });
         }
         if prefix_changed {
             msgs.push(DaemonMsg::ProjectChanged { project: pmeta });
         }
         self.notify(project, &msgs);
-        if moved {
+        if moved.is_some() {
             self.hand_to_worker(project, card);
         }
         Ok(())

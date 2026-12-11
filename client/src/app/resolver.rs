@@ -518,6 +518,7 @@ mod tests {
             merge_worktree: Some("D:/m".into()),
             base: Some("abc".into()),
             newer_commits: false,
+            picked: None,
         });
         let meta = c.clone();
         app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });

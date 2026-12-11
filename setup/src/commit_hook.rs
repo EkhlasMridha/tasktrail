@@ -83,7 +83,7 @@ pub fn tag_message(message: &str, source: Option<&str>, tag: &str) -> Option<Str
 }
 
 /// `#XX-123: ` or `#TT-1A2B3C: ` at the start.
-fn looks_tagged(line: &str) -> bool {
+pub(crate) fn looks_tagged(line: &str) -> bool {
     let Some(rest) = line.strip_prefix('#') else { return false };
     let Some((id, _)) = rest.split_once(": ") else { return false };
     id.contains('-') && !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')

@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, AgentRole, AgentStatus, BoardKind, CardStage, Placement, PlacementState};
+use tasktrail_core::model::{now, AgentRole, AgentStatus, BoardKind, CardStage, MergeMode, Picked, Placement, PlacementState};
 use tasktrail_proto::{CardId, ClientMsg, ConflictSession, DaemonMsg, FixOutcome, MergeProgress, ProjectId};
 use tasktrail_setup::dev;
 use tasktrail_setup::merge::{self, MergeCtx, Outcome, Presence};
@@ -25,6 +25,8 @@ pub enum MergeEvent {
         branch: String,
         /// The card's home moves to this destination board when it merges.
         home: Option<String>,
+        /// Only the task's own commits were merged, from this helper branch.
+        picked: Option<Picked>,
         result: Result<(Outcome, Vec<String>), String>,
     },
     Refreshed { client: Option<ClientId>, project: ProjectId, cards: Vec<CardCheck>, notes: Vec<String> },
@@ -50,6 +52,8 @@ pub struct CardCheck {
     conflicts: Vec<(String, u32)>,
     /// Merge commits now on origin.
     pushed: Vec<String>,
+    /// The task branch's tip.
+    tip: Option<String>,
 }
 
 fn busy_key(project: &str, card: &str) -> String {
@@ -76,8 +80,9 @@ impl Daemon {
         Ok(MergeCtx { primary: p.state.meta.repo_path.clone().into(), settings: p.state.meta.settings.merge.clone(), merges_dir })
     }
 
-    /// A card moved to a destination board: merge its branch there (Step 6).
-    pub(crate) fn request_merge(&mut self, client: ClientId, project: &str, card: &str, board: &str) -> Result<()> {
+    /// A card moved to a destination board: merge its branch there (Step 6). Without a
+    /// `mode`, a branch that would bring other tasks' commits asks first (Step 7).
+    pub(crate) fn request_merge(&mut self, client: ClientId, project: &str, card: &str, board: &str, mode: Option<MergeMode>) -> Result<()> {
         let p = self.project_mut(project)?;
         let b = p.state.board(board).with_context(|| format!("no board {board}"))?;
         let BoardKind::Destination { branch: into, .. } = b.kind.clone() else { bail!("{board} is not a destination board") };
@@ -91,6 +96,27 @@ impl Daemon {
         if c.agent(AgentRole::Worker).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(card, AgentRole::Worker).is_some() {
             bail!("the Worker is still working on {card}: wait for it, or stop it (c, then Ctrl+C), then move the card again");
         }
+        let ctx = self.merge_ctx(project)?;
+        let tags: Vec<String> = std::iter::once(c.id.clone()).chain(c.aliases.iter().cloned()).collect();
+        let fork = ws.fork_point.as_ref().map(|f| f.commit.clone());
+        if mode.is_none() {
+            match merge::incoming(&ctx.primary, &ws.branch, &into, &tags, fork.as_deref()) {
+                Ok(inc) if !inc.other.is_empty() => {
+                    self.send(client, &DaemonMsg::MergeChoice {
+                        project: project.into(),
+                        card: card.into(),
+                        board: board.into(),
+                        branch: into,
+                        own: inc.own,
+                        other: inc.other,
+                    });
+                    return Ok(());
+                }
+                Ok(_) => {}
+                Err(e) => warn!(project, card, "couldn't list the incoming commits: {e:#}"),
+            }
+        }
+        let own_only = mode == Some(MergeMode::OwnCommits);
         if !self.busy.insert(busy_key(project, card)) {
             bail!("{card} is already being merged");
         }
@@ -101,7 +127,6 @@ impl Daemon {
         let first = !c.placements.iter().any(|pl| pl.state.is_in());
         let clean_up = first && ws.created && !ws.in_primary;
         let home = (c.stage != CardStage::Merged).then(|| board.to_string());
-        let ctx = self.merge_ctx(project)?;
 
         self.set_placement(project, card, Placement {
             branch: into.clone(),
@@ -110,8 +135,10 @@ impl Daemon {
             merge_worktree: None,
             base: None,
             newer_commits: false,
+            picked: None,
         })?;
-        timeline(&self.store, project, card, now(), "merge", &format!("merging {} into {into}", ws.branch));
+        let what = if own_only { format!("only the task's own commits of {}", ws.branch) } else { ws.branch.clone() };
+        timeline(&self.store, project, card, now(), "merge", &format!("merging {what} into {into}"));
 
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
@@ -131,16 +158,31 @@ impl Daemon {
                 }));
             };
             let tree = PathBuf::from(&ws.worktree);
-            let result = merge::start(&ctx, &ws.branch, &into, Some(&tree), &mut progress)
-                .map(|outcome| {
-                    let mut notes = Vec::new();
-                    if clean_up && matches!(outcome, Outcome::Merged { .. }) {
-                        notes.extend(merge::clean_up_task(&ctx.primary, &tree));
+            let mut picked = None;
+            let result = (|| {
+                // Only the task's own commits: picked onto a helper branch, merged from there.
+                let from = if own_only {
+                    let inc = merge::incoming(&ctx.primary, &ws.branch, &into, &tags, fork.as_deref())?;
+                    if inc.own.is_empty() {
+                        bail!("{} has no commits of its own to bring into {into}", ws.branch);
                     }
-                    (outcome, notes)
-                })
-                .map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Merge(MergeEvent::Done { client, project, card, branch: into, home, result }));
+                    let hashes: Vec<String> = inc.own.iter().map(|c| c.hash.clone()).collect();
+                    let task_tip = tasktrail_core::proc::git(&ctx.primary, &["rev-parse", &ws.branch])?.trim().to_string();
+                    let branch = merge::pick_own(&ctx, &ws.branch, &into, &hashes, &mut progress)?;
+                    picked = Some(Picked { branch: branch.clone(), task_tip });
+                    branch
+                } else {
+                    ws.branch.clone()
+                };
+                let outcome = merge::start(&ctx, &from, &into, Some(&tree), &mut progress)?;
+                let mut notes = Vec::new();
+                if clean_up && matches!(outcome, Outcome::Merged { .. }) {
+                    notes.extend(merge::clean_up_task(&ctx.primary, &tree));
+                }
+                Ok((outcome, notes))
+            })()
+            .map_err(|e: anyhow::Error| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Merge(MergeEvent::Done { client, project, card, branch: into, home, picked, result }));
         });
         Ok(())
     }
@@ -218,7 +260,7 @@ impl Daemon {
                     (outcome, notes)
                 })
                 .map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Merge(MergeEvent::Done { client, project, card, branch, home, result }));
+            let _ = events.blocking_send(Event::Merge(MergeEvent::Done { client, project, card, branch, home, picked: pl.picked, result }));
         });
         Ok(())
     }
@@ -246,9 +288,9 @@ impl Daemon {
             MergeEvent::Progress { client, project, card, text } => {
                 self.send(client, &DaemonMsg::WorkProgress { project, card, text })
             }
-            MergeEvent::Done { client, project, card, branch, home, result } => {
+            MergeEvent::Done { client, project, card, branch, home, picked, result } => {
                 self.busy.remove(&busy_key(&project, &card));
-                if let Err(e) = self.merge_done(client, &project, &card, &branch, home, result) {
+                if let Err(e) = self.merge_done(client, &project, &card, &branch, home, picked, result) {
                     self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
                 }
             }
@@ -273,6 +315,7 @@ impl Daemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn merge_done(
         &mut self,
         client: ClientId,
@@ -280,6 +323,7 @@ impl Daemon {
         card: &str,
         branch: &str,
         home: Option<String>,
+        picked: Option<Picked>,
         result: Result<(Outcome, Vec<String>), String>,
     ) -> Result<()> {
         let at = now();
@@ -300,6 +344,7 @@ impl Daemon {
             merge_worktree: Some(worktree),
             base: Some(base),
             newer_commits: false,
+            picked: None,
         };
         let (placement, text) = match outcome {
             Outcome::Merged { commit, notes: more } => {
@@ -310,7 +355,7 @@ impl Daemon {
                     text.push_str(" · ");
                     text.push_str(n);
                 }
-                let pl = Placement { branch: branch.into(), state: PlacementState::Merged { commit }, at, merge_worktree: None, base: None, newer_commits: false };
+                let pl = Placement { branch: branch.into(), state: PlacementState::Merged { commit }, at, merge_worktree: None, base: None, newer_commits: false, picked: None };
                 (pl, text)
             }
             Outcome::Conflicts { worktree, base, files } => {
@@ -330,6 +375,7 @@ impl Daemon {
                 (open(PlacementState::Blocked { reason }, worktree, base), text)
             }
         };
+        let placement = Placement { picked, ..placement };
         let merged = placement.state.is_in();
         if merged {
             // The resolver's saved choices are done with.
@@ -423,7 +469,8 @@ impl Daemon {
                             _ => None,
                         })
                         .collect();
-                    CardCheck { card: c.id.clone(), presence, conflicts, pushed }
+                    let tip = tasktrail_core::proc::git(&dir, &["rev-parse", "--verify", "-q", &ws.branch]).ok().map(|t| t.trim().to_string());
+                    CardCheck { card: c.id.clone(), presence, conflicts, pushed, tip }
                 })
                 .collect();
             let _ = events.blocking_send(Event::Merge(MergeEvent::Refreshed { client, project, cards: checks, notes }));
@@ -456,6 +503,10 @@ impl Daemon {
                 let inside = presence.local || presence.origin;
                 match c.placements.iter_mut().find(|p| p.branch == *branch) {
                     Some(pl) if pl.state.is_open() => {}
+                    // Picked commits are copies: newer means the task moved on since.
+                    Some(pl) if pl.picked.is_some() => {
+                        pl.newer_commits = check.tip.as_ref().is_some_and(|t| pl.picked.as_ref().is_some_and(|p| p.task_tip != *t))
+                    }
                     Some(pl) => pl.newer_commits = !inside,
                     None if inside => {
                         timeline(&store, project, &c.id, at, "found", &format!("the task's commits are in {branch}"));
@@ -466,6 +517,7 @@ impl Daemon {
                             merge_worktree: None,
                             base: None,
                             newer_commits: false,
+                            picked: None,
                         });
                     }
                     None => {}

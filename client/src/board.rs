@@ -50,9 +50,9 @@ impl ProjectModel {
         }
     }
 
-    /// The columns to draw. `filter` keeps cards whose id or title contains it (any case).
+    /// The columns to draw, with `filter` applied (see [`Filter`]).
     pub fn columns(&self, filter: &str) -> Vec<Column> {
-        let filter = filter.trim().to_lowercase();
+        let filter = Filter::parse(filter);
         self.boards
             .iter()
             .map(|b| {
@@ -76,11 +76,7 @@ impl ProjectModel {
                 let cards = ids
                     .into_iter()
                     .filter_map(|id| self.cards.get(id))
-                    .filter(|c| {
-                        filter.is_empty()
-                            || c.title.to_lowercase().contains(&filter)
-                            || c.id.to_lowercase().contains(&filter)
-                    })
+                    .filter(|c| filter.keeps(c))
                     .map(|c| CardRow {
                         id: c.id.clone(),
                         title: c.title.clone(),
@@ -104,6 +100,41 @@ impl ProjectModel {
                 }
             })
             .collect()
+    }
+}
+
+/// The board filter: words match a card's id or title (any case); `in:<branch>` keeps
+/// cards whose work is in that branch, `-in:<branch>` (or `!in:`) cards whose work isn't
+/// yet (PLAN.md, Step 7: "in dev but not yet in main").
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub text: String,
+    pub inside: Vec<String>,
+    pub outside: Vec<String>,
+}
+
+impl Filter {
+    pub fn parse(s: &str) -> Filter {
+        let mut f = Filter::default();
+        let mut words = Vec::new();
+        for token in s.split_whitespace() {
+            if let Some(b) = token.strip_prefix("in:").filter(|b| !b.is_empty()) {
+                f.inside.push(b.to_string());
+            } else if let Some(b) = token.strip_prefix("-in:").or_else(|| token.strip_prefix("!in:")).filter(|b| !b.is_empty()) {
+                f.outside.push(b.to_string());
+            } else {
+                words.push(token.to_lowercase());
+            }
+        }
+        f.text = words.join(" ");
+        f
+    }
+
+    pub fn keeps(&self, c: &CardMeta) -> bool {
+        let is_in = |b: &String| c.placement(b).is_some_and(|p| p.state.is_in());
+        (self.text.is_empty() || c.title.to_lowercase().contains(&self.text) || c.id.to_lowercase().contains(&self.text))
+            && self.inside.iter().all(is_in)
+            && !self.outside.iter().any(is_in)
     }
 }
 
@@ -147,6 +178,31 @@ mod tests {
         let cols = m.columns("NUMBER 4");
         assert_eq!(cols.iter().map(|c| c.cards.len()).sum::<usize>(), 1);
         assert_eq!(cols[0].total, 4);
+    }
+
+    #[test]
+    fn filters_by_branch() {
+        use tasktrail_proto::{Placement, PlacementState};
+        let mut m = sample(3);
+        let mut ids: Vec<CardId> = m.cards.keys().cloned().collect();
+        ids.sort();
+        let place = |c: &mut CardMeta, branch: &str, state| {
+            c.placements.push(Placement { branch: branch.into(), state, at: 1, merge_worktree: None, base: None, newer_commits: false, picked: None })
+        };
+        place(m.cards.get_mut(&ids[0]).unwrap(), "dev", PlacementState::Merged { commit: "a".into() });
+        place(m.cards.get_mut(&ids[1]).unwrap(), "dev", PlacementState::Pushed { commit: "b".into() });
+        place(m.cards.get_mut(&ids[1]).unwrap(), "main", PlacementState::Found);
+        place(m.cards.get_mut(&ids[2]).unwrap(), "dev", PlacementState::Conflicts { count: 1 });
+        let kept = |f: &str| {
+            let mut v: Vec<CardId> = m.cards.values().filter(|c| Filter::parse(f).keeps(c)).map(|c| c.id.clone()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(kept("in:dev"), ids[..2]);
+        assert_eq!(kept("in:dev -in:main"), ids[..1], "waiting for main");
+        assert_eq!(kept("!in:dev"), ids[2..], "an open merge isn't in yet");
+        assert_eq!(kept("in:dev number 1"), [ids[1].clone()].iter().filter(|i| m.cards[*i].title.contains("number 1")).cloned().collect::<Vec<_>>());
+        assert_eq!(Filter::parse("Task in:dev").text, "task");
     }
 
     /// PLAN.md, section 2: a project with 1,000 cards is no slower to use than one with 10.

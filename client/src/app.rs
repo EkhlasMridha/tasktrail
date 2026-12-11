@@ -12,6 +12,7 @@ use tasktrail_proto::{
 mod settings_screen;
 mod agents;
 mod merges;
+mod filters;
 mod resolver;
 pub use agents::MODELS;
 pub use merges::StageStep;
@@ -98,6 +99,15 @@ pub enum Dialog {
     Work(Box<crate::work::WorkForm>),
     /// Choosing the model of a card's agent.
     PickModel { card: CardId, role: tasktrail_proto::AgentRole, index: usize },
+    /// A merge would bring other tasks' commits: the whole branch (0) or only the task's own (1).
+    MergeChoice {
+        card: CardId,
+        board: BoardId,
+        branch: String,
+        own: Vec<tasktrail_proto::CommitLine>,
+        other: Vec<tasktrail_proto::CommitLine>,
+        index: usize,
+    },
     Help,
 }
 
@@ -367,6 +377,13 @@ impl App {
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
+            DaemonMsg::MergeChoice { project, card, board, branch, own, other } => {
+                if self.project_id().as_deref() == Some(project.as_str()) {
+                    let index = if own.is_empty() { 0 } else { 1 };
+                    self.message = None;
+                    self.dialog = Some(Dialog::MergeChoice { card, board, branch, own, other, index });
+                }
+            }
             DaemonMsg::PlanChanged { card, plan, .. } => {
                 if let Some(view) = self.card.as_mut().filter(|v| v.id == card) {
                     view.plan = Some(plan);
@@ -533,6 +550,7 @@ impl App {
                 }
             }
             KeyCode::Char('/') => self.filtering = true,
+            KeyCode::Char('f') => self.waiting_filter(),
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
@@ -767,9 +785,12 @@ impl App {
         if matches!(self.dialog, Some(Dialog::PickModel { .. })) {
             return self.on_key_model_dialog(key);
         }
+        if matches!(self.dialog, Some(Dialog::MergeChoice { .. })) {
+            return self.on_key_merge_choice(key);
+        }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } => {}
             Dialog::Help => {
                 self.dialog = None;
             }
@@ -1042,6 +1063,7 @@ impl App {
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
+            Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
                     crate::work::WorkTab::New => "Tab existing branch · ↑↓ field · ←→ choose · Enter create · Esc cancel",
@@ -1067,7 +1089,7 @@ impl App {
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move around · Enter open · n new · e edit · m move · Shift+arrows move card · / filter · ? help · q quit"
+                    "←→↑↓ move around · Enter open · n new · e edit · m move · Shift+arrows move card · / filter · f waiting · ? help · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
                     "i set up this repo · s settings · a agent sessions · q quit"
@@ -1098,7 +1120,9 @@ pub const HELP: &[(&str, &str)] = &[
     ("F", "fetch, then check which branches each task is in (pushed, found)"),
     ("r / x  (card)", "run / stop the task's dev server"),
     ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
-    ("/", "filter cards by title or id; Esc clears"),
+    ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
+    ("f  (destination board)", "what is in this branch but not yet in the next stage's (again: clear)"),
+    ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
     ("b / B", "add a destination board / remove this one"),
     ("R", "rename the project"),
     ("a", "agent sessions (Claude in a live window)"),

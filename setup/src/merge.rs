@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use tasktrail_core::proc::git;
+use tasktrail_core::model::CommitLine;
 use tasktrail_core::settings::MergeSettings;
 
 use crate::git as g;
@@ -276,6 +277,95 @@ fn link_node_modules(primary: &Path, worktree: &Path) {
     let _ = std::os::unix::fs::symlink(&from, &to);
 }
 
+/// What a merge of `task` into a destination would bring (PLAN.md, Step 7): the task's own
+/// commits and the others (work of other tasks the branch picked up from its source).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Incoming {
+    /// Oldest first.
+    pub own: Vec<CommitLine>,
+    pub other: Vec<CommitLine>,
+}
+
+/// The commits `task` has that `into` (and `origin/into`) don't. Own = tagged with one of
+/// `tags` (`#<CARD>:`), or untagged and made on the task branch after `fork`; merge
+/// commits and commits tagged for another task are others.
+pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Option<&str>) -> Result<Incoming> {
+    let mut args = vec!["log".to_string(), "--reverse".into(), "--format=%H%x1f%P%x1f%s".into(), task.to_string(), "--not".into()];
+    for r in [into.to_string(), format!("origin/{into}")] {
+        if g::exists(dir, &format!("refs/heads/{r}")) || g::exists(dir, &format!("refs/remotes/{r}")) {
+            args.push(r);
+        }
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let log = git(dir, &args)?;
+    let after_fork: std::collections::HashSet<String> = match fork {
+        Some(f) => git(dir, &["rev-list", &format!("{f}..{task}")])?.lines().map(|l| l.trim().to_string()).collect(),
+        None => Default::default(),
+    };
+    let mut out = Incoming::default();
+    for line in log.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.splitn(3, '\u{1f}');
+        let (hash, parents, subject) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let upper = subject.to_uppercase();
+        let tagged = tags.iter().any(|t| upper.starts_with(&format!("#{}:", t.to_uppercase())));
+        let own = tagged || (!crate::commit_hook::looks_tagged(subject) && parents.split_whitespace().count() < 2 && after_fork.contains(hash));
+        let c = CommitLine { hash: hash.to_string(), subject: subject.to_string() };
+        if own {
+            out.own.push(c);
+        } else {
+            out.other.push(c);
+        }
+    }
+    Ok(out)
+}
+
+/// The helper branch the task's own commits are picked onto for `into`.
+pub fn picked_branch(task: &str, into: &str) -> String {
+    format!("{task}-only-{}", into.replace('/', "-"))
+}
+
+/// Cherry-picks `commits` (oldest first) onto a new branch from `into`, in a temporary
+/// worktree, and returns the branch. Commits `into` already has are skipped; one that
+/// doesn't apply cleanly stops it (nothing is left behind).
+pub fn pick_own(ctx: &MergeCtx, task: &str, into: &str, commits: &[String], progress: &mut dyn FnMut(&str)) -> Result<String> {
+    let dir = &ctx.primary;
+    progress(&format!("Updating {into}…"));
+    update_destination(dir, into)?;
+    let name = picked_branch(task, into);
+    let base = g::commit_of(dir, into)?;
+    let worktree = merge_worktree_path(ctx, &name, "pick");
+    remove_worktree(dir, &worktree);
+    std::fs::create_dir_all(worktree.parent().expect("parent"))?;
+    git(dir, &["worktree", "add", "--quiet", "--detach", &worktree.display().to_string(), &base])?;
+    progress(&format!("Picking {} commit(s) of {task} onto {into}…", commits.len()));
+    let picked = (|| -> Result<String> {
+        for c in commits {
+            if let Err(e) = git(&worktree, &["cherry-pick", "-x", c]) {
+                // Already in `into`: an empty pick is skipped.
+                if conflicted(&worktree).is_empty() && is_clean(&worktree) && git(&worktree, &["cherry-pick", "--skip"]).is_ok() {
+                    continue;
+                }
+                let _ = git(&worktree, &["cherry-pick", "--abort"]);
+                let subject = git(dir, &["log", "-1", "--format=%s", c]).unwrap_or_default();
+                bail!(
+                    "{} \"{}\" doesn't apply cleanly onto {into}: merge the whole branch, or cherry-pick by hand ({})",
+                    &c[..c.len().min(10)],
+                    subject.trim(),
+                    e.to_string().lines().next().unwrap_or_default()
+                );
+            }
+        }
+        let head = g::commit_of(&worktree, "HEAD")?;
+        if head == base {
+            bail!("{into} already has every commit of {task}");
+        }
+        git(dir, &["branch", "-f", &name, &head])?;
+        Ok(name.clone())
+    })();
+    remove_worktree(dir, &worktree);
+    picked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,6 +387,48 @@ mod tests {
         std::fs::write(dir.join(file), text).unwrap();
         git(dir, &["add", file]).unwrap();
         git(dir, &["commit", "-q", "-m", msg]).unwrap();
+    }
+
+    #[test]
+    fn finds_the_tasks_own_commits_and_picks_only_those() {
+        let root = std::env::temp_dir().join(format!("tt-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = repo(&root);
+        let ctx = MergeCtx { primary: dir.clone(), settings: MergeSettings::default(), merges_dir: root.join("merges") };
+        // dev has someone else's unapproved work; the task starts from dev.
+        git(&dir, &["checkout", "-q", "dev"]).unwrap();
+        commit(&dir, "other.txt", "other\n", "#TT-OTHER: other work");
+        let fork = g::commit_of(&dir, "dev").unwrap();
+        git(&dir, &["checkout", "-q", "-b", "feature/x"]).unwrap();
+        commit(&dir, "b.txt", "task\n", "#TT-1: task work");
+        commit(&dir, "c.txt", "more\n", "untagged follow-up");
+        git(&dir, &["checkout", "-q", "main"]).unwrap();
+
+        let tags = vec!["TT-1".to_string()];
+        let into_main = incoming(&dir, "feature/x", "main", &tags, Some(&fork)).unwrap();
+        let subjects = |v: &[CommitLine]| v.iter().map(|c| c.subject.clone()).collect::<Vec<_>>();
+        assert_eq!(subjects(&into_main.own), ["#TT-1: task work", "untagged follow-up"]);
+        assert_eq!(subjects(&into_main.other), ["#TT-OTHER: other work"]);
+        let into_dev = incoming(&dir, "feature/x", "dev", &tags, Some(&fork)).unwrap();
+        assert!(into_dev.other.is_empty() && into_dev.own.len() == 2, "{into_dev:?}");
+
+        let hashes: Vec<String> = into_main.own.iter().map(|c| c.hash.clone()).collect();
+        let branch = pick_own(&ctx, "feature/x", "main", &hashes, &mut |_| {}).unwrap();
+        assert_eq!(branch, "feature/x-only-main");
+        let Outcome::Merged { .. } = start(&ctx, &branch, "main", None, &mut |_| {}).unwrap() else { panic!() };
+        assert!(dir.join("b.txt").exists() && dir.join("c.txt").exists());
+        assert!(!dir.join("other.txt").exists(), "the other task's work stays out of main");
+        // Picking again: main has them all now.
+        assert!(pick_own(&ctx, "feature/x", "main", &hashes, &mut |_| {}).unwrap_err().to_string().contains("already has every commit"));
+        // A commit that doesn't apply cleanly stops it and leaves nothing behind.
+        git(&dir, &["checkout", "-q", "feature/x"]).unwrap();
+        commit(&dir, "other.txt", "changed by the task\n", "#TT-1: touch other");
+        git(&dir, &["checkout", "-q", "main"]).unwrap();
+        let last = g::commit_of(&dir, "feature/x").unwrap();
+        let err = pick_own(&ctx, "feature/x", "main", &[last], &mut |_| {}).unwrap_err().to_string();
+        assert!(err.contains("doesn't apply cleanly"), "{err}");
+        assert!(!merge_worktree_path(&ctx, &branch, "pick").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

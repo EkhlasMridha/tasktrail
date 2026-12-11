@@ -86,12 +86,20 @@ impl Daemon {
                     let home = p.state.cards.get(&card).map(|c| c.home_board.as_str());
                     p.state.board(&board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board.as_str())
                 });
+                // Reopen (Step 7): back to Work in Progress with the worktree gone.
+                let reopen = self.projects.get(&project).is_some_and(|p| {
+                    p.state.board(&board).is_some_and(|b| b.kind == BoardKind::WorkInProgress)
+                        && p.state.cards.get(&card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
+                });
                 if to_destination {
-                    self.request_merge(client, &project, &card, &board)
+                    self.request_merge(client, &project, &card, &board, None)
+                } else if reopen {
+                    self.reopen(client, &project, &card)
                 } else {
                     self.move_card(&project, &card, &board, index.map(|i| i as usize))
                 }
             }
+            ClientMsg::MergeCard { project, card, board, mode } => self.request_merge(client, &project, &card, &board, Some(mode)),
             ClientMsg::DeleteCard { project, card } => self.delete_card(&project, &card),
             ClientMsg::GetCard { project, card } => self.card_detail(client, &project, &card),
             ClientMsg::AddBoard { project, branch, stage } => self.change_boards(&project, |p| {
@@ -276,6 +284,7 @@ impl Daemon {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
+        let was_merged = p.state.cards.get(card).is_some_and(|c| c.stage == tasktrail_core::model::CardStage::Merged);
         let (meta, from) = p.state.move_card(card, board, index, at)?;
         store.save_card(project, &meta)?;
         store.save_boards(&p.state)?;
@@ -285,6 +294,9 @@ impl Daemon {
         }
         let boards = p.state.boards.clone();
         let to_wip = meta.stage == tasktrail_core::model::CardStage::WorkInProgress;
+        if to_wip && was_merged {
+            timeline(&store, project, card, at, "reopened", "back to Work in Progress in its worktree");
+        }
         let to_planning = meta.stage == tasktrail_core::model::CardStage::Planning;
         self.notify(project, &[
             DaemonMsg::CardChanged { project: project.into(), card: meta },

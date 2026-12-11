@@ -303,6 +303,9 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
         for s in &steps {
             let Some(p) = &s.placement else { continue };
             let mut text = p.state.label();
+            if let Some(pk) = &p.picked {
+                text.push_str(&format!(" · only its own commits, via {}", pk.branch));
+            }
             if p.newer_commits {
                 text.push_str(" · has newer commits (move the card here again to merge them)");
             }
@@ -462,6 +465,36 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
         }
         Dialog::Work(form) => draw_work(frame, form, area),
+        Dialog::MergeChoice { card, branch, own, other, index, .. } => {
+            let short = |c: &tasktrail_proto::CommitLine| format!("   {} {}", &c.hash[..c.hash.len().min(8)], clip(&c.subject, 70));
+            let option = |i: usize, text: String, enabled: bool| {
+                let mark = if *index == i { "▌" } else { " " };
+                let style = if !enabled {
+                    Style::default().fg(DIM)
+                } else if *index == i {
+                    Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                Line::styled(format!("{mark}{} {text}", i + 1), style)
+            };
+            let mut lines = vec![
+                Line::raw(format!(" Merging {card} into {branch} would also bring {} commit(s) that aren't the task's:", other.len())),
+                Line::raw(""),
+            ];
+            let shown = 8;
+            lines.extend(other.iter().take(shown).map(|c| Line::styled(short(c), Style::default().fg(Color::Yellow))));
+            if other.len() > shown {
+                lines.push(Line::styled(format!("   … and {} more", other.len() - shown), Style::default().fg(DIM)));
+            }
+            lines.push(Line::raw(""));
+            lines.push(option(0, format!("Whole branch: the task's {} commit(s) and these {}", own.len(), other.len()), true));
+            lines.push(option(1, format!("Only the task's own {} commit(s), cherry-picked onto {branch}", own.len()), !own.is_empty()));
+            lines.extend(own.iter().take(shown).map(|c| Line::styled(short(c), Style::default().fg(DIM))));
+            let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), lines.len() as u16 + 2);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("What should the merge bring?")), rect);
+        }
         Dialog::PickModel { role, index, .. } => {
             let default = app.default_model(*role).unwrap_or_else(|| "?".into());
             let mut options = vec![format!("Default ({default})")];
@@ -1088,6 +1121,7 @@ mod tests {
             merge_worktree: Some("D:/merges/x".into()),
             base: None,
             newer_commits: false,
+            picked: None,
         };
         card.placements.push(placement("develop", PlacementState::Pushed { commit: "abc".into() }));
         card.placements.push(placement("main", PlacementState::Conflicts { count: 2 }));
@@ -1102,6 +1136,39 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
         let s = screen(&app, 120, 40);
         assert!(s.contains("dev ✓ develop → staging ⇄ main") && s.contains("conflicts (2)") && s.contains("R resolve"), "{s}");
+    }
+
+    #[test]
+    fn draws_the_merge_choice() {
+        use tasktrail_proto::CommitLine;
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        p.add_destination("main", Stage::Staging).unwrap();
+        let c = p.create_card("Login page", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let line = |h: &str, s: &str| CommitLine { hash: h.into(), subject: s.into() };
+        app.on_daemon(DaemonMsg::MergeChoice {
+            project: "p".into(),
+            card: c.id.clone(),
+            board: "dest:main".into(),
+            branch: "main".into(),
+            own: vec![line("aaaaaaaaaa", "#TT-1: login form")],
+            other: vec![line("bbbbbbbbbb", "#TT-2: unapproved report")],
+        });
+        let s = screen(&app, 120, 24);
+        assert!(s.contains("would also bring 1 commit(s)") && s.contains("bbbbbbbb #TT-2: unapproved report"), "{s}");
+        assert!(s.contains("1 Whole branch") && s.contains("▌2 Only the task's own 1 commit(s)"), "{s}");
     }
 
     #[test]
@@ -1127,6 +1194,7 @@ mod tests {
             merge_worktree: Some("D:/m".into()),
             base: None,
             newer_commits: false,
+            picked: None,
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, Placement, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CommitLine, MergeMode, Picked, Placement, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
@@ -115,6 +115,9 @@ pub enum ClientMsg {
     OpenMerge { project: ProjectId, card: CardId, branch: String },
     /// Fetch, then check which branches every card is in.
     Refresh { project: ProjectId },
+    /// Merge the card into a destination board's branch, the way the user chose after a
+    /// MergeChoice (build step 8).
+    MergeCard { project: ProjectId, card: CardId, board: BoardId, mode: MergeMode },
 
     // --- the built-in resolver (build step 7) ---
     /// Load an open merge's conflicts (answered with ResolverOpened).
@@ -179,6 +182,9 @@ pub enum DaemonMsg {
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+    /// A move to a destination would bring other tasks' commits too: choose the whole
+    /// branch or only the task's own commits (answered with MergeCard).
+    MergeChoice { project: ProjectId, card: CardId, board: BoardId, branch: String, own: Vec<CommitLine>, other: Vec<CommitLine> },
     /// An open merge's conflicts, with the choices saved earlier.
     ResolverOpened { project: ProjectId, card: CardId, branch: String, session: ConflictSession, saved: Option<MergeProgress> },
     /// Claude's resolutions, or why there are none.

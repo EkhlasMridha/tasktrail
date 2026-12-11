@@ -149,6 +149,35 @@ pub struct Placement {
     /// The task branch has commits this branch doesn't have yet.
     #[serde(default)]
     pub newer_commits: bool,
+    /// Only the task's own commits were merged, cherry-picked onto a helper branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picked: Option<Picked>,
+}
+
+/// The task's own commits, cherry-picked onto `branch` (from the destination) and merged
+/// from there (PLAN.md, Step 7), instead of the whole task branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Picked {
+    pub branch: String,
+    /// The task branch's tip when it was picked: newer commits since show as "+".
+    pub task_tip: String,
+}
+
+/// What a merge into a destination brings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMode {
+    /// The whole task branch, with any other work it holds.
+    Whole,
+    /// Only the task's own commits, cherry-picked.
+    OwnCommits,
+}
+
+/// One commit, for showing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitLine {
+    pub hash: String,
+    pub subject: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
