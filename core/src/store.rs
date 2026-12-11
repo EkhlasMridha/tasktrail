@@ -74,7 +74,7 @@ impl Store {
         self.data.join("projects").join(id)
     }
 
-    fn card_dir(&self, project: &str, card: &str) -> PathBuf {
+    pub fn card_dir(&self, project: &str, card: &str) -> PathBuf {
         self.project_dir(project).join("cards").join(card)
     }
 
@@ -259,7 +259,7 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_atomic(path, &serde_json::to_vec_pretty(value)?)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

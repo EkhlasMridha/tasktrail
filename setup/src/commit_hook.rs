@@ -116,6 +116,8 @@ mod tests {
                 installed: false,
                 in_primary: false,
             }),
+            agents: vec![],
+            models: Default::default(),
         }
     }
 

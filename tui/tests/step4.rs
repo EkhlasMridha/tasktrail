@@ -102,6 +102,10 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
     std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", root.join("vivasync.json"));
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");
+    // The Worker starts on the move to Work in Progress: a fake Claude that just exits.
+    let fake = root.join("fake-claude.cmd");
+    std::fs::write(&fake, "@echo off\r\n").unwrap();
+    std::env::set_var("TASKTRAIL_CLAUDE", &fake);
     std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");
 
     let tt = |args: &[&str]| {

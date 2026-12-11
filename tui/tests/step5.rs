@@ -1,0 +1,230 @@
+//! Build step 5, end to end against a real daemon: the Planner and the Worker as card
+//! agents, hook events updating the card, the plan picked up, planning locked, models per
+//! role, and Interrupted agents resumed after the daemon restarts.
+//!
+//! Claude is a fake script (`TASKTRAIL_CLAUDE`) that logs its arguments and waits.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use tasktrail_client::conn::{self, Connected};
+use tasktrail_proto::{AgentRole, AgentStatus, ClientKind, ClientMsg, DaemonMsg, ProjectView, WorkChoice};
+
+struct Daemon {
+    child: Child,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn exe(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_tasktrail")).with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn start_daemon() -> Daemon {
+    let d = Daemon { child: Command::new(exe("tasktraild")).spawn().unwrap() };
+    std::thread::sleep(Duration::from_millis(300));
+    d
+}
+
+async fn connect() -> Connected {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match conn::connect(ClientKind::Ui, "test", false).await {
+            Ok(c) => return c,
+            Err(_) if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(e) => panic!("daemon not reachable: {e:#}"),
+        }
+    }
+}
+
+async fn next(c: &mut Connected, what: &str, pred: impl Fn(&DaemonMsg) -> bool) -> DaemonMsg {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let m = c.inbox.recv().await.expect("connection closed");
+            if let DaemonMsg::Error { message } = &m {
+                if !what.starts_with("error") {
+                    panic!("daemon error while waiting for {what}: {message}");
+                }
+            }
+            if pred(&m) {
+                return m;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+async fn open(c: &mut Connected, repo: &Path) -> ProjectView {
+    c.link.send(ClientMsg::OpenProject { path: repo.display().to_string() });
+    match next(c, "ProjectOpened", |m| matches!(m, DaemonMsg::ProjectOpened { .. })).await {
+        DaemonMsg::ProjectOpened { project } => project,
+        _ => unreachable!(),
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// What `tasktrail hook` gets from Claude Code, for one session.
+fn hook(session: &str, json: &str) {
+    let mut child = Command::new(exe("tasktrail"))
+        .arg("hook")
+        .env("TASKTRAIL_SESSION", session)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(json.as_bytes()).unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+/// The fake Claude's invocations so far, one line each.
+fn calls(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log).unwrap_or_default().lines().map(String::from).collect()
+}
+
+async fn wait_calls(log: &Path, n: usize) -> Vec<String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let c = calls(log);
+        if c.len() >= n {
+            return c;
+        }
+        assert!(Instant::now() < deadline, "fake claude ran {} times, expected {n}", c.len());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[test]
+fn planner_and_worker_run_as_card_agents() {
+    let tag = std::process::id();
+    let root = std::env::temp_dir().join(format!("tasktrail-step5-{tag}"));
+    let _ = std::fs::remove_dir_all(&root);
+    let repo = root.join("app");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.email", "t@example.com"]);
+    git(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("README.md"), "app\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+
+    let log = root.join("claude-calls.txt");
+    let fake = root.join("fake-claude.cmd");
+    std::fs::write(&fake, "@echo off\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\nping -n 20 127.0.0.1 >nul\r\n").unwrap();
+    let data = root.join("data");
+    std::env::set_var("TASKTRAIL_PIPE", format!("tasktrail-step5-{tag}.sock"));
+    std::env::set_var("TASKTRAIL_DATA", &data);
+    std::env::set_var("TASKTRAIL_PORT_REGISTRY", root.join("port-blocks.txt"));
+    std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", root.join("vivasync.json"));
+    std::env::set_var("TASKTRAIL_CLAUDE", &fake);
+    std::env::set_var("TASKTRAIL_FAKE_LOG", &log);
+    std::env::set_var("TASKTRAIL_NO_TOAST", "1");
+    std::env::set_var("TASKTRAIL_NO_OPEN", "1");
+    std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");
+
+    let daemon = start_daemon();
+    let out = Command::new(exe("tasktrail")).current_dir(&repo).arg("init").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (p, id, worker_uuid) = rt.block_on(async {
+        let mut c = connect().await;
+        let p = open(&mut c, &repo).await.meta.id;
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Plan me".into(), story: "As a user I want X.".into() });
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else {
+            unreachable!()
+        };
+        let id = card.id;
+        let card_dir = data.join("projects").join(&p).join("cards").join(&id);
+
+        // The Planner: Claude with the role's model, a session id we chose, the card folder.
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
+        let DaemonMsg::SessionStarted { info } = next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await else {
+            unreachable!()
+        };
+        assert_eq!((info.card.as_deref(), info.role), (Some(id.as_str()), Some(AgentRole::Planner)));
+        let planner_uuid = info.claude_session_id.clone().unwrap();
+        let first = wait_calls(&log, 1).await.remove(0);
+        assert!(first.contains("--model opus") && first.contains(&format!("--session-id {planner_uuid}")), "{first}");
+        assert!(first.contains("plan.md") && first.contains("Planner"), "{first}");
+
+        // A question from Claude: the session and the card wait for the user.
+        hook(&info.id, r#"{"hook_event_name":"Notification","message":"May I read src?"}"#);
+        next(&mut c, "card waiting", |m| {
+            matches!(m, DaemonMsg::CardChanged { card, .. } if card.agent(AgentRole::Planner).is_some_and(|a| a.status == AgentStatus::WaitingForInput))
+        })
+        .await;
+
+        // The Planner writes the plan and stops: the windows get it.
+        std::fs::write(card_dir.join("plan.md"), "1. Do X\n2. Test X\n").unwrap();
+        hook(&info.id, r#"{"hook_event_name":"Stop"}"#);
+        let DaemonMsg::PlanChanged { plan, .. } = next(&mut c, "PlanChanged", |m| matches!(m, DaemonMsg::PlanChanged { .. })).await else {
+            unreachable!()
+        };
+        assert_eq!(plan, "1. Do X\n2. Test X\n");
+
+        // A model for this card's Worker; it becomes the Worker default too.
+        c.link.send(ClientMsg::SetCardModel { project: p.clone(), card: id.clone(), role: AgentRole::Worker, model: Some("haiku".into()) });
+        next(&mut c, "new default", |m| matches!(m, DaemonMsg::Config { settings, .. } if settings.models.worker == "haiku")).await;
+
+        // To Work in Progress: the workspace, then the Worker starts from the plan.
+        let choice = WorkChoice::New { source: "main".into(), branch: "feature/plan-me".into(), prefix: "feature".into() };
+        c.link.send(ClientMsg::StartWork { project: p.clone(), card: id.clone(), choice });
+        let DaemonMsg::SessionChanged { info: worker } = next(&mut c, "Worker", |m| {
+            matches!(m, DaemonMsg::SessionChanged { info } if info.role == Some(AgentRole::Worker))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        let second = wait_calls(&log, 2).await.remove(1);
+        assert!(second.contains("--model haiku") && second.contains("brief.md") && second.contains("feature/plan-me"), "{second}");
+        assert_eq!(std::fs::read_to_string(card_dir.join("brief.md")).unwrap(), "1. Do X\n2. Test X\n");
+
+        // Planning is locked now.
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
+        let DaemonMsg::Error { message } = next(&mut c, "error: locked", |m| matches!(m, DaemonMsg::Error { .. })).await else {
+            unreachable!()
+        };
+        assert!(message.contains("locked"), "{message}");
+        (p, id, worker.claude_session_id.unwrap())
+    });
+
+    // The daemon goes away with the agents running: next time they are Interrupted, and
+    // starting the Worker again resumes its conversation.
+    drop(daemon);
+    let _daemon = start_daemon();
+    rt.block_on(async {
+        let mut c = connect().await;
+        let view = open(&mut c, &repo).await;
+        let card = view.cards.iter().find(|c| c.id == id).unwrap();
+        // The Planner was stopped when planning ended; the Worker was cut off.
+        assert_eq!(card.agent(AgentRole::Planner).unwrap().status, AgentStatus::Done);
+        assert_eq!(card.agent(AgentRole::Worker).unwrap().status, AgentStatus::Interrupted);
+        let before = calls(&log).len();
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 100, rows: 30 });
+        next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await;
+        let resumed = wait_calls(&log, before + 1).await.remove(before);
+        assert!(resumed.contains(&format!("--resume {worker_uuid}")) && !resumed.contains("brief.md"), "{resumed}");
+    });
+
+    drop(rt);
+    drop(_daemon);
+    // The fake's `ping` may still hold files for a moment.
+    for _ in 0..20 {
+        if std::fs::remove_dir_all(&root).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}

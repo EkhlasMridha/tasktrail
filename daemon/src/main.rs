@@ -11,6 +11,7 @@ mod projects;
 mod pty;
 mod replies;
 mod server;
+mod agents;
 mod state;
 mod work;
 

@@ -1,6 +1,8 @@
 //! Projects, boards and cards (PLAN.md, data model). Plain data, shared by the daemon and
 //! the front ends through `proto`.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 pub type ProjectId = String;
@@ -120,7 +122,83 @@ pub struct CardMeta {
     /// Where the task works, once it went to Work in Progress (PLAN.md, Step 2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<Workspace>,
+    /// The card's agents, latest per role (PLAN.md, Steps 3 and 5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<AgentRecord>,
+    /// Models this card uses instead of the role defaults (PLAN.md, Step 9).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<AgentRole, String>,
 }
+
+impl CardMeta {
+    pub fn agent(&self, role: AgentRole) -> Option<&AgentRecord> {
+        self.agents.iter().find(|a| a.role == role)
+    }
+}
+
+/// An agent's job on a card (PLAN.md, Step 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    /// Rewrites the story into a plan; changes no code.
+    Planner,
+    /// Does the work in the task's worktree.
+    Worker,
+}
+
+impl AgentRole {
+    pub fn name(self) -> &'static str {
+        match self {
+            AgentRole::Planner => "Planner",
+            AgentRole::Worker => "Worker",
+        }
+    }
+}
+
+/// A card's agent, kept so it can be shown and resumed after the daemon restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentRecord {
+    pub role: AgentRole,
+    pub model: String,
+    /// Chosen by TaskTrail (`claude --session-id`), so `claude --resume` always works.
+    pub claude_session_id: String,
+    pub status: AgentStatus,
+    pub started_at: u64,
+}
+
+/// PLAN.md data model: `AgentStatus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "s", rename_all = "snake_case")]
+pub enum AgentStatus {
+    Queued,
+    Idle,
+    Working,
+    WaitingForInput,
+    Done,
+    Failed,
+    Interrupted,
+    Exited { code: u32 },
+}
+
+impl AgentStatus {
+    pub fn label(&self) -> String {
+        match self {
+            AgentStatus::Queued => "queued".into(),
+            AgentStatus::Idle => "idle".into(),
+            AgentStatus::Working => "working".into(),
+            AgentStatus::WaitingForInput => "waiting for you".into(),
+            AgentStatus::Done => "done".into(),
+            AgentStatus::Failed => "failed".into(),
+            AgentStatus::Interrupted => "interrupted".into(),
+            AgentStatus::Exited { code } => format!("exited ({code})"),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        !matches!(self, AgentStatus::Exited { .. } | AgentStatus::Interrupted)
+    }
+}
+
 
 /// A task's branch and worktree, with its environment and port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

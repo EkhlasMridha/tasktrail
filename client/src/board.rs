@@ -33,6 +33,8 @@ pub struct CardRow {
     pub port: Option<u32>,
     /// Its dev server runs (filled in by the app, which knows the sessions).
     pub running: bool,
+    /// The card's agent to show: live if one runs, else the last one saved.
+    pub agent: Option<(tasktrail_proto::AgentRole, tasktrail_proto::AgentStatus)>,
 }
 
 impl ProjectModel {
@@ -65,6 +67,7 @@ impl ProjectModel {
                         workspace: c.workspace.is_some(),
                         port: c.workspace.as_ref().and_then(|w| w.port),
                         running: false,
+                        agent: c.agents.last().map(|a| (a.role, a.status.clone())),
                     })
                     .collect();
                 Column {

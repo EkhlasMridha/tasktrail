@@ -10,6 +10,8 @@ use tasktrail_proto::{
 };
 
 mod settings_screen;
+mod agents;
+pub use agents::MODELS;
 mod work_dialog;
 
 use crate::board::{Column, ProjectModel};
@@ -88,6 +90,8 @@ pub enum Dialog {
     ConfirmGroupRemove { group: String, project: Option<String> },
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
+    /// Choosing the model of a card's agent.
+    PickModel { card: CardId, role: tasktrail_proto::AgentRole, index: usize },
     Help,
 }
 
@@ -192,6 +196,9 @@ impl App {
         let mut cols = self.model().map(|m| m.columns(&self.filter.text())).unwrap_or_default();
         for row in cols.iter_mut().flat_map(|c| c.cards.iter_mut()) {
             row.running = self.dev_session(&row.id).is_some();
+            if let Some(s) = self.agent_sessions(&row.id).last() {
+                row.agent = Some((s.role.expect("agent"), s.status.clone()));
+            }
         }
         cols
     }
@@ -351,6 +358,12 @@ impl App {
                 self.fix_selection();
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
+            DaemonMsg::PlanChanged { card, plan, .. } => {
+                if let Some(view) = self.card.as_mut().filter(|v| v.id == card) {
+                    view.plan = Some(plan);
+                }
+                self.message = Some(format!("{card}: the Planner updated the plan"));
+            }
             DaemonMsg::Config { settings, groups, profiles } => {
                 self.config = Some(ConfigView { settings, groups, profiles });
                 self.clamp_settings_row();
@@ -504,6 +517,11 @@ impl App {
                     return self.open_work(card);
                 }
             }
+            KeyCode::Char('c') => {
+                if let Some(card) = self.selected_card() {
+                    return self.open_agent(card);
+                }
+            }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
@@ -632,6 +650,18 @@ impl App {
                 }
             }
             KeyCode::Char('w' | 'r' | 'x' | 'o' | 'v' | 'l') => return self.on_key_workspace(key),
+            KeyCode::Char('c') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_agent(id);
+                }
+            }
+            KeyCode::Char('M') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    self.pick_model(id);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(v) = &mut self.card {
                     v.scroll = v.scroll.saturating_sub(1);
@@ -715,9 +745,12 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Work(_))) {
             return self.on_key_work_dialog(key);
         }
+        if matches!(self.dialog, Some(Dialog::PickModel { .. })) {
+            return self.on_key_model_dialog(key);
+        }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } => {}
             Dialog::Help => {
                 self.dialog = None;
             }
@@ -985,6 +1018,7 @@ impl App {
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
+            Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
                     crate::work::WorkTab::New => "Tab existing branch · ↑↓ field · ←→ choose · Enter create · Esc cancel",
@@ -1001,7 +1035,7 @@ impl App {
         }
         match self.screen {
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
-            Screen::Card => "e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · Esc back",
+            Screen::Card => "c agent · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1032,6 +1066,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("Shift+↑ ↓ / K J", "move the card up / down in its board"),
     ("d", "delete the card"),
     ("w", "the card's branch and worktree (moving to Work in Progress asks too)"),
+    ("c", "the card's agent: Planner on Planning, Worker after (starts, resumes or opens it)"),
+    ("M  (card)", "the model of the card's agent; it becomes the role's default"),
     ("r / x  (card)", "run / stop the task's dev server"),
     ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
     ("/", "filter cards by title or id; Esc clears"),
@@ -1073,6 +1109,7 @@ pub(crate) mod tests {
             last_event: None,
             claude_session_id: None,
             card: None,
+            role: None,
         }
     }
 

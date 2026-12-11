@@ -54,12 +54,38 @@ pub(crate) struct Client {
     last_active: Instant,
 }
 
-/// What a dev server session adds to a plain one.
+/// What a card's dev server or agent session adds to a plain one.
 #[derive(Default)]
 pub(crate) struct SessionExtra {
     pub env: Vec<(String, String)>,
-    /// The card whose dev server it is.
+    /// The card whose dev server or agent it is.
     pub card: Option<tasktrail_proto::CardId>,
+    pub role: Option<tasktrail_proto::AgentRole>,
+    /// How to start Claude, for an agent session.
+    pub claude: Option<ClaudeLaunch>,
+}
+
+/// A card agent's Claude command line (PLAN.md, Step 3).
+pub(crate) struct ClaudeLaunch {
+    /// The Claude session id: new (`--session-id`) or resumed (`--resume`).
+    pub session_id: String,
+    pub resume: bool,
+    /// `--model`, `--add-dir`, the first prompt, ...
+    pub args: Vec<String>,
+}
+
+/// The Claude command: `claude`, or `TASKTRAIL_CLAUDE` (tests use a fake). A `.cmd` or
+/// `.bat` runs through cmd.exe.
+fn claude_command() -> CommandBuilder {
+    let program = std::env::var("TASKTRAIL_CLAUDE").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
+    let lower = program.to_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        let mut b = CommandBuilder::new("cmd.exe");
+        b.args(["/d", "/c", &program]);
+        b
+    } else {
+        CommandBuilder::new(program)
+    }
 }
 
 pub(crate) struct Session {
@@ -82,6 +108,12 @@ pub struct Daemon {
     pub(crate) store: tasktrail_core::store::Store,
     /// Cards whose workspace is being made (`project/card`).
     pub(crate) busy: HashSet<String>,
+    /// Sessions that are card agents.
+    pub(crate) agent_links: HashMap<SessionId, crate::agents::AgentLink>,
+    /// The last plan seen per card (`project/card`), to announce only new ones.
+    pub(crate) plans_seen: HashMap<String, String>,
+    /// Agent sessions TaskTrail stopped itself (their exit is not a failure).
+    pub(crate) stopped_agents: HashSet<SessionId>,
     pub(crate) sessions: HashMap<SessionId, Session>,
     /// Session ids in start order, for stable lists.
     order: Vec<SessionId>,
@@ -99,6 +131,9 @@ impl Daemon {
             projects: HashMap::new(),
             store: tasktrail_core::store::Store::open_default(),
             busy: HashSet::new(),
+            agent_links: HashMap::new(),
+            plans_seen: HashMap::new(),
+            stopped_agents: HashSet::new(),
             sessions: HashMap::new(),
             order: Vec::new(),
             next_session: 1,
@@ -182,6 +217,7 @@ impl Daemon {
                     s.info.status = AgentStatus::Exited { code };
                     let info = s.info.clone();
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
+                    self.on_agent_status(&session);
                 }
                 self.schedule_idle_check();
             }
@@ -297,14 +333,25 @@ impl Daemon {
         rows: u16,
         extra: SessionExtra,
     ) -> Result<SessionId> {
-        let SessionExtra { env, card } = extra;
+        let SessionExtra { env, card, role, claude } = extra;
         let id = format!("s{}", self.next_session);
         self.next_session += 1;
         let (rows, cols) = (rows.max(2), cols.max(10));
 
         let mut claude_session_id = None;
-        let mut builder = match cmd {
-            Some(argv) if !argv.is_empty() => {
+        let mut builder = match (cmd, claude) {
+            (_, Some(launch)) => {
+                let settings = hooks::write_settings(&id)?;
+                let mut b = claude_command();
+                b.arg("--settings");
+                b.arg(settings);
+                b.arg(if launch.resume { "--resume" } else { "--session-id" });
+                b.arg(&launch.session_id);
+                b.args(&launch.args);
+                claude_session_id = Some(launch.session_id);
+                b
+            }
+            (Some(argv), None) if !argv.is_empty() => {
                 let mut b = CommandBuilder::new(&argv[0]);
                 b.args(&argv[1..]);
                 b
@@ -314,7 +361,7 @@ impl Daemon {
                 // session can always be resumed (PLAN.md, 6.1 #6).
                 let uuid = uuid::Uuid::new_v4().to_string();
                 let settings = hooks::write_settings(&id)?;
-                let mut b = CommandBuilder::new("claude");
+                let mut b = claude_command();
                 b.arg("--settings");
                 b.arg(settings);
                 b.arg("--session-id");
@@ -349,6 +396,7 @@ impl Daemon {
                     last_event: None,
                     claude_session_id,
                     card,
+                    role,
                 },
                 pty: Some(pty),
                 parser,
@@ -473,6 +521,7 @@ impl Daemon {
         }
         let info = s.info.clone();
         self.broadcast_ui(&DaemonMsg::SessionChanged { info: info.clone() });
+        self.on_agent_status(session);
 
         if let Some(text) = notify_text {
             let watched = self.clients.values().any(|c| c.focus.as_deref() == Some(session.as_str()));
@@ -518,6 +567,10 @@ impl Daemon {
         for &c in clients {
             self.deliver(c, bytes.clone());
         }
+    }
+
+    pub(crate) fn ui_clients(&self) -> Vec<ClientId> {
+        self.clients.iter().filter(|(_, c)| c.kind == ClientKind::Ui).map(|(id, _)| *id).collect()
     }
 
     pub(crate) fn broadcast_ui(&mut self, msg: &DaemonMsg) {

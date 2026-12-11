@@ -9,6 +9,7 @@ use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP, STA
 use tasktrail_client::board::Column;
 use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
 use tasktrail_client::work::{NewField, WorkForm, WorkTab};
+use tasktrail_proto::AgentRole;
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
@@ -160,17 +161,18 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                 (true, Some(p)) => format!(" :{p}"),
                 _ => String::new(),
             };
-            let used = card.id.len() + 1 + mark.chars().count() + port.len();
+            let badge = card.agent.as_ref().map(|(role, status)| agent_badge(*role, status));
+            let badge_len = badge.as_ref().map_or(0, |(t, _)| t.chars().count());
+            let used = card.id.len() + 1 + mark.chars().count() + port.len() + badge_len;
             let mut title = Span::raw(clip(&card.title, width.saturating_sub(used)));
             if moving == Some(&card.id) {
                 title = title.style(Style::default().fg(Color::Yellow));
             }
-            ListItem::new(Line::from(vec![
-                id,
-                Span::styled(mark, mark_style),
-                title,
-                Span::styled(port, Style::default().fg(Color::Green)),
-            ]))
+            let mut spans = vec![id, Span::styled(mark, mark_style), title, Span::styled(port, Style::default().fg(Color::Green))];
+            if let Some((text, style)) = badge {
+                spans.push(Span::styled(text, style));
+            }
+            ListItem::new(Line::from(spans))
         })
         .collect();
     let mut state = ListState::default();
@@ -267,6 +269,44 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled(" Agents", heading));
+    let now_role = app.agent_role(&card.id);
+    for role in [AgentRole::Planner, AgentRole::Worker] {
+        let live = app.agent_sessions(&card.id).into_iter().find(|s| s.role == Some(role)).cloned();
+        let record = card.agent(role);
+        let model = card
+            .models
+            .get(&role)
+            .cloned()
+            .or_else(|| record.map(|r| r.model.clone()))
+            .or_else(|| app.default_model(role))
+            .unwrap_or_default();
+        let (state, style) = match (&live, record) {
+            (Some(s), _) => {
+                let mut t = s.status.label();
+                if let Some(e) = &s.last_event {
+                    t = format!("{t} · {e}");
+                }
+                (t, status_style(&s.status))
+            }
+            (None, Some(r)) => (r.status.label(), status_style(&r.status)),
+            (None, None) => ("not started".into(), Style::default().fg(DIM)),
+        };
+        let hint = match (role == now_role, &live, record) {
+            (false, _, _) if role == AgentRole::Planner => "  (locked)",
+            (false, _, _) => "",
+            (true, Some(_), _) => "  c opens it",
+            (true, None, Some(_)) => "  c resumes it",
+            (true, None, None) => "  c starts it",
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", role.name()), Style::default().fg(DIM)),
+            Span::raw(format!("{model:<8} ")),
+            Span::styled(clip(&state, 60), style),
+            Span::styled(hint, Style::default().fg(DIM)),
+        ]));
+    }
     if let Some(plan) = &view.plan {
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Plan", heading));
@@ -361,6 +401,21 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
         }
         Dialog::Work(form) => draw_work(frame, form, area),
+        Dialog::PickModel { role, index, .. } => {
+            let default = app.default_model(*role).unwrap_or_else(|| "?".into());
+            let mut options = vec![format!("Default ({default})")];
+            options.extend(tasktrail_client::app::MODELS.iter().map(|m| m.to_string()));
+            let rect = centered(area, 44, options.len() as u16 + 2);
+            frame.render_widget(Clear, rect);
+            let items: Vec<ListItem> = options.into_iter().map(|o| ListItem::new(format!(" {o}"))).collect();
+            let title = format!("{} model", role.name());
+            let list = List::new(items)
+                .block(dialog_block(&title))
+                .highlight_style(Style::default().bg(SELECTED_BG))
+                .highlight_symbol("▌");
+            let mut state = ListState::default().with_selected(Some(*index));
+            frame.render_stateful_widget(list, rect, &mut state);
+        }
         Dialog::PickProfile { index, for_init } => {
             let title = if *for_init { "Set this repo up from a profile" } else { "Apply a profile (replaces these settings)" };
             let profiles = app.config.as_ref().map(|c| c.profiles.clone()).unwrap_or_default();
@@ -464,6 +519,40 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 Field::Story => set_cursor(frame, sa, 1 + col as u16, (row - skip) as u16),
             }
         }
+    }
+}
+
+/// A short agent badge for a board row: role letter and status.
+fn agent_badge(role: AgentRole, status: &AgentStatus) -> (String, Style) {
+    let letter = match role {
+        AgentRole::Planner => 'P',
+        AgentRole::Worker => 'W',
+    };
+    let symbol = match status {
+        AgentStatus::Working => "●",
+        AgentStatus::WaitingForInput => "?",
+        AgentStatus::Idle => "○",
+        AgentStatus::Done | AgentStatus::Exited { code: 0 } => "✓",
+        AgentStatus::Failed | AgentStatus::Exited { .. } => "✗",
+        AgentStatus::Interrupted => "⏸",
+        AgentStatus::Queued => "…",
+    };
+    (format!(" {letter}{symbol}"), status_style(status))
+}
+
+fn status_style(status: &AgentStatus) -> Style {
+    let color = match status {
+        AgentStatus::Working => Color::Green,
+        AgentStatus::WaitingForInput => Color::Yellow,
+        AgentStatus::Failed | AgentStatus::Exited { .. } | AgentStatus::Interrupted => Color::Red,
+        AgentStatus::Done => Color::Cyan,
+        _ => DIM,
+    };
+    let s = Style::default().fg(color);
+    if *status == AgentStatus::WaitingForInput {
+        s.add_modifier(Modifier::BOLD)
+    } else {
+        s
     }
 }
 
@@ -710,17 +799,6 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn status_style(status: &AgentStatus) -> Style {
-    let color = match status {
-        AgentStatus::WaitingForInput => Color::Yellow,
-        AgentStatus::Working => Color::Green,
-        AgentStatus::Failed | AgentStatus::Interrupted => Color::Red,
-        AgentStatus::Exited { .. } => Color::Indexed(244),
-        _ => Color::Cyan,
-    };
-    Style::default().fg(color)
-}
-
 fn draw_terminal(frame: &mut Frame, app: &App, area: Rect) {
     let lines: Vec<Line> = app
         .term
@@ -889,8 +967,25 @@ mod tests {
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: card.clone() });
         app.on_key(Key::plain(KeyCode::Enter));
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
-        let s = screen(&app, 100, 24);
+        let s = screen(&app, 100, 40);
         assert!(s.contains("fix/dev@login-page") && s.contains("develop at 0123456789") && s.contains("http://localhost:20210") && s.contains("stopped"), "{s}");
+        assert!(s.contains("Agents") && s.contains("Planner") && s.contains("c starts it") && !s.contains("(locked)"), "{s}");
+
+        // A waiting Planner shows on the board row.
+        app.on_daemon(DaemonMsg::SessionChanged {
+            info: SessionInfo {
+                id: "s9".into(),
+                title: "p".into(),
+                status: AgentStatus::WaitingForInput,
+                last_event: Some("May I?".into()),
+                claude_session_id: None,
+                card: Some(c.id.clone()),
+                role: Some(AgentRole::Planner),
+            },
+        });
+        assert!(screen(&app, 100, 40).contains("waiting for you · May I?"));
+        app.on_key(Key::plain(KeyCode::Esc));
+        assert!(screen(&app, 100, 12).contains("P?"));
     }
 
     #[test]
@@ -942,6 +1037,7 @@ mod tests {
             last_event: Some("Bash: cargo test".into()),
             claude_session_id: None,
             card: None,
+            role: None,
         };
         app.on_daemon(DaemonMsg::Sessions { list: vec![info] });
         app.on_key(Key::plain(KeyCode::Char('a')));

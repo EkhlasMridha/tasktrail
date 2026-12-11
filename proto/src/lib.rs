@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
@@ -96,6 +96,13 @@ pub enum ClientMsg {
     RunDev { project: ProjectId, card: CardId },
     StopDev { project: ProjectId, card: CardId },
     OpenWorkspace { project: ProjectId, card: CardId, target: OpenTarget },
+
+    // --- card agents (build step 5) ---
+    /// Start the card's agent for the role, resume it, or return the running one
+    /// (answered with SessionStarted, which opens it).
+    StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
+    /// The card's model for a role (`None`: the default); it also becomes the default.
+    SetCardModel { project: ProjectId, card: CardId, role: AgentRole, model: Option<String> },
 }
 
 /// Daemon → client.
@@ -132,6 +139,8 @@ pub enum DaemonMsg {
     WorkDone { project: ProjectId, card: CardId, notes: Vec<String> },
     /// Something worth a line in the status bar.
     Notice { text: String },
+    /// The Planner wrote a new plan for the card.
+    PlanChanged { project: ProjectId, card: CardId, plan: String },
     /// Sent on GetConfig, and to every window when global settings or groups change.
     Config { settings: GlobalSettings, groups: Groups, profiles: Vec<ProfileInfo> },
     CardChanged { project: ProjectId, card: CardMeta },
@@ -176,42 +185,12 @@ pub struct SessionInfo {
     /// Latest thing the agent did ("Edit src/main.rs"), from hooks.
     pub last_event: Option<String>,
     pub claude_session_id: Option<String>,
-    /// The card whose dev server this is.
+    /// The card whose dev server or agent this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<CardId>,
-}
-
-/// PLAN.md data model: `AgentStatus`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "s", rename_all = "snake_case")]
-pub enum AgentStatus {
-    Queued,
-    Idle,
-    Working,
-    WaitingForInput,
-    Done,
-    Failed,
-    Interrupted,
-    Exited { code: u32 },
-}
-
-impl AgentStatus {
-    pub fn label(&self) -> String {
-        match self {
-            AgentStatus::Queued => "queued".into(),
-            AgentStatus::Idle => "idle".into(),
-            AgentStatus::Working => "working".into(),
-            AgentStatus::WaitingForInput => "waiting for you".into(),
-            AgentStatus::Done => "done".into(),
-            AgentStatus::Failed => "failed".into(),
-            AgentStatus::Interrupted => "interrupted".into(),
-            AgentStatus::Exited { code } => format!("exited ({code})"),
-        }
-    }
-
-    pub fn is_running(&self) -> bool {
-        !matches!(self, AgentStatus::Exited { .. } | AgentStatus::Interrupted)
-    }
+    /// The card's agent role; `None` for a dev server or a plain session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<AgentRole>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -47,6 +47,10 @@ impl Daemon {
                 self.store.save_global_settings(&settings).and_then(|()| self.send_config(None))
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
+            msg @ (ClientMsg::StartAgent { .. } | ClientMsg::SetCardModel { .. }) => {
+                self.on_agent_message(client, msg);
+                Ok(())
+            }
             msg @ (ClientMsg::GetBranches { .. }
             | ClientMsg::StartWork { .. }
             | ClientMsg::RunDev { .. }
@@ -167,15 +171,20 @@ impl Daemon {
     /// Keeps the copy already in memory, if there is one.
     fn adopt(&mut self, state: ProjectState) -> &Loaded {
         let id = state.meta.id.clone();
-        self.projects.entry(id).or_insert_with(|| Loaded { state, subscribers: HashSet::new() })
+        if !self.projects.contains_key(&id) {
+            self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new() });
+            self.mark_interrupted(&id);
+        }
+        &self.projects[&id]
     }
 
     fn unsubscribe(&mut self, client: ClientId, project: &str) {
         if let Some(p) = self.projects.get_mut(project) {
             p.subscribers.remove(&client);
-            // Nobody looking: free the memory; it is read again on the next open.
-            // (Running agents will keep a project loaded once they exist, step 5.)
-            if p.subscribers.is_empty() {
+            // Nobody looking and no agent running: free the memory; it is read again on
+            // the next open.
+            let idle = p.subscribers.is_empty();
+            if idle && !self.has_live_agents(project) {
                 self.projects.remove(project);
             }
         }
@@ -249,10 +258,14 @@ impl Daemon {
             timeline(&store, project, card, at, "moved", &format!("{} → {}", name(&from), name(&meta.home_board)));
         }
         let boards = p.state.boards.clone();
+        let to_wip = meta.stage == tasktrail_core::model::CardStage::WorkInProgress;
         self.notify(project, &[
             DaemonMsg::CardChanged { project: project.into(), card: meta },
             DaemonMsg::BoardsChanged { project: project.into(), boards },
         ]);
+        if to_wip {
+            self.hand_to_worker(project, card);
+        }
         Ok(())
     }
 
@@ -310,7 +323,7 @@ impl Daemon {
 
     /// Sends global settings, groups and profiles to one client, or to every window
     /// after a change.
-    fn send_config(&mut self, to: Option<ClientId>) -> Result<()> {
+    pub(crate) fn send_config(&mut self, to: Option<ClientId>) -> Result<()> {
         let msg = DaemonMsg::Config {
             settings: self.store.global_settings(),
             groups: self.store.groups()?,

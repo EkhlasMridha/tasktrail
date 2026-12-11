@@ -299,6 +299,9 @@ impl Daemon {
             msgs.push(DaemonMsg::ProjectChanged { project: pmeta });
         }
         self.notify(project, &msgs);
+        if moved {
+            self.hand_to_worker(project, card);
+        }
         Ok(())
     }
 
@@ -323,7 +326,7 @@ impl Daemon {
             env.push(("PORT".into(), port.to_string()));
         }
         let title = format!("dev · {card}");
-        let extra = SessionExtra { env, card: Some(card.to_string()) };
+        let extra = SessionExtra { env, card: Some(card.to_string()), ..Default::default() };
         let id = self.start_session(Some(argv), Some(ws.worktree.clone()), title, 120, 30, extra)?;
         info!(project, card, session = id, command, "dev server started");
         let info = self.sessions[&id].info.clone();
