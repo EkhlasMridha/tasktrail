@@ -116,6 +116,8 @@ pub struct Daemon {
     pub(crate) plans_seen: HashMap<String, String>,
     /// Agent sessions TaskTrail stopped itself (their exit is not a failure).
     pub(crate) stopped_agents: HashSet<SessionId>,
+    /// "Resolve with Claude" runs, by project/card/branch.
+    pub(crate) resolve_runs: HashMap<String, std::sync::Arc<tasktrail_resolver::claude::Control>>,
     pub(crate) sessions: HashMap<SessionId, Session>,
     /// Session ids in start order, for stable lists.
     order: Vec<SessionId>,
@@ -136,6 +138,7 @@ impl Daemon {
             agent_links: HashMap::new(),
             plans_seen: HashMap::new(),
             stopped_agents: HashSet::new(),
+            resolve_runs: HashMap::new(),
             sessions: HashMap::new(),
             order: Vec::new(),
             next_session: 1,

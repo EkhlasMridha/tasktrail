@@ -12,8 +12,10 @@ use tasktrail_proto::{
 mod settings_screen;
 mod agents;
 mod merges;
+mod resolver;
 pub use agents::MODELS;
 pub use merges::StageStep;
+pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
 
 use crate::board::{Column, ProjectModel};
@@ -47,6 +49,8 @@ pub enum Screen {
     Sessions,
     /// Project and global settings, linked groups.
     Settings,
+    /// The built-in conflict resolver for a card's open merge.
+    Resolver,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -151,6 +155,8 @@ pub struct App {
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
     pub settings: SettingsView,
+    /// The built-in conflict resolver, while it is open.
+    pub resolver: Option<Box<ResolverView>>,
 
     // --- agent sessions ---
     pub sessions: Vec<SessionInfo>,
@@ -360,6 +366,7 @@ impl App {
                 self.fix_selection();
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
+            msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
             DaemonMsg::PlanChanged { card, plan, .. } => {
                 if let Some(view) = self.card.as_mut().filter(|v| v.id == card) {
                     view.plan = Some(plan);
@@ -429,6 +436,7 @@ impl App {
             Screen::Sessions => self.on_key_sessions(key),
             Screen::Settings => self.on_key_settings(key),
             Screen::Card => self.on_key_card(key),
+            Screen::Resolver => self.on_key_resolver(key),
             Screen::Board => match &self.project {
                 ProjectStatus::Open(_) => self.on_key_board(key),
                 _ => self.on_key_no_project(key),
@@ -653,7 +661,13 @@ impl App {
                 }
             }
             KeyCode::Char('w' | 'r' | 'x' | 'o' | 'v' | 'l') => return self.on_key_workspace(key),
-            KeyCode::Char('R' | 'C' | 'X') => return self.on_key_merge(key),
+            KeyCode::Char('R') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_resolver(id);
+                }
+            }
+            KeyCode::Char('E' | 'C' | 'X') => return self.on_key_merge(key),
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Char('c') => {
                 if let Some(view) = &self.card {
@@ -867,6 +881,9 @@ impl App {
         if let Some(id) = &self.attached {
             return vec![Effect::Send(ClientMsg::TermInput { session: id.clone(), data: text })];
         }
+        if self.screen == Screen::Resolver && self.paste_resolver(&text) {
+            return vec![];
+        }
         match &mut self.dialog {
             Some(Dialog::Task(form)) if !form.loading => match form.focus {
                 Field::Title => form.title.insert_str(&text.replace(['\r', '\n'], " ")),
@@ -937,6 +954,7 @@ impl App {
             return vec![];
         }
         self.term_area = (cols, rows);
+        self.fit_resolver();
         match &self.attached {
             Some(id) => vec![Effect::Send(ClientMsg::TermResize { session: id.clone(), cols, rows })],
             None => vec![],
@@ -1039,8 +1057,9 @@ impl App {
             return "←→ pick a board (or 1-9) · Enter move · Esc cancel";
         }
         match self.screen {
+            Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
-            Screen::Card => "c agent · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R/C/X merge · Esc back",
+            Screen::Card => "c agent · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R resolve · E editor · C commit · X cancel merge · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1074,7 +1093,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("c", "the card's agent: Planner on Planning, Worker after (starts, resumes or opens it)"),
     ("M  (card)", "the model of the card's agent; it becomes the role's default"),
     ("move to a destination", "merges the task branch there (locally, never pushed)"),
-    ("R / C / X  (card)", "open merge: resolve in the editor / commit it / cancel it"),
+    ("R  (card)", "open merge with conflicts: the built-in resolver (1-4 keep a side, v lines, e edit, c Claude, s commit)"),
+    ("E / C / X  (card)", "open merge: open it in the editor / commit it / cancel it"),
     ("F", "fetch, then check which branches each task is in (pushed, found)"),
     ("r / x  (card)", "run / stop the task's dev server"),
     ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),

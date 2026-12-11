@@ -41,6 +41,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             Screen::Sessions => draw_sessions(frame, app, main),
             Screen::Settings => draw_settings(frame, app, main),
             Screen::Card => draw_card(frame, app, main),
+            Screen::Resolver => crate::resolve_ui::draw_resolver(frame, app, main),
             Screen::Board => match &app.project {
                 ProjectStatus::Open(_) => draw_board(frame, app, main),
                 ProjectStatus::Loading => {
@@ -73,6 +74,10 @@ fn title(app: &App) -> String {
     match app.screen {
         Screen::Sessions => format!(" {project} ▸ agent sessions"),
         Screen::Settings => format!(" {project} ▸ settings"),
+        Screen::Resolver => match app.resolver.as_deref() {
+            Some(v) => format!(" {project} ▸ {} ▸ resolving the merge into {}", v.card, v.branch),
+            None => format!(" {project}"),
+        },
         Screen::Card => {
             let card = app.card.as_ref().and_then(|v| app.model()?.cards.get(&v.id));
             match card {
@@ -314,7 +319,12 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
                         _ => format!("in {}", p.merge_worktree.as_deref().unwrap_or("?")),
                     };
                     lines.push(Line::styled(format!("              {}", clip(&detail, 80)), Style::default().fg(DIM)));
-                    lines.push(Line::styled("              R resolve in the editor · C commit · X cancel", Style::default().fg(DIM)));
+                    let keys = if matches!(p.state, PlacementState::Conflicts { .. }) {
+                        "              R resolve here · E in the editor · C commit · X cancel"
+                    } else {
+                        "              E open in the editor · C commit · X cancel"
+                    };
+                    lines.push(Line::styled(keys, Style::default().fg(DIM)));
                 }
                 _ => {}
             }
@@ -1092,6 +1102,60 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
         let s = screen(&app, 120, 40);
         assert!(s.contains("dev ✓ develop → staging ⇄ main") && s.contains("conflicts (2)") && s.contains("R resolve"), "{s}");
+    }
+
+    #[test]
+    fn draws_the_resolver_and_its_popups() {
+        use tasktrail_proto::{ConflictSession, Placement};
+        use tasktrail_resolver::conflict::parse;
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        p.add_destination("main", Stage::Staging).unwrap();
+        let c = p.create_card("Login page", 0).unwrap();
+        p.cards.get_mut(&c.id).unwrap().placements.push(Placement {
+            branch: "main".into(),
+            state: PlacementState::Conflicts { count: 1 },
+            at: 1,
+            merge_worktree: Some("D:/m".into()),
+            base: None,
+            newer_commits: false,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.set_term_area(120, 30);
+        let text = "fn a() {}\n<<<<<<< HEAD\nlet x = main();\n=======\nlet x = task();\nlet y = 2;\n>>>>>>> feat\n";
+        let session = ConflictSession { dir: "D:/m".into(), task: "feature/login".into(), into: "main".into(), files: vec![parse("src/a.rs", text).unwrap()] };
+        app.on_daemon(DaemonMsg::ResolverOpened { project: "p".into(), card: c.id.clone(), branch: "main".into(), session, saved: None });
+        let s = screen(&app, 120, 32);
+        assert!(s.contains("Resolve conflicts") && s.contains("merging feature/login into main") && s.contains("1 of 1 conflicts left"), "{s}");
+        assert!(s.contains("Destination · main") && s.contains("Task · feature/login"), "{s}");
+        assert!(s.contains("let x = main();") && s.contains("let x = task();") && s.contains("Conflict 1 ·"), "{s}");
+        assert!(s.contains("not chosen yet"), "the result shows the open conflict: {s}");
+
+        app.on_key(Key::plain(KeyCode::Char('2')));
+        let s = screen(&app, 120, 32);
+        assert!(s.contains("every conflict has a choice") && s.contains("✓ keeping this"), "{s}");
+        assert!(!s.contains("not chosen yet"), "{s}");
+
+        app.on_key(Key::plain(KeyCode::Char('v')));
+        let s = screen(&app, 120, 32);
+        assert!(s.contains("line by line (v)") && s.contains("right line (2)"), "{s}");
+
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        assert!(screen(&app, 120, 32).contains("Commit the merge"));
+        app.on_key(Key::plain(KeyCode::Esc));
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(screen(&app, 120, 32).contains("Ask Claude to resolve the conflicts"));
     }
 
     #[test]

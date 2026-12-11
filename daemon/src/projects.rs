@@ -50,7 +50,12 @@ impl Daemon {
             msg @ (ClientMsg::FinishMerge { .. }
             | ClientMsg::CancelMerge { .. }
             | ClientMsg::OpenMerge { .. }
-            | ClientMsg::Refresh { .. }) => {
+            | ClientMsg::Refresh { .. }
+            | ClientMsg::OpenResolver { .. }
+            | ClientMsg::SaveResolver { .. }
+            | ClientMsg::ResolveCommit { .. }
+            | ClientMsg::ResolveWithClaude { .. }
+            | ClientMsg::StopResolveClaude { .. }) => {
                 self.on_merge_message(client, msg);
                 Ok(())
             }

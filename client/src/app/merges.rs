@@ -45,7 +45,7 @@ impl App {
         vec![Effect::Send(ClientMsg::Refresh { project })]
     }
 
-    /// R resolve in the editor · C commit · X cancel, for the card's open merge.
+    /// E open in the editor · C commit · X cancel, for the card's open merge.
     pub(super) fn on_key_merge(&mut self, key: Key) -> Vec<Effect> {
         let card: Option<CardId> = match (&self.screen, &self.card) {
             (Screen::Card, Some(v)) => Some(v.id.clone()),
@@ -57,7 +57,7 @@ impl App {
             return vec![];
         };
         let msg = match key.code {
-            KeyCode::Char('R') => ClientMsg::OpenMerge { project, card, branch },
+            KeyCode::Char('E') => ClientMsg::OpenMerge { project, card, branch },
             KeyCode::Char('C') => {
                 self.message = Some(format!("{card}: committing the merge into {branch}…"));
                 ClientMsg::FinishMerge { project, card, branch }

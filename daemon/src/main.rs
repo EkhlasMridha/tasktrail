@@ -10,6 +10,7 @@ mod notify;
 mod projects;
 mod pty;
 mod replies;
+mod resolve;
 mod server;
 mod agents;
 mod merges;

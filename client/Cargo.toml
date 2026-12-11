@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 tasktrail-proto.workspace = true
 tasktrail-core.workspace = true
+tasktrail-resolver.workspace = true
 anyhow.workspace = true
 interprocess.workspace = true
 serde_json.workspace = true

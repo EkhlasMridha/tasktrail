@@ -4,6 +4,7 @@ mod bench;
 mod config;
 mod input;
 mod project;
+mod resolve_ui;
 mod tools;
 mod tui;
 mod ui;

@@ -11,6 +11,8 @@ pub use tasktrail_core::model::{
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
+pub use tasktrail_resolver::claude::FixOutcome;
+pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 
 /// Bumped when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -113,6 +115,27 @@ pub enum ClientMsg {
     OpenMerge { project: ProjectId, card: CardId, branch: String },
     /// Fetch, then check which branches every card is in.
     Refresh { project: ProjectId },
+
+    // --- the built-in resolver (build step 7) ---
+    /// Load an open merge's conflicts (answered with ResolverOpened).
+    OpenResolver { project: ProjectId, card: CardId, branch: String },
+    /// Keep the resolver's choices to continue later (`None` forgets them).
+    SaveResolver { project: ProjectId, card: CardId, branch: String, progress: Option<MergeProgress> },
+    /// Write the files with these choices, stage them and commit the merge.
+    ResolveCommit { project: ProjectId, card: CardId, branch: String, progress: MergeProgress },
+    /// Ask Claude to resolve the conflicts (answered with ResolverFixes).
+    ResolveWithClaude {
+        project: ProjectId,
+        card: CardId,
+        branch: String,
+        /// The conflicts with their current choices (`ConflictSession::describe`).
+        conflicts: String,
+        instruction: Option<String>,
+        /// Claude's session to continue.
+        session: Option<String>,
+        model: Option<String>,
+    },
+    StopResolveClaude { project: ProjectId, card: CardId, branch: String },
 }
 
 /// Daemon → client.
@@ -156,6 +179,10 @@ pub enum DaemonMsg {
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+    /// An open merge's conflicts, with the choices saved earlier.
+    ResolverOpened { project: ProjectId, card: CardId, branch: String, session: ConflictSession, saved: Option<MergeProgress> },
+    /// Claude's resolutions, or why there are none.
+    ResolverFixes { project: ProjectId, card: CardId, branch: String, result: Result<FixOutcome, String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

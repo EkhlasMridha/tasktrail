@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use tasktrail_core::model::{now, AgentRole, AgentStatus, BoardKind, CardStage, Placement, PlacementState};
-use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId};
+use tasktrail_proto::{CardId, ClientMsg, ConflictSession, DaemonMsg, FixOutcome, MergeProgress, ProjectId};
 use tasktrail_setup::dev;
 use tasktrail_setup::merge::{self, MergeCtx, Outcome, Presence};
 use tracing::{info, warn};
@@ -28,6 +28,18 @@ pub enum MergeEvent {
         result: Result<(Outcome, Vec<String>), String>,
     },
     Refreshed { client: Option<ClientId>, project: ProjectId, cards: Vec<CardCheck>, notes: Vec<String> },
+    /// The resolver's conflicts were loaded (build step 7).
+    Resolver {
+        client: ClientId,
+        project: ProjectId,
+        card: CardId,
+        branch: String,
+        result: Result<(ConflictSession, Option<MergeProgress>), String>,
+    },
+    /// Claude answered about the conflicts.
+    Fixes { client: ClientId, project: ProjectId, card: CardId, branch: String, result: Result<FixOutcome, String> },
+    /// The resolved files could not be written: the merge stays open.
+    ResolveFailed { client: ClientId, project: ProjectId, card: CardId, message: String },
 }
 
 /// What git says about one card's branches.
@@ -47,11 +59,11 @@ fn busy_key(project: &str, card: &str) -> String {
 impl Daemon {
     pub(crate) fn on_merge_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
-            ClientMsg::FinishMerge { project, card, branch } => self.finish_merge(client, project, card, branch),
+            ClientMsg::FinishMerge { project, card, branch } => self.finish_merge(client, project, card, branch, None),
             ClientMsg::CancelMerge { project, card, branch } => self.cancel_merge(client, &project, &card, &branch),
             ClientMsg::OpenMerge { project, card, branch } => self.open_merge(&project, &card, &branch),
             ClientMsg::Refresh { project } => self.refresh_placements(Some(client), &project, true),
-            _ => Ok(()),
+            msg => self.on_resolve_message(client, msg),
         };
         if let Err(e) = result {
             self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
@@ -146,7 +158,7 @@ impl Daemon {
         pid
     }
 
-    fn open_placement(&mut self, project: &str, card: &str, branch: &str) -> Result<Placement> {
+    pub(crate) fn open_placement(&mut self, project: &str, card: &str, branch: &str) -> Result<Placement> {
         let p = self.project_mut(project)?;
         let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
         let pl = c.placement(branch).cloned().with_context(|| format!("{card} has no merge into {branch}"))?;
@@ -156,8 +168,13 @@ impl Daemon {
         Ok(pl)
     }
 
-    fn finish_merge(&mut self, client: ClientId, project: ProjectId, card: CardId, branch: String) -> Result<()> {
+    /// Commits an open merge. With `resolved` (the built-in resolver's choices) the
+    /// conflicted files are written and staged first.
+    pub(crate) fn finish_merge(&mut self, client: ClientId, project: ProjectId, card: CardId, branch: String, resolved: Option<MergeProgress>) -> Result<()> {
         let pl = self.open_placement(&project, &card, &branch)?;
+        if resolved.is_some() && !matches!(pl.state, PlacementState::Conflicts { .. }) {
+            bail!("the merge of {card} into {branch} has no conflicts left: C commits it");
+        }
         if !self.busy.insert(busy_key(&project, &card)) {
             bail!("{card} is already being merged");
         }
@@ -170,8 +187,28 @@ impl Daemon {
             .flatten();
         let ctx = self.merge_ctx(&project)?;
         let events = self.events.clone();
+        let store = self.store.clone();
         tokio::task::spawn_blocking(move || {
             let worktree = PathBuf::from(pl.merge_worktree.as_deref().unwrap_or_default());
+            if let Some(progress) = resolved {
+                let task = ws.as_ref().map(|w| w.branch.as_str()).unwrap_or_default();
+                let written = ConflictSession::load(&worktree, task, &branch).and_then(|mut s| {
+                    let (_, skipped) = progress.apply(&mut s);
+                    if skipped > 0 {
+                        bail!("{skipped} conflict(s) changed since they were chosen: open the resolver again");
+                    }
+                    s.write_all()?;
+                    Ok(s.total())
+                });
+                match written {
+                    Ok(n) => timeline(&store, &project, &card, now(), "resolved", &format!("{n} conflict(s) resolved in the built-in resolver, merging into {branch}")),
+                    Err(e) => {
+                        let message = format!("{card}: {e:#}");
+                        let _ = events.blocking_send(Event::Merge(MergeEvent::ResolveFailed { client, project, card, message }));
+                        return;
+                    }
+                }
+            }
             let result = merge::finish(&ctx, &worktree, &branch, pl.base.as_deref().unwrap_or_default())
                 .map(|outcome| {
                     let mut notes = Vec::new();
@@ -190,6 +227,7 @@ impl Daemon {
         let pl = self.open_placement(project, card, branch)?;
         let ctx = self.merge_ctx(project)?;
         merge::cancel(&ctx, Path::new(pl.merge_worktree.as_deref().unwrap_or_default()));
+        let _ = std::fs::remove_file(crate::resolve::saved_path(&self.store.card_dir(project, card), branch));
         self.remove_placement(project, card, branch)?;
         timeline(&self.store, project, card, now(), "merge", &format!("merge into {branch} cancelled"));
         self.send(client, &DaemonMsg::Notice { text: format!("{card}: the merge into {branch} is cancelled") });
@@ -225,6 +263,12 @@ impl Daemon {
                     };
                     self.send(c, &DaemonMsg::Notice { text });
                 }
+            }
+            MergeEvent::Resolver { client, project, card, branch, result } => self.on_resolver_loaded(client, project, card, branch, result),
+            MergeEvent::Fixes { client, project, card, branch, result } => self.on_resolver_fixes(client, project, card, branch, result),
+            MergeEvent::ResolveFailed { client, project, card, message } => {
+                self.busy.remove(&busy_key(&project, &card));
+                self.send(client, &DaemonMsg::Error { message });
             }
         }
     }
@@ -272,13 +316,13 @@ impl Daemon {
             Outcome::Conflicts { worktree, base, files } => {
                 let count = files.len() as u32;
                 timeline(&self.store, project, card, at, "conflicts", &format!("{count} conflicted file(s) merging into {branch}: {}", files.join(", ")));
-                let text = format!("{card}: {count} conflict(s) merging into {branch}. On the card: R opens them in the editor, C commits once resolved, X cancels");
+                let text = format!("{card}: {count} conflict(s) merging into {branch}. On the card: R resolves them (E in the editor), C commits once resolved, X cancels");
                 (open(PlacementState::Conflicts { count }, worktree, base), text)
             }
             Outcome::HookFailed { worktree, base, output } => {
                 let first = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("").to_string();
                 timeline(&self.store, project, card, at, "merge", &format!("a hook stopped the merge into {branch}: {first}"));
-                let text = format!("{card}: a git hook stopped the merge into {branch}: {first}. Fix it (R), then C");
+                let text = format!("{card}: a git hook stopped the merge into {branch}: {first}. Fix it (E opens the editor), then C");
                 (open(PlacementState::HookFailed { output }, worktree, base), text)
             }
             Outcome::Blocked { worktree, base, reason } => {
@@ -287,6 +331,10 @@ impl Daemon {
             }
         };
         let merged = placement.state.is_in();
+        if merged {
+            // The resolver's saved choices are done with.
+            let _ = std::fs::remove_file(crate::resolve::saved_path(&self.store.card_dir(project, card), branch));
+        }
         self.set_placement(project, card, placement)?;
         if let (true, Some(home)) = (merged, home) {
             self.move_home(project, card, &home)?;
