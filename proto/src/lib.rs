@@ -5,6 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use tasktrail_core::model::{
+    Board, BoardId, BoardKind, CardId, CardMeta, CardStage, ProjectId, ProjectMeta, Stage, TimelineEvent,
+};
+
 /// Bumped when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 1;
 
@@ -51,6 +55,22 @@ pub enum ClientMsg {
     Ping { id: u64 },
     Status,
     Shutdown,
+
+    // --- projects, boards, cards (build step 2) ---
+    /// Open the project of the repo `path` is in; the client then gets its changes.
+    OpenProject { path: String },
+    /// `tasktrail init`: register the repo `path` is in as a project.
+    InitProject { path: String },
+    CloseProject { project: ProjectId },
+    CreateCard { project: ProjectId, title: String, story: String },
+    UpdateCard { project: ProjectId, card: CardId, title: Option<String>, story: Option<String> },
+    /// Move to `board` at `index` (None: the bottom).
+    MoveCard { project: ProjectId, card: CardId, board: BoardId, index: Option<u32> },
+    DeleteCard { project: ProjectId, card: CardId },
+    /// Story, plan and timeline, read when a card is opened.
+    GetCard { project: ProjectId, card: CardId },
+    AddBoard { project: ProjectId, branch: String, stage: Stage },
+    RemoveBoard { project: ProjectId, board: BoardId },
 }
 
 /// Daemon → client.
@@ -69,6 +89,24 @@ pub enum DaemonMsg {
     Pong { id: u64 },
     Status(DaemonStatus),
     Error { message: String },
+
+    // --- projects, boards, cards (build step 2) ---
+    /// The whole project, once, when it is opened. Changes follow as the messages below.
+    ProjectOpened { project: ProjectView },
+    /// The path is not in a git repo, or the repo is not a TaskTrail project yet.
+    NoProject { path: String, repo_root: Option<String>, reason: String },
+    ProjectInitialized { project: ProjectMeta, created: bool },
+    BoardsChanged { project: ProjectId, boards: Vec<Board> },
+    CardChanged { project: ProjectId, card: CardMeta },
+    CardRemoved { project: ProjectId, card: CardId },
+    CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectView {
+    pub meta: ProjectMeta,
+    pub boards: Vec<Board>,
+    pub cards: Vec<CardMeta>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

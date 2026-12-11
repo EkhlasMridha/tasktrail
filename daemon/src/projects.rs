@@ -1,0 +1,289 @@
+//! Projects in the daemon: opening, `tasktrail init`, and card and board changes.
+//!
+//! The daemon is the only writer of project data (PLAN.md, section 3). Each change is
+//! applied in memory, saved, and sent to every front end that has the project open.
+//! Finding a repo runs git, so it happens off the event loop.
+
+use std::collections::HashSet;
+
+use anyhow::{Context, Result};
+use tasktrail_core::model::{now, ProjectMeta, TimelineEvent};
+use tasktrail_core::project::ProjectState;
+use tasktrail_core::repo;
+use tasktrail_proto::{ClientMsg, DaemonMsg, ProjectId, ProjectView};
+use tracing::{info, warn};
+
+use crate::state::{ClientId, Daemon, Event};
+
+pub struct Loaded {
+    pub state: ProjectState,
+    pub subscribers: HashSet<ClientId>,
+}
+
+/// What looking up a path found.
+pub enum Found {
+    Project(Box<ProjectState>),
+    /// A git repo that is not a TaskTrail project yet.
+    NotInitialized { repo_root: String },
+    Initialized { state: Box<ProjectState>, created: bool },
+    Failed(String),
+}
+
+impl Daemon {
+    pub(crate) fn on_project_message(&mut self, client: ClientId, msg: ClientMsg) {
+        let result = match msg {
+            ClientMsg::OpenProject { path } => {
+                self.find_project(client, path, false);
+                Ok(())
+            }
+            ClientMsg::InitProject { path } => {
+                self.find_project(client, path, true);
+                Ok(())
+            }
+            ClientMsg::CloseProject { project } => {
+                self.unsubscribe(client, &project);
+                Ok(())
+            }
+            ClientMsg::CreateCard { project, title, story } => self.create_card(&project, &title, &story),
+            ClientMsg::UpdateCard { project, card, title, story } => {
+                self.update_card(&project, &card, title.as_deref(), story.as_deref())
+            }
+            ClientMsg::MoveCard { project, card, board, index } => {
+                self.move_card(&project, &card, &board, index.map(|i| i as usize))
+            }
+            ClientMsg::DeleteCard { project, card } => self.delete_card(&project, &card),
+            ClientMsg::GetCard { project, card } => self.card_detail(client, &project, &card),
+            ClientMsg::AddBoard { project, branch, stage } => self.change_boards(&project, |p| {
+                p.add_destination(&branch, stage).map(|_| ())
+            }),
+            ClientMsg::RemoveBoard { project, board } => {
+                self.change_boards(&project, |p| p.remove_board(&board).map(|_| ()))
+            }
+            other => {
+                warn!(?other, "message not handled");
+                Ok(())
+            }
+        };
+        if let Err(e) = result {
+            self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
+        }
+    }
+
+    /// Looks up the repo of `path` (git, disk) on a blocking thread.
+    fn find_project(&mut self, client: ClientId, path: String, init: bool) {
+        let store = self.store.clone();
+        let events = self.events.clone();
+        let loaded: HashSet<ProjectId> = self.projects.keys().cloned().collect();
+        tokio::task::spawn_blocking(move || {
+            let found = match repo::discover(std::path::Path::new(&path)) {
+                Err(e) => Found::Failed(format!("{e:#}")),
+                Ok(info) if store.exists(&info.id) => {
+                    let state = if loaded.contains(&info.id) {
+                        // Already in memory: the event loop uses its own copy.
+                        Ok(ProjectState::new(meta_of(&info)))
+                    } else {
+                        store.load(&info.id)
+                    };
+                    match state {
+                        Ok(state) if init => Found::Initialized { state: Box::new(state), created: false },
+                        Ok(state) => Found::Project(Box::new(state)),
+                        Err(e) => Found::Failed(format!("{e:#}")),
+                    }
+                }
+                Ok(info) if init => {
+                    let state = ProjectState::new(meta_of(&info));
+                    match store.create(&state) {
+                        Ok(()) => Found::Initialized { state: Box::new(state), created: true },
+                        Err(e) => Found::Failed(format!("{e:#}")),
+                    }
+                }
+                Ok(info) => Found::NotInitialized { repo_root: info.primary.display().to_string() },
+            };
+            let _ = events.blocking_send(Event::ProjectFound { client, path, found });
+        });
+    }
+
+    pub(crate) fn on_project_found(&mut self, client: ClientId, path: String, found: Found) {
+        match found {
+            Found::Failed(reason) => {
+                self.send(client, &DaemonMsg::NoProject { path, repo_root: None, reason })
+            }
+            Found::NotInitialized { repo_root } => self.send(
+                client,
+                &DaemonMsg::NoProject {
+                    path,
+                    repo_root: Some(repo_root),
+                    reason: "this repo is not a TaskTrail project yet".into(),
+                },
+            ),
+            Found::Initialized { state, created } => {
+                // Not kept in memory: nobody has it open yet.
+                let meta = state.meta.clone();
+                if created {
+                    info!(project = meta.id, path = meta.repo_path, "project created");
+                }
+                self.send(client, &DaemonMsg::ProjectInitialized { project: meta, created });
+            }
+            Found::Project(state) => {
+                let id = self.adopt(*state).state.meta.id.clone();
+                let loaded = self.projects.get_mut(&id).expect("just adopted");
+                loaded.subscribers.insert(client);
+                let view = ProjectView {
+                    meta: loaded.state.meta.clone(),
+                    boards: loaded.state.boards.clone(),
+                    cards: loaded.state.cards.values().cloned().collect(),
+                };
+                self.send(client, &DaemonMsg::ProjectOpened { project: view });
+            }
+        }
+    }
+
+    /// Keeps the copy already in memory, if there is one.
+    fn adopt(&mut self, state: ProjectState) -> &Loaded {
+        let id = state.meta.id.clone();
+        self.projects.entry(id).or_insert_with(|| Loaded { state, subscribers: HashSet::new() })
+    }
+
+    fn unsubscribe(&mut self, client: ClientId, project: &str) {
+        if let Some(p) = self.projects.get_mut(project) {
+            p.subscribers.remove(&client);
+            // Nobody looking: free the memory; it is read again on the next open.
+            // (Running agents will keep a project loaded once they exist, step 5.)
+            if p.subscribers.is_empty() {
+                self.projects.remove(project);
+            }
+        }
+    }
+
+    pub(crate) fn leave_projects(&mut self, client: ClientId) {
+        let ids: Vec<ProjectId> = self.projects.keys().cloned().collect();
+        for id in ids {
+            self.unsubscribe(client, &id);
+        }
+    }
+
+    fn project_mut(&mut self, id: &str) -> Result<&mut Loaded> {
+        self.projects.get_mut(id).with_context(|| format!("project {id} is not open"))
+    }
+
+    fn notify(&mut self, project: &str, msgs: &[DaemonMsg]) {
+        let Some(p) = self.projects.get(project) else { return };
+        let subscribers: Vec<ClientId> = p.subscribers.iter().copied().collect();
+        for m in msgs {
+            self.send_to(&subscribers, m);
+        }
+    }
+
+    fn create_card(&mut self, project: &str, title: &str, story: &str) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let at = now();
+        let card = p.state.create_card(title, at)?;
+        store.save_card(project, &card)?;
+        store.write_story(project, &card.id, story)?;
+        store.save_boards(&p.state)?;
+        timeline(&store, project, &card.id, at, "created", "local task");
+        let boards = p.state.boards.clone();
+        self.notify(project, &[
+            DaemonMsg::CardChanged { project: project.into(), card },
+            DaemonMsg::BoardsChanged { project: project.into(), boards },
+        ]);
+        Ok(())
+    }
+
+    fn update_card(&mut self, project: &str, card: &str, title: Option<&str>, story: Option<&str>) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let at = now();
+        let mut meta = p.state.touch_card(card, at)?;
+        if let Some(title) = title {
+            if title.trim() != meta.title {
+                meta = p.state.rename_card(card, title, at)?;
+                timeline(&store, project, card, at, "renamed", &meta.title);
+            }
+        }
+        if let Some(story) = story {
+            store.write_story(project, card, story)?;
+            timeline(&store, project, card, at, "story edited", "");
+        }
+        store.save_card(project, &meta)?;
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        Ok(())
+    }
+
+    fn move_card(&mut self, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let at = now();
+        let (meta, from) = p.state.move_card(card, board, index, at)?;
+        store.save_card(project, &meta)?;
+        store.save_boards(&p.state)?;
+        if from != meta.home_board {
+            let name = |id: &str| p.state.board(id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string());
+            timeline(&store, project, card, at, "moved", &format!("{} → {}", name(&from), name(&meta.home_board)));
+        }
+        let boards = p.state.boards.clone();
+        self.notify(project, &[
+            DaemonMsg::CardChanged { project: project.into(), card: meta },
+            DaemonMsg::BoardsChanged { project: project.into(), boards },
+        ]);
+        Ok(())
+    }
+
+    fn delete_card(&mut self, project: &str, card: &str) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        p.state.delete_card(card)?;
+        store.save_boards(&p.state)?;
+        store.delete_card(project, card)?;
+        let boards = p.state.boards.clone();
+        self.notify(project, &[
+            DaemonMsg::CardRemoved { project: project.into(), card: card.into() },
+            DaemonMsg::BoardsChanged { project: project.into(), boards },
+        ]);
+        Ok(())
+    }
+
+    fn card_detail(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let meta = p.state.cards.get(card).cloned().with_context(|| format!("no card {card}"))?;
+        let msg = DaemonMsg::CardDetail {
+            project: project.into(),
+            story: store.read_story(project, card),
+            plan: store.read_plan(project, card),
+            timeline: store.read_timeline(project, card),
+            card: meta,
+        };
+        self.send(client, &msg);
+        Ok(())
+    }
+
+    fn change_boards(&mut self, project: &str, change: impl FnOnce(&mut ProjectState) -> Result<()>) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        change(&mut p.state)?;
+        store.save_boards(&p.state)?;
+        let boards = p.state.boards.clone();
+        self.notify(project, &[DaemonMsg::BoardsChanged { project: project.into(), boards }]);
+        Ok(())
+    }
+}
+
+fn meta_of(info: &repo::RepoInfo) -> ProjectMeta {
+    ProjectMeta {
+        id: info.id.clone(),
+        name: info.name.clone(),
+        repo_path: info.primary.display().to_string(),
+        origin: info.origin.clone(),
+        created_at: now(),
+    }
+}
+
+/// History is best effort: a failed write must not undo the change itself.
+fn timeline(store: &tasktrail_core::store::Store, project: &str, card: &str, at: u64, kind: &str, detail: &str) {
+    let event = TimelineEvent { at, kind: kind.into(), detail: detail.into() };
+    if let Err(e) = store.append_timeline(project, card, &event) {
+        warn!(card, "timeline not written: {e:#}");
+    }
+}

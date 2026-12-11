@@ -7,6 +7,7 @@ mod grid;
 mod hooks;
 mod mem;
 mod notify;
+mod projects;
 mod pty;
 mod replies;
 mod server;

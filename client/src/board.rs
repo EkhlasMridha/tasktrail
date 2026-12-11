@@ -1,0 +1,125 @@
+//! A front end's copy of the open project, kept up to date from daemon messages, and the
+//! view model the board screen draws.
+
+use std::collections::HashMap;
+
+use tasktrail_proto::{Board, BoardKind, CardId, CardMeta, ProjectMeta, ProjectView};
+
+#[derive(Debug, Clone)]
+pub struct ProjectModel {
+    pub meta: ProjectMeta,
+    pub boards: Vec<Board>,
+    pub cards: HashMap<CardId, CardMeta>,
+}
+
+/// One column of the board screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Column {
+    pub board_id: String,
+    pub name: String,
+    /// "dev", "staging", ... for destination boards.
+    pub stage: Option<&'static str>,
+    pub cards: Vec<CardRow>,
+    /// Cards on the board before filtering.
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardRow {
+    pub id: CardId,
+    pub title: String,
+}
+
+impl ProjectModel {
+    pub fn new(view: ProjectView) -> Self {
+        ProjectModel {
+            meta: view.meta,
+            boards: view.boards,
+            cards: view.cards.into_iter().map(|c| (c.id.clone(), c)).collect(),
+        }
+    }
+
+    /// The columns to draw. `filter` keeps cards whose id or title contains it (any case).
+    pub fn columns(&self, filter: &str) -> Vec<Column> {
+        let filter = filter.trim().to_lowercase();
+        self.boards
+            .iter()
+            .map(|b| {
+                let cards = b
+                    .card_ids
+                    .iter()
+                    .filter_map(|id| self.cards.get(id))
+                    .filter(|c| {
+                        filter.is_empty()
+                            || c.title.to_lowercase().contains(&filter)
+                            || c.id.to_lowercase().contains(&filter)
+                    })
+                    .map(|c| CardRow { id: c.id.clone(), title: c.title.clone() })
+                    .collect();
+                Column {
+                    board_id: b.id.clone(),
+                    name: b.name.clone(),
+                    stage: match &b.kind {
+                        BoardKind::Destination { stage, .. } => Some(stage.label()),
+                        _ => None,
+                    },
+                    cards,
+                    total: b.card_ids.len(),
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tasktrail_core::project::ProjectState;
+
+    pub fn sample(cards: usize) -> ProjectModel {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "p".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+        });
+        p.add_destination("financfy-dev", tasktrail_proto::Stage::Dev).unwrap();
+        for i in 0..cards {
+            let c = p.create_card(&format!("Task number {i}"), i as u64).unwrap();
+            if i % 3 == 1 {
+                p.move_card(&c.id, "wip", None, 0).unwrap();
+            }
+        }
+        ProjectModel::new(ProjectView {
+            meta: p.meta.clone(),
+            boards: p.boards.clone(),
+            cards: p.cards.values().cloned().collect(),
+        })
+    }
+
+    #[test]
+    fn columns_and_filter() {
+        let m = sample(6);
+        let cols = m.columns("");
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0].cards.len() + cols[1].cards.len(), 6);
+        assert_eq!(cols[2].stage, Some("dev"));
+        let cols = m.columns("NUMBER 4");
+        assert_eq!(cols.iter().map(|c| c.cards.len()).sum::<usize>(), 1);
+        assert_eq!(cols[0].total, 4);
+    }
+
+    /// PLAN.md, section 2: a project with 1,000 cards is no slower to use than one with 10.
+    #[test]
+    fn a_thousand_cards_build_quickly() {
+        let m = sample(1000);
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            std::hint::black_box(m.columns(""));
+        }
+        let per_frame = t.elapsed() / 10;
+        // Debug build; release is several times faster. A frame is 16 ms.
+        assert!(per_frame.as_millis() < 16, "board view for 1,000 cards took {per_frame:?}");
+    }
+}

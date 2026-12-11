@@ -1,13 +1,18 @@
-//! Front-end state and behavior for build step 1: a list of agent sessions and the live
-//! window of one of them. Boards and cards replace the list in step 2.
+//! Front-end state and behavior: the board, a card's details, dialogs, and the agent
+//! sessions with their live window.
 //!
 //! The front end feeds in daemon messages, keys and its window size, draws what is here,
-//! and sends the returned messages. All decisions live here, so a GPUI app behaves the same.
+//! and sends the returned messages. All decisions live here, so a GPUI app behaves the same
+//! (PLAN.md, section 3).
 
-use tasktrail_proto::{ClientMsg, DaemonMsg, SessionId, SessionInfo};
+use tasktrail_proto::{
+    BoardId, CardId, ClientMsg, DaemonMsg, SessionId, SessionInfo, Stage, TimelineEvent,
+};
 
+use crate::board::{Column, ProjectModel};
 use crate::keys::{terminal_bytes, Key, KeyCode};
 use crate::term::TermView;
+use crate::text::{TextArea, TextInput};
 
 /// What the front end should do after an input.
 #[derive(Debug, Clone, PartialEq)]
@@ -24,31 +29,141 @@ pub enum NewSession {
     Shell,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Screen {
+    #[default]
+    Board,
+    /// The selected card's details.
+    Card,
+    /// Agent sessions (build step 1); they move onto cards in step 5.
+    Sessions,
+}
+
+#[derive(Debug, Clone, Default)]
+pub enum ProjectStatus {
+    #[default]
+    Loading,
+    Open(ProjectModel),
+    /// Not in a git repo, or the repo is not a project yet.
+    Missing { reason: String, repo_root: Option<String> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    Title,
+    Story,
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskForm {
+    /// The card being edited; `None` for a new task.
+    pub editing: Option<CardId>,
+    pub title: TextInput,
+    pub story: TextArea,
+    pub focus: Field,
+    /// Waiting for the card's story before it can be edited.
+    pub loading: bool,
+}
+
+pub const STAGES: [Stage; 4] = [Stage::Dev, Stage::Staging, Stage::Production, Stage::Other];
+
+#[derive(Debug, Clone)]
+pub enum Dialog {
+    Task(TaskForm),
+    ConfirmDelete { card: CardId, title: String },
+    AddBoard { branch: TextInput, stage: usize },
+    ConfirmRemoveBoard { board: BoardId, name: String },
+    Help,
+}
+
+/// Picking a board for the selected card (`m`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Moving {
+    pub card: CardId,
+    pub target: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CardView {
+    pub id: CardId,
+    pub story: Option<String>,
+    pub plan: Option<String>,
+    pub timeline: Vec<TimelineEvent>,
+    pub scroll: u16,
+}
+
 #[derive(Debug, Default)]
 pub struct App {
+    // --- project and board ---
+    /// The folder TaskTrail was started in.
+    pub path: Option<String>,
+    pub project: ProjectStatus,
+    pub screen: Screen,
+    pub dialog: Option<Dialog>,
+    /// Selected column, and the selected row in each column.
+    pub col: usize,
+    rows: Vec<usize>,
+    /// The card the selection follows when the board changes.
+    focus: Option<CardId>,
+    pub filter: TextInput,
+    pub filtering: bool,
+    pub moving: Option<Moving>,
+    pub card: Option<CardView>,
+
+    // --- agent sessions ---
     pub sessions: Vec<SessionInfo>,
     pub selected: usize,
     /// The session whose live window is open, if any.
     pub attached: Option<SessionId>,
     pub term: TermView,
-    /// One line of feedback for the status bar.
-    pub message: Option<String>,
-    pub daemon_pid: Option<u32>,
     /// Size the front end can give the live window: (cols, rows).
     term_area: (u16, u16),
     /// Session to open as soon as the session list arrives (`tasktrail open <link>`).
     pending_open: Option<SessionId>,
-    pub cwd: Option<String>,
+
+    /// One line of feedback for the status bar.
+    pub message: Option<String>,
+    pub daemon_pid: Option<u32>,
 }
 
 impl App {
-    pub fn new(cwd: Option<String>, open: Option<SessionId>) -> Self {
-        App { cwd, pending_open: open, ..App::default() }
+    pub fn new(path: Option<String>, open: Option<SessionId>) -> Self {
+        App { path, pending_open: open, ..App::default() }
     }
 
     /// Messages to send right after connecting.
     pub fn on_connect(&self) -> Vec<Effect> {
-        vec![Effect::Send(ClientMsg::ListSessions)]
+        let mut out = vec![Effect::Send(ClientMsg::ListSessions)];
+        if let Some(path) = &self.path {
+            out.push(Effect::Send(ClientMsg::OpenProject { path: path.clone() }));
+        }
+        out
+    }
+
+    pub fn model(&self) -> Option<&ProjectModel> {
+        match &self.project {
+            ProjectStatus::Open(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    fn project_id(&self) -> Option<String> {
+        self.model().map(|m| m.meta.id.clone())
+    }
+
+    /// The board columns as they are drawn (filter applied).
+    pub fn columns(&self) -> Vec<Column> {
+        self.model().map(|m| m.columns(&self.filter.text())).unwrap_or_default()
+    }
+
+    /// Selected row in column `col`.
+    pub fn row(&self, col: usize) -> usize {
+        self.rows.get(col).copied().unwrap_or(0)
+    }
+
+    pub fn selected_card(&self) -> Option<CardId> {
+        let cols = self.columns();
+        cols.get(self.col)?.cards.get(self.row(self.col)).map(|c| c.id.clone())
     }
 
     pub fn selected_session(&self) -> Option<&SessionInfo> {
@@ -60,29 +175,85 @@ impl App {
         self.sessions.iter().find(|s| &s.id == id)
     }
 
+    // --- daemon messages -----------------------------------------------------------
+
     /// Applies a daemon message. Returns what to send in reply and whether the screen
     /// changed (the front end redraws only then).
     pub fn on_daemon(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
         let mut effects = Vec::new();
         match msg {
             DaemonMsg::Welcome { pid, .. } => self.daemon_pid = Some(pid),
+
+            DaemonMsg::ProjectOpened { project } => {
+                self.project = ProjectStatus::Open(ProjectModel::new(project));
+                self.fix_selection();
+            }
+            DaemonMsg::NoProject { reason, repo_root, .. } => {
+                self.project = ProjectStatus::Missing { reason, repo_root };
+            }
+            DaemonMsg::ProjectInitialized { project, created } => {
+                self.message = Some(if created {
+                    format!("{} is now a TaskTrail project.", project.name)
+                } else {
+                    format!("{} was already a TaskTrail project.", project.name)
+                });
+                if let Some(path) = &self.path {
+                    effects.push(Effect::Send(ClientMsg::OpenProject { path: path.clone() }));
+                }
+            }
+            DaemonMsg::BoardsChanged { project, boards } => {
+                let Some(m) = self.model_mut(&project) else { return (effects, false) };
+                m.boards = boards;
+                self.fix_selection();
+            }
+            DaemonMsg::CardChanged { project, card } => {
+                let Some(m) = self.model_mut(&project) else { return (effects, false) };
+                m.cards.insert(card.id.clone(), card);
+            }
+            DaemonMsg::CardRemoved { project, card } => {
+                let Some(m) = self.model_mut(&project) else { return (effects, false) };
+                m.cards.remove(&card);
+                if self.card.as_ref().map(|c| &c.id) == Some(&card) {
+                    self.card = None;
+                    self.screen = Screen::Board;
+                }
+                if self.focus.as_ref() == Some(&card) {
+                    self.focus = None;
+                }
+                self.fix_selection();
+            }
+            DaemonMsg::CardDetail { card, story, plan, timeline, .. } => {
+                if let Some(view) = self.card.as_mut().filter(|v| v.id == card.id) {
+                    view.story = Some(story.clone());
+                    view.plan = plan;
+                    view.timeline = timeline;
+                }
+                if let Some(Dialog::Task(form)) = &mut self.dialog {
+                    if form.loading && form.editing.as_ref() == Some(&card.id) {
+                        form.loading = false;
+                        form.title = TextInput::new(&card.title);
+                        form.story = TextArea::new(&story);
+                    }
+                }
+            }
+
             DaemonMsg::Sessions { list } => {
                 self.sessions = list;
-                self.clamp_selection();
+                self.clamp_session();
                 if let Some(id) = self.pending_open.take() {
-                    effects.extend(self.open(id));
+                    effects.extend(self.open_session(id));
                 }
             }
             DaemonMsg::SessionStarted { info } => {
                 let id = info.id.clone();
                 self.upsert(info);
                 // A session this front end just asked for: open it.
-                effects.extend(self.open(id));
+                effects.extend(self.open_session(id));
             }
             DaemonMsg::SessionChanged { info } => self.upsert(info),
             DaemonMsg::SessionGone { session } => {
                 self.sessions.retain(|s| s.id != session);
-                self.clamp_selection();
+                self.clamp_session();
                 if self.attached.as_ref() == Some(&session) {
                     self.attached = None;
                 }
@@ -99,20 +270,457 @@ impl App {
                 }
                 self.term.apply_rows(rows, cursor);
             }
-            DaemonMsg::OpenSession { session } => effects.extend(self.open(session)),
-            DaemonMsg::Error { message } => self.message = Some(message),
+            DaemonMsg::OpenSession { session } => effects.extend(self.open_session(session)),
+            DaemonMsg::Error { message } => {
+                self.message = Some(message);
+                if let Some(Dialog::Task(form)) = &mut self.dialog {
+                    form.loading = false;
+                }
+            }
             DaemonMsg::Pong { .. } | DaemonMsg::Status(_) => return (effects, false),
         }
         (effects, true)
     }
 
+    fn model_mut(&mut self, project: &str) -> Option<&mut ProjectModel> {
+        match &mut self.project {
+            ProjectStatus::Open(m) if m.meta.id == project => Some(m),
+            _ => None,
+        }
+    }
+
+    /// Keeps the selection on the same card after the board changed, else in range.
+    fn fix_selection(&mut self) {
+        let cols = self.columns();
+        self.rows.resize(cols.len(), 0);
+        if let Some(focus) = &self.focus {
+            for (c, col) in cols.iter().enumerate() {
+                if let Some(r) = col.cards.iter().position(|card| &card.id == focus) {
+                    self.col = c;
+                    self.rows[c] = r;
+                    return;
+                }
+            }
+        }
+        self.col = self.col.min(cols.len().saturating_sub(1));
+        for (c, col) in cols.iter().enumerate() {
+            self.rows[c] = self.rows[c].min(col.cards.len().saturating_sub(1));
+        }
+    }
+
+    fn set_row(&mut self, col: usize, row: usize) {
+        if self.rows.len() <= col {
+            self.rows.resize(col + 1, 0);
+        }
+        self.rows[col] = row;
+        self.focus = self.selected_card();
+    }
+
+    // --- keys ----------------------------------------------------------------------
+
     pub fn on_key(&mut self, key: Key) -> Vec<Effect> {
         if self.attached.is_some() {
             return self.on_key_attached(key);
         }
+        if self.dialog.is_some() {
+            return self.on_key_dialog(key);
+        }
+        if self.filtering {
+            return self.on_key_filter(key);
+        }
+        if self.moving.is_some() {
+            return self.on_key_moving(key);
+        }
         self.message = None;
+        match self.screen {
+            Screen::Sessions => self.on_key_sessions(key),
+            Screen::Card => self.on_key_card(key),
+            Screen::Board => match &self.project {
+                ProjectStatus::Open(_) => self.on_key_board(key),
+                _ => self.on_key_no_project(key),
+            },
+        }
+    }
+
+    fn on_key_no_project(&mut self, key: Key) -> Vec<Effect> {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => vec![Effect::Quit],
+            KeyCode::Char('a') => {
+                self.screen = Screen::Sessions;
+                vec![]
+            }
+            KeyCode::Char('i') => match (&self.project, &self.path) {
+                (ProjectStatus::Missing { repo_root: Some(_), .. }, Some(path)) => {
+                    vec![Effect::Send(ClientMsg::InitProject { path: path.clone() })]
+                }
+                _ => vec![],
+            },
+            _ => vec![],
+        }
+    }
+
+    fn on_key_board(&mut self, key: Key) -> Vec<Effect> {
+        let cols = self.columns();
+        if cols.is_empty() {
+            return vec![];
+        }
+        let shift = key.mods.shift;
+        let row = self.row(self.col);
+        let len = cols[self.col].cards.len();
+        match key.code {
+            KeyCode::Char('q') => return vec![Effect::Quit],
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char('a') => self.screen = Screen::Sessions,
+
+            // Move the card with Shift+arrows (or H J K L).
+            KeyCode::Left if shift => return self.shift_card(-1),
+            KeyCode::Right if shift => return self.shift_card(1),
+            KeyCode::Up if shift => return self.reorder_card(-1),
+            KeyCode::Down if shift => return self.reorder_card(1),
+            KeyCode::Char('H') => return self.shift_card(-1),
+            KeyCode::Char('L') => return self.shift_card(1),
+            KeyCode::Char('K') => return self.reorder_card(-1),
+            KeyCode::Char('J') => return self.reorder_card(1),
+
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.col = self.col.saturating_sub(1);
+                self.focus = self.selected_card();
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.col = (self.col + 1).min(cols.len() - 1);
+                self.focus = self.selected_card();
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.set_row(self.col, row.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Char('j') => self.set_row(self.col, (row + 1).min(len.saturating_sub(1))),
+            KeyCode::Home | KeyCode::Char('g') => self.set_row(self.col, 0),
+            KeyCode::End | KeyCode::Char('G') => self.set_row(self.col, len.saturating_sub(1)),
+
+            KeyCode::Char('n') => {
+                self.dialog = Some(Dialog::Task(TaskForm {
+                    editing: None,
+                    title: TextInput::default(),
+                    story: TextArea::default(),
+                    focus: Field::Title,
+                    loading: false,
+                }))
+            }
+            KeyCode::Enter => return self.open_card(),
+            KeyCode::Char('e') => return self.edit_card(),
+            KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
+            KeyCode::Char('m') => {
+                if let Some(card) = self.selected_card() {
+                    self.moving = Some(Moving { card, target: self.col });
+                }
+            }
+            KeyCode::Char('/') => self.filtering = true,
+            KeyCode::Esc if !self.filter.is_empty() => {
+                self.filter = TextInput::default();
+                self.fix_selection();
+            }
+            KeyCode::Char('b') => self.dialog = Some(Dialog::AddBoard { branch: TextInput::default(), stage: 0 }),
+            KeyCode::Char('B') => {
+                let col = &cols[self.col];
+                if col.stage.is_some() {
+                    self.dialog = Some(Dialog::ConfirmRemoveBoard { board: col.board_id.clone(), name: col.name.clone() });
+                } else {
+                    self.message = Some("Only destination boards can be removed.".into());
+                }
+            }
+            KeyCode::F(5) => {
+                if let Some(path) = &self.path {
+                    return vec![Effect::Send(ClientMsg::OpenProject { path: path.clone() })];
+                }
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// Moves the selected card to the board `delta` columns away, keeping it selected.
+    fn shift_card(&mut self, delta: isize) -> Vec<Effect> {
+        let cols = self.columns();
+        let Some(card) = self.selected_card() else { return vec![] };
+        let target = self.col as isize + delta;
+        if target < 0 || target as usize >= cols.len() {
+            return vec![];
+        }
+        self.focus = Some(card.clone());
+        self.move_to(card, cols[target as usize].board_id.clone(), None)
+    }
+
+    /// Moves the selected card up or down within its board.
+    fn reorder_card(&mut self, delta: isize) -> Vec<Effect> {
+        let Some(card) = self.selected_card() else { return vec![] };
+        let Some(m) = self.model() else { return vec![] };
+        let cols = self.columns();
+        let board_id = cols[self.col].board_id.clone();
+        let Some(board) = m.boards.iter().find(|b| b.id == board_id) else { return vec![] };
+        let Some(pos) = board.card_ids.iter().position(|c| *c == card) else { return vec![] };
+        let new = pos as isize + delta;
+        if new < 0 || new as usize >= board.card_ids.len() {
+            return vec![];
+        }
+        self.focus = Some(card.clone());
+        self.move_to(card, board_id, Some(new as u32))
+    }
+
+    fn move_to(&mut self, card: CardId, board: BoardId, index: Option<u32>) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        vec![Effect::Send(ClientMsg::MoveCard { project, card, board, index })]
+    }
+
+    fn open_card(&mut self) -> Vec<Effect> {
+        let (Some(card), Some(project)) = (self.selected_card(), self.project_id()) else { return vec![] };
+        self.card = Some(CardView { id: card.clone(), ..CardView::default() });
+        self.screen = Screen::Card;
+        vec![Effect::Send(ClientMsg::GetCard { project, card })]
+    }
+
+    fn edit_card(&mut self) -> Vec<Effect> {
+        let card = match (&self.screen, &self.card) {
+            (Screen::Card, Some(view)) => view.id.clone(),
+            _ => match self.selected_card() {
+                Some(c) => c,
+                None => return vec![],
+            },
+        };
+        let Some(project) = self.project_id() else { return vec![] };
+        let title = self.model().and_then(|m| m.cards.get(&card)).map(|c| c.title.clone()).unwrap_or_default();
+        // The story is read from the daemon first, unless the card is already open.
+        let story = self.card.as_ref().filter(|v| v.id == card).and_then(|v| v.story.clone());
+        let loading = story.is_none();
+        self.dialog = Some(Dialog::Task(TaskForm {
+            editing: Some(card.clone()),
+            title: TextInput::new(&title),
+            story: TextArea::new(story.as_deref().unwrap_or("")),
+            focus: Field::Title,
+            loading,
+        }));
+        if loading {
+            vec![Effect::Send(ClientMsg::GetCard { project, card })]
+        } else {
+            vec![]
+        }
+    }
+
+    fn ask_delete(&mut self) {
+        let card = match (&self.screen, &self.card) {
+            (Screen::Card, Some(view)) => Some(view.id.clone()),
+            _ => self.selected_card(),
+        };
+        let Some(card) = card else { return };
+        let title = self.model().and_then(|m| m.cards.get(&card)).map(|c| c.title.clone()).unwrap_or_default();
+        self.dialog = Some(Dialog::ConfirmDelete { card, title });
+    }
+
+    fn on_key_card(&mut self, key: Key) -> Vec<Effect> {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
+                self.screen = Screen::Board;
+                self.card = None;
+            }
+            KeyCode::Char('e') => return self.edit_card(),
+            KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
+            KeyCode::Char('m') => {
+                if let Some(view) = self.card.take() {
+                    self.screen = Screen::Board;
+                    self.moving = Some(Moving { card: view.id, target: self.col });
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(v) = &mut self.card {
+                    v.scroll = v.scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(v) = &mut self.card {
+                    v.scroll = v.scroll.saturating_add(1);
+                }
+            }
+            KeyCode::PageUp => {
+                if let Some(v) = &mut self.card {
+                    v.scroll = v.scroll.saturating_sub(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if let Some(v) = &mut self.card {
+                    v.scroll = v.scroll.saturating_add(10);
+                }
+            }
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn on_key_moving(&mut self, key: Key) -> Vec<Effect> {
+        let cols = self.columns();
+        let moving = self.moving.clone().expect("checked by caller");
+        match key.code {
+            KeyCode::Esc => self.moving = None,
+            KeyCode::Left | KeyCode::Char('h') => {
+                self.moving = Some(Moving { target: moving.target.saturating_sub(1), ..moving })
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                self.moving = Some(Moving { target: (moving.target + 1).min(cols.len().saturating_sub(1)), ..moving })
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let target = c as usize - '1' as usize;
+                if target < cols.len() {
+                    self.moving = None;
+                    self.focus = Some(moving.card.clone());
+                    return self.move_to(moving.card, cols[target].board_id.clone(), None);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('m') => {
+                self.moving = None;
+                self.focus = Some(moving.card.clone());
+                if let Some(col) = cols.get(moving.target) {
+                    return self.move_to(moving.card, col.board_id.clone(), None);
+                }
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn on_key_filter(&mut self, key: Key) -> Vec<Effect> {
+        match key.code {
+            KeyCode::Enter => self.filtering = false,
+            KeyCode::Esc => {
+                self.filtering = false;
+                self.filter = TextInput::default();
+            }
+            _ => {
+                self.filter.on_key(&key);
+            }
+        }
+        self.fix_selection();
+        vec![]
+    }
+
+    fn on_key_dialog(&mut self, key: Key) -> Vec<Effect> {
+        let project = self.project_id();
+        let Some(dialog) = self.dialog.as_mut() else { return vec![] };
+        match dialog {
+            Dialog::Help => {
+                self.dialog = None;
+            }
+            Dialog::ConfirmDelete { card, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let card = card.clone();
+                    self.dialog = None;
+                    if let Some(project) = project {
+                        return vec![Effect::Send(ClientMsg::DeleteCard { project, card })];
+                    }
+                }
+                _ => self.dialog = None,
+            },
+            Dialog::ConfirmRemoveBoard { board, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let board = board.clone();
+                    self.dialog = None;
+                    if let Some(project) = project {
+                        return vec![Effect::Send(ClientMsg::RemoveBoard { project, board })];
+                    }
+                }
+                _ => self.dialog = None,
+            },
+            Dialog::AddBoard { branch, stage } => match key.code {
+                KeyCode::Esc => self.dialog = None,
+                KeyCode::Tab | KeyCode::Down => *stage = (*stage + 1) % STAGES.len(),
+                KeyCode::BackTab | KeyCode::Up => *stage = (*stage + STAGES.len() - 1) % STAGES.len(),
+                KeyCode::Enter => {
+                    let branch = branch.text().trim().to_string();
+                    if branch.is_empty() {
+                        return vec![];
+                    }
+                    let stage = STAGES[*stage];
+                    self.dialog = None;
+                    if let Some(project) = project {
+                        return vec![Effect::Send(ClientMsg::AddBoard { project, branch, stage })];
+                    }
+                }
+                _ => {
+                    branch.on_key(&key);
+                }
+            },
+            Dialog::Task(form) => {
+                if form.loading {
+                    if key.code == KeyCode::Esc {
+                        self.dialog = None;
+                    }
+                    return vec![];
+                }
+                let save = (key.mods.ctrl && key.code == KeyCode::Char('s'))
+                    || (form.focus == Field::Title && key.code == KeyCode::Enter);
+                if save {
+                    let title = form.title.text();
+                    if title.trim().is_empty() {
+                        self.message = Some("A task needs a title.".into());
+                        return vec![];
+                    }
+                    let story = form.story.text();
+                    let editing = form.editing.clone();
+                    self.dialog = None;
+                    let Some(project) = project else { return vec![] };
+                    let msg = match editing {
+                        None => ClientMsg::CreateCard { project, title, story },
+                        Some(card) => {
+                            if let Some(v) = self.card.as_mut().filter(|v| v.id == card) {
+                                v.story = Some(story.clone());
+                            }
+                            ClientMsg::UpdateCard { project, card, title: Some(title), story: Some(story) }
+                        }
+                    };
+                    return vec![Effect::Send(msg)];
+                }
+                match key.code {
+                    KeyCode::Esc => self.dialog = None,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        form.focus = if form.focus == Field::Title { Field::Story } else { Field::Title }
+                    }
+                    _ => {
+                        match form.focus {
+                            Field::Title => form.title.on_key(&key),
+                            Field::Story => form.story.on_key(&key),
+                        };
+                    }
+                }
+            }
+        }
+        vec![]
+    }
+
+    /// Pasted text goes to the open text field, or to the attached session.
+    pub fn on_paste(&mut self, text: String) -> Vec<Effect> {
+        if let Some(id) = &self.attached {
+            return vec![Effect::Send(ClientMsg::TermInput { session: id.clone(), data: text })];
+        }
+        match &mut self.dialog {
+            Some(Dialog::Task(form)) if !form.loading => match form.focus {
+                Field::Title => form.title.insert_str(&text.replace(['\r', '\n'], " ")),
+                Field::Story => form.story.insert_str(&text),
+            },
+            Some(Dialog::AddBoard { branch, .. }) => branch.insert_str(text.trim()),
+            _ if self.filtering => {
+                self.filter.insert_str(&text);
+                self.fix_selection();
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    // --- agent sessions (build step 1) ---------------------------------------------
+
+    fn on_key_sessions(&mut self, key: Key) -> Vec<Effect> {
+        match key.code {
+            KeyCode::Char('q') => vec![Effect::Quit],
+            KeyCode::Esc | KeyCode::Char('a') => {
+                self.screen = Screen::Board;
+                vec![]
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 self.selected = self.selected.saturating_sub(1);
                 vec![]
@@ -126,7 +734,7 @@ impl App {
             KeyCode::Enter => match self.selected_session() {
                 Some(s) => {
                     let id = s.id.clone();
-                    self.open(id)
+                    self.open_session(id)
                 }
                 None => vec![],
             },
@@ -143,18 +751,10 @@ impl App {
     fn on_key_attached(&mut self, key: Key) -> Vec<Effect> {
         let id = self.attached.clone().expect("checked by caller");
         if key.is_leave_terminal() {
-            return self.close();
+            return self.close_session();
         }
         match terminal_bytes(&key, false) {
             Some(data) => vec![Effect::Send(ClientMsg::TermInput { session: id, data })],
-            None => vec![],
-        }
-    }
-
-    /// Pasted text goes straight to the attached session.
-    pub fn on_paste(&mut self, text: String) -> Vec<Effect> {
-        match &self.attached {
-            Some(id) => vec![Effect::Send(ClientMsg::TermInput { session: id.clone(), data: text })],
             None => vec![],
         }
     }
@@ -172,7 +772,7 @@ impl App {
         }
     }
 
-    pub fn open(&mut self, id: SessionId) -> Vec<Effect> {
+    pub fn open_session(&mut self, id: SessionId) -> Vec<Effect> {
         let mut effects = Vec::new();
         if self.attached.as_ref() == Some(&id) {
             return effects;
@@ -183,6 +783,8 @@ impl App {
         if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
             self.selected = i;
         }
+        self.screen = Screen::Sessions;
+        self.dialog = None;
         self.term = TermView::default();
         self.attached = Some(id.clone());
         let (cols, rows) = self.term_area;
@@ -194,7 +796,7 @@ impl App {
         effects
     }
 
-    fn close(&mut self) -> Vec<Effect> {
+    fn close_session(&mut self) -> Vec<Effect> {
         let Some(id) = self.attached.take() else { return vec![] };
         self.term = TermView::default();
         vec![
@@ -212,7 +814,7 @@ impl App {
         let n = self.sessions.len() + 1;
         vec![Effect::Send(ClientMsg::StartSession {
             cmd,
-            cwd: self.cwd.clone(),
+            cwd: self.path.clone(),
             title: format!("{title} {n}"),
             cols: cols.max(20),
             rows: rows.max(5),
@@ -226,12 +828,66 @@ impl App {
         }
     }
 
-    fn clamp_selection(&mut self) {
+    fn clamp_session(&mut self) {
         if self.selected >= self.sessions.len() {
             self.selected = self.sessions.len().saturating_sub(1);
         }
     }
+
+    // --- text for the front end ----------------------------------------------------
+
+    /// The key hints for the status bar.
+    pub fn hints(&self) -> &'static str {
+        if self.attached.is_some() {
+            return "Ctrl+] back · every other key goes to the agent";
+        }
+        match &self.dialog {
+            Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Esc cancel",
+            Some(Dialog::AddBoard { .. }) => return "type the branch · ↑↓ stage · Enter add · Esc cancel",
+            Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) => {
+                return "y yes · any other key no"
+            }
+            Some(Dialog::Help) => return "any key closes",
+            None => {}
+        }
+        if self.filtering {
+            return "type to filter · Enter keep · Esc clear";
+        }
+        if self.moving.is_some() {
+            return "←→ pick a board (or 1-9) · Enter move · Esc cancel";
+        }
+        match self.screen {
+            Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
+            Screen::Card => "e edit · m move · d delete · ↑↓ scroll · Esc back",
+            Screen::Board => match self.project {
+                ProjectStatus::Open(_) => {
+                    "←→↑↓ move around · Enter open · n new · e edit · m move · Shift+arrows move card · / filter · ? help · q quit"
+                }
+                ProjectStatus::Missing { repo_root: Some(_), .. } => "i set up this repo · a agent sessions · q quit",
+                _ => "a agent sessions · q quit",
+            },
+        }
+    }
 }
+
+/// Every key, for the help screen (PLAN.md, section 7).
+pub const HELP: &[(&str, &str)] = &[
+    ("← → / h l", "previous / next board"),
+    ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
+    ("Enter", "open the card"),
+    ("n", "new local task"),
+    ("e", "edit the card's title and story"),
+    ("m, then ← → and Enter", "move the card to another board (or m then 1-9)"),
+    ("Shift+← → / H L", "move the card to the next board"),
+    ("Shift+↑ ↓ / K J", "move the card up / down in its board"),
+    ("d", "delete the card"),
+    ("/", "filter cards by title or id; Esc clears"),
+    ("b / B", "add a destination board / remove this one"),
+    ("a", "agent sessions (Claude in a live window)"),
+    ("F5", "reload the project"),
+    ("?", "this help"),
+    ("q", "quit (agents keep running)"),
+];
 
 fn default_shell() -> String {
     if cfg!(windows) {
@@ -251,7 +907,8 @@ pub fn parse_link(link: &str) -> Option<SessionId> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tasktrail_proto::AgentStatus;
+    use tasktrail_core::project::ProjectState;
+    use tasktrail_proto::{AgentStatus, ProjectMeta, ProjectView};
 
     fn info(id: &str) -> SessionInfo {
         SessionInfo {
@@ -263,28 +920,116 @@ mod tests {
         }
     }
 
-    #[test]
-    fn opening_a_session_detaches_the_old_one() {
-        let mut app = App::new(None, None);
-        app.set_term_area(80, 24);
-        app.on_daemon(DaemonMsg::Sessions { list: vec![info("s1"), info("s2")] });
-        app.open("s1".into());
-        let effects = app.open("s2".into());
-        assert_eq!(effects[0], Effect::Send(ClientMsg::Detach { session: "s1".into() }));
-        assert!(effects.contains(&Effect::Send(ClientMsg::Attach { session: "s2".into() })));
-        assert_eq!(app.selected, 1);
+    fn open_app(cards: &[&str]) -> (App, ProjectState) {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+        });
+        for c in cards {
+            p.create_card(c, 0).unwrap();
+        }
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        (app, p)
+    }
+
+    fn key(c: char) -> Key {
+        Key::plain(KeyCode::Char(c))
+    }
+
+    fn sent(effects: &[Effect]) -> Vec<&ClientMsg> {
+        effects.iter().filter_map(|e| if let Effect::Send(m) = e { Some(m) } else { None }).collect()
     }
 
     #[test]
-    fn keys_go_to_the_session_until_ctrl_bracket() {
+    fn new_task_dialog_creates_a_card() {
+        let (mut app, _) = open_app(&[]);
+        app.on_key(key('n'));
+        for c in "Fix login".chars() {
+            app.on_key(key(c));
+        }
+        app.on_key(Key::plain(KeyCode::Tab));
+        app.on_paste("line one\nline two".into());
+        let effects = app.on_key(Key::ctrl('s'));
+        match sent(&effects)[..] {
+            [ClientMsg::CreateCard { title, story, .. }] => {
+                assert_eq!(title, "Fix login");
+                assert_eq!(story, "line one\nline two");
+            }
+            ref other => panic!("{other:?}"),
+        }
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn selection_follows_a_moved_card() {
+        let (mut app, mut p) = open_app(&["a", "b"]);
+        app.on_key(Key::plain(KeyCode::Down));
+        let b = app.selected_card().unwrap();
+        let effects = app.on_key(Key { code: KeyCode::Right, mods: crate::keys::Mods { shift: true, ..Default::default() } });
+        let [ClientMsg::MoveCard { card, board, .. }] = sent(&effects)[..] else { panic!() };
+        assert_eq!((card, board.as_str()), (&b, "wip"));
+        // The daemon confirms; the selection is now on the card in Work in Progress.
+        let (meta, _) = p.move_card(&b, "wip", None, 1).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        assert_eq!(app.col, 1);
+        assert_eq!(app.selected_card(), Some(b));
+    }
+
+    #[test]
+    fn move_mode_picks_a_board() {
+        let (mut app, _) = open_app(&["a"]);
+        app.on_key(key('m'));
+        app.on_key(Key::plain(KeyCode::Right));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::MoveCard { board, .. }] if board == "wip"));
+        assert!(app.moving.is_none());
+    }
+
+    #[test]
+    fn editing_waits_for_the_story() {
+        let (mut app, p) = open_app(&["a"]);
+        let effects = app.on_key(key('e'));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetCard { .. }]));
+        let card = p.cards.values().next().unwrap().clone();
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "old".into(), plan: None, timeline: vec![] });
+        let Some(Dialog::Task(form)) = &app.dialog else { panic!() };
+        assert!(!form.loading);
+        assert_eq!(form.story.text(), "old");
+    }
+
+    #[test]
+    fn filter_and_missing_project() {
+        let (mut app, _) = open_app(&["Login page", "Report export"]);
+        app.on_key(key('/'));
+        for c in "report".chars() {
+            app.on_key(key(c));
+        }
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert_eq!(app.columns()[0].cards.len(), 1);
+
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::NoProject { path: "/r".into(), repo_root: Some("/r".into()), reason: "x".into() });
+        let effects = app.on_key(key('i'));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { .. }]));
+    }
+
+    #[test]
+    fn sessions_keys_go_to_the_agent_until_ctrl_bracket() {
         let mut app = App::new(None, None);
         app.on_daemon(DaemonMsg::Sessions { list: vec![info("s1")] });
-        app.open("s1".into());
-        let e = app.on_key(Key::plain(KeyCode::Char('q')));
+        app.open_session("s1".into());
+        let e = app.on_key(key('q'));
         assert_eq!(e, vec![Effect::Send(ClientMsg::TermInput { session: "s1".into(), data: "q".into() })]);
         app.on_key(Key::ctrl(']'));
         assert!(app.attached.is_none());
-        assert_eq!(app.on_key(Key::plain(KeyCode::Char('q'))), vec![Effect::Quit]);
+        assert_eq!(app.screen, Screen::Sessions);
     }
 
     #[test]

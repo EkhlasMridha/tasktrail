@@ -2,6 +2,7 @@
 
 mod bench;
 mod input;
+mod project;
 mod tools;
 mod tui;
 mod ui;
@@ -18,6 +19,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Make the git repo of the current folder a TaskTrail project.
+    Init,
+    /// The project's destination branch boards.
+    Board {
+        #[command(subcommand)]
+        action: BoardAction,
+    },
     /// Open TaskTrail on a link (what notification clicks run).
     Open { link: String },
     /// The background daemon.
@@ -37,6 +45,21 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+enum BoardAction {
+    /// List the boards.
+    List,
+    /// Add a board for a destination branch (one cards get merged into).
+    Add {
+        branch: String,
+        /// dev, staging, production or other: orders the boards and drives progress.
+        #[arg(long, default_value = "other")]
+        stage: String,
+    },
+    /// Remove a destination branch's board (it must be empty).
+    Remove { branch: String },
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
     /// Show whether the daemon runs, its sessions and memory.
     Status,
@@ -48,6 +71,10 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         None => tui::run(None),
+        Some(Command::Init) => project::init(),
+        Some(Command::Board { action: BoardAction::List }) => project::board_list(),
+        Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, &stage),
+        Some(Command::Board { action: BoardAction::Remove { branch } }) => project::board_remove(branch),
         Some(Command::Open { link }) => match tasktrail_client::app::parse_link(&link) {
             Some(session) => tui::run(Some(session)),
             None => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),

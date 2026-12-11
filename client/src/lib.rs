@@ -4,6 +4,8 @@
 //! their input into [`keys::Key`]s.
 
 pub mod app;
+pub mod board;
 pub mod conn;
 pub mod keys;
 pub mod term;
+pub mod text;

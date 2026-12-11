@@ -1,0 +1,266 @@
+//! A project's boards and cards in memory, and the changes the user can make to them.
+//!
+//! Pure data operations: no files, no git. The daemon applies them, saves what changed
+//! (`store`) and tells the front ends. Git side effects of moves (worktrees, merges) come in
+//! later build steps.
+
+use std::collections::HashMap;
+
+use anyhow::{bail, Context, Result};
+
+use crate::model::*;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectState {
+    pub meta: ProjectMeta,
+    pub boards: Vec<Board>,
+    pub cards: HashMap<CardId, CardMeta>,
+}
+
+/// Longest card title kept; the story holds the details.
+pub const MAX_TITLE: usize = 200;
+
+impl ProjectState {
+    /// A new project with the Planning and Work in Progress boards (`tasktrail init`).
+    pub fn new(meta: ProjectMeta) -> Self {
+        let boards = vec![
+            Board { id: PLANNING.into(), name: "Planning".into(), kind: BoardKind::Planning, card_ids: vec![] },
+            Board {
+                id: WIP.into(),
+                name: "Work in Progress".into(),
+                kind: BoardKind::WorkInProgress,
+                card_ids: vec![],
+            },
+        ];
+        ProjectState { meta, boards, cards: HashMap::new() }
+    }
+
+    pub fn board(&self, id: &str) -> Option<&Board> {
+        self.boards.iter().find(|b| b.id == id)
+    }
+
+    fn board_index(&self, id: &str) -> Result<usize> {
+        self.boards.iter().position(|b| b.id == id).with_context(|| format!("no board {id}"))
+    }
+
+    fn card_mut(&mut self, id: &str) -> Result<&mut CardMeta> {
+        self.cards.get_mut(id).with_context(|| format!("no card {id}"))
+    }
+
+    /// Adds a local task at the bottom of Planning.
+    pub fn create_card(&mut self, title: &str, at: u64) -> Result<CardMeta> {
+        let title = clean_title(title)?;
+        let mut id = new_task_id();
+        while self.cards.contains_key(&id) {
+            id = new_task_id();
+        }
+        let card = CardMeta {
+            id: id.clone(),
+            title,
+            stage: CardStage::Planning,
+            home_board: PLANNING.into(),
+            created_at: at,
+            updated_at: at,
+            aliases: vec![],
+        };
+        let i = self.board_index(PLANNING)?;
+        self.boards[i].card_ids.push(id.clone());
+        self.cards.insert(id, card.clone());
+        Ok(card)
+    }
+
+    pub fn rename_card(&mut self, id: &str, title: &str, at: u64) -> Result<CardMeta> {
+        let title = clean_title(title)?;
+        let card = self.card_mut(id)?;
+        card.title = title;
+        card.updated_at = at;
+        Ok(card.clone())
+    }
+
+    /// Marks a card changed (its story was edited).
+    pub fn touch_card(&mut self, id: &str, at: u64) -> Result<CardMeta> {
+        let card = self.card_mut(id)?;
+        card.updated_at = at;
+        Ok(card.clone())
+    }
+
+    /// Moves a card to a board, at `index` (or the bottom). Cards can move from any board
+    /// to any board (PLAN.md, Step 9). Returns the card and the board it came from.
+    pub fn move_card(&mut self, id: &str, to: &str, index: Option<usize>, at: u64) -> Result<(CardMeta, BoardId)> {
+        let to_i = self.board_index(to)?;
+        let from = self.cards.get(id).with_context(|| format!("no card {id}"))?.home_board.clone();
+        for b in &mut self.boards {
+            b.card_ids.retain(|c| c != id);
+        }
+        let list = &mut self.boards[to_i].card_ids;
+        let index = index.unwrap_or(list.len()).min(list.len());
+        list.insert(index, id.to_string());
+        let stage = CardStage::of(&self.boards[to_i].kind);
+        let card = self.card_mut(id)?;
+        card.home_board = to.to_string();
+        card.stage = stage;
+        card.updated_at = at;
+        Ok((card.clone(), from))
+    }
+
+    pub fn delete_card(&mut self, id: &str) -> Result<CardMeta> {
+        let card = self.cards.remove(id).with_context(|| format!("no card {id}"))?;
+        for b in &mut self.boards {
+            b.card_ids.retain(|c| c != id);
+        }
+        Ok(card)
+    }
+
+    /// Adds a destination branch board, kept in stage order after Work in Progress.
+    pub fn add_destination(&mut self, branch: &str, stage: Stage) -> Result<BoardId> {
+        let branch = branch.trim();
+        if branch.is_empty() || branch.contains(char::is_whitespace) {
+            bail!("'{branch}' is not a branch name");
+        }
+        let id = Board::destination_id(branch);
+        if self.board(&id).is_some() {
+            bail!("there is already a board for {branch}");
+        }
+        self.boards.push(Board {
+            id: id.clone(),
+            name: branch.to_string(),
+            kind: BoardKind::Destination { branch: branch.to_string(), stage },
+            card_ids: vec![],
+        });
+        self.sort_boards();
+        Ok(id)
+    }
+
+    /// Removes a destination board. Refused while cards live on it.
+    pub fn remove_board(&mut self, id: &str) -> Result<Board> {
+        let i = self.board_index(id)?;
+        if !matches!(self.boards[i].kind, BoardKind::Destination { .. }) {
+            bail!("Planning and Work in Progress can't be removed");
+        }
+        if !self.boards[i].card_ids.is_empty() {
+            bail!("{} still has {} card(s); move them first", self.boards[i].name, self.boards[i].card_ids.len());
+        }
+        Ok(self.boards.remove(i))
+    }
+
+    /// Planning, Work in Progress, then destination boards by stage (PLAN.md, Step 9).
+    /// Boards of the same stage keep the order they were added in.
+    fn sort_boards(&mut self) {
+        self.boards.sort_by_key(|b| match &b.kind {
+            BoardKind::Planning => 0,
+            BoardKind::WorkInProgress => 1,
+            BoardKind::Destination { stage, .. } => match stage {
+                Stage::Dev => 2,
+                Stage::Staging => 3,
+                Stage::Production => 4,
+                Stage::Other => 5,
+            },
+        });
+    }
+
+    /// Makes boards and cards agree after loading from disk: every card on exactly one
+    /// board (its home), no ids without a card.
+    pub fn reconcile(&mut self) {
+        if self.board(PLANNING).is_none() || self.board(WIP).is_none() {
+            let fresh = ProjectState::new(self.meta.clone());
+            for b in fresh.boards {
+                if self.board(&b.id).is_none() {
+                    self.boards.push(b);
+                }
+            }
+        }
+        self.sort_boards();
+        let mut seen = std::collections::HashSet::new();
+        for b in &mut self.boards {
+            b.card_ids.retain(|id| self.cards.contains_key(id) && seen.insert(id.clone()));
+        }
+        let mut lost: Vec<&CardMeta> = self.cards.values().filter(|c| !seen.contains(&c.id)).collect();
+        lost.sort_by_key(|c| c.created_at);
+        let lost: Vec<(CardId, BoardId)> = lost.iter().map(|c| (c.id.clone(), c.home_board.clone())).collect();
+        for (id, home) in lost {
+            let i = self.boards.iter().position(|b| b.id == home).unwrap_or(0);
+            self.boards[i].card_ids.push(id);
+        }
+        for b in &self.boards {
+            let stage = CardStage::of(&b.kind);
+            for id in &b.card_ids {
+                if let Some(c) = self.cards.get_mut(id) {
+                    c.home_board = b.id.clone();
+                    c.stage = stage;
+                }
+            }
+        }
+    }
+}
+
+fn clean_title(title: &str) -> Result<String> {
+    let title: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.is_empty() {
+        bail!("a task needs a title");
+    }
+    Ok(title.chars().take(MAX_TITLE).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn project() -> ProjectState {
+        ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "p".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+        })
+    }
+
+    #[test]
+    fn cards_move_anywhere_and_keep_order() {
+        let mut p = project();
+        let a = p.create_card("  first   task ", 1).unwrap();
+        assert_eq!(a.title, "first task");
+        let b = p.create_card("second", 2).unwrap();
+        p.add_destination("financfy-dev", Stage::Dev).unwrap();
+
+        let (moved, from) = p.move_card(&b.id, WIP, None, 3).unwrap();
+        assert_eq!(from, PLANNING);
+        assert_eq!(moved.stage, CardStage::WorkInProgress);
+        p.move_card(&a.id, WIP, Some(0), 4).unwrap();
+        assert_eq!(p.board(WIP).unwrap().card_ids, vec![a.id.clone(), b.id.clone()]);
+
+        let (m, _) = p.move_card(&a.id, "dest:financfy-dev", None, 5).unwrap();
+        assert_eq!(m.stage, CardStage::Merged);
+        // Back to Planning: allowed (free moves).
+        let (m, _) = p.move_card(&a.id, PLANNING, None, 6).unwrap();
+        assert_eq!(m.stage, CardStage::Planning);
+        assert!(p.create_card("   ", 7).is_err());
+    }
+
+    #[test]
+    fn destination_boards_follow_stage_order() {
+        let mut p = project();
+        p.add_destination("production", Stage::Production).unwrap();
+        p.add_destination("financfy", Stage::Staging).unwrap();
+        p.add_destination("financfy-dev", Stage::Dev).unwrap();
+        let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Planning", "Work in Progress", "financfy-dev", "financfy", "production"]);
+        assert!(p.add_destination("financfy", Stage::Staging).is_err());
+        assert!(p.remove_board(PLANNING).is_err());
+        let c = p.create_card("x", 1).unwrap();
+        p.move_card(&c.id, "dest:financfy", None, 2).unwrap();
+        assert!(p.remove_board("dest:financfy").is_err());
+        p.delete_card(&c.id).unwrap();
+        p.remove_board("dest:financfy").unwrap();
+    }
+
+    #[test]
+    fn reconcile_repairs_boards() {
+        let mut p = project();
+        let a = p.create_card("a", 1).unwrap();
+        let b = p.create_card("b", 2).unwrap();
+        p.boards[0].card_ids = vec!["TT-GHOST".into(), a.id.clone(), a.id.clone()];
+        p.reconcile();
+        assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![a.id, b.id]);
+    }
+}

@@ -32,6 +32,8 @@ pub enum Event {
     Flush { session: SessionId },
     NotificationClicked { session: SessionId },
     IdleCheck { generation: u64 },
+    /// A project was found (and read from disk) off the event loop.
+    ProjectFound { client: ClientId, path: String, found: crate::projects::Found },
 }
 
 pub struct Config {
@@ -41,7 +43,7 @@ pub struct Config {
     pub scrollback: usize,
 }
 
-struct Client {
+pub(crate) struct Client {
     outbox: Outbox,
     kind: ClientKind,
     name: String,
@@ -64,8 +66,10 @@ struct Session {
 
 pub struct Daemon {
     config: Config,
-    events: mpsc::Sender<Event>,
-    clients: HashMap<ClientId, Client>,
+    pub(crate) events: mpsc::Sender<Event>,
+    pub(crate) clients: HashMap<ClientId, Client>,
+    pub(crate) projects: HashMap<tasktrail_proto::ProjectId, crate::projects::Loaded>,
+    pub(crate) store: tasktrail_core::store::Store,
     sessions: HashMap<SessionId, Session>,
     /// Session ids in start order, for stable lists.
     order: Vec<SessionId>,
@@ -80,6 +84,8 @@ impl Daemon {
             config,
             events,
             clients: HashMap::new(),
+            projects: HashMap::new(),
+            store: tasktrail_core::store::Store::open_default(),
             sessions: HashMap::new(),
             order: Vec::new(),
             next_session: 1,
@@ -167,6 +173,7 @@ impl Daemon {
                 self.schedule_idle_check();
             }
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
+            Event::ProjectFound { client, path, found } => self.on_project_found(client, path, found),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");
@@ -260,6 +267,7 @@ impl Daemon {
                 info!("shutdown requested");
                 return Break(());
             }
+            msg => self.on_project_message(client, msg),
         }
         Continue(())
     }
@@ -477,12 +485,12 @@ impl Daemon {
 
     // --- clients ---------------------------------------------------------------------
 
-    fn send(&mut self, client: ClientId, msg: &DaemonMsg) {
+    pub(crate) fn send(&mut self, client: ClientId, msg: &DaemonMsg) {
         let bytes: Arc<[u8]> = proto::encode(msg).into();
         self.deliver(client, bytes);
     }
 
-    fn send_to(&mut self, clients: &[ClientId], msg: &DaemonMsg) {
+    pub(crate) fn send_to(&mut self, clients: &[ClientId], msg: &DaemonMsg) {
         if clients.is_empty() {
             return;
         }
@@ -509,6 +517,7 @@ impl Daemon {
     }
 
     fn drop_client(&mut self, client: ClientId) {
+        self.leave_projects(client);
         if let Some(c) = self.clients.remove(&client) {
             for session in c.attached {
                 if let Some(s) = self.sessions.get_mut(&session) {
