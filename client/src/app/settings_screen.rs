@@ -72,7 +72,7 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => {
                 self.settings.row = (self.settings.row + 1).min(self.settings_len().saturating_sub(1))
             }
-            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help { scroll: 0 }),
             _ => {
                 return match self.settings.tab {
                     Tab::Groups => self.on_key_groups(key),

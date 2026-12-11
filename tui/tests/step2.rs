@@ -91,6 +91,9 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
     std::fs::create_dir_all(repo.join("src")).unwrap();
     git(&repo, &["init", "-q"]);
     git(&repo, &["remote", "add", "origin", "git@github.com:someone/my-app.git"]);
+    git(&repo, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "start"]);
+    git(&repo, &["branch", "develop"]);
+    git(&repo, &["branch", "qa-env"]);
     std::env::set_var("TASKTRAIL_PIPE", format!("tasktrail-step2-{tag}.sock"));
     std::env::set_var("TASKTRAIL_DATA", &data);
     let sub = repo.join("src").display().to_string();
@@ -182,6 +185,31 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         let kinds: Vec<&str> = timeline.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["created", "moved", "moved", "moved", "renamed", "story edited"]);
         assert_eq!(timeline[1].detail, "Planning → Work in Progress");
+
+        // A new column: the branch list leaves out branches with a column already.
+        let p = view.meta.id.clone();
+        c.link.send(ClientMsg::ListBranches { project: p.clone() });
+        let DaemonMsg::RepoBranches { list, .. } = next(&mut c, "RepoBranches", |m| matches!(m, DaemonMsg::RepoBranches { .. })).await
+        else {
+            unreachable!()
+        };
+        let names: Vec<&str> = list.branches.iter().map(|b| b.name.as_str()).collect();
+        assert!(names.contains(&"qa-env") && !names.contains(&"develop"), "{names:?}");
+
+        // A regular column goes after Work in Progress; a card moved there keeps its stage.
+        c.link.send(ClientMsg::AddColumn { project: p.clone(), name: "Review".into() });
+        let DaemonMsg::BoardsChanged { boards, .. } = next(&mut c, "Review column", |m| matches!(m, DaemonMsg::BoardsChanged { boards, .. } if boards.iter().any(|b| b.id == "col:review"))).await
+        else {
+            unreachable!()
+        };
+        let ids: Vec<&str> = boards.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["planning", "wip", "col:review", "dest:develop", "dest:main"]);
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: card_id.clone(), board: "col:review".into(), index: None });
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "moved to Review", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.home_board == "col:review")).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(card.stage, tasktrail_proto::CardStage::WorkInProgress);
     });
     drop(_daemon);
     let _ = std::fs::remove_dir_all(&root);

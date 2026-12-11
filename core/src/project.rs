@@ -23,6 +23,9 @@ pub const MAX_TITLE: usize = 200;
 /// Longest project name kept.
 pub const MAX_NAME: usize = 80;
 
+/// Longest regular column name kept.
+pub const MAX_COLUMN_NAME: usize = 40;
+
 impl ProjectState {
     /// A new project with the Planning and Work in Progress boards (`tasktrail init`).
     pub fn new(meta: ProjectMeta) -> Self {
@@ -133,7 +136,9 @@ impl ProjectState {
         let stage = CardStage::of(&self.boards[to_i].kind);
         let card = self.card_mut(id)?;
         card.home_board = to.to_string();
-        card.stage = stage;
+        if let Some(stage) = stage {
+            card.stage = stage;
+        }
         card.updated_at = at;
         Ok((card.clone(), from))
     }
@@ -201,10 +206,32 @@ impl ProjectState {
         Ok(id)
     }
 
-    /// Removes a destination board. Refused while cards live on it.
+    /// Adds a regular column the user named, after Work in Progress and the regular
+    /// columns already there, before the destination boards.
+    pub fn add_regular(&mut self, name: &str) -> Result<BoardId> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("a column needs a name");
+        }
+        if name.chars().count() > MAX_COLUMN_NAME {
+            bail!("a column name is at most {MAX_COLUMN_NAME} characters");
+        }
+        if self.boards.iter().any(|b| b.name.eq_ignore_ascii_case(name)) {
+            bail!("there is already a column called {name}");
+        }
+        let id = Board::regular_id(name);
+        if id == "col:" || self.board(&id).is_some() {
+            bail!("pick another name: '{name}' clashes with a column there is");
+        }
+        self.boards.push(Board { id: id.clone(), name: name.to_string(), kind: BoardKind::Regular, card_ids: vec![] });
+        self.sort_boards();
+        Ok(id)
+    }
+
+    /// Removes a destination board or a regular column. Refused while cards live on it.
     pub fn remove_board(&mut self, id: &str) -> Result<Board> {
         let i = self.board_index(id)?;
-        if !matches!(self.boards[i].kind, BoardKind::Destination { .. }) {
+        if !matches!(self.boards[i].kind, BoardKind::Destination { .. } | BoardKind::Regular) {
             bail!("Planning and Work in Progress can't be removed");
         }
         if !self.boards[i].card_ids.is_empty() {
@@ -213,17 +240,18 @@ impl ProjectState {
         Ok(self.boards.remove(i))
     }
 
-    /// Planning, Work in Progress, then destination boards by stage (PLAN.md, Step 9).
-    /// Boards of the same stage keep the order they were added in.
+    /// Planning, Work in Progress, regular columns, then destination boards by stage
+    /// (PLAN.md, Step 9). Boards of the same kind and stage keep the order they were added in.
     fn sort_boards(&mut self) {
         self.boards.sort_by_key(|b| match &b.kind {
             BoardKind::Planning => 0,
             BoardKind::WorkInProgress => 1,
+            BoardKind::Regular => 2,
             BoardKind::Destination { stage, .. } => match stage {
-                Stage::Dev => 2,
-                Stage::Staging => 3,
-                Stage::Production => 4,
-                Stage::Other => 5,
+                Stage::Dev => 3,
+                Stage::Staging => 4,
+                Stage::Production => 5,
+                Stage::Other => 6,
             },
         });
     }
@@ -256,7 +284,9 @@ impl ProjectState {
             for id in &b.card_ids {
                 if let Some(c) = self.cards.get_mut(id) {
                     c.home_board = b.id.clone();
-                    c.stage = stage;
+                    if let Some(stage) = stage {
+                        c.stage = stage;
+                    }
                 }
             }
         }
@@ -329,6 +359,40 @@ mod tests {
         assert!(p.remove_board("dest:financfy").is_err());
         p.delete_card(&c.id).unwrap();
         p.remove_board("dest:financfy").unwrap();
+    }
+
+    #[test]
+    fn regular_columns_sit_after_wip_and_keep_the_card_stage() {
+        let mut p = project();
+        p.add_destination("develop", Stage::Dev).unwrap();
+        let review = p.add_regular("  Code review ").unwrap();
+        assert_eq!(review, "col:code-review");
+        p.add_regular("QA").unwrap();
+        let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Planning", "Work in Progress", "Code review", "QA", "develop"]);
+        assert!(p.add_regular("code REVIEW").is_err(), "names are unique, any case");
+        assert!(p.add_regular("planning").is_err());
+        assert!(p.add_regular("  ").is_err() && p.add_regular("!!").is_err());
+
+        let c = p.create_card("x", 1).unwrap();
+        p.move_card(&c.id, WIP, None, 2).unwrap();
+        let (m, _) = p.move_card(&c.id, &review, None, 3).unwrap();
+        assert_eq!((m.stage, m.home_board.as_str()), (CardStage::WorkInProgress, "col:code-review"));
+        p.reconcile();
+        assert_eq!(p.cards[&c.id].stage, CardStage::WorkInProgress, "reloading keeps it");
+        assert!(p.remove_board(&review).is_err(), "a card lives there");
+        p.move_card(&c.id, PLANNING, None, 4).unwrap();
+        p.remove_board(&review).unwrap();
+    }
+
+    #[test]
+    fn stage_is_guessed_from_the_branch_name() {
+        assert_eq!(Stage::guess("financfy-dev"), Stage::Dev);
+        assert_eq!(Stage::guess("develop"), Stage::Dev);
+        assert_eq!(Stage::guess("release/2.1"), Stage::Staging);
+        assert_eq!(Stage::guess("UAT"), Stage::Staging);
+        assert_eq!(Stage::guess("main"), Stage::Production);
+        assert_eq!(Stage::guess("financfy"), Stage::Other);
     }
 
     #[test]

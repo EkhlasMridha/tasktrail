@@ -36,6 +36,9 @@ pub struct ProjectMeta {
 pub enum BoardKind {
     Planning,
     WorkInProgress,
+    /// A column the user named, for their own workflow (Review, QA, ...). Moving a card
+    /// here does nothing else: the card keeps its stage, worktree and agents.
+    Regular,
     Destination { branch: String, stage: Stage },
 }
 
@@ -57,6 +60,23 @@ impl Stage {
             "production" | "prod" => Some(Stage::Production),
             "other" => Some(Stage::Other),
             _ => None,
+        }
+    }
+
+    /// The stage a branch most likely is, from the words in its name: `financfy-dev` is
+    /// dev, `uat` staging, `main` production; anything else is other.
+    pub fn guess(branch: &str) -> Stage {
+        let lower = branch.to_lowercase();
+        let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        let has = |names: &[&str]| words.iter().any(|w| names.contains(w));
+        if has(&["dev", "develop", "development"]) {
+            Stage::Dev
+        } else if has(&["staging", "stage", "uat", "qa", "test", "preprod", "release"]) {
+            Stage::Staging
+        } else if has(&["main", "master", "prod", "production", "live"]) {
+            Stage::Production
+        } else {
+            Stage::Other
         }
     }
 
@@ -85,6 +105,17 @@ impl Board {
     pub fn destination_id(branch: &str) -> BoardId {
         format!("dest:{branch}")
     }
+
+    /// `col:<name in lowercase, dashes for spaces>`.
+    pub fn regular_id(name: &str) -> BoardId {
+        let slug: String = name
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("col:{}", slug.trim_matches('-'))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,11 +127,14 @@ pub enum CardStage {
 }
 
 impl CardStage {
-    pub fn of(kind: &BoardKind) -> CardStage {
+    /// The stage a card on this board is at; `None` for a regular column, where a card
+    /// keeps the stage it had.
+    pub fn of(kind: &BoardKind) -> Option<CardStage> {
         match kind {
-            BoardKind::Planning => CardStage::Planning,
-            BoardKind::WorkInProgress => CardStage::WorkInProgress,
-            BoardKind::Destination { .. } => CardStage::Merged,
+            BoardKind::Planning => Some(CardStage::Planning),
+            BoardKind::WorkInProgress => Some(CardStage::WorkInProgress),
+            BoardKind::Regular => None,
+            BoardKind::Destination { .. } => Some(CardStage::Merged),
         }
     }
 }

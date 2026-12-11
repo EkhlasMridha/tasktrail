@@ -76,6 +76,7 @@ impl Daemon {
                 Ok(())
             }
             msg @ (ClientMsg::GetBranches { .. }
+            | ClientMsg::ListBranches { .. }
             | ClientMsg::StartWork { .. }
             | ClientMsg::RunDev { .. }
             | ClientMsg::StopDev { .. }
@@ -118,6 +119,7 @@ impl Daemon {
             ClientMsg::AddBoard { project, branch, stage } => self.change_boards(&project, |p| {
                 p.add_destination(&branch, stage).map(|_| ())
             }),
+            ClientMsg::AddColumn { project, name } => self.change_boards(&project, |p| p.add_regular(&name).map(|_| ())),
             ClientMsg::RenameProject { project, name } => self.rename_project(&project, &name),
             ClientMsg::RemoveBoard { project, board } => {
                 self.change_boards(&project, |p| p.remove_board(&board).map(|_| ()))
@@ -309,11 +311,14 @@ impl Daemon {
             timeline(&store, project, card, at, "moved", &format!("{} → {}", name(&from), name(&meta.home_board)));
         }
         let boards = p.state.boards.clone();
-        let to_wip = meta.stage == tasktrail_core::model::CardStage::WorkInProgress;
+        // The board decides, not the stage: on a regular column a card keeps its stage,
+        // and its agents carry on as they were.
+        let kind = p.state.board(&meta.home_board).map(|b| b.kind.clone());
+        let to_wip = kind == Some(BoardKind::WorkInProgress);
         if to_wip && was_merged {
             timeline(&store, project, card, at, "reopened", "back to Work in Progress in its worktree");
         }
-        let to_planning = meta.stage == tasktrail_core::model::CardStage::Planning;
+        let to_planning = kind == Some(BoardKind::Planning);
         self.notify(project, &[
             DaemonMsg::CardChanged { project: project.into(), card: meta },
             DaemonMsg::BoardsChanged { project: project.into(), boards },

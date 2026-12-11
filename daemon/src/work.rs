@@ -22,6 +22,7 @@ const DEV_START_WAIT: Duration = Duration::from_secs(180);
 
 pub enum WorkEvent {
     Branches { client: ClientId, project: ProjectId, card: CardId, result: Result<BranchList, String> },
+    RepoBranches { client: ClientId, project: ProjectId, result: Result<BranchList, String> },
     Progress { client: ClientId, project: ProjectId, card: CardId, text: String },
     Started {
         client: ClientId,
@@ -52,6 +53,7 @@ impl Daemon {
     pub(crate) fn on_work_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::GetBranches { project, card } => self.get_branches(client, project, card),
+            ClientMsg::ListBranches { project } => self.list_branches(client, project),
             ClientMsg::StartWork { project, card, choice } => self.start_work(client, project, card, choice),
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
@@ -108,6 +110,22 @@ impl Daemon {
         tokio::task::spawn_blocking(move || {
             let result = tasktrail_setup::branch_list(&ctx, &linked, &destinations).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Work(WorkEvent::Branches { client, project, card, result }));
+        });
+        Ok(())
+    }
+
+    /// Every branch of the repo, for a new branch column; ones with a column already left out.
+    fn list_branches(&mut self, client: ClientId, project: ProjectId) -> Result<()> {
+        let (ctx, destinations, linked) = self.work_ctx(&project)?;
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = tasktrail_setup::branch_list(&ctx, &linked, &destinations)
+                .map(|mut list| {
+                    list.branches.retain(|b| !destinations.contains(&b.name));
+                    list
+                })
+                .map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Work(WorkEvent::RepoBranches { client, project, result }));
         });
         Ok(())
     }
@@ -279,6 +297,10 @@ impl Daemon {
         match event {
             WorkEvent::Branches { client, project, card, result } => match result {
                 Ok(list) => self.send(client, &DaemonMsg::Branches { project, card, list }),
+                Err(message) => self.send(client, &DaemonMsg::Error { message }),
+            },
+            WorkEvent::RepoBranches { client, project, result } => match result {
+                Ok(list) => self.send(client, &DaemonMsg::RepoBranches { project, list }),
                 Err(message) => self.send(client, &DaemonMsg::Error { message }),
             },
             WorkEvent::Progress { client, project, card, text } => {

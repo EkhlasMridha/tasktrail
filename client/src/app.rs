@@ -6,7 +6,7 @@
 //! (PLAN.md, section 3).
 
 use tasktrail_proto::{
-    BoardId, CardId, ClientMsg, DaemonMsg, SessionId, SessionInfo, Stage, TimelineEvent,
+    BoardId, CardId, ClientMsg, DaemonMsg, SessionId, SessionInfo, TimelineEvent,
 };
 
 mod settings_screen;
@@ -21,7 +21,8 @@ pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
 
-use crate::board::{Column, ProjectModel};
+use crate::board::{Column, ColumnKind, ProjectModel};
+use crate::columns::{ColumnChoice, ColumnResult};
 use crate::settings::{ConfigView, Tab};
 use crate::keys::{terminal_bytes, Key, KeyCode};
 use crate::term::TermView;
@@ -82,13 +83,12 @@ pub struct TaskForm {
     pub loading: bool,
 }
 
-pub const STAGES: [Stage; 4] = [Stage::Dev, Stage::Staging, Stage::Production, Stage::Other];
-
 #[derive(Debug, Clone)]
 pub enum Dialog {
     Task(TaskForm),
     ConfirmDelete { card: CardId, title: String },
-    AddBoard { branch: TextInput, stage: usize },
+    /// Adding a column (`b`): a branch, or a regular one.
+    AddColumn(Box<crate::columns::AddColumnForm>),
     ConfirmRemoveBoard { board: BoardId, name: String },
     RenameProject { name: TextInput },
     /// Typing a value on the settings screen.
@@ -120,7 +120,8 @@ pub enum Dialog {
         other: Vec<tasktrail_proto::CommitLine>,
         index: usize,
     },
-    Help,
+    /// The keys, grouped; `scroll` is the first line shown.
+    Help { scroll: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,6 +368,14 @@ impl App {
                     form.loading = false;
                 }
             }
+            DaemonMsg::RepoBranches { project, list } => {
+                let open = self.project_id();
+                if let Some(Dialog::AddColumn(form)) = &mut self.dialog {
+                    if open.as_deref() == Some(project.as_str()) {
+                        form.branches = Some(list.branches);
+                    }
+                }
+            }
             DaemonMsg::Branches { card, list, .. } => {
                 if let Some(Dialog::Work(form)) = &mut self.dialog {
                     if form.card == card {
@@ -511,7 +520,7 @@ impl App {
         let len = cols[self.col].cards.len();
         match key.code {
             KeyCode::Char('q') => return vec![Effect::Quit],
-            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help { scroll: 0 }),
             KeyCode::Char('a') => self.screen = Screen::Sessions,
             KeyCode::Char('s') => return self.open_settings(),
 
@@ -574,13 +583,13 @@ impl App {
                 self.filter = TextInput::default();
                 self.fix_selection();
             }
-            KeyCode::Char('b') => self.dialog = Some(Dialog::AddBoard { branch: TextInput::default(), stage: 0 }),
+            KeyCode::Char('b' | '+') => return self.open_add_column(),
             KeyCode::Char('B') => {
                 let col = &cols[self.col];
-                if col.stage.is_some() {
+                if matches!(col.kind, ColumnKind::Destination | ColumnKind::Regular) {
                     self.dialog = Some(Dialog::ConfirmRemoveBoard { board: col.board_id.clone(), name: col.name.clone() });
                 } else {
-                    self.message = Some("Only destination boards can be removed.".into());
+                    self.message = Some("Planning and Work in Progress always stay: only columns you added can be removed.".into());
                 }
             }
             KeyCode::Char('R') => {
@@ -595,6 +604,13 @@ impl App {
             _ => {}
         }
         vec![]
+    }
+
+    /// Opens the "add a column" dialog and asks for the repo's branches.
+    fn open_add_column(&mut self) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        self.dialog = Some(Dialog::AddColumn(Box::default()));
+        vec![Effect::Send(ClientMsg::ListBranches { project })]
     }
 
     /// Moves the selected card to the board `delta` columns away, keeping it selected.
@@ -761,7 +777,7 @@ impl App {
                     v.scroll = v.scroll.saturating_add(10);
                 }
             }
-            KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
+            KeyCode::Char('?') => self.dialog = Some(Dialog::Help { scroll: 0 }),
             _ => {}
         }
         vec![]
@@ -839,9 +855,14 @@ impl App {
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
             Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } => {}
-            Dialog::Help => {
-                self.dialog = None;
-            }
+            Dialog::Help { scroll } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown | KeyCode::Char(' ') => *scroll = (*scroll + 10).min(help_lines()),
+                KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+                _ => self.dialog = None,
+            },
             Dialog::ConfirmDelete { card, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     let card = card.clone();
@@ -879,23 +900,20 @@ impl App {
                     name.on_key(&key);
                 }
             },
-            Dialog::AddBoard { branch, stage } => match key.code {
-                KeyCode::Esc => self.dialog = None,
-                KeyCode::Tab | KeyCode::Down => *stage = (*stage + 1) % STAGES.len(),
-                KeyCode::BackTab | KeyCode::Up => *stage = (*stage + STAGES.len() - 1) % STAGES.len(),
-                KeyCode::Enter => {
-                    let branch = branch.text().trim().to_string();
-                    if branch.is_empty() {
-                        return vec![];
-                    }
-                    let stage = STAGES[*stage];
+            Dialog::AddColumn(form) => match form.on_key(&key) {
+                ColumnResult::Stay => {}
+                ColumnResult::Cancel => self.dialog = None,
+                ColumnResult::Submit(choice) => {
                     self.dialog = None;
-                    if let Some(project) = project {
-                        return vec![Effect::Send(ClientMsg::AddBoard { project, branch, stage })];
-                    }
-                }
-                _ => {
-                    branch.on_key(&key);
+                    let Some(project) = project else { return vec![] };
+                    let msg = match choice {
+                        // The stage only orders the columns and the progress line: guessed from the name.
+                        ColumnChoice::Branch(branch) => {
+                            ClientMsg::AddBoard { project, stage: tasktrail_proto::Stage::guess(&branch), branch }
+                        }
+                        ColumnChoice::Regular(name) => ClientMsg::AddColumn { project, name },
+                    };
+                    return vec![Effect::Send(msg)];
                 }
             },
             Dialog::Task(form) => {
@@ -958,7 +976,9 @@ impl App {
                 Field::Title => form.title.insert_str(&text.replace(['\r', '\n'], " ")),
                 Field::Story => form.story.insert_str(&text),
             },
-            Some(Dialog::AddBoard { branch, .. }) => branch.insert_str(text.trim()),
+            Some(Dialog::AddColumn(form)) => {
+                form.input_mut().insert_str(&text.replace(['\r', '\n'], " "));
+            }
             Some(Dialog::Fetch { code }) => code.insert_str(text.trim()),
             Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
             _ if self.filtering => {
@@ -1102,12 +1122,17 @@ impl App {
         }
         match &self.dialog {
             Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Esc cancel",
-            Some(Dialog::AddBoard { .. }) => return "type the branch · ↑↓ stage · Enter add · Esc cancel",
+            Some(Dialog::AddColumn(f)) => {
+                return match f.kind {
+                    crate::columns::ColumnType::Branch => "Tab regular column · type to filter · ↑↓ pick the branch · Enter add · Esc cancel",
+                    crate::columns::ColumnType::Regular => "Tab branch column · type the name · Enter add · Esc cancel",
+                }
+            }
             Some(Dialog::RenameProject { .. }) => return "type the new name · Enter save · Esc cancel",
             Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) => {
                 return "y yes · any other key no"
             }
-            Some(Dialog::Help) => return "any key closes",
+            Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
@@ -1144,7 +1169,7 @@ impl App {
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move around · Enter open · n new · e edit · m move · Shift+arrows move card · / filter · f waiting · ? help · q quit"
+                    "←→↑↓ move · Enter open · n new task · e edit · m move card · b add column · / filter · c agent · s settings · ? help · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
                     "i set up this repo · s settings · a agent sessions · q quit"
@@ -1155,43 +1180,61 @@ impl App {
     }
 }
 
-/// Every key, for the help screen (PLAN.md, section 7).
-pub const HELP: &[(&str, &str)] = &[
-    ("← → / h l", "previous / next board"),
-    ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
-    ("Enter", "open the card"),
-    ("n", "new local task"),
-    ("e", "edit the card's title and story"),
-    ("m, then ← → and Enter", "move the card to another board (or m then 1-9)"),
-    ("Shift+← → / H L", "move the card to the next board"),
-    ("Shift+↑ ↓ / K J", "move the card up / down in its board"),
-    ("d", "delete the card"),
-    ("w", "the card's branch and worktree (moving to Work in Progress asks too)"),
-    ("c", "the card's agent: Planner on Planning, Worker after (starts, resumes or opens it)"),
-    ("M  (card)", "the model of the card's agent; it becomes the role's default"),
-    ("move to a destination", "merges the task branch there (locally, never pushed)"),
-    ("R  (card)", "open merge with conflicts: the built-in resolver (1-4 keep a side, v lines, e edit, c Claude, s commit)"),
-    ("E / C / X  (card)", "open merge: open it in the editor / commit it / cancel it"),
-    ("F", "fetch, then check which branches each task is in (pushed, found)"),
-    ("r / x  (card)", "run / stop the task's dev server"),
-    ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
-    ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
-    ("f  (destination board)", "what is in this branch but not yet in the next stage's (again: clear)"),
-    ("i", "VivaOS adapter: fetch a card by its code onto Planning"),
-    ("v  (destination board)", "VivaOS adapter: the status cards move to when work lands here"),
-    ("L  (card)", "Commit & log: the project's log action (/commit-log) in the Worker"),
-    ("T  (card)", "VivaOS adapter: make the local task a VivaOS story"),
-    ("A  (card)", "also open the branch in other projects of the linked group (same ports)"),
-    ("D  (card)", "clean up a finished task: worktrees, local branches, port block"),
-    ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
-    ("b / B", "add a destination board / remove this one"),
-    ("R", "rename the project"),
-    ("a", "agent sessions (Claude in a live window)"),
-    ("s", "settings: this project, all projects, linked groups"),
-    ("F5", "reload the project"),
-    ("?", "this help"),
-    ("q", "quit (agents keep running)"),
+/// Every key, for the help screen (PLAN.md, section 7), grouped as the help shows it.
+pub const HELP: &[(&str, &[(&str, &str)])] = &[
+    ("Getting around", &[
+        ("← → / h l", "previous / next column"),
+        ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
+        ("Enter", "open the card"),
+        ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
+        ("f  (destination column)", "what is in this branch but not yet in the next stage's (again: clear)"),
+        ("a", "agent sessions (Claude in a live window)"),
+        ("s", "settings: this project, all projects, linked groups"),
+        ("?", "this help"),
+        ("q", "quit (agents keep running)"),
+    ]),
+    ("Tasks", &[
+        ("n", "new local task"),
+        ("e", "edit the card's title and story"),
+        ("m, then ← → and Enter", "move the card to another column (or m then 1-9)"),
+        ("Shift+← → / H L", "move the card to the next column"),
+        ("Shift+↑ ↓ / K J", "move the card up / down in its column"),
+        ("d", "delete the card"),
+        ("D  (card)", "clean up a finished task: worktrees, local branches, port block"),
+    ]),
+    ("Columns", &[
+        ("b / +", "add a column: a branch of the repo (moving a card there merges it) or a regular one"),
+        ("B", "remove the selected column (only ones you added, and only when empty)"),
+        ("R", "rename the project"),
+        ("F5", "reload the project"),
+    ]),
+    ("Branches & agents", &[
+        ("w", "the card's branch and worktree (moving to Work in Progress asks too)"),
+        ("c", "the card's agent: Planner on Planning, Worker after (starts, resumes or opens it)"),
+        ("M  (card)", "the model of the card's agent; it becomes the role's default"),
+        ("r / x  (card)", "run / stop the task's dev server"),
+        ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
+        ("A  (card)", "also open the branch in other projects of the linked group (same ports)"),
+        ("L  (card)", "Commit & log: the project's log action (/commit-log) in the Worker"),
+    ]),
+    ("Merging", &[
+        ("move to a destination", "merges the task branch there (locally, never pushed)"),
+        ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
+        ("R  (card)", "open merge with conflicts: the built-in resolver (1-4 keep a side, v lines, e edit, c Claude, s commit)"),
+        ("E / C / X  (card)", "open merge: open it in the editor / commit it / cancel it"),
+        ("F", "fetch, then check which branches each task is in (pushed, found)"),
+    ]),
+    ("VivaOS", &[
+        ("i", "fetch a card by its code onto Planning"),
+        ("v  (destination column)", "the status cards move to when work lands here"),
+        ("T  (card)", "make the local task a VivaOS story"),
+    ]),
 ];
+
+/// Lines the help has: a heading and a blank line per group, plus its keys.
+pub fn help_lines() -> u16 {
+    HELP.iter().map(|(_, keys)| keys.len() as u16 + 2).sum()
+}
 
 fn default_shell() -> String {
     if cfg!(windows) {
@@ -1333,6 +1376,34 @@ pub(crate) mod tests {
         let Some(Dialog::Task(form)) = &app.dialog else { panic!() };
         assert!(!form.loading);
         assert_eq!(form.story.text(), "old");
+    }
+
+    #[test]
+    fn adding_a_branch_or_a_regular_column() {
+        let (mut app, _) = open_app(&[]);
+        let effects = app.on_key(key('b'));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::ListBranches { .. }]));
+        let entry = |name: &str| tasktrail_proto::BranchEntry { name: name.into(), remote_only: false, worktree: None, in_primary: false, card: None };
+        let list = tasktrail_proto::BranchList {
+            branches: vec![entry("main"), entry("financfy-dev")],
+            environments: vec![],
+            sources: vec![],
+            primary_branch: None,
+        };
+        app.on_daemon(DaemonMsg::RepoBranches { project: "p".into(), list });
+        app.on_key(Key::plain(KeyCode::Down));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(
+            matches!(sent(&effects)[..], [ClientMsg::AddBoard { branch, stage, .. }] if branch == "financfy-dev" && *stage == tasktrail_proto::Stage::Dev),
+            "{effects:?}"
+        );
+
+        app.on_key(key('+'));
+        app.on_key(Key::plain(KeyCode::Tab));
+        app.on_paste("Code review".into());
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::AddColumn { name, .. }] if name == "Code review"), "{effects:?}");
+        assert!(app.dialog.is_none());
     }
 
     #[test]

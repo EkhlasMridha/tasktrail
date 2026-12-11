@@ -1,12 +1,15 @@
 //! Drawing only: turns `tasktrail-client` state into Ratatui widgets.
 
-use ratatui::layout::{Constraint, Flex, Layout, Position, Rect};
+use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+};
 use ratatui::Frame;
-use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP, STAGES};
-use tasktrail_client::board::Column;
+use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP};
+use tasktrail_client::board::{Column, ColumnKind};
+use tasktrail_client::columns::{AddColumnForm, ColumnType};
 use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
 use tasktrail_client::work::{NewField, WorkForm, WorkTab};
 use tasktrail_proto::{AgentRole, Placement, PlacementState};
@@ -14,10 +17,21 @@ use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
 const MIN_COLUMN: u16 = 24;
+/// Width of the "add a column" slot after the last column, when there is room for it.
+const GHOST_COLUMN: u16 = 20;
 
 const DIM: Color = Color::Indexed(245);
 const ACCENT: Color = Color::Indexed(75);
 const SELECTED_BG: Color = Color::Indexed(238);
+const BAR_BG: Color = Color::Indexed(236);
+const BAR_FG: Color = Color::Indexed(252);
+const FAINT: Color = Color::Indexed(240);
+/// Key chips in the footer and the help.
+const KEY_BG: Color = Color::Indexed(239);
+const KEY_FG: Color = Color::Indexed(117);
+
+/// Hint phrases that start with a plain word, not a key.
+const PLAIN_WORDS: [&str; 4] = ["type", "any", "fix", "every"];
 
 pub fn main_area(size: Rect) -> Rect {
     let [_, main, _] = layout(size);
@@ -30,9 +44,9 @@ fn layout(area: Rect) -> [Rect; 3] {
 
 pub fn draw(frame: &mut Frame, app: &App) {
     let [top, main, bottom] = layout(frame.area());
-    let bar = Style::default().bg(Color::Indexed(236)).fg(Color::Indexed(252));
+    let bar = Style::default().bg(BAR_BG).fg(BAR_FG);
 
-    frame.render_widget(Paragraph::new(title(app)).style(bar.add_modifier(Modifier::BOLD)), top);
+    frame.render_widget(Paragraph::new(header(app, top.width)).style(bar), top);
 
     if app.attached.is_some() {
         draw_terminal(frame, app, main);
@@ -55,42 +69,110 @@ pub fn draw(frame: &mut Frame, app: &App) {
         }
     }
 
-    let status = if let Some(msg) = &app.message {
-        format!(" {msg}")
-    } else if app.filtering {
-        format!(" Filter: {}▏ · {}", app.filter.text(), app.hints())
-    } else {
-        format!(" {}", app.hints())
-    };
-    frame.render_widget(Paragraph::new(status).style(bar), bottom);
+    frame.render_widget(Paragraph::new(footer(app, bottom.width)).style(bar), bottom);
+}
+
+/// The top bar: where you are on the left, what needs you on the right (as k9s does).
+fn header(app: &App, width: u16) -> Line<'static> {
+    let mut left = vec![Span::styled(" ◆ TaskTrail ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))];
+    let crumbs = title(app);
+    if !crumbs.is_empty() {
+        left.push(Span::styled("│ ", Style::default().fg(FAINT)));
+        left.push(Span::styled(crumbs, Style::default().add_modifier(Modifier::BOLD)));
+    }
+
+    let mut right: Vec<Span<'static>> = Vec::new();
+    let working = app.sessions.iter().filter(|s| s.status == AgentStatus::Working).count();
+    let waiting = app.sessions.iter().filter(|s| s.status == AgentStatus::WaitingForInput).count();
+    if waiting > 0 {
+        right.push(Span::styled(format!(" ? {waiting} waiting for you "), Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)));
+        right.push(Span::raw(" "));
+    }
+    if working > 0 {
+        right.push(Span::styled(format!("● {working} working  "), Style::default().fg(Color::Green)));
+    }
+    if let Some(m) = app.model() {
+        let n = m.cards.len();
+        right.push(Span::styled(format!("{n} task{}  ", if n == 1 { "" } else { "s" }), Style::default().fg(DIM)));
+    }
+    let used = |spans: &[Span]| spans.iter().map(|s| s.width()).sum::<usize>();
+    let gap = (width as usize).saturating_sub(used(&left) + used(&right));
+    if gap == 0 {
+        return Line::from(left);
+    }
+    left.push(Span::raw(" ".repeat(gap)));
+    left.extend(right);
+    Line::from(left)
+}
+
+/// The bottom bar: the latest message, else the keys for where you are, as chips.
+fn footer(app: &App, width: u16) -> Line<'static> {
+    if let Some(msg) = &app.message {
+        return Line::from(vec![
+            Span::styled(" ● ", Style::default().fg(Color::Yellow)),
+            Span::styled(msg.clone(), Style::default().fg(Color::Indexed(230))),
+        ]);
+    }
+    let mut spans = vec![Span::raw(" ")];
+    if app.filtering {
+        spans.push(Span::styled("Filter: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+        spans.push(Span::raw(format!("{}▏  ", app.filter.text())));
+    }
+    let budget = (width as usize).saturating_sub(2);
+    let mut used: usize = spans.iter().map(|s| s.width()).sum();
+    for part in app.hints().split(" · ") {
+        let chip = hint_spans(part);
+        let w: usize = chip.iter().map(|s| s.width()).sum();
+        if used + w > budget {
+            spans.push(Span::styled("…", Style::default().fg(DIM)));
+            break;
+        }
+        used += w;
+        spans.extend(chip);
+    }
+    Line::from(spans)
+}
+
+/// `"n new task"` → a key chip ` n ` and its label.
+fn hint_spans(part: &str) -> Vec<Span<'static>> {
+    let (key, label) = part.split_once(' ').unwrap_or((part, ""));
+    if PLAIN_WORDS.contains(&key) || key.is_empty() {
+        return vec![Span::styled(format!("{part}  "), Style::default().fg(DIM))];
+    }
+    vec![key_chip(key), Span::styled(format!(" {label}  "), Style::default().fg(Color::Indexed(250)))]
+}
+
+fn key_chip(key: &str) -> Span<'static> {
+    Span::styled(format!(" {key} "), Style::default().fg(KEY_FG).bg(KEY_BG).add_modifier(Modifier::BOLD))
 }
 
 fn title(app: &App) -> String {
     if let Some(s) = app.attached_info() {
-        return format!(" TaskTrail ▸ {} · {}", s.title, s.status.label());
+        return format!("{} · {}", s.title, s.status.label());
     }
     let project = app.model().map(|m| m.meta.name.clone());
-    let project = project.as_deref().unwrap_or("TaskTrail");
+    let project = project.as_deref().unwrap_or("");
+    let with = |rest: String| if project.is_empty() { rest } else { format!("{project} ▸ {rest}") };
     match app.screen {
-        Screen::Sessions => format!(" {project} ▸ agent sessions"),
-        Screen::Settings => format!(" {project} ▸ settings"),
+        Screen::Sessions => with("agent sessions".into()),
+        Screen::Settings => with("settings".into()),
         Screen::Resolver => match app.resolver.as_deref() {
-            Some(v) => format!(" {project} ▸ {} ▸ resolving the merge into {}", v.card, v.branch),
-            None => format!(" {project}"),
+            Some(v) => with(format!("{} ▸ resolving the merge into {}", v.card, v.branch)),
+            None => project.to_string(),
         },
         Screen::Card => {
             let card = app.card.as_ref().and_then(|v| app.model()?.cards.get(&v.id));
             match card {
-                Some(c) => format!(" {project} ▸ {} {}", c.code(), c.title),
-                None => format!(" {project}"),
+                Some(c) => with(format!("{} {}", c.code(), c.title)),
+                None => project.to_string(),
             }
         }
         Screen::Board => {
             let filter = app.filter.text();
             if filter.is_empty() {
-                format!(" {project}")
+                project.to_string()
             } else {
-                format!(" {project} · filter \"{filter}\"")
+                format!("{project} · filter \"{filter}\"")
             }
         }
     }
@@ -98,51 +180,140 @@ fn title(app: &App) -> String {
 
 // --- board -----------------------------------------------------------------------------
 
+/// Each kind of column has its own color, and each destination stage too.
+fn column_color(col: &Column) -> Color {
+    match (col.kind, col.stage) {
+        (ColumnKind::Planning, _) => Color::Indexed(75),
+        (ColumnKind::WorkInProgress, _) => Color::Indexed(214),
+        (ColumnKind::Regular, _) => Color::Indexed(176),
+        (_, Some("dev")) => Color::Indexed(114),
+        (_, Some("staging")) => Color::Indexed(221),
+        (_, Some("production")) => Color::Indexed(203),
+        _ => Color::Indexed(141),
+    }
+}
+
 fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
     let columns = app.columns();
     if columns.is_empty() || area.width < 4 {
         return;
     }
+    let n = columns.len();
+    // When every column fits with room to spare, an "add a column" slot follows the last one.
+    let ghost = (n as u16) * MIN_COLUMN + GHOST_COLUMN <= area.width;
     // As many columns as fit at the minimum width; scroll to keep the selected one visible.
-    let fit = ((area.width / MIN_COLUMN) as usize).clamp(1, columns.len());
+    let fit = ((area.width / MIN_COLUMN) as usize).clamp(1, n);
     let focus = app.moving.as_ref().map(|m| m.target).unwrap_or(app.col);
-    let first = focus.saturating_sub(fit - 1).min(columns.len() - fit);
-    let areas = Layout::horizontal(vec![Constraint::Ratio(1, fit as u32); fit]).split(area);
-    for (i, col_area) in areas.iter().enumerate() {
-        let c = first + i;
-        draw_column(frame, app, &columns[c], c, *col_area);
+    let first = focus.saturating_sub(fit - 1).min(n - fit);
+    let mut constraints = vec![Constraint::Fill(1); fit];
+    if ghost {
+        constraints.push(Constraint::Length(GHOST_COLUMN));
     }
+    let areas = Layout::horizontal(constraints).split(area);
+    for i in 0..fit {
+        let c = first + i;
+        draw_column(frame, app, &columns[c], c, areas[i]);
+    }
+    if ghost {
+        draw_add_column(frame, areas[fit]);
+    }
+}
+
+/// The empty slot after the last column that says how to add one.
+fn draw_add_column(frame: &mut Frame, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(Color::Indexed(237)));
+    let lines = vec![
+        Line::raw(""),
+        Line::styled("+ add column", Style::default().fg(DIM).add_modifier(Modifier::BOLD)),
+        Line::raw(""),
+        Line::from(vec![Span::styled("press ", Style::default().fg(FAINT)), key_chip("b")]),
+        Line::raw(""),
+        Line::styled("a branch, or your", Style::default().fg(FAINT)),
+        Line::styled("own column", Style::default().fg(FAINT)),
+    ];
+    frame.render_widget(Paragraph::new(lines).centered().block(block), area);
 }
 
 fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: Rect) {
     let selected = index == app.col && app.moving.is_none();
     let target = app.moving.as_ref().is_some_and(|m| m.target == index);
+    let color = column_color(col);
     let count = if col.cards.len() == col.total {
         format!("{}", col.total)
     } else {
         format!("{}/{}", col.cards.len(), col.total)
     };
-    let mut title = vec![Span::styled(format!(" {}. {} ", index + 1, col.name), Style::default().add_modifier(Modifier::BOLD))];
+    let name_style = if selected || target {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Indexed(250)).add_modifier(Modifier::BOLD)
+    };
+    let mut title = vec![
+        Span::styled(" ● ", Style::default().fg(color)),
+        Span::styled(format!("{}. {} ", index + 1, col.name), name_style),
+    ];
     if let Some(stage) = col.stage {
         title.push(Span::styled(format!("{stage} "), Style::default().fg(DIM)));
     }
-    title.push(Span::styled(format!("({count}) "), Style::default().fg(DIM)));
+    title.push(Span::styled(format!(" {count} "), Style::default().fg(Color::Indexed(250)).bg(Color::Indexed(237))));
+    title.push(Span::raw(" "));
     let border = if target {
         Style::default().fg(Color::Yellow)
     } else if selected {
-        Style::default().fg(ACCENT)
+        Style::default().fg(color)
     } else {
-        Style::default().fg(Color::Indexed(240))
+        Style::default().fg(FAINT)
     };
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
         .border_type(if selected || target { BorderType::Thick } else { BorderType::Rounded })
         .border_style(border)
         .title(Line::from(title));
+    if target {
+        block = block.title_bottom(Line::styled(" ⏎ move here ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)).centered());
+    }
 
     if col.cards.is_empty() {
-        let text = if col.total > 0 { "  (no match)" } else { "" };
-        frame.render_widget(Paragraph::new(text).fg(DIM).block(block), area);
+        let dim = Style::default().fg(DIM);
+        let faint = Style::default().fg(FAINT);
+        let lines: Vec<Line> = if col.total > 0 {
+            vec![Line::raw(""), Line::styled("No card matches the filter.", dim), Line::styled("Esc clears it.", faint)]
+        } else {
+            match col.kind {
+                ColumnKind::Planning => vec![
+                    Line::raw(""),
+                    Line::styled("No tasks yet.", dim),
+                    Line::raw(""),
+                    Line::from(vec![key_chip("n"), Span::styled(" new task", faint)]),
+                    Line::from(vec![key_chip("i"), Span::styled(" fetch VivaOS", faint)]),
+                ],
+                ColumnKind::Regular => vec![
+                    Line::raw(""),
+                    Line::styled("Empty.", dim),
+                    Line::raw(""),
+                    Line::styled("Move a card here with", faint),
+                    Line::from(vec![key_chip("m"), Span::styled(" or ", faint), key_chip("Shift+←→")]),
+                ],
+                ColumnKind::WorkInProgress => vec![
+                    Line::raw(""),
+                    Line::styled("Nothing in progress.", dim),
+                    Line::raw(""),
+                    Line::styled("Move a card here with", faint),
+                    Line::from(vec![key_chip("m"), Span::styled(" or ", faint), key_chip("Shift+→")]),
+                ],
+                ColumnKind::Destination => vec![
+                    Line::raw(""),
+                    Line::styled(format!("Nothing merged into {} yet.", col.name), dim),
+                    Line::raw(""),
+                    Line::styled("Move a card here to merge", faint),
+                    Line::styled("its branch.", faint),
+                ],
+            }
+        };
+        frame.render_widget(Paragraph::new(lines).centered().wrap(Wrap { trim: true }).block(block), area);
         return;
     }
     let width = area.width.saturating_sub(4) as usize;
@@ -187,11 +358,8 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         })
         .collect();
     let mut state = ListState::default();
-    if selected || moving.is_some() {
-        let row = app.row(index);
-        if selected {
-            state.select(Some(row));
-        }
+    if selected {
+        state.select(Some(app.row(index)));
     }
     let list = List::new(items)
         .block(block)
@@ -452,15 +620,7 @@ fn dialog_block(title: &str) -> Block<'_> {
 
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
     match dialog {
-        Dialog::Help => {
-            let lines: Vec<Line> = HELP
-                .iter()
-                .map(|(k, what)| Line::from(vec![Span::styled(format!(" {k:<24}"), Style::default().fg(ACCENT)), Span::raw(*what)]))
-                .collect();
-            let rect = centered(area, 76, lines.len() as u16 + 2);
-            frame.render_widget(Clear, rect);
-            frame.render_widget(Paragraph::new(lines).block(dialog_block("Keys")), rect);
-        }
+        Dialog::Help { scroll } => draw_help(frame, *scroll, area),
         Dialog::ConfirmDelete { card, title } => {
             confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too. (y/n)"))
         }
@@ -651,29 +811,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), input);
             set_cursor(frame, input, 1 + (name.cursor() - skip) as u16, 0);
         }
-        Dialog::AddBoard { branch, stage } => {
-            let rect = centered(area, 60, 8);
-            frame.render_widget(Clear, rect);
-            let block = dialog_block("Add a destination branch");
-            let inner = block.inner(rect);
-            frame.render_widget(block, rect);
-            let [label, input, _, stages] =
-                Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1)])
-                    .areas(inner);
-            frame.render_widget(Paragraph::new(" Branch"), label);
-            frame.render_widget(Paragraph::new(format!(" {}", branch.text())).bg(SELECTED_BG), input);
-            let spans: Vec<Span> = std::iter::once(Span::raw(" Stage: "))
-                .chain(STAGES.iter().enumerate().map(|(i, s)| {
-                    if i == *stage {
-                        Span::styled(format!("[{}] ", s.label()), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))
-                    } else {
-                        Span::styled(format!(" {}  ", s.label()), Style::default().fg(DIM))
-                    }
-                }))
-                .collect();
-            frame.render_widget(Paragraph::new(Line::from(spans)), stages);
-            set_cursor(frame, input, 1 + branch.cursor() as u16, 0);
-        }
+        Dialog::AddColumn(form) => draw_add_column_dialog(frame, form, area),
         Dialog::Task(form) => {
             let width = area.width.saturating_sub(8).clamp(30, 100);
             let height = area.height.saturating_sub(4).clamp(10, 30);
@@ -715,6 +853,141 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 Field::Story => set_cursor(frame, sa, 1 + col as u16, (row - skip) as u16),
             }
         }
+    }
+}
+
+/// Adding a column: a branch of the repo, or a regular column with a name.
+fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect) {
+    let branch = form.kind == ColumnType::Branch;
+    let rows = form.branches.as_ref().map_or(1, |b| b.len().max(1)) as u16;
+    let height = if branch { (rows + 11).min(area.height.saturating_sub(2)).clamp(12, 24) } else { 10 };
+    let rect = centered(area, area.width.saturating_sub(6).clamp(40, 76), height);
+    frame.render_widget(Clear, rect);
+    let block = dialog_block("Add a column");
+    let inner = block.inner(rect).inner(Margin { horizontal: 1, vertical: 0 });
+    frame.render_widget(block, rect);
+    let [tabs, about, _, label, input, body, foot] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let tab = |on: bool, text: &'static str| {
+        if on {
+            Span::styled(format!(" {text} "), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(format!(" {text} "), Style::default().fg(DIM))
+        }
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            tab(branch, "⎇ Branch column"),
+            Span::raw(" "),
+            tab(!branch, "▤ Regular column"),
+            Span::styled("   Tab switches", Style::default().fg(FAINT)),
+        ])),
+        tabs,
+    );
+    let text = if branch {
+        "A branch of this repo. Moving a card onto it merges the card's branch into it."
+    } else {
+        "A column for your own workflow (Review, QA, Blocked…). Cards keep their branch and agents; it goes after Work in Progress."
+    };
+    frame.render_widget(Paragraph::new(text).fg(DIM).wrap(Wrap { trim: true }), about);
+
+    let field = if branch { "Branch" } else { "Name" };
+    frame.render_widget(Paragraph::new(field).fg(ACCENT).add_modifier(Modifier::BOLD), label);
+    let (value, placeholder) = if branch { (&form.filter, " type to filter the branches") } else { (&form.name, " e.g. Review") };
+    let w = input.width.saturating_sub(2) as usize;
+    let skip = value.cursor().saturating_sub(w);
+    let shown: String = value.text().chars().skip(skip).collect();
+    let line = if shown.is_empty() { Span::styled(placeholder, Style::default().fg(FAINT)) } else { Span::raw(format!(" {shown}")) };
+    frame.render_widget(Paragraph::new(line).bg(SELECTED_BG), input);
+    set_cursor(frame, input, 1 + (value.cursor() - skip) as u16, 0);
+
+    if branch {
+        match &form.branches {
+            None => frame.render_widget(Paragraph::new(" Reading the branches…").fg(DIM), body),
+            Some(_) => {
+                let matches = form.matches();
+                if matches.is_empty() {
+                    let text = if form.filter.is_empty() { " Every branch has a column already." } else { " No branch matches." };
+                    frame.render_widget(Paragraph::new(text).fg(DIM), body);
+                } else {
+                    let items: Vec<ListItem> = matches
+                        .iter()
+                        .map(|b| {
+                            let mut spans = vec![Span::raw(format!(" {}", b.name))];
+                            if b.remote_only {
+                                spans.push(Span::styled("  origin only", Style::default().fg(DIM)));
+                            }
+                            if b.in_primary {
+                                spans.push(Span::styled("  checked out", Style::default().fg(DIM)));
+                            }
+                            if let Some(c) = &b.card {
+                                spans.push(Span::styled(format!("  {c}'s branch"), Style::default().fg(Color::Yellow)));
+                            }
+                            ListItem::new(Line::from(spans))
+                        })
+                        .collect();
+                    let list = List::new(items)
+                        .highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
+                        .highlight_symbol("▌");
+                    let mut state = ListState::default().with_selected(Some(form.selected));
+                    frame.render_stateful_widget(list, body.inner(Margin { horizontal: 0, vertical: 1 }), &mut state);
+                }
+            }
+        }
+    }
+
+    let foot_line = if let Some(p) = &form.problem {
+        Line::styled(format!(" {p}"), Style::default().fg(Color::Red))
+    } else {
+        let mut spans = vec![];
+        if branch {
+            spans.extend([key_chip("↑↓"), Span::styled(" pick  ", Style::default().fg(DIM))]);
+        }
+        spans.extend([
+            key_chip("Enter"),
+            Span::styled(" add  ", Style::default().fg(DIM)),
+            key_chip("Esc"),
+            Span::styled(" cancel", Style::default().fg(DIM)),
+        ]);
+        Line::from(spans)
+    };
+    frame.render_widget(Paragraph::new(foot_line), foot);
+}
+
+/// The keys, grouped, in a scrollable box.
+fn draw_help(frame: &mut Frame, scroll: u16, area: Rect) {
+    let key_w = HELP.iter().flat_map(|(_, keys)| keys.iter()).map(|(k, _)| k.chars().count()).max().unwrap_or(10) + 3;
+    let mut lines: Vec<Line> = Vec::new();
+    for (group, keys) in HELP {
+        lines.push(Line::styled(format!(" {group}"), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+        for (k, what) in keys.iter() {
+            lines.push(Line::from(vec![Span::styled(format!("   {k:<key_w$}"), Style::default().fg(KEY_FG)), Span::raw(*what)]));
+        }
+        lines.push(Line::raw(""));
+    }
+    let rect = centered(area, area.width.saturating_sub(4).min(110), area.height.saturating_sub(2).min(lines.len() as u16 + 2));
+    frame.render_widget(Clear, rect);
+    let visible = rect.height.saturating_sub(2);
+    let max = (lines.len() as u16).saturating_sub(visible);
+    let scroll = scroll.min(max);
+    let block = dialog_block("Keys").title_bottom(Line::styled(" ↑↓ scroll · any other key closes ", Style::default().fg(DIM)).right_aligned());
+    frame.render_widget(Paragraph::new(lines.clone()).block(block).scroll((scroll, 0)), rect);
+    if max > 0 {
+        let mut state = ScrollbarState::new(max as usize).position(scroll as usize);
+        frame.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight).begin_symbol(None).end_symbol(None),
+            rect.inner(Margin { horizontal: 0, vertical: 1 }),
+            &mut state,
+        );
     }
 }
 
@@ -1118,6 +1391,73 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "As a user I log in.".into(), plan: None, timeline: vec![] });
         let s = screen(&app, 100, 12);
         assert!(s.contains("As a user I log in.") && s.contains("on Planning"), "{s}");
+    }
+
+    #[test]
+    fn shows_how_to_add_a_column_and_what_empty_columns_are_for() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        p.add_destination("develop", Stage::Dev).unwrap();
+        p.create_card("Login page", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 140, 16);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{s}");
+        }
+        assert!(s.contains("+ add column") && s.contains("Nothing in progress") && s.contains("Nothing merged into"), "{s}");
+        assert!(s.contains(" b  add column"), "the footer names the key: {s}");
+        assert!(s.contains("◆ TaskTrail") && s.contains("1 task"), "{s}");
+        // Too narrow for every column: no add slot, the footer still says how.
+        assert!(!screen(&app, 70, 16).contains("+ add column"));
+
+        app.on_key(Key::plain(KeyCode::Char('+')));
+        assert!(screen(&app, 140, 24).contains("Reading the branches"));
+        let entry = |name: &str| tasktrail_proto::BranchEntry { name: name.into(), remote_only: false, worktree: None, in_primary: name == "main", card: None };
+        let list = tasktrail_proto::BranchList {
+            branches: vec![entry("main"), entry("staging"), entry("feature/dev@login")],
+            environments: vec![],
+            sources: vec![],
+            primary_branch: None,
+        };
+        app.on_daemon(DaemonMsg::RepoBranches { project: "p".into(), list });
+        let s = screen(&app, 140, 24);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{s}");
+        }
+        assert!(s.contains("Branch column") && s.contains("Regular column") && s.contains("feature/dev@login") && s.contains("checked out"), "{s}");
+        assert!(!s.contains("production"), "no stage to pick: {s}");
+        app.on_key(Key::plain(KeyCode::Tab));
+        let s = screen(&app, 140, 24);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{s}");
+        }
+        assert!(s.contains("e.g. Review") && !s.contains("feature/dev@login"), "{s}");
+        app.on_key(Key::plain(KeyCode::Esc));
+
+        // The help is grouped and scrolls in a short window.
+        app.on_key(Key::plain(KeyCode::Char('?')));
+        let s = screen(&app, 120, 20);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{s}");
+        }
+        assert!(s.contains("Getting around") && !s.contains("VivaOS"), "{s}");
+        for _ in 0..60 {
+            app.on_key(Key::plain(KeyCode::Down));
+        }
+        assert!(screen(&app, 120, 20).contains("make the local task a VivaOS story"));
+        app.on_key(Key::plain(KeyCode::Esc));
+        assert!(app.dialog.is_none());
     }
 
     #[test]

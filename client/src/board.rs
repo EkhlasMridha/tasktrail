@@ -12,11 +12,23 @@ pub struct ProjectModel {
     pub cards: HashMap<CardId, CardMeta>,
 }
 
+/// What a column is: it decides what moving a card there does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnKind {
+    Planning,
+    WorkInProgress,
+    /// Named by the user; only holds cards.
+    Regular,
+    /// A branch cards merge into.
+    Destination,
+}
+
 /// One column of the board screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
     pub board_id: String,
     pub name: String,
+    pub kind: ColumnKind,
     /// "dev", "staging", ... for destination boards.
     pub stage: Option<&'static str>,
     pub cards: Vec<CardRow>,
@@ -94,6 +106,12 @@ impl ProjectModel {
                 Column {
                     board_id: b.id.clone(),
                     name: b.name.clone(),
+                    kind: match &b.kind {
+                        BoardKind::Planning => ColumnKind::Planning,
+                        BoardKind::WorkInProgress => ColumnKind::WorkInProgress,
+                        BoardKind::Regular => ColumnKind::Regular,
+                        BoardKind::Destination { .. } => ColumnKind::Destination,
+                    },
                     stage: match &b.kind {
                         BoardKind::Destination { stage, .. } => Some(stage.label()),
                         _ => None,

@@ -89,6 +89,7 @@ pub fn board_list() -> Result<()> {
                 BoardKind::Destination { stage, .. } => stage.label(),
                 BoardKind::Planning => "planning",
                 BoardKind::WorkInProgress => "work in progress",
+                BoardKind::Regular => "regular",
             };
             println!("  {}. {:<24} {:<18} {} card(s)", i + 1, b.name, kind, b.card_ids.len());
         }
@@ -96,8 +97,11 @@ pub fn board_list() -> Result<()> {
     })
 }
 
-pub fn board_add(branch: String, stage: &str) -> Result<()> {
-    let stage = Stage::parse(stage).with_context(|| format!("unknown stage '{stage}' (dev, staging, production, other)"))?;
+pub fn board_add(branch: String, stage: Option<&str>) -> Result<()> {
+    let stage = match stage {
+        Some(s) => Stage::parse(s).with_context(|| format!("unknown stage '{s}' (dev, staging, production, other)"))?,
+        None => Stage::guess(&branch),
+    };
     change(ClientMsg::AddBoard { project: String::new(), branch: branch.clone(), stage }, |v| {
         println!("Added the {branch} board ({}) to {}.", stage.label(), v.meta.name);
     })

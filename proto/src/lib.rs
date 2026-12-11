@@ -76,6 +76,10 @@ pub enum ClientMsg {
     /// Story, plan and timeline, read when a card is opened.
     GetCard { project: ProjectId, card: CardId },
     AddBoard { project: ProjectId, branch: String, stage: Stage },
+    /// A regular column, named by the user, after Work in Progress.
+    AddColumn { project: ProjectId, name: String },
+    /// The repo's branches, to pick one for a new branch column (answered with RepoBranches).
+    ListBranches { project: ProjectId },
     RemoveBoard { project: ProjectId, board: BoardId },
     /// Change the project's shown name (its id stays).
     RenameProject { project: ProjectId, name: String },
@@ -184,6 +188,8 @@ pub enum DaemonMsg {
     ProjectChanged { project: ProjectMeta },
     /// Branches for the workspace dialog.
     Branches { project: ProjectId, card: CardId, list: BranchList },
+    /// The repo's branches, for the "add a column" dialog.
+    RepoBranches { project: ProjectId, list: BranchList },
     /// A step of making a workspace, to show while it runs.
     WorkProgress { project: ProjectId, card: CardId, text: String },
     /// A workspace is ready (the card itself comes as CardChanged); notes to show.

@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod board;
+pub mod columns;
 pub mod conn;
 pub mod keys;
 pub mod settings;

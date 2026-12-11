@@ -151,8 +151,9 @@ enum BoardAction {
     Add {
         branch: String,
         /// dev, staging, production or other: orders the boards and drives progress.
-        #[arg(long, default_value = "other")]
-        stage: String,
+        /// Guessed from the branch name when left out.
+        #[arg(long)]
+        stage: Option<String>,
     },
     /// Remove a destination branch's board (it must be empty).
     Remove { branch: String },
@@ -174,7 +175,7 @@ fn main() {
         Some(Command::Config { action }) => run_config(action),
         Some(Command::Rename { name }) => project::rename(name),
         Some(Command::Board { action: BoardAction::List }) => project::board_list(),
-        Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, &stage),
+        Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, stage.as_deref()),
         Some(Command::Board { action: BoardAction::Remove { branch } }) => project::board_remove(branch),
         Some(Command::Open { link }) => match tasktrail_client::app::parse_link(&link) {
             Some(session) => tui::run(Some(session)),
