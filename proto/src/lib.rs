@@ -71,6 +71,8 @@ pub enum ClientMsg {
     GetCard { project: ProjectId, card: CardId },
     AddBoard { project: ProjectId, branch: String, stage: Stage },
     RemoveBoard { project: ProjectId, board: BoardId },
+    /// Change the project's shown name (its id stays).
+    RenameProject { project: ProjectId, name: String },
 }
 
 /// Daemon → client.
@@ -97,6 +99,8 @@ pub enum DaemonMsg {
     NoProject { path: String, repo_root: Option<String>, reason: String },
     ProjectInitialized { project: ProjectMeta, created: bool },
     BoardsChanged { project: ProjectId, boards: Vec<Board> },
+    /// The project's info changed (it was renamed).
+    ProjectChanged { project: ProjectMeta },
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },

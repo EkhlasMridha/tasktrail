@@ -101,16 +101,25 @@ pub fn board_remove(branch: String) -> Result<()> {
     })
 }
 
-/// Sends a board change for the current project and waits for the daemon to apply it.
+pub fn rename(name: Vec<String>) -> Result<()> {
+    let name = name.join(" ");
+    change(ClientMsg::RenameProject { project: String::new(), name: name.clone() }, |v| {
+        println!("Renamed {} to {name} (the project id {} stays).", v.meta.name, v.meta.id);
+    })
+}
+
+/// Sends a change for the current project and waits for the daemon to apply it.
 fn change(mut msg: ClientMsg, done: impl FnOnce(&ProjectView)) -> Result<()> {
     crate::runtime()?.block_on(async {
         let (mut c, view) = open().await?;
         match &mut msg {
-            ClientMsg::AddBoard { project, .. } | ClientMsg::RemoveBoard { project, .. } => *project = view.meta.id.clone(),
+            ClientMsg::AddBoard { project, .. }
+            | ClientMsg::RemoveBoard { project, .. }
+            | ClientMsg::RenameProject { project, .. } => *project = view.meta.id.clone(),
             _ => {}
         }
         c.link.send(msg);
-        wait(&mut c, |m| matches!(m, DaemonMsg::BoardsChanged { .. }).then_some(())).await?;
+        wait(&mut c, |m| matches!(m, DaemonMsg::BoardsChanged { .. } | DaemonMsg::ProjectChanged { .. }).then_some(())).await?;
         done(&view);
         Ok(())
     })

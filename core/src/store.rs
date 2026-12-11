@@ -75,9 +75,8 @@ impl Store {
 
     pub fn create(&self, state: &ProjectState) -> Result<()> {
         std::fs::create_dir_all(self.project_dir(&state.meta.id).join("cards"))?;
-        self.save_meta(&state.meta)?;
         self.save_boards(state)?;
-        self.register(&state.meta)
+        self.save_meta(&state.meta)
     }
 
     pub fn load(&self, id: &str) -> Result<ProjectState> {
@@ -101,8 +100,10 @@ impl Store {
         Ok(state)
     }
 
+    /// Saves the project info and keeps its entry in `config.json` in step (name, path).
     pub fn save_meta(&self, meta: &ProjectMeta) -> Result<()> {
-        write_json(&self.project_dir(&meta.id).join("project.json"), meta)
+        write_json(&self.project_dir(&meta.id).join("project.json"), meta)?;
+        self.register(meta)
     }
 
     pub fn save_boards(&self, state: &ProjectState) -> Result<()> {
@@ -226,6 +227,12 @@ mod tests {
         assert_eq!(store.read_story("host-a-b", &card.id), "As a user...");
         assert_eq!(store.read_plan("host-a-b", &card.id), None);
         assert_eq!(store.read_timeline("host-a-b", &card.id).len(), 1);
+
+        p.rename("Billing").unwrap();
+        store.save_meta(&p.meta).unwrap();
+        assert_eq!(store.load("host-a-b").unwrap().meta.name, "Billing");
+        assert_eq!(store.projects().len(), 1);
+        assert_eq!(store.projects()[0].name, "Billing");
 
         store.delete_card("host-a-b", &card.id).unwrap();
         let loaded = store.load("host-a-b").unwrap();

@@ -110,7 +110,10 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         assert!(tasktrail(&repo, &["init"]).contains("already"));
         tasktrail(&repo, &["board", "add", "main", "--stage", "production"]);
         tasktrail(&repo, &["board", "add", "develop", "--stage", "dev"]);
+        let out = tasktrail(&repo, &["rename", "Billing", "app"]);
+        assert!(out.contains("Renamed my-app to Billing app"), "{out}");
         let list = tasktrail(&repo, &["board", "list"]);
+        assert!(list.starts_with("Billing app (github.com-someone-my-app)"), "{list}");
         let order: Vec<&str> = ["Planning", "Work in Progress", "develop", "main"].to_vec();
         let pos: Vec<usize> = order.iter().map(|b| list.find(b).unwrap_or_else(|| panic!("{b} missing: {list}"))).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{list}");
@@ -118,6 +121,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         // Two windows on the same project.
         let view = open(&mut a, &sub).await;
         assert_eq!(view.meta.id, "github.com-someone-my-app");
+        assert_eq!(view.meta.name, "Billing app");
         let mut b = connect().await;
         open(&mut b, &repo.display().to_string()).await;
         let p = view.meta.id.clone();
@@ -135,6 +139,9 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
             next(&mut b, "BoardsChanged", |m| matches!(m, DaemonMsg::BoardsChanged { boards, .. }
                 if boards.iter().any(|x| x.id == board && x.card_ids.contains(&card.id)))).await;
         }
+        // A rename from one window reaches the other.
+        a.link.send(ClientMsg::RenameProject { project: p.clone(), name: "Billing".into() });
+        next(&mut b, "ProjectChanged", |m| matches!(m, DaemonMsg::ProjectChanged { project } if project.name == "Billing")).await;
         // A board with cards can't be removed; an error goes to the asker only.
         a.link.send(ClientMsg::RemoveBoard { project: p.clone(), board: "wip".into() });
         next(&mut a, "error for removing wip", |m| matches!(m, DaemonMsg::Error { .. })).await;
@@ -161,6 +168,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         let mut c = connect().await;
         let view = open(&mut c, &repo.display().to_string()).await;
         assert_eq!(view.cards.len(), 1);
+        assert_eq!(view.meta.name, "Billing");
         let wip = view.boards.iter().find(|b| b.id == "wip").unwrap();
         assert_eq!(wip.card_ids, vec![card_id.clone()]);
         c.link.send(ClientMsg::GetCard { project: view.meta.id.clone(), card: card_id.clone() });

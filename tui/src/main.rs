@@ -21,6 +21,11 @@ struct Cli {
 enum Command {
     /// Make the git repo of the current folder a TaskTrail project.
     Init,
+    /// Rename the current folder's project (only its shown name; the id stays).
+    Rename {
+        #[arg(required = true, num_args = 1..)]
+        name: Vec<String>,
+    },
     /// The project's destination branch boards.
     Board {
         #[command(subcommand)]
@@ -72,6 +77,7 @@ fn main() {
     let result = match cli.command {
         None => tui::run(None),
         Some(Command::Init) => project::init(),
+        Some(Command::Rename { name }) => project::rename(name),
         Some(Command::Board { action: BoardAction::List }) => project::board_list(),
         Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, &stage),
         Some(Command::Board { action: BoardAction::Remove { branch } }) => project::board_remove(branch),

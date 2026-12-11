@@ -73,6 +73,7 @@ pub enum Dialog {
     ConfirmDelete { card: CardId, title: String },
     AddBoard { branch: TextInput, stage: usize },
     ConfirmRemoveBoard { board: BoardId, name: String },
+    RenameProject { name: TextInput },
     Help,
 }
 
@@ -205,6 +206,11 @@ impl App {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.boards = boards;
                 self.fix_selection();
+            }
+            DaemonMsg::ProjectChanged { project } => {
+                let id = project.id.clone();
+                let Some(m) = self.model_mut(&id) else { return (effects, false) };
+                m.meta = project;
             }
             DaemonMsg::CardChanged { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
@@ -426,6 +432,10 @@ impl App {
                     self.message = Some("Only destination boards can be removed.".into());
                 }
             }
+            KeyCode::Char('R') => {
+                let name = self.model().map(|m| m.meta.name.clone()).unwrap_or_default();
+                self.dialog = Some(Dialog::RenameProject { name: TextInput::new(&name) });
+            }
             KeyCode::F(5) => {
                 if let Some(path) = &self.path {
                     return vec![Effect::Send(ClientMsg::OpenProject { path: path.clone() })];
@@ -626,6 +636,23 @@ impl App {
                 }
                 _ => self.dialog = None,
             },
+            Dialog::RenameProject { name } => match key.code {
+                KeyCode::Esc => self.dialog = None,
+                KeyCode::Enter => {
+                    let name = name.text().trim().to_string();
+                    if name.is_empty() {
+                        self.message = Some("A project needs a name.".into());
+                        return vec![];
+                    }
+                    self.dialog = None;
+                    if let Some(project) = project {
+                        return vec![Effect::Send(ClientMsg::RenameProject { project, name })];
+                    }
+                }
+                _ => {
+                    name.on_key(&key);
+                }
+            },
             Dialog::AddBoard { branch, stage } => match key.code {
                 KeyCode::Esc => self.dialog = None,
                 KeyCode::Tab | KeyCode::Down => *stage = (*stage + 1) % STAGES.len(),
@@ -703,6 +730,7 @@ impl App {
                 Field::Story => form.story.insert_str(&text),
             },
             Some(Dialog::AddBoard { branch, .. }) => branch.insert_str(text.trim()),
+            Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
             _ if self.filtering => {
                 self.filter.insert_str(&text);
                 self.fix_selection();
@@ -844,6 +872,7 @@ impl App {
         match &self.dialog {
             Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Esc cancel",
             Some(Dialog::AddBoard { .. }) => return "type the branch · ↑↓ stage · Enter add · Esc cancel",
+            Some(Dialog::RenameProject { .. }) => return "type the new name · Enter save · Esc cancel",
             Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) => {
                 return "y yes · any other key no"
             }
@@ -883,6 +912,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("d", "delete the card"),
     ("/", "filter cards by title or id; Esc clears"),
     ("b / B", "add a destination board / remove this one"),
+    ("R", "rename the project"),
     ("a", "agent sessions (Claude in a live window)"),
     ("F5", "reload the project"),
     ("?", "this help"),
@@ -1002,6 +1032,24 @@ mod tests {
         let Some(Dialog::Task(form)) = &app.dialog else { panic!() };
         assert!(!form.loading);
         assert_eq!(form.story.text(), "old");
+    }
+
+    #[test]
+    fn renaming_the_project() {
+        let (mut app, p) = open_app(&[]);
+        app.on_key(Key::plain(KeyCode::Char('R')));
+        for _ in 0.."repo".len() {
+            app.on_key(Key::plain(KeyCode::Backspace));
+        }
+        for c in "Billing".chars() {
+            app.on_key(key(c));
+        }
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::RenameProject { name, .. }] if name == "Billing"));
+        let mut meta = p.meta.clone();
+        meta.name = "Billing".into();
+        app.on_daemon(DaemonMsg::ProjectChanged { project: meta });
+        assert_eq!(app.model().unwrap().meta.name, "Billing");
     }
 
     #[test]

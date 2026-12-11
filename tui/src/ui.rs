@@ -285,6 +285,20 @@ fn draw_dialog(frame: &mut Frame, dialog: &Dialog, area: Rect) {
         Dialog::ConfirmRemoveBoard { name, .. } => {
             confirm(frame, area, "Remove board", &format!("Remove the {name} board? (y/n)"))
         }
+        Dialog::RenameProject { name } => {
+            let rect = centered(area, 60, 5);
+            frame.render_widget(Clear, rect);
+            let block = dialog_block("Rename the project");
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            let [label, input] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+            frame.render_widget(Paragraph::new(" Name (only the shown name changes)").fg(DIM), label);
+            let w = input.width.saturating_sub(2) as usize;
+            let skip = name.cursor().saturating_sub(w);
+            let shown: String = name.text().chars().skip(skip).collect();
+            frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), input);
+            set_cursor(frame, input, 1 + (name.cursor() - skip) as u16, 0);
+        }
         Dialog::AddBoard { branch, stage } => {
             let rect = centered(area, 60, 8);
             frame.render_widget(Clear, rect);

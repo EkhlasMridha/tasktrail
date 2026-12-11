@@ -56,6 +56,7 @@ impl Daemon {
             ClientMsg::AddBoard { project, branch, stage } => self.change_boards(&project, |p| {
                 p.add_destination(&branch, stage).map(|_| ())
             }),
+            ClientMsg::RenameProject { project, name } => self.rename_project(&project, &name),
             ClientMsg::RemoveBoard { project, board } => {
                 self.change_boards(&project, |p| p.remove_board(&board).map(|_| ()))
             }
@@ -241,6 +242,18 @@ impl Daemon {
             DaemonMsg::CardRemoved { project: project.into(), card: card.into() },
             DaemonMsg::BoardsChanged { project: project.into(), boards },
         ]);
+        Ok(())
+    }
+
+    fn rename_project(&mut self, project: &str, name: &str) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let old = p.state.meta.name.clone();
+        p.state.rename(name)?;
+        store.save_meta(&p.state.meta)?;
+        info!(project, old, new = p.state.meta.name, "project renamed");
+        let meta = p.state.meta.clone();
+        self.notify(project, &[DaemonMsg::ProjectChanged { project: meta }]);
         Ok(())
     }
 

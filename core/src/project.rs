@@ -20,6 +20,9 @@ pub struct ProjectState {
 /// Longest card title kept; the story holds the details.
 pub const MAX_TITLE: usize = 200;
 
+/// Longest project name kept.
+pub const MAX_NAME: usize = 80;
+
 impl ProjectState {
     /// A new project with the Planning and Work in Progress boards (`tasktrail init`).
     pub fn new(meta: ProjectMeta) -> Self {
@@ -101,6 +104,17 @@ impl ProjectState {
         card.stage = stage;
         card.updated_at = at;
         Ok((card.clone(), from))
+    }
+
+    /// Renames the project. Only the shown name changes: the id (and so the data folder)
+    /// stays, since it comes from the repo's `origin`.
+    pub fn rename(&mut self, name: &str) -> Result<()> {
+        let name: String = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            bail!("a project needs a name");
+        }
+        self.meta.name = name.chars().take(MAX_NAME).collect();
+        Ok(())
     }
 
     pub fn delete_card(&mut self, id: &str) -> Result<CardMeta> {
@@ -252,6 +266,14 @@ mod tests {
         assert!(p.remove_board("dest:financfy").is_err());
         p.delete_card(&c.id).unwrap();
         p.remove_board("dest:financfy").unwrap();
+    }
+
+    #[test]
+    fn rename_keeps_the_id() {
+        let mut p = project();
+        p.rename("  Billing   app ").unwrap();
+        assert_eq!((p.meta.id.as_str(), p.meta.name.as_str()), ("p", "Billing app"));
+        assert!(p.rename(" ").is_err());
     }
 
     #[test]
