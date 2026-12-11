@@ -20,8 +20,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::groups::Groups;
 use crate::model::*;
 use crate::project::ProjectState;
+use crate::settings::GlobalSettings;
 
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -32,6 +34,11 @@ pub struct Store {
 struct GlobalConfig {
     #[serde(default)]
     projects: Vec<RegisteredProject>,
+    #[serde(default)]
+    settings: GlobalSettings,
+    /// `None` until groups are first set up or imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    groups: Option<Groups>,
     /// Keys TaskTrail doesn't know yet are kept on save.
     #[serde(flatten)]
     other: serde_json::Map<String, serde_json::Value>,
@@ -57,6 +64,10 @@ impl Store {
     /// The store in TaskTrail's data folder.
     pub fn open_default() -> Self {
         Store::new(crate::paths::data_dir())
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data
     }
 
     fn project_dir(&self, id: &str) -> PathBuf {
@@ -163,15 +174,79 @@ impl Store {
     }
 
     fn register(&self, meta: &ProjectMeta) -> Result<()> {
+        self.update_config(|config| {
+            config.projects.retain(|p| p.id != meta.id);
+            config.projects.push(RegisteredProject {
+                id: meta.id.clone(),
+                name: meta.name.clone(),
+                repo_path: meta.repo_path.clone(),
+            });
+            Ok(())
+        })
+    }
+
+    /// Reads `config.json`, changes it and writes it back. A file that exists but can't
+    /// be read is never overwritten.
+    fn update_config(&self, change: impl FnOnce(&mut GlobalConfig) -> Result<()>) -> Result<()> {
         let path = self.data.join("config.json");
-        let mut config: GlobalConfig = read_json(&path).unwrap_or_default();
-        config.projects.retain(|p| p.id != meta.id);
-        config.projects.push(RegisteredProject {
-            id: meta.id.clone(),
-            name: meta.name.clone(),
-            repo_path: meta.repo_path.clone(),
-        });
+        let mut config: GlobalConfig = if path.exists() { read_json(&path)? } else { GlobalConfig::default() };
+        change(&mut config)?;
         write_json(&path, &config)
+    }
+
+    // --- global settings and groups ------------------------------------------------
+
+    pub fn global_settings(&self) -> GlobalSettings {
+        read_json::<GlobalConfig>(&self.data.join("config.json")).map(|c| c.settings).unwrap_or_default()
+    }
+
+    pub fn save_global_settings(&self, settings: &GlobalSettings) -> Result<()> {
+        let problems = settings.problems();
+        if !problems.is_empty() {
+            anyhow::bail!("{}", problems.join("; "));
+        }
+        self.update_config(|c| {
+            c.settings = settings.clone();
+            Ok(())
+        })
+    }
+
+    /// The linked groups. The first time, they are imported from vivasync's config if it
+    /// has any (PLAN.md, Step 10), and saved here; vivasync's file is only read.
+    pub fn groups(&self) -> Result<Groups> {
+        let path = self.data.join("config.json");
+        let config: GlobalConfig = read_json(&path).unwrap_or_default();
+        if let Some(g) = config.groups {
+            return Ok(g);
+        }
+        let imported = match config.settings.vivasync_config_path() {
+            Some(p) => crate::groups::import_vivasync(&p).unwrap_or_else(|e| {
+                tracing::warn!("vivasync groups not imported from {}: {e:#}", p.display());
+                None
+            }),
+            None => None,
+        };
+        let groups = imported.unwrap_or_default();
+        if !groups.is_empty() {
+            tracing::info!(groups = groups.len(), "linked groups imported from vivasync");
+        }
+        self.update_config(|c| {
+            c.groups = Some(groups.clone());
+            Ok(())
+        })?;
+        Ok(groups)
+    }
+
+    /// Saves the groups after checking them.
+    pub fn save_groups(&self, groups: &Groups) -> Result<()> {
+        let problems = groups.problems(self.global_settings().ports);
+        if !problems.is_empty() {
+            anyhow::bail!("{}", problems.join("; "));
+        }
+        self.update_config(|c| {
+            c.groups = Some(groups.clone());
+            Ok(())
+        })
     }
 }
 
@@ -205,10 +280,44 @@ mod tests {
     }
 
     #[test]
+    fn global_settings_and_groups() {
+        let dir = temp("global");
+        let store = Store::new(&dir);
+        let viva = dir.join("vivasync.json");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&viva, r#"{"repos":{},"linkedRepos":{"shop":{"parent":"web","repos":{"web":{"slot":0,"remote":"web","paths":["D:/web"],"selfKeys":[],"links":{}}}}}}"#).unwrap();
+        let mut s = GlobalSettings::default();
+        s.integrations.vivasync_config = Some(viva.display().to_string());
+        s.models.worker = "opus".into();
+        store.save_global_settings(&s).unwrap();
+        assert_eq!(store.global_settings().models.worker, "opus");
+
+        // First read imports from vivasync; later ones use TaskTrail's own copy.
+        let mut g = store.groups().unwrap();
+        assert_eq!(g.get("shop").unwrap().parent, "web");
+        std::fs::remove_file(&viva).unwrap();
+        g.add_group("more").unwrap();
+        store.save_groups(&g).unwrap();
+        assert_eq!(store.groups().unwrap().len(), 2);
+        g.get_mut("shop").unwrap().parent = "nobody".into();
+        assert!(store.save_groups(&g).is_err());
+
+        // Unknown keys in config.json survive.
+        let path = dir.join("config.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        v["future"] = serde_json::json!(1);
+        std::fs::write(&path, v.to_string()).unwrap();
+        store.save_global_settings(&s).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["future"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn projects_round_trip_through_disk() {
         let dir = temp("rt");
         let store = Store::new(&dir);
-        let meta = ProjectMeta { id: "host-a-b".into(), name: "b".into(), repo_path: "D:/b".into(), origin: None, created_at: 1 };
+        let meta = ProjectMeta { id: "host-a-b".into(), name: "b".into(), repo_path: "D:/b".into(), origin: None, created_at: 1, profile: None, settings: Default::default() };
         let mut p = ProjectState::new(meta);
         store.create(&p).unwrap();
         assert!(store.exists("host-a-b"));

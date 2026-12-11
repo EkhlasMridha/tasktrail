@@ -7,6 +7,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListSt
 use ratatui::Frame;
 use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP, STAGES};
 use tasktrail_client::board::Column;
+use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
@@ -36,6 +37,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
     } else {
         match app.screen {
             Screen::Sessions => draw_sessions(frame, app, main),
+            Screen::Settings => draw_settings(frame, app, main),
             Screen::Card => draw_card(frame, app, main),
             Screen::Board => match &app.project {
                 ProjectStatus::Open(_) => draw_board(frame, app, main),
@@ -46,7 +48,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
             },
         }
         if let Some(dialog) = &app.dialog {
-            draw_dialog(frame, dialog, main);
+            draw_dialog(frame, app, dialog, main);
         }
     }
 
@@ -68,6 +70,7 @@ fn title(app: &App) -> String {
     let project = project.as_deref().unwrap_or("TaskTrail");
     match app.screen {
         Screen::Sessions => format!(" {project} ▸ agent sessions"),
+        Screen::Settings => format!(" {project} ▸ settings"),
         Screen::Card => {
             let card = app.card.as_ref().and_then(|v| app.model()?.cards.get(&v.id));
             match card {
@@ -268,7 +271,7 @@ fn dialog_block(title: &str) -> Block<'_> {
         .title(Span::styled(format!(" {title} "), Style::default().add_modifier(Modifier::BOLD)))
 }
 
-fn draw_dialog(frame: &mut Frame, dialog: &Dialog, area: Rect) {
+fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
     match dialog {
         Dialog::Help => {
             let lines: Vec<Line> = HELP
@@ -284,6 +287,51 @@ fn draw_dialog(frame: &mut Frame, dialog: &Dialog, area: Rect) {
         }
         Dialog::ConfirmRemoveBoard { name, .. } => {
             confirm(frame, area, "Remove board", &format!("Remove the {name} board? (y/n)"))
+        }
+        Dialog::ConfirmGroupRemove { group, project } => {
+            let text = match project {
+                Some(p) => format!("Take {p} out of {group}? Links to it go too. (y/n)"),
+                None => format!("Remove the group {group} and its project list? (y/n)"),
+            };
+            confirm(frame, area, "Linked groups", &text)
+        }
+        Dialog::Input { title, input, .. } => {
+            let rect = centered(area, area.width.saturating_sub(8).clamp(30, 90), 4);
+            frame.render_widget(Clear, rect);
+            let block = dialog_block(title);
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            let [_, line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+            let w = line.width.saturating_sub(2) as usize;
+            let skip = input.cursor().saturating_sub(w);
+            let shown: String = input.text().chars().skip(skip).collect();
+            frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), line);
+            set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
+        }
+        Dialog::PickProfile { index, for_init } => {
+            let title = if *for_init { "Set this repo up from a profile" } else { "Apply a profile (replaces these settings)" };
+            let profiles = app.config.as_ref().map(|c| c.profiles.clone()).unwrap_or_default();
+            let rect = centered(area, 72, profiles.len().max(1) as u16 + 2);
+            frame.render_widget(Clear, rect);
+            if profiles.is_empty() {
+                frame.render_widget(Paragraph::new(" Loading…").fg(DIM).block(dialog_block(title)), rect);
+                return;
+            }
+            let items: Vec<ListItem> = profiles
+                .iter()
+                .map(|p| {
+                    ListItem::new(Line::from(vec![
+                        Span::styled(format!(" {:<12}", p.name), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(p.description.clone(), Style::default().fg(DIM)),
+                    ]))
+                })
+                .collect();
+            let list = List::new(items)
+                .block(dialog_block(title))
+                .highlight_style(Style::default().bg(SELECTED_BG))
+                .highlight_symbol("▌");
+            let mut state = ListState::default().with_selected(Some(*index));
+            frame.render_stateful_widget(list, rect, &mut state);
         }
         Dialog::RenameProject { name } => {
             let rect = centered(area, 60, 5);
@@ -363,6 +411,100 @@ fn draw_dialog(frame: &mut Frame, dialog: &Dialog, area: Rect) {
                 Field::Story => set_cursor(frame, sa, 1 + col as u16, (row - skip) as u16),
             }
         }
+    }
+}
+
+// --- settings --------------------------------------------------------------------------
+
+fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
+    let [tabs_area, _, body, _, help_area] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    let mut tabs = vec![Span::raw(" ")];
+    for tab in Tab::ALL {
+        if tab == Tab::Project && app.model().is_none() {
+            continue;
+        }
+        let style = if tab == app.settings.tab {
+            Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(DIM)
+        };
+        tabs.push(Span::styled(format!(" {} ", tab.label()), style));
+        tabs.push(Span::raw(" "));
+    }
+    if app.settings.tab == Tab::Project {
+        if let Some(m) = app.model() {
+            let from = m.meta.profile.as_deref().unwrap_or("defaults");
+            tabs.push(Span::styled(format!("  profile: {from}"), Style::default().fg(DIM)));
+        }
+    }
+    frame.render_widget(Paragraph::new(Line::from(tabs)), tabs_area);
+
+    let loading = || Paragraph::new("  Loading…").fg(DIM);
+    if app.settings.tab == Tab::Groups {
+        let Some(_) = &app.config else { return frame.render_widget(loading(), body) };
+        let rows = app.group_rows();
+        if rows.is_empty() {
+            let text = "  No linked groups. Press n to make one, then + to add this repo to it.
+                          Groups are apps that call each other in local dev; each gets ports per task branch.";
+            frame.render_widget(Paragraph::new(text).fg(DIM), body);
+            return;
+        }
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|r| match r {
+                GroupRow::Group { name, summary } => ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {name}  "), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                    Span::styled(summary.clone(), Style::default().fg(DIM)),
+                ])),
+                GroupRow::Project { name, summary, mother, this_repo, .. } => {
+                    let mut spans = vec![
+                        Span::raw(format!("   {} {:<14}", if *mother { "★" } else { " " }, name)),
+                        Span::styled(summary.clone(), Style::default().fg(DIM)),
+                    ];
+                    if *this_repo {
+                        spans.push(Span::styled("  ◀ this repo", Style::default().fg(Color::Yellow)));
+                    }
+                    ListItem::new(Line::from(spans))
+                }
+            })
+            .collect();
+        let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+        let mut state = ListState::default().with_selected(Some(app.settings.row));
+        frame.render_stateful_widget(list, body, &mut state);
+        frame.render_widget(Paragraph::new(" ★ mother project: always points at every other project's port").fg(DIM), help_area);
+        return;
+    }
+
+    let tab = app.settings.tab;
+    let Some(value) = app.settings_value(tab) else { return frame.render_widget(loading(), body) };
+    let fields = App::settings_fields(tab);
+    let label_w = fields.iter().map(|f| f.label.len()).max().unwrap_or(10) + 3;
+    let value_w = (body.width as usize).saturating_sub(label_w + 2);
+    let items: Vec<ListItem> = fields
+        .iter()
+        .map(|f| {
+            let shown = cfg::show(&value, f);
+            let style = if shown == "—" { Style::default().fg(DIM) } else { Style::default() };
+            ListItem::new(Line::from(vec![
+                Span::raw(format!(" {:<label_w$}", f.label)),
+                Span::styled(clip(&shown, value_w), style),
+            ]))
+        })
+        .collect();
+    let list = List::new(items)
+        .highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
+        .highlight_symbol("▌");
+    let mut state = ListState::default().with_selected(Some(app.settings.row));
+    frame.render_stateful_widget(list, body, &mut state);
+    if let Some(f) = fields.get(app.settings.row) {
+        frame.render_widget(Paragraph::new(format!(" {}", f.help)).fg(DIM), help_area);
     }
 }
 
@@ -489,6 +631,8 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
+            profile: None,
+            settings: Default::default(),
         });
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
         let c = p.create_card("Login page", 0).unwrap();
@@ -524,6 +668,44 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "As a user I log in.".into(), plan: None, timeline: vec![] });
         let s = screen(&app, 100, 12);
         assert!(s.contains("As a user I log in.") && s.contains("on Planning"), "{s}");
+    }
+
+    #[test]
+    fn draws_settings_and_groups() {
+        use tasktrail_proto::{GlobalSettings, Groups, ProfileInfo};
+        let p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "D:/my-repo".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] },
+        });
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("This project") && s.contains("Branch pattern") && s.contains("{prefix}/{env}@{feature}"), "{s}");
+        assert!(s.contains("profile: defaults"));
+
+        let mut groups: Groups = serde_json::from_str(
+            r#"{"shop":{"parent":"web","repos":{"web":{"slot":0,"remote":"w","paths":["D:/my-repo"],"selfKeys":[],"links":{}}}}}"#,
+        )
+        .unwrap();
+        groups.add_group("empty").unwrap();
+        app.on_daemon(DaemonMsg::Config {
+            settings: GlobalSettings::default(),
+            groups,
+            profiles: vec![ProfileInfo { name: "financfy".into(), description: "Financfy apps".into() }],
+        });
+        app.on_key(Key::plain(KeyCode::Right));
+        assert!(screen(&app, 100, 30).contains("Worker model"));
+        app.on_key(Key::plain(KeyCode::Right));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("ports 20000–29999 in 1000 blocks of 10") && s.contains("◀ this repo"), "{s}");
     }
 
     #[test]

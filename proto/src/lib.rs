@@ -5,9 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
     Board, BoardId, BoardKind, CardId, CardMeta, CardStage, ProjectId, ProjectMeta, Stage, TimelineEvent,
 };
+pub use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
 
 /// Bumped when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -60,7 +62,7 @@ pub enum ClientMsg {
     /// Open the project of the repo `path` is in; the client then gets its changes.
     OpenProject { path: String },
     /// `tasktrail init`: register the repo `path` is in as a project.
-    InitProject { path: String },
+    InitProject { path: String, profile: Option<String> },
     CloseProject { project: ProjectId },
     CreateCard { project: ProjectId, title: String, story: String },
     UpdateCard { project: ProjectId, card: CardId, title: Option<String>, story: Option<String> },
@@ -73,6 +75,16 @@ pub enum ClientMsg {
     RemoveBoard { project: ProjectId, board: BoardId },
     /// Change the project's shown name (its id stays).
     RenameProject { project: ProjectId, name: String },
+
+    // --- settings, profiles, groups (build step 3) ---
+    SetProjectSettings { project: ProjectId, settings: Box<ProjectSettings> },
+    /// Take a profile's settings and add its missing destination boards.
+    ApplyProfile { project: ProjectId, profile: String },
+    /// Global settings, linked groups and the profiles there are.
+    GetConfig,
+    SetGlobalSettings { settings: Box<GlobalSettings> },
+    /// Replace the linked groups (checked before saving).
+    SetGroups { groups: Groups },
 }
 
 /// Daemon → client.
@@ -101,9 +113,17 @@ pub enum DaemonMsg {
     BoardsChanged { project: ProjectId, boards: Vec<Board> },
     /// The project's info changed (it was renamed).
     ProjectChanged { project: ProjectMeta },
+    /// Sent on GetConfig, and to every window when global settings or groups change.
+    Config { settings: GlobalSettings, groups: Groups, profiles: Vec<ProfileInfo> },
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProfileInfo {
+    pub name: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

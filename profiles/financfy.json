@@ -1,0 +1,38 @@
+{
+  "name": "financfy",
+  "description": "Financfy apps: Worktrunk setup, a local domain per environment, VivaOS cards",
+  "settings": {
+    "branch_pattern": "{prefix}/{env}@{feature}",
+    "env": {
+      "file": ".env.local.{env}",
+      "fallback": ".env.local",
+      "copy": [".env", ".env.local", ".env.local.*"]
+    },
+    "setup": { "provider": "worktrunk", "script": null },
+    "ports": { "enabled": true },
+    "local_hosts": ["localhost", "127.0.0.1", "*.fin*dev.com"],
+    "domain": {
+      "pattern": "fin{env}dev.com",
+      "overrides": { "dev": "financfydev.com" },
+      "hosts_check": true
+    },
+    "dev": {
+      "command": "yarn dev -p {port}",
+      "when_file": { "scripts/dev.js": "yarn dev {env} -p {port}" }
+    },
+    "install": "yarn install",
+    "merge": {
+      "remove_files": ["tsconfig.tsbuildinfo"],
+      "link_node_modules": true,
+      "run_hooks": true
+    },
+    "commit": { "tag": "#{id}: ", "log_action": "/commit-log" },
+    "adapter": "vivaos"
+  },
+  "destinations": [
+    { "branch": "financfy-dev", "stage": "dev" },
+    { "branch": "financfy", "stage": "staging" },
+    { "branch": "production", "stage": "production" },
+    { "branch": "enterprise", "stage": "other" }
+  ]
+}

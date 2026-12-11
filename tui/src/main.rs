@@ -1,6 +1,7 @@
 //! `tasktrail`: the Ratatui front end and the small commands around it (PLAN.md, Step 9).
 
 mod bench;
+mod config;
 mod input;
 mod project;
 mod tools;
@@ -20,7 +21,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Make the git repo of the current folder a TaskTrail project.
-    Init,
+    Init {
+        /// Start from a profile's settings and destination boards (`config profile list`).
+        #[arg(long)]
+        profile: Option<String>,
+    },
+    /// Settings, profiles and linked groups.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
     /// Rename the current folder's project (only its shown name; the id stays).
     Rename {
         #[arg(required = true, num_args = 1..)]
@@ -46,6 +56,85 @@ enum Command {
         /// Lines printed to fill the session's scrollback.
         #[arg(long, default_value_t = 3000)]
         lines: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigAction {
+    /// Print this project's settings and the global ones.
+    Show,
+    /// Change a setting, for example `dev.command "yarn dev -p {port}"`.
+    Set {
+        /// Dotted name, as `config show` prints it.
+        key: String,
+        /// Text, or JSON (`true`, `["a","b"]`, `null` to clear).
+        value: String,
+        /// A global setting instead of this project's.
+        #[arg(long)]
+        global: bool,
+    },
+    /// Profiles: starting points for a project's settings.
+    Profile {
+        #[command(subcommand)]
+        action: ProfileAction,
+    },
+    /// Linked groups: apps that call each other in local dev.
+    Group {
+        #[command(subcommand)]
+        action: GroupAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ProfileAction {
+    List,
+    /// Take a profile's settings for this project and add its destination boards.
+    Apply { name: String },
+}
+
+#[derive(Subcommand)]
+enum GroupAction {
+    List,
+    Add { group: String },
+    Remove { group: String },
+    /// Make a project the group's mother (it points at every other project's port).
+    Mother { group: String, project: String },
+    AddProject {
+        group: String,
+        project: String,
+        /// The primary checkout (default: the repo this runs in).
+        #[arg(long)]
+        path: Option<String>,
+        /// The origin repo name (default: read from the checkout).
+        #[arg(long)]
+        remote: Option<String>,
+        /// Env keys that hold this project's own URL.
+        #[arg(long, value_name = "KEY,KEY", default_value = "")]
+        self_keys: String,
+        /// Dev command; the port is appended.
+        #[arg(long)]
+        dev: Option<String>,
+        #[arg(long)]
+        slot: Option<u32>,
+    },
+    RemoveProject { group: String, project: String },
+    /// Env keys in <from> that hold <to>'s URL.
+    Link { group: String, from: String, to: String, keys: String },
+    Unlink { group: String, from: String, to: String },
+    /// Set the group's port layout.
+    Ports {
+        group: String,
+        #[arg(long)]
+        base: Option<u32>,
+        #[arg(long)]
+        blocks: Option<u32>,
+        #[arg(long)]
+        size: Option<u32>,
+    },
+    /// Copy the groups from vivasync's config.
+    Import {
+        #[arg(long)]
+        force: bool,
     },
 }
 
@@ -76,7 +165,8 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         None => tui::run(None),
-        Some(Command::Init) => project::init(),
+        Some(Command::Init { profile }) => project::init(profile),
+        Some(Command::Config { action }) => run_config(action),
         Some(Command::Rename { name }) => project::rename(name),
         Some(Command::Board { action: BoardAction::List }) => project::board_list(),
         Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, &stage),
@@ -93,6 +183,57 @@ fn main() {
     if let Err(e) = result {
         eprintln!("tasktrail: {e:#}");
         std::process::exit(1);
+    }
+}
+
+fn run_config(action: ConfigAction) -> Result<()> {
+    use config::group_change as change;
+    match action {
+        ConfigAction::Show => config::show(),
+        ConfigAction::Set { key, value, global } => config::set(&key, &value, global),
+        ConfigAction::Profile { action: ProfileAction::List } => config::profile_list(),
+        ConfigAction::Profile { action: ProfileAction::Apply { name } } => config::profile_apply(&name),
+        ConfigAction::Group { action } => match action {
+            GroupAction::List => config::group_list(),
+            GroupAction::Add { group } => {
+                change(|g, _| g.add_group(&group).map(|()| vec![]), &format!("Group {group} added."))
+            }
+            GroupAction::Remove { group } => {
+                change(|g, _| g.remove_group(&group).map(|_| vec![]), &format!("Group {group} removed."))
+            }
+            GroupAction::Mother { group, project } => change(
+                |g, _| g.set_mother(&group, &project).map(|()| vec![]),
+                &format!("{project} is now {group}'s mother project."),
+            ),
+            GroupAction::AddProject { group, project, path, remote, self_keys, dev, slot } => {
+                config::group_add_project(config::AddProject {
+                    group,
+                    project,
+                    path,
+                    remote,
+                    self_keys: config::keys(&self_keys),
+                    dev,
+                    slot,
+                })
+            }
+            GroupAction::RemoveProject { group, project } => change(
+                |g, _| g.remove_project(&group, &project).map(|()| vec![]),
+                &format!("{project} taken out of {group}."),
+            ),
+            GroupAction::Link { group, from, to, keys } => change(
+                |g, _| g.link(&group, &from, &to, config::keys(&keys)).map(|()| vec![]),
+                &format!("{from} now points at {to}."),
+            ),
+            GroupAction::Unlink { group, from, to } => change(
+                |g, _| g.unlink(&group, &from, &to).map(|()| vec![]),
+                &format!("{from} no longer points at {to}."),
+            ),
+            GroupAction::Ports { group, base, blocks, size } => change(
+                |g, _| g.set_ports(&group, base, blocks, size).map(|()| vec![]),
+                &format!("{group}'s ports changed."),
+            ),
+            GroupAction::Import { force } => config::group_import(force),
+        },
     }
 }
 

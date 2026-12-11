@@ -9,7 +9,10 @@ use tasktrail_proto::{
     BoardId, CardId, ClientMsg, DaemonMsg, SessionId, SessionInfo, Stage, TimelineEvent,
 };
 
+mod settings_screen;
+
 use crate::board::{Column, ProjectModel};
+use crate::settings::{ConfigView, Tab};
 use crate::keys::{terminal_bytes, Key, KeyCode};
 use crate::term::TermView;
 use crate::text::{TextArea, TextInput};
@@ -37,13 +40,15 @@ pub enum Screen {
     Card,
     /// Agent sessions (build step 1); they move onto cards in step 5.
     Sessions,
+    /// Project and global settings, linked groups.
+    Settings,
 }
 
 #[derive(Debug, Clone, Default)]
 pub enum ProjectStatus {
     #[default]
     Loading,
-    Open(ProjectModel),
+    Open(Box<ProjectModel>),
     /// Not in a git repo, or the repo is not a project yet.
     Missing { reason: String, repo_root: Option<String> },
 }
@@ -74,7 +79,29 @@ pub enum Dialog {
     AddBoard { branch: TextInput, stage: usize },
     ConfirmRemoveBoard { board: BoardId, name: String },
     RenameProject { name: TextInput },
+    /// Typing a value on the settings screen.
+    Input { purpose: InputPurpose, title: String, input: TextInput },
+    /// Choosing a profile: to apply to this project, or to set the repo up with.
+    PickProfile { index: usize, for_init: bool },
+    /// Removing a linked group, or one project from it.
+    ConfirmGroupRemove { group: String, project: Option<String> },
     Help,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputPurpose {
+    /// A settings field: the tab and the field's index.
+    Field(Tab, usize),
+    NewGroup,
+    /// Add this repo to the group, under the typed name.
+    JoinGroup(String),
+}
+
+/// Where the settings screen is.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsView {
+    pub tab: Tab,
+    pub row: usize,
 }
 
 /// Picking a board for the selected card (`m`).
@@ -110,6 +137,9 @@ pub struct App {
     pub filtering: bool,
     pub moving: Option<Moving>,
     pub card: Option<CardView>,
+    /// Global settings, groups and profiles, once asked for.
+    pub config: Option<ConfigView>,
+    pub settings: SettingsView,
 
     // --- agent sessions ---
     pub sessions: Vec<SessionInfo>,
@@ -186,7 +216,7 @@ impl App {
             DaemonMsg::Welcome { pid, .. } => self.daemon_pid = Some(pid),
 
             DaemonMsg::ProjectOpened { project } => {
-                self.project = ProjectStatus::Open(ProjectModel::new(project));
+                self.project = ProjectStatus::Open(Box::new(ProjectModel::new(project)));
                 self.fix_selection();
             }
             DaemonMsg::NoProject { reason, repo_root, .. } => {
@@ -283,6 +313,10 @@ impl App {
                     form.loading = false;
                 }
             }
+            DaemonMsg::Config { settings, groups, profiles } => {
+                self.config = Some(ConfigView { settings, groups, profiles });
+                self.clamp_settings_row();
+            }
             DaemonMsg::Pong { .. } | DaemonMsg::Status(_) => return (effects, false),
         }
         (effects, true)
@@ -340,6 +374,7 @@ impl App {
         self.message = None;
         match self.screen {
             Screen::Sessions => self.on_key_sessions(key),
+            Screen::Settings => self.on_key_settings(key),
             Screen::Card => self.on_key_card(key),
             Screen::Board => match &self.project {
                 ProjectStatus::Open(_) => self.on_key_board(key),
@@ -355,9 +390,16 @@ impl App {
                 self.screen = Screen::Sessions;
                 vec![]
             }
+            KeyCode::Char('s') => self.open_settings(),
             KeyCode::Char('i') => match (&self.project, &self.path) {
-                (ProjectStatus::Missing { repo_root: Some(_), .. }, Some(path)) => {
-                    vec![Effect::Send(ClientMsg::InitProject { path: path.clone() })]
+                (ProjectStatus::Missing { repo_root: Some(_), .. }, Some(_)) => {
+                    // Pick a profile first.
+                    self.dialog = Some(Dialog::PickProfile { index: 0, for_init: true });
+                    if self.config.is_none() {
+                        vec![Effect::Send(ClientMsg::GetConfig)]
+                    } else {
+                        vec![]
+                    }
                 }
                 _ => vec![],
             },
@@ -377,6 +419,7 @@ impl App {
             KeyCode::Char('q') => return vec![Effect::Quit],
             KeyCode::Char('?') => self.dialog = Some(Dialog::Help),
             KeyCode::Char('a') => self.screen = Screen::Sessions,
+            KeyCode::Char('s') => return self.open_settings(),
 
             // Move the card with Shift+arrows (or H J K L).
             KeyCode::Left if shift => return self.shift_card(-1),
@@ -611,8 +654,15 @@ impl App {
 
     fn on_key_dialog(&mut self, key: Key) -> Vec<Effect> {
         let project = self.project_id();
+        if matches!(
+            self.dialog,
+            Some(Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. })
+        ) {
+            return self.on_key_settings_dialog(key);
+        }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } => {}
             Dialog::Help => {
                 self.dialog = None;
             }
@@ -877,6 +927,9 @@ impl App {
                 return "y yes · any other key no"
             }
             Some(Dialog::Help) => return "any key closes",
+            Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
+            Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
+            Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
             None => {}
         }
         if self.filtering {
@@ -888,12 +941,19 @@ impl App {
         match self.screen {
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
             Screen::Card => "e edit · m move · d delete · ↑↓ scroll · Esc back",
+            Screen::Settings => match self.settings.tab {
+                Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
+                Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
+                Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
+            },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) => {
                     "←→↑↓ move around · Enter open · n new · e edit · m move · Shift+arrows move card · / filter · ? help · q quit"
                 }
-                ProjectStatus::Missing { repo_root: Some(_), .. } => "i set up this repo · a agent sessions · q quit",
-                _ => "a agent sessions · q quit",
+                ProjectStatus::Missing { repo_root: Some(_), .. } => {
+                    "i set up this repo · s settings · a agent sessions · q quit"
+                }
+                _ => "s settings · a agent sessions · q quit",
             },
         }
     }
@@ -914,6 +974,7 @@ pub const HELP: &[(&str, &str)] = &[
     ("b / B", "add a destination board / remove this one"),
     ("R", "rename the project"),
     ("a", "agent sessions (Claude in a live window)"),
+    ("s", "settings: this project, all projects, linked groups"),
     ("F5", "reload the project"),
     ("?", "this help"),
     ("q", "quit (agents keep running)"),
@@ -935,7 +996,7 @@ pub fn parse_link(link: &str) -> Option<SessionId> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tasktrail_core::project::ProjectState;
     use tasktrail_proto::{AgentStatus, ProjectMeta, ProjectView};
@@ -950,13 +1011,15 @@ mod tests {
         }
     }
 
-    fn open_app(cards: &[&str]) -> (App, ProjectState) {
+    pub(crate) fn open_app(cards: &[&str]) -> (App, ProjectState) {
         let mut p = ProjectState::new(ProjectMeta {
             id: "p".into(),
             name: "repo".into(),
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
+            profile: None,
+            settings: Default::default(),
         });
         for c in cards {
             p.create_card(c, 0).unwrap();
@@ -1065,7 +1128,7 @@ mod tests {
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::NoProject { path: "/r".into(), repo_root: Some("/r".into()), reason: "x".into() });
         let effects = app.on_key(key('i'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { .. }]));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig]));
     }
 
     #[test]

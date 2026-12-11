@@ -83,6 +83,8 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
+            profile: None,
+            settings: Default::default(),
         });
         p.add_destination("financfy-dev", tasktrail_proto::Stage::Dev).unwrap();
         for i in 0..cards {

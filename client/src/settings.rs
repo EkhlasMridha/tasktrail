@@ -1,0 +1,290 @@
+//! The settings screen's logic: which fields there are, how they show and how typed text
+//! turns back into settings. Fields are edited on the settings as JSON, then checked by
+//! turning them back into the typed settings, so one editor serves every field.
+
+use serde_json::Value;
+use tasktrail_core::groups::{remote_name, GroupRepo, Groups};
+use tasktrail_core::settings::{Adapter, SetupProvider};
+use tasktrail_proto::{GlobalSettings, ProfileInfo, ProjectMeta};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Text,
+    /// Text that may be empty (saved as nothing).
+    OptText,
+    /// Comma-separated.
+    List,
+    /// `key = value; key = value`.
+    Map,
+    Bool,
+    Choice(&'static [&'static str]),
+    Number,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FieldDef {
+    pub label: &'static str,
+    /// JSON pointer into the settings.
+    pub path: &'static str,
+    pub kind: Kind,
+    pub help: &'static str,
+}
+
+const fn f(label: &'static str, path: &'static str, kind: Kind, help: &'static str) -> FieldDef {
+    FieldDef { label, path, kind, help }
+}
+
+pub const PROJECT_FIELDS: &[FieldDef] = &[
+    f("Branch pattern", "/branch_pattern", Kind::Text, "{prefix} ends in /, {env} picks the env file, {feature} is the name"),
+    f("Env file per environment", "/env/file", Kind::Text, "{env} is replaced"),
+    f("Env file fallback", "/env/fallback", Kind::Text, "used for branches without an environment"),
+    f("Env files copied", "/env/copy", Kind::List, "copied from the primary checkout; * matches any text"),
+    f("Setup provider", "/setup/provider", Kind::Choice(&SetupProvider::ALL), "how a task worktree gets env files, ports and installs"),
+    f("Setup script", "/setup/script", Kind::OptText, "for the script provider: {branch} {worktree} {primary} {env}"),
+    f("Ports per task branch", "/ports/enabled", Kind::Bool, "each task branch gets its own ports"),
+    f("Local hosts", "/local_hosts", Kind::List, "hosts in env values that point at this machine"),
+    f("Local domain pattern", "/domain/pattern", Kind::OptText, "a domain per environment, for example app-{env}.test"),
+    f("Domain overrides", "/domain/overrides", Kind::Map, "environments whose domain doesn't follow the pattern: env = domain"),
+    f("Hosts-file check", "/domain/hosts_check", Kind::Bool, "check the hosts file has the domain"),
+    f("Dev command", "/dev/command", Kind::OptText, "{port} {env} {envfile} are replaced"),
+    f("Dev command when a file exists", "/dev/when_file", Kind::Map, "file = command, used instead of the dev command"),
+    f("Install command", "/install", Kind::OptText, "run once in a new worktree"),
+    f("Files removed before a merge", "/merge/remove_files", Kind::List, "deleted from the task worktree first"),
+    f("Link node_modules into merges", "/merge/link_node_modules", Kind::Bool, "temporary merge worktrees use the primary checkout's"),
+    f("Git hooks during merges", "/merge/run_hooks", Kind::Bool, ""),
+    f("Commit tag", "/commit/tag", Kind::Text, "put in front of commit messages; {id} is the task id"),
+    f("Commit & log action", "/commit/log_action", Kind::OptText, "a command or a Claude skill (/name)"),
+    f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "vivaos: fetch cards, status updates (comes in build step 9)"),
+];
+
+pub const GLOBAL_FIELDS: &[FieldDef] = &[
+    f("Fetcher model", "/models/fetcher", Kind::Text, "reads a tracker card"),
+    f("Planner model", "/models/planner", Kind::Text, "writes the plan"),
+    f("Worker model", "/models/worker", Kind::Text, "does the work"),
+    f("Resolver model", "/models/resolver", Kind::Text, "helps with merge conflicts"),
+    f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced"),
+    f("Terminal", "/terminal", Kind::Text, "opens a new terminal window; the command is appended"),
+    f("Port base", "/ports/base", Kind::Number, "first port for groups that don't set their own"),
+    f("Ports per group", "/ports/span", Kind::Number, "how many ports a group spans"),
+    f("vivasync integration", "/integrations/vivasync", Kind::Bool, "part of the VivaOS adapter (build step 9)"),
+    f("vivasync config", "/integrations/vivasync_config", Kind::OptText, "empty: %USERPROFILE%\\.claude\\vivaos\\config.json"),
+];
+
+/// How a field shows in the list.
+pub fn show(value: &Value, def: &FieldDef) -> String {
+    let v = value.pointer(def.path).unwrap_or(&Value::Null);
+    match (def.kind, v) {
+        (_, Value::Null) => "—".into(),
+        (Kind::Bool, Value::Bool(b)) => if *b { "on" } else { "off" }.into(),
+        (_, Value::String(s)) if s.is_empty() => "—".into(),
+        _ => edit_text(value, def),
+    }
+}
+
+/// The text a field's editor starts with.
+pub fn edit_text(value: &Value, def: &FieldDef) -> String {
+    let v = value.pointer(def.path).unwrap_or(&Value::Null);
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", "),
+        Value::Object(o) => o
+            .iter()
+            .map(|(k, v)| format!("{k} = {}", v.as_str().unwrap_or_default()))
+            .collect::<Vec<_>>()
+            .join("; "),
+        other => other.to_string(),
+    }
+}
+
+/// Puts typed text into a field.
+pub fn set_text(value: &mut Value, def: &FieldDef, text: &str) -> Result<(), String> {
+    let text = text.trim();
+    let new = match def.kind {
+        Kind::Text => Value::String(text.into()),
+        Kind::OptText => {
+            if text.is_empty() {
+                Value::Null
+            } else {
+                Value::String(text.into())
+            }
+        }
+        Kind::List => Value::Array(
+            text.split(',').map(str::trim).filter(|s| !s.is_empty()).map(|s| Value::String(s.into())).collect(),
+        ),
+        Kind::Map => {
+            let mut map = serde_json::Map::new();
+            for part in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let Some((k, v)) = part.split_once('=') else {
+                    return Err(format!("'{part}' needs the form key = value"));
+                };
+                map.insert(k.trim().into(), Value::String(v.trim().into()));
+            }
+            Value::Object(map)
+        }
+        Kind::Number => Value::from(text.parse::<u32>().map_err(|_| format!("'{text}' is not a number"))?),
+        Kind::Bool | Kind::Choice(_) => return Err("this field is changed with Enter".into()),
+    };
+    put(value, def.path, new);
+    Ok(())
+}
+
+/// Bool fields flip; choices move to the next option.
+pub fn step(value: &mut Value, def: &FieldDef) -> bool {
+    let new = match def.kind {
+        Kind::Bool => Value::Bool(!value.pointer(def.path).and_then(Value::as_bool).unwrap_or(false)),
+        Kind::Choice(options) => {
+            let now = value.pointer(def.path).and_then(Value::as_str).unwrap_or("");
+            let i = options.iter().position(|o| *o == now).map_or(0, |i| (i + 1) % options.len());
+            Value::String(options[i].into())
+        }
+        _ => return false,
+    };
+    put(value, def.path, new);
+    true
+}
+
+fn put(value: &mut Value, path: &str, new: Value) {
+    let (parent, key) = path.rsplit_once('/').unwrap_or(("", path));
+    let target = if parent.is_empty() { Some(&mut *value) } else { value.pointer_mut(parent) };
+    if let Some(Value::Object(o)) = target {
+        o.insert(key.into(), new);
+    }
+}
+
+/// Global settings, groups and profiles, as the daemon sent them.
+#[derive(Debug, Clone, Default)]
+pub struct ConfigView {
+    pub settings: GlobalSettings,
+    pub groups: Groups,
+    pub profiles: Vec<ProfileInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Tab {
+    #[default]
+    Project,
+    Global,
+    Groups,
+}
+
+impl Tab {
+    pub const ALL: [Tab; 3] = [Tab::Project, Tab::Global, Tab::Groups];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Tab::Project => "This project",
+            Tab::Global => "All projects",
+            Tab::Groups => "Linked groups",
+        }
+    }
+}
+
+/// One line of the groups list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupRow {
+    Group { name: String, summary: String },
+    Project { group: String, name: String, summary: String, mother: bool, this_repo: bool },
+}
+
+pub fn group_rows(config: &ConfigView, project: Option<&ProjectMeta>) -> Vec<GroupRow> {
+    let here = project.and_then(|m| config.groups.find(m.origin.as_deref(), &m.repo_path));
+    let mut rows = Vec::new();
+    for (gname, g) in config.groups.iter() {
+        let l = g.layout(config.settings.ports);
+        rows.push(GroupRow::Group {
+            name: gname.clone(),
+            summary: format!(
+                "{} project(s) · ports {}–{} in {} blocks of {}",
+                g.repos.len(),
+                l.base,
+                l.end().saturating_sub(1),
+                l.blocks,
+                l.size
+            ),
+        });
+        let slots = g.slots();
+        for (name, r) in g.repos.iter() {
+            let slot = slots.iter().find(|(n, _)| n == name).map_or(0, |(_, s)| *s);
+            let links: Vec<String> = r.links.iter().map(|(to, keys)| format!("{to} ({})", keys.join(", "))).collect();
+            let mut summary = format!("slot {slot} · {}", r.paths.first().map(String::as_str).unwrap_or("no path"));
+            if !links.is_empty() {
+                summary.push_str(&format!(" · links {}", links.join(", ")));
+            }
+            rows.push(GroupRow::Project {
+                group: gname.clone(),
+                name: name.clone(),
+                summary,
+                mother: g.parent == *name,
+                this_repo: here.as_ref().is_some_and(|(hg, hn)| hg == gname && hn == name),
+            });
+        }
+    }
+    rows
+}
+
+/// What this repo is added to a group as.
+pub fn repo_entry(meta: &ProjectMeta) -> (String, GroupRepo) {
+    let remote = meta.origin.as_deref().map(remote_name).unwrap_or_default();
+    let folder = meta.repo_path.replace('\\', "/").rsplit('/').next().unwrap_or("").to_string();
+    let name: String = meta
+        .name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '-' })
+        .collect();
+    let name = if name.trim_matches('-').is_empty() { folder } else { name };
+    (name, GroupRepo { remote, paths: vec![meta.repo_path.replace('\\', "/")], ..GroupRepo::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tasktrail_proto::ProjectSettings;
+
+    fn field(path: &str) -> &'static FieldDef {
+        PROJECT_FIELDS.iter().find(|f| f.path == path).unwrap()
+    }
+
+    #[test]
+    fn fields_edit_and_round_trip() {
+        let mut v = serde_json::to_value(ProjectSettings::default()).unwrap();
+        // Every field points at something that exists.
+        for f in PROJECT_FIELDS {
+            assert!(v.pointer(f.path).is_some(), "{}", f.path);
+        }
+        let g = serde_json::to_value(GlobalSettings::default()).unwrap();
+        for f in GLOBAL_FIELDS {
+            assert!(g.pointer(f.path).is_some(), "{}", f.path);
+        }
+
+        set_text(&mut v, field("/env/copy"), ".env, .env.local ,").unwrap();
+        set_text(&mut v, field("/dev/when_file"), "scripts/dev.js = yarn dev {env} -p {port}").unwrap();
+        set_text(&mut v, field("/install"), "  ").unwrap();
+        assert!(set_text(&mut v, field("/domain/overrides"), "dev").is_err());
+        step(&mut v, field("/setup/provider"));
+        step(&mut v, field("/ports/enabled"));
+        let s: ProjectSettings = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.env.copy, [".env", ".env.local"]);
+        assert_eq!(s.dev.when_file["scripts/dev.js"], "yarn dev {env} -p {port}");
+        assert_eq!(s.setup.provider, SetupProvider::Worktrunk);
+        assert!(!s.ports.enabled && s.install.is_none());
+        assert_eq!(show(&v, field("/install")), "—");
+        assert_eq!(edit_text(&v, field("/env/copy")), ".env, .env.local");
+    }
+
+    #[test]
+    fn this_repo_becomes_a_group_entry() {
+        let meta = ProjectMeta {
+            id: "x".into(),
+            name: "My App".into(),
+            repo_path: "D:\\code\\my-app".into(),
+            origin: Some("git@github.com:me/my-app.git".into()),
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+        };
+        let (name, repo) = repo_entry(&meta);
+        assert_eq!((name.as_str(), repo.remote.as_str(), repo.paths[0].as_str()), ("my-app", "my-app", "D:/code/my-app"));
+    }
+}

@@ -10,12 +10,12 @@ use tasktrail_proto::{BoardKind, ClientKind, ClientMsg, DaemonMsg, ProjectView, 
 /// Long enough for a first `git` call on a cold disk and a daemon start.
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-fn cwd() -> Result<String> {
+pub(crate) fn cwd() -> Result<String> {
     Ok(std::env::current_dir()?.display().to_string())
 }
 
 /// Waits for the first message `pick` accepts; a daemon error ends the wait.
-async fn wait<T>(c: &mut Connected, mut pick: impl FnMut(DaemonMsg) -> Option<T>) -> Result<T> {
+pub(crate) async fn wait<T>(c: &mut Connected, mut pick: impl FnMut(DaemonMsg) -> Option<T>) -> Result<T> {
     tokio::time::timeout(TIMEOUT, async {
         while let Some(msg) = c.inbox.recv().await {
             if let DaemonMsg::Error { message } = msg {
@@ -31,19 +31,28 @@ async fn wait<T>(c: &mut Connected, mut pick: impl FnMut(DaemonMsg) -> Option<T>
     .context("the daemon did not answer")?
 }
 
-pub fn init() -> Result<()> {
+pub fn init(profile: Option<String>) -> Result<()> {
     let path = cwd()?;
     crate::runtime()?.block_on(async {
         let mut c = conn::connect(ClientKind::Tool, "init", true).await?;
-        c.link.send(ClientMsg::InitProject { path: path.clone() });
+        c.link.send(ClientMsg::InitProject { path: path.clone(), profile: profile.clone() });
         wait(&mut c, |m| match m {
             DaemonMsg::ProjectInitialized { project, created } => {
                 if created {
                     println!("{} is now a TaskTrail project ({}).", project.name, project.id);
-                    println!("Boards: Planning, Work in Progress. Add a destination branch with");
-                    println!("  tasktrail board add <branch> --stage dev|staging|production|other");
+                    match &project.profile {
+                        Some(p) => println!("Settings and destination boards come from the {p} profile."),
+                        None => {
+                            println!("Boards: Planning, Work in Progress. Add a destination branch with");
+                            println!("  tasktrail board add <branch> --stage dev|staging|production|other");
+                        }
+                    }
+                    println!("Change settings with `tasktrail config ...` or s in the app.");
                 } else {
                     println!("{} is already a TaskTrail project ({}).", project.name, project.id);
+                    if profile.is_some() {
+                        println!("Its settings were kept; apply a profile with `tasktrail config profile apply <name>`.");
+                    }
                 }
                 Some(Ok(()))
             }
@@ -55,7 +64,7 @@ pub fn init() -> Result<()> {
 }
 
 /// Opens the project of the current folder.
-async fn open() -> Result<(Connected, ProjectView)> {
+pub(crate) async fn open() -> Result<(Connected, ProjectView)> {
     let path = cwd()?;
     let mut c = conn::connect(ClientKind::Tool, "board", true).await?;
     c.link.send(ClientMsg::OpenProject { path });

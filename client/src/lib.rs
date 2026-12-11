@@ -7,5 +7,6 @@ pub mod app;
 pub mod board;
 pub mod conn;
 pub mod keys;
+pub mod settings;
 pub mod term;
 pub mod text;

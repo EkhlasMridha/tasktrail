@@ -106,6 +106,30 @@ impl ProjectState {
         Ok((card.clone(), from))
     }
 
+    /// Replaces the project's settings, if they are usable.
+    pub fn set_settings(&mut self, settings: crate::settings::ProjectSettings) -> Result<()> {
+        let problems = settings.problems();
+        if !problems.is_empty() {
+            bail!("{}", problems.join("; "));
+        }
+        self.meta.settings = settings;
+        Ok(())
+    }
+
+    /// Takes a profile's settings and adds the destination boards it names that are
+    /// missing. Boards already there, and their cards, are kept.
+    pub fn apply_profile(&mut self, profile: &crate::profiles::Profile) -> Result<Vec<BoardId>> {
+        self.set_settings(profile.settings.clone())?;
+        self.meta.profile = Some(profile.name.clone());
+        let mut added = Vec::new();
+        for d in &profile.destinations {
+            if self.board(&Board::destination_id(&d.branch)).is_none() {
+                added.push(self.add_destination(&d.branch, d.stage)?);
+            }
+        }
+        Ok(added)
+    }
+
     /// Renames the project. Only the shown name changes: the id (and so the data folder)
     /// stays, since it comes from the repo's `origin`.
     pub fn rename(&mut self, name: &str) -> Result<()> {
@@ -226,6 +250,8 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
+            profile: None,
+            settings: Default::default(),
         })
     }
 
@@ -266,6 +292,20 @@ mod tests {
         assert!(p.remove_board("dest:financfy").is_err());
         p.delete_card(&c.id).unwrap();
         p.remove_board("dest:financfy").unwrap();
+    }
+
+    #[test]
+    fn profiles_set_settings_and_add_boards() {
+        let mut p = project();
+        p.add_destination("financfy", Stage::Staging).unwrap();
+        let profile = crate::profiles::find(std::path::Path::new("no-such-dir"), "financfy").unwrap();
+        let added = p.apply_profile(&profile).unwrap();
+        assert_eq!(added, ["dest:financfy-dev", "dest:production", "dest:enterprise"]);
+        assert_eq!(p.meta.profile.as_deref(), Some("financfy"));
+        assert_eq!(p.meta.settings.install.as_deref(), Some("yarn install"));
+        let mut bad = p.meta.settings.clone();
+        bad.commit.tag = "no id".into();
+        assert!(p.set_settings(bad).is_err());
     }
 
     #[test]

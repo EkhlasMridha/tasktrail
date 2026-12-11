@@ -1,0 +1,339 @@
+//! Settings (PLAN.md, Step 11): nothing project-specific is built in, it all comes from here.
+//!
+//! - [`ProjectSettings`] live in each project's `project.json`; a new project starts from a
+//!   profile (`profiles`) or from these defaults.
+//! - [`GlobalSettings`] live in `data\config.json`.
+//!
+//! Every field has a default, so older or hand-written files with missing keys still load.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+// --- per project -----------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectSettings {
+    /// Task branch names: `{prefix}` ends in `/`, `{env}` picks the env file. Branches
+    /// without `{env}` are allowed.
+    pub branch_pattern: String,
+    pub env: EnvSettings,
+    pub setup: SetupSettings,
+    pub ports: PortSettings,
+    /// Hosts in env values that point at this machine and get the task's port.
+    pub local_hosts: Vec<String>,
+    pub domain: DomainSettings,
+    pub dev: DevSettings,
+    /// Run once in a new worktree, before the dev server.
+    pub install: Option<String>,
+    pub merge: MergeSettings,
+    pub commit: CommitSettings,
+    /// The tracker adapter: none (local tasks only) or VivaOS.
+    pub adapter: Adapter,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EnvSettings {
+    /// The env file for an environment, `{env}` replaced.
+    pub file: String,
+    /// Used when the branch has no environment, or its file is missing.
+    pub fallback: String,
+    /// Files copied from the primary checkout into a task worktree (`*` matches any text).
+    pub copy: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SetupProvider {
+    /// TaskTrail's own engine: env files, ports, URL rewriting, links.
+    #[default]
+    Builtin,
+    /// `git-wt`; Worktrunk's hooks do the setup.
+    Worktrunk,
+    /// A custom command.
+    Script,
+    /// A plain `git worktree`.
+    None,
+}
+
+impl SetupProvider {
+    pub const ALL: [&'static str; 4] = ["builtin", "worktrunk", "script", "none"];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct SetupSettings {
+    pub provider: SetupProvider,
+    /// For `script`: `{branch} {worktree} {primary} {env}` are replaced.
+    pub script: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortSettings {
+    /// Give each task branch its own ports (the group's layout, or a group of one).
+    pub enabled: bool,
+}
+
+impl Default for PortSettings {
+    fn default() -> Self {
+        PortSettings { enabled: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DomainSettings {
+    /// A local domain per environment, `{env}` replaced, for example `app-{env}.test`.
+    pub pattern: Option<String>,
+    /// Environments whose domain doesn't follow the pattern.
+    pub overrides: BTreeMap<String, String>,
+    /// Check the Windows hosts file has the domain.
+    pub hosts_check: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DevSettings {
+    /// Starts the dev server: `{port}`, `{env}`, `{envfile}` are replaced.
+    pub command: Option<String>,
+    /// Used instead of `command` when the file exists in the worktree.
+    pub when_file: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergeSettings {
+    /// Deleted from the task worktree before a merge.
+    pub remove_files: Vec<String>,
+    /// Link the primary checkout's `node_modules` into temporary merge worktrees.
+    pub link_node_modules: bool,
+    /// Run git hooks during merges.
+    pub run_hooks: bool,
+}
+
+impl Default for MergeSettings {
+    fn default() -> Self {
+        MergeSettings { remove_files: vec![], link_node_modules: false, run_hooks: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CommitSettings {
+    /// Put in front of commit messages; `{id}` is the task id.
+    pub tag: String,
+    /// "Commit & log": a command or a Claude skill (`/name`).
+    pub log_action: Option<String>,
+}
+
+impl Default for CommitSettings {
+    fn default() -> Self {
+        CommitSettings { tag: "#{id}: ".into(), log_action: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Adapter {
+    #[default]
+    None,
+    Vivaos,
+}
+
+impl Adapter {
+    pub const ALL: [&'static str; 2] = ["none", "vivaos"];
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        ProjectSettings {
+            branch_pattern: "{prefix}/{env}@{feature}".into(),
+            env: EnvSettings::default(),
+            setup: SetupSettings::default(),
+            ports: PortSettings::default(),
+            local_hosts: vec!["localhost".into(), "127.0.0.1".into()],
+            domain: DomainSettings::default(),
+            dev: DevSettings::default(),
+            install: None,
+            merge: MergeSettings::default(),
+            commit: CommitSettings::default(),
+            adapter: Adapter::None,
+        }
+    }
+}
+
+impl Default for EnvSettings {
+    fn default() -> Self {
+        EnvSettings { file: ".env.local.{env}".into(), fallback: ".env.local".into(), copy: vec![".env*".into()] }
+    }
+}
+
+impl ProjectSettings {
+    /// Problems that make the settings unusable; empty when they are fine.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.branch_pattern.contains("{feature}") {
+            out.push("the branch pattern needs {feature}".into());
+        }
+        if self.env.file.trim().is_empty() {
+            out.push("the env file can't be empty".into());
+        }
+        if self.setup.provider == SetupProvider::Script && blank(&self.setup.script) {
+            out.push("the script setup provider needs a script".into());
+        }
+        if let Some(p) = &self.domain.pattern {
+            if !p.trim().is_empty() && !p.contains("{env}") {
+                out.push("the domain pattern needs {env}".into());
+            }
+        }
+        if let Some(c) = &self.dev.command {
+            if !c.trim().is_empty() && !c.contains("{port}") {
+                out.push("the dev command needs {port}".into());
+            }
+        }
+        for (file, c) in &self.dev.when_file {
+            if !c.contains("{port}") {
+                out.push(format!("the dev command for {file} needs {{port}}"));
+            }
+        }
+        if !self.commit.tag.contains("{id}") {
+            out.push("the commit tag needs {id}".into());
+        }
+        out
+    }
+}
+
+fn blank(s: &Option<String>) -> bool {
+    s.as_deref().is_none_or(|s| s.trim().is_empty())
+}
+
+// --- global ----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalSettings {
+    pub models: Models,
+    /// "Open in editor": `{path}` is replaced.
+    pub editor: String,
+    /// Opens a new terminal window; the command to run is appended.
+    pub terminal: String,
+    pub ports: PortDefaults,
+    pub integrations: Integrations,
+}
+
+/// Default model per agent role (PLAN.md, Step 9). Any name `claude --model` accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    pub fetcher: String,
+    pub planner: String,
+    pub worker: String,
+    pub resolver: String,
+}
+
+impl Default for Models {
+    fn default() -> Self {
+        Models { fetcher: "haiku".into(), planner: "opus".into(), worker: "sonnet".into(), resolver: "opus".into() }
+    }
+}
+
+/// Port layout for groups that don't set their own (PLAN.md, Step 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortDefaults {
+    pub base: u32,
+    /// Ports a group spans; the number of blocks follows from it.
+    pub span: u32,
+}
+
+impl Default for PortDefaults {
+    fn default() -> Self {
+        PortDefaults { base: 20000, span: 10000 }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct Integrations {
+    /// vivasync, part of the VivaOS adapter (mirroring comes with the adapter).
+    pub vivasync: bool,
+    /// vivasync's `config.json`; empty means `%USERPROFILE%\.claude\vivaos\config.json`.
+    pub vivasync_config: Option<String>,
+}
+
+impl Default for GlobalSettings {
+    fn default() -> Self {
+        GlobalSettings {
+            models: Models::default(),
+            editor: "code -n {path}".into(),
+            terminal: "wt.exe -w new --".into(),
+            ports: PortDefaults::default(),
+            integrations: Integrations::default(),
+        }
+    }
+}
+
+impl GlobalSettings {
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (role, m) in [
+            ("fetcher", &self.models.fetcher),
+            ("planner", &self.models.planner),
+            ("worker", &self.models.worker),
+            ("resolver", &self.models.resolver),
+        ] {
+            if m.trim().is_empty() {
+                out.push(format!("the {role} model can't be empty"));
+            }
+        }
+        if !self.editor.contains("{path}") {
+            out.push("the editor command needs {path}".into());
+        }
+        if self.ports.base < 1024 || self.ports.base as u64 + self.ports.span as u64 > 65_536 || self.ports.span < 10 {
+            out.push("default ports must stay between 1024 and 65535, spanning at least 10".into());
+        }
+        out
+    }
+
+    /// Where vivasync's config is.
+    pub fn vivasync_config_path(&self) -> Option<std::path::PathBuf> {
+        if let Ok(p) = std::env::var("TASKTRAIL_VIVASYNC_CONFIG") {
+            return Some(p.into());
+        }
+        match &self.integrations.vivasync_config {
+            Some(p) if !p.trim().is_empty() => Some(p.into()),
+            _ => std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(|h| std::path::PathBuf::from(h).join(".claude").join("vivaos").join("config.json")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_keys_take_defaults() {
+        let s: ProjectSettings = serde_json::from_str(r#"{"setup":{"provider":"worktrunk"},"merge":{}}"#).unwrap();
+        assert_eq!(s.setup.provider, SetupProvider::Worktrunk);
+        assert_eq!(s.env.file, ".env.local.{env}");
+        assert!(s.merge.run_hooks && s.ports.enabled);
+        assert!(s.problems().is_empty());
+        let g: GlobalSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(g, GlobalSettings::default());
+        assert!(g.problems().is_empty());
+    }
+
+    #[test]
+    fn problems_are_reported() {
+        let mut s = ProjectSettings::default();
+        s.setup.provider = SetupProvider::Script;
+        s.dev.command = Some("yarn dev".into());
+        s.commit.tag = "x".into();
+        assert_eq!(s.problems().len(), 3);
+    }
+}

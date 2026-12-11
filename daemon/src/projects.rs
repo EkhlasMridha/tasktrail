@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use tasktrail_core::model::{now, ProjectMeta, TimelineEvent};
 use tasktrail_core::project::ProjectState;
-use tasktrail_core::repo;
-use tasktrail_proto::{ClientMsg, DaemonMsg, ProjectId, ProjectView};
+use tasktrail_core::{profiles, repo};
+use tasktrail_proto::{ClientMsg, DaemonMsg, ProfileInfo, ProjectId, ProjectView};
 use tracing::{info, warn};
 
 use crate::state::{ClientId, Daemon, Event};
@@ -33,13 +33,20 @@ impl Daemon {
     pub(crate) fn on_project_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::OpenProject { path } => {
-                self.find_project(client, path, false);
+                self.find_project(client, path, None);
                 Ok(())
             }
-            ClientMsg::InitProject { path } => {
-                self.find_project(client, path, true);
+            ClientMsg::InitProject { path, profile } => {
+                self.find_project(client, path, Some(profile));
                 Ok(())
             }
+            ClientMsg::SetProjectSettings { project, settings } => self.set_settings(&project, *settings),
+            ClientMsg::ApplyProfile { project, profile } => self.apply_profile(&project, &profile),
+            ClientMsg::GetConfig => self.send_config(Some(client)),
+            ClientMsg::SetGlobalSettings { settings } => {
+                self.store.save_global_settings(&settings).and_then(|()| self.send_config(None))
+            }
+            ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
             ClientMsg::CloseProject { project } => {
                 self.unsubscribe(client, &project);
                 Ok(())
@@ -70,8 +77,9 @@ impl Daemon {
         }
     }
 
-    /// Looks up the repo of `path` (git, disk) on a blocking thread.
-    fn find_project(&mut self, client: ClientId, path: String, init: bool) {
+    /// Looks up the repo of `path` (git, disk) on a blocking thread. `init` is set for
+    /// `tasktrail init`, with the profile a new project starts from.
+    fn find_project(&mut self, client: ClientId, path: String, init: Option<Option<String>>) {
         let store = self.store.clone();
         let events = self.events.clone();
         let loaded: HashSet<ProjectId> = self.projects.keys().cloned().collect();
@@ -86,14 +94,20 @@ impl Daemon {
                         store.load(&info.id)
                     };
                     match state {
-                        Ok(state) if init => Found::Initialized { state: Box::new(state), created: false },
+                        Ok(state) if init.is_some() => Found::Initialized { state: Box::new(state), created: false },
                         Ok(state) => Found::Project(Box::new(state)),
                         Err(e) => Found::Failed(format!("{e:#}")),
                     }
                 }
-                Ok(info) if init => {
-                    let state = ProjectState::new(meta_of(&info));
-                    match store.create(&state) {
+                Ok(info) if init.is_some() => {
+                    let mut state = ProjectState::new(meta_of(&info));
+                    let profile = init.flatten().map(|name| profiles::find(store.data_dir(), &name));
+                    let applied = match profile {
+                        Some(Ok(p)) => state.apply_profile(&p).map(|_| ()),
+                        Some(Err(e)) => Err(e),
+                        None => Ok(()),
+                    };
+                    match applied.and_then(|()| store.create(&state)) {
                         Ok(()) => Found::Initialized { state: Box::new(state), created: true },
                         Err(e) => Found::Failed(format!("{e:#}")),
                     }
@@ -118,8 +132,11 @@ impl Daemon {
                 },
             ),
             Found::Initialized { state, created } => {
-                // Not kept in memory: nobody has it open yet.
-                let meta = state.meta.clone();
+                // Not kept in memory: nobody has it open yet (or the open copy is newer).
+                let meta = match self.projects.get(&state.meta.id) {
+                    Some(p) => p.state.meta.clone(),
+                    None => state.meta.clone(),
+                };
                 if created {
                     info!(project = meta.id, path = meta.repo_path, "project created");
                 }
@@ -257,6 +274,53 @@ impl Daemon {
         Ok(())
     }
 
+    fn set_settings(&mut self, project: &str, settings: tasktrail_core::settings::ProjectSettings) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        p.state.set_settings(settings)?;
+        store.save_meta(&p.state.meta)?;
+        let meta = p.state.meta.clone();
+        self.notify(project, &[DaemonMsg::ProjectChanged { project: meta }]);
+        Ok(())
+    }
+
+    fn apply_profile(&mut self, project: &str, name: &str) -> Result<()> {
+        let store = self.store.clone();
+        let profile = profiles::find(store.data_dir(), name)?;
+        let p = self.project_mut(project)?;
+        let added = p.state.apply_profile(&profile)?;
+        store.save_meta(&p.state.meta)?;
+        store.save_boards(&p.state)?;
+        info!(project, profile = name, boards = added.len(), "profile applied");
+        let (meta, boards) = (p.state.meta.clone(), p.state.boards.clone());
+        self.notify(project, &[
+            DaemonMsg::ProjectChanged { project: meta },
+            DaemonMsg::BoardsChanged { project: project.into(), boards },
+        ]);
+        Ok(())
+    }
+
+    /// Sends global settings, groups and profiles to one client, or to every window
+    /// after a change.
+    fn send_config(&mut self, to: Option<ClientId>) -> Result<()> {
+        let msg = DaemonMsg::Config {
+            settings: self.store.global_settings(),
+            groups: self.store.groups()?,
+            profiles: profiles::all(self.store.data_dir())
+                .into_iter()
+                .map(|p| ProfileInfo { name: p.name, description: p.description })
+                .collect(),
+        };
+        match to {
+            Some(c) => self.send(c, &msg),
+            None => {
+                let all: Vec<ClientId> = self.clients.keys().copied().collect();
+                self.send_to(&all, &msg);
+            }
+        }
+        Ok(())
+    }
+
     fn card_detail(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
@@ -290,6 +354,8 @@ fn meta_of(info: &repo::RepoInfo) -> ProjectMeta {
         repo_path: info.primary.display().to_string(),
         origin: info.origin.clone(),
         created_at: now(),
+        profile: None,
+        settings: Default::default(),
     }
 }
 
