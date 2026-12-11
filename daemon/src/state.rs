@@ -40,6 +40,8 @@ pub enum Event {
     Merge(crate::merges::MergeEvent),
     /// VivaOS adapter work finished off the event loop.
     Tracker(crate::tracker::TrackerEvent),
+    /// Linked repos and cleanup work finished off the event loop.
+    Linked(crate::linked::LinkedEvent),
 }
 
 pub struct Config {
@@ -233,6 +235,7 @@ impl Daemon {
             Event::Work(event) => self.on_work_event(event),
             Event::Merge(event) => self.on_merge_event(event),
             Event::Tracker(event) => self.on_tracker_event(event),
+            Event::Linked(event) => self.on_linked_event(event),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");

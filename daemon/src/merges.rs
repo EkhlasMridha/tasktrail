@@ -54,6 +54,8 @@ pub struct CardCheck {
     pushed: Vec<String>,
     /// The task branch's tip.
     tip: Option<String>,
+    /// The same for the card's linked repos.
+    linked: Vec<crate::linked::LinkedCheck>,
 }
 
 fn busy_key(project: &str, card: &str) -> String {
@@ -385,6 +387,9 @@ impl Daemon {
         if let (true, Some(home)) = (merged, home) {
             self.move_home(project, card, &home)?;
         }
+        if merged {
+            self.merge_linked(client, project, card, branch)?;
+        }
         info!(project, card, branch, "{text}");
         self.send(client, &DaemonMsg::Notice { text });
         Ok(())
@@ -414,6 +419,10 @@ impl Daemon {
 
     fn remove_placement(&mut self, project: &str, card: &str, branch: &str) -> Result<()> {
         self.change_card(project, card, |c| c.placements.retain(|p| p.branch != branch))
+    }
+
+    pub(crate) fn change_card_pub(&mut self, project: &str, card: &str, change: impl FnOnce(&mut tasktrail_core::model::CardMeta)) -> Result<()> {
+        self.change_card(project, card, change)
     }
 
     fn change_card(&mut self, project: &str, card: &str, change: impl FnOnce(&mut tasktrail_core::model::CardMeta)) -> Result<()> {
@@ -470,7 +479,8 @@ impl Daemon {
                         })
                         .collect();
                     let tip = tasktrail_core::proc::git(&dir, &["rev-parse", "--verify", "-q", &ws.branch]).ok().map(|t| t.trim().to_string());
-                    CardCheck { card: c.id.clone(), presence, conflicts, pushed, tip }
+                    let linked = Daemon::check_linked(c, &destinations);
+                    CardCheck { card: c.id.clone(), presence, conflicts, pushed, tip, linked }
                 })
                 .collect();
             let _ = events.blocking_send(Event::Merge(MergeEvent::Refreshed { client, project, cards: checks, notes }));
@@ -523,7 +533,8 @@ impl Daemon {
                     None => {}
                 }
             }
-            if c.placements != before {
+            let linked_changed = Daemon::apply_linked(&mut c.linked, &check.linked, at);
+            if c.placements != before || linked_changed {
                 store.save_card(project, c)?;
                 changed.push(c.clone());
             }

@@ -59,6 +59,10 @@ impl Daemon {
                 self.on_merge_message(client, msg);
                 Ok(())
             }
+            msg @ (ClientMsg::OpenAlso { .. } | ClientMsg::CleanUpCard { .. }) => {
+                self.on_linked_message(client, msg);
+                Ok(())
+            }
             msg @ (ClientMsg::FetchCard { .. }
             | ClientMsg::MakeTrackerTask { .. }
             | ClientMsg::CommitAndLog { .. }

@@ -134,6 +134,23 @@ pub struct CardMeta {
     /// The task in a tracker, when the project has an adapter (PLAN.md, Step 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracker: Option<Tracker>,
+    /// The same task in other projects of the repo's linked group ("also open in",
+    /// PLAN.md 6.1 #3): same branch, same port block, merged along with this repo.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linked: Vec<Linked>,
+}
+
+/// The task's branch in another repo of the linked group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Linked {
+    /// The group's name for that project (e.g. `inventory`).
+    pub project: String,
+    /// Its primary checkout.
+    pub repo: String,
+    pub workspace: Workspace,
+    /// Where the work is in that repo's destination branches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub placements: Vec<Placement>,
 }
 
 /// Where a card lives in a tracker. The core knows no tracker: this is only a reference.

@@ -340,6 +340,22 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             }
         }
     }
+    if !card.linked.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" Also open in", heading));
+        for l in &card.linked {
+            let port = l.workspace.port.map(|p| format!(" · port {p}")).unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {:<12}", l.project), Style::default().fg(DIM)),
+                Span::raw(format!("{}{port}", l.workspace.worktree)),
+            ]));
+            for p in &l.placements {
+                let (_, style) = placement_badge(p);
+                let newer = if p.newer_commits { " · has newer commits" } else { "" };
+                lines.push(Line::styled(format!("              {} {}{newer}", p.branch, p.state.label()), style));
+            }
+        }
+    }
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Agents", heading));
     let now_role = app.agent_role(&card.id);
@@ -472,6 +488,35 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
         }
         Dialog::Work(form) => draw_work(frame, form, area),
+        Dialog::AlsoOpen { card, group, options, index } => {
+            let mut lines = vec![Line::raw(format!(" Open {card}'s branch in other projects of {group} (same port block):")), Line::raw("")];
+            for (i, o) in options.iter().enumerate() {
+                let mark = if o.open { "[open]" } else if o.ticked { "[x]" } else { "[ ]" };
+                let style = if i == *index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else if o.open { Style::default().fg(DIM) } else { Style::default() };
+                lines.push(Line::styled(format!(" {mark:<7}{:<16}{}", o.name, o.path), style));
+            }
+            let rect = centered(area, 76, lines.len() as u16 + 2);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Also open in")), rect);
+        }
+        Dialog::Cleanup { card, steps, blocked } => {
+            let mut lines = vec![Line::raw(format!(" Cleaning up {card}:")), Line::raw("")];
+            lines.extend(steps.iter().map(|s| Line::raw(format!("  · {}", clip(s, 90)))));
+            if steps.is_empty() {
+                lines.push(Line::styled("  nothing left to remove", Style::default().fg(DIM)));
+            }
+            if !blocked.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(" Can't clean up yet:", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
+                lines.extend(blocked.iter().map(|s| Line::styled(format!("  ! {}", clip(s, 90)), Style::default().fg(Color::Yellow))));
+            } else {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(" The card stays (with its history); y goes ahead.", Style::default().fg(DIM)));
+            }
+            let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), lines.len() as u16 + 2);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Clean up")), rect);
+        }
         Dialog::Fetch { code } => {
             let rect = centered(area, 50, 5);
             frame.render_widget(Clear, rect);

@@ -204,7 +204,8 @@ mod tests {
         assert_eq!(kept("in:dev"), ids[..2]);
         assert_eq!(kept("in:dev -in:main"), ids[..1], "waiting for main");
         assert_eq!(kept("!in:dev"), ids[2..], "an open merge isn't in yet");
-        assert_eq!(kept("in:dev number 1"), [ids[1].clone()].iter().filter(|i| m.cards[*i].title.contains("number 1")).cloned().collect::<Vec<_>>());
+        let word = m.cards[&ids[1]].title.to_lowercase();
+        assert_eq!(kept(&format!("in:dev {word}")), [ids[1].clone()], "words and branches together");
         assert_eq!(Filter::parse("Task in:dev").text, "task");
     }
 

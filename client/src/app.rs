@@ -13,6 +13,7 @@ mod settings_screen;
 mod agents;
 mod merges;
 mod filters;
+pub mod linked;
 mod resolver;
 pub mod tracker;
 pub use agents::MODELS;
@@ -100,6 +101,10 @@ pub enum Dialog {
     Work(Box<crate::work::WorkForm>),
     /// Choosing the model of a card's agent.
     PickModel { card: CardId, role: tasktrail_proto::AgentRole, index: usize },
+    /// Open the card's branch in other projects of the linked group (`A`).
+    AlsoOpen { card: CardId, group: String, options: Vec<linked::AlsoOption>, index: usize },
+    /// What cleaning up a card does (`D`); `blocked` stops it.
+    Cleanup { card: CardId, steps: Vec<String>, blocked: Vec<String> },
     /// A VivaOS card's code to fetch (`i`).
     Fetch { code: TextInput },
     /// A destination branch's VivaOS status rule (`v`).
@@ -387,6 +392,7 @@ impl App {
             DaemonMsg::Notice { text } => self.message = Some(text),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
             msg @ DaemonMsg::StatusRules { .. } => self.on_tracker_daemon(msg),
+            msg @ DaemonMsg::CleanupPlan { .. } => self.on_linked_daemon(msg),
             DaemonMsg::MergeChoice { project, card, board, branch, own, other } => {
                 if self.project_id().as_deref() == Some(project.as_str()) {
                     let index = if own.is_empty() { 0 } else { 1 };
@@ -723,6 +729,18 @@ impl App {
                     return self.open_make_task(id);
                 }
             }
+            KeyCode::Char('A') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_also(id);
+                }
+            }
+            KeyCode::Char('D') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.ask_clean_up(id);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 if let Some(v) = &mut self.card {
                     v.scroll = v.scroll.saturating_sub(1);
@@ -812,12 +830,15 @@ impl App {
         if matches!(self.dialog, Some(Dialog::MergeChoice { .. })) {
             return self.on_key_merge_choice(key);
         }
+        if matches!(self.dialog, Some(Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. })) {
+            return self.on_key_linked_dialog(key);
+        }
         if matches!(self.dialog, Some(Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_))) {
             return self.on_key_tracker_dialog(key);
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_) => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } => {}
             Dialog::Help => {
                 self.dialog = None;
             }
@@ -1092,6 +1113,9 @@ impl App {
             Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
+            Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
+            Some(Dialog::Cleanup { blocked, .. }) if blocked.is_empty() => return "y clean up · any other key cancels",
+            Some(Dialog::Cleanup { .. }) => return "fix what stops it first · any key closes",
             Some(Dialog::Fetch { .. }) => return "type the VivaOS code (ST-0050) · Enter fetch · Esc cancel",
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
@@ -1157,6 +1181,8 @@ pub const HELP: &[(&str, &str)] = &[
     ("v  (destination board)", "VivaOS adapter: the status cards move to when work lands here"),
     ("L  (card)", "Commit & log: the project's log action (/commit-log) in the Worker"),
     ("T  (card)", "VivaOS adapter: make the local task a VivaOS story"),
+    ("A  (card)", "also open the branch in other projects of the linked group (same ports)"),
+    ("D  (card)", "clean up a finished task: worktrees, local branches, port block"),
     ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
     ("b / B", "add a destination board / remove this one"),
     ("R", "rename the project"),

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CommitLine, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::settings::{Adapter, GlobalSettings, ProjectSettings};
@@ -116,6 +116,10 @@ pub enum ClientMsg {
     OpenMerge { project: ProjectId, card: CardId, branch: String },
     /// Fetch, then check which branches every card is in.
     Refresh { project: ProjectId },
+    /// Build step 10: open the card's branch in these other projects of the linked group.
+    OpenAlso { project: ProjectId, card: CardId, repos: Vec<String> },
+    /// Clean up a finished card: without `confirm` the daemon answers with a CleanupPlan.
+    CleanUpCard { project: ProjectId, card: CardId, confirm: bool },
     /// VivaOS adapter (build step 9): a card from VivaOS on the Planning board.
     FetchCard { project: ProjectId, code: String },
     /// Make a local task a VivaOS story in that project, at that status.
@@ -193,6 +197,8 @@ pub enum DaemonMsg {
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+    /// What cleaning up the card would do, and what stops it.
+    CleanupPlan { project: ProjectId, card: CardId, steps: Vec<String>, blocked: Vec<String> },
     /// The VivaOS status rules (answer to GetStatusRules, and after a save).
     StatusRules { project: ProjectId, rules: StatusRules },
     /// A move to a destination would bring other tasks' commits too: choose the whole

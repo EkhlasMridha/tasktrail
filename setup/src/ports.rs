@@ -83,6 +83,27 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// Frees a branch's block (PLAN.md, 6.1 #9): its lines go, every other line stays as
+    /// it is. Returns whether there was one.
+    pub fn remove(&mut self, key: &str) -> Result<bool> {
+        if !self.entries.iter().any(|e| e.key == key) {
+            return Ok(false);
+        }
+        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
+        let kept: Vec<&str> = text.lines().filter(|l| l.split_whitespace().next() != Some(key)).collect();
+        let mut out = kept.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let tmp = self.path.with_extension("txt.tasktrail-tmp");
+        std::fs::write(&tmp, out)?;
+        std::fs::rename(&tmp, &self.path).with_context(|| format!("writing {}", self.path.display()))?;
+        self.entries.retain(|e| e.key != key);
+        Ok(true)
+    }
+}
+
 /// Port ranges Windows keeps for itself (`netsh int ipv4 show excludedportrange`).
 pub fn reserved_ranges() -> Vec<(u32, u32)> {
     if !cfg!(windows) {
@@ -195,6 +216,11 @@ mod tests {
         // Not saved when asked not to.
         assert_eq!(block_for("financfy-dev", layout, &mut reg, &[], false).unwrap(), cksum(b"financfy-dev") % 1000);
         assert!(Registry::load(&path).unwrap().get("financfy-dev").is_none());
+        // Freed: only its line goes.
+        let mut reg4 = Registry::load(&path).unwrap();
+        assert!(reg4.remove(b).unwrap());
+        assert!(!reg4.remove(b).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("stylent {hashed}\n"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

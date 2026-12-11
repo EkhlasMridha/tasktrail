@@ -65,7 +65,7 @@ impl Daemon {
 
     /// What the setup engine needs: the project's settings, global settings and groups,
     /// destination branches in board order, and which card works on which branch.
-    fn work_ctx(&mut self, project: &str) -> Result<(Ctx, Vec<String>, HashMap<String, CardId>)> {
+    pub(crate) fn work_ctx(&mut self, project: &str) -> Result<(Ctx, Vec<String>, HashMap<String, CardId>)> {
         let global = self.store.global_settings();
         let groups = self.store.groups()?;
         let p = self.project_mut(project)?;

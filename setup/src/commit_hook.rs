@@ -121,6 +121,7 @@ mod tests {
             models: Default::default(),
             placements: vec![],
             tracker: None,
+            linked: vec![],
         }
     }
 

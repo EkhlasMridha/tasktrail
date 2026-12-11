@@ -90,6 +90,11 @@ impl Store {
         self.save_meta(&state.meta)
     }
 
+    /// Only the project's `project.json` (its settings), without the cards.
+    pub fn load_meta(&self, id: &str) -> Result<ProjectMeta> {
+        read_json(&self.project_dir(id).join("project.json"))
+    }
+
     pub fn load(&self, id: &str) -> Result<ProjectState> {
         let dir = self.project_dir(id);
         let meta: ProjectMeta = read_json(&dir.join("project.json"))?;
