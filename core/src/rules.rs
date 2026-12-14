@@ -1483,7 +1483,7 @@ mod tests {
     use super::*;
 
     fn places() -> Places {
-        Places { worktree: "/w/task".into(), repo: "/w/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new() }
+        Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new() }
     }
 
     fn bash(c: &str) -> Value {
@@ -1510,14 +1510,14 @@ mod tests {
         let r = rules(RulesRole::Planner);
         let p = places();
         let w = |path: &str| json!({"tool_name": "Write", "tool_input": {"file_path": path}});
-        assert_eq!(check(&r, &p, "/w/repo", &w("/data/cards/TT-1/plan.md")), None);
-        let b = check(&r, &p, "/w/repo", &w("src/main.rs")).expect("blocked");
+        assert_eq!(check(&r, &p, "/ws/repo", &w("/data/cards/TT-1/plan.md")), None);
+        let b = check(&r, &p, "/ws/repo", &w("src/main.rs")).expect("blocked");
         assert_eq!(b.rule, "plan only");
-        assert_eq!(b.subject, "/w/repo/src/main.rs");
+        assert_eq!(b.subject, "/ws/repo/src/main.rs");
         assert!(b.reason(RulesRole::Planner).contains("/data/cards/TT-1/plan.md"), "the message's placeholders are filled");
         // A redirection is a write too.
-        assert!(check(&r, &p, "/w/repo", &bash("echo hi > src/x.rs")).is_some());
-        assert_eq!(check(&r, &p, "/w/repo", &bash("rg foo src 2>/dev/null | head -5")), None);
+        assert!(check(&r, &p, "/ws/repo", &bash("echo hi > src/x.rs")).is_some());
+        assert_eq!(check(&r, &p, "/ws/repo", &bash("rg foo src 2>/dev/null | head -5")), None);
     }
 
     #[test]
@@ -1525,7 +1525,7 @@ mod tests {
         let r = rules(RulesRole::Planner);
         let p = places();
         assert_eq!(check(&r, &p, "", &bash("cd src && ls -la && git log --oneline -5")), None);
-        assert_eq!(check(&r, &p, "", &bash("git -C /w/repo diff main...HEAD")), None);
+        assert_eq!(check(&r, &p, "", &bash("git -C /ws/repo diff main...HEAD")), None);
         let b = check(&r, &p, "", &bash("cargo build")).unwrap();
         assert_eq!((b.rule.as_str(), b.subject.as_str()), ("read-only commands", "cargo build"));
         let b = check(&r, &p, "", &bash("git commit -am x")).unwrap();
@@ -1572,13 +1572,13 @@ mod tests {
         let r = rules(RulesRole::Reviewer);
         let p = places();
         let w = |path: &str| json!({"tool_name": "Write", "tool_input": {"file_path": path}});
-        assert_eq!(check(&r, &p, "/w/task", &w("/data/cards/TT-1/review.md")), None);
-        assert_eq!(check(&r, &p, "/w/task", &w("src/a.rs")).map(|b| b.rule), Some("review only".to_string()));
+        assert_eq!(check(&r, &p, "/ws/task", &w("/data/cards/TT-1/review.md")), None);
+        assert_eq!(check(&r, &p, "/ws/task", &w("src/a.rs")).map(|b| b.rule), Some("review only".to_string()));
         for ok in ["cargo test", "cargo test -p core --lib", "npm test", "npm run lint && npx tsc --noEmit", "git diff main...HEAD", "pytest -q tests"] {
-            assert_eq!(check(&r, &p, "/w/task", &bash(ok)), None, "{ok}");
+            assert_eq!(check(&r, &p, "/ws/task", &bash(ok)), None, "{ok}");
         }
         for no in ["npm install left-pad", "rm -rf src", "git commit -am fix", "git push", "npm run deploy"] {
-            assert!(check(&r, &p, "/w/task", &bash(no)).is_some(), "{no}");
+            assert!(check(&r, &p, "/ws/task", &bash(no)).is_some(), "{no}");
         }
         assert_eq!(RulesFile::defaults().reviewer.moves(RulesRole::Reviewer), Moves::default_for(RulesRole::Reviewer));
     }
@@ -1588,16 +1588,16 @@ mod tests {
         let r = rules(RulesRole::Worker);
         let p = places();
         let e = |path: &str| json!({"tool_name": "Edit", "tool_input": {"file_path": path}});
-        assert_eq!(check(&r, &p, "/w/task", &e("src/a.rs")), None);
-        assert_eq!(check(&r, &p, "/w/task", &e("/tmp/scratch.txt")), None);
-        assert!(check(&r, &p, "/w/task", &e("/w/repo/src/a.rs")).is_some());
-        assert!(check(&r, &p, "/w/task", &e("../repo/src/a.rs")).is_some(), ".. is followed");
-        assert_eq!(check(&r, &p, "/w/task", &bash("cargo test && git add -A && git commit -m wip")), None);
+        assert_eq!(check(&r, &p, "/ws/task", &e("src/a.rs")), None);
+        assert_eq!(check(&r, &p, "/ws/task", &e("/tmp/scratch.txt")), None);
+        assert!(check(&r, &p, "/ws/task", &e("/ws/repo/src/a.rs")).is_some());
+        assert!(check(&r, &p, "/ws/task", &e("../repo/src/a.rs")).is_some(), ".. is followed");
+        assert_eq!(check(&r, &p, "/ws/task", &bash("cargo test && git add -A && git commit -m wip")), None);
         for c in ["git push", "git push origin HEAD", "git -C . push -f", "cd x; git merge main", "git reset --hard HEAD~1", "sh -c \"git push\""] {
-            let b = check(&r, &p, "/w/task", &bash(c)).unwrap_or_else(|| panic!("{c} not blocked"));
+            let b = check(&r, &p, "/ws/task", &bash(c)).unwrap_or_else(|| panic!("{c} not blocked"));
             assert_eq!(b.rule, "no pushing or merging", "{c}");
         }
-        assert_eq!(check(&r, &p, "/w/task", &bash("git reset --soft HEAD~1")), None);
+        assert_eq!(check(&r, &p, "/ws/task", &bash("git reset --soft HEAD~1")), None);
     }
 
     #[test]
@@ -1605,9 +1605,9 @@ mod tests {
         let r = rules(RulesRole::Worker);
         let p = places();
         let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Add File: /etc/hosts\n+z\n*** End Patch";
-        let b = check(&r, &p, "/w/task", &json!({"tool_name": "apply_patch", "tool_input": {"command": patch}})).unwrap();
+        let b = check(&r, &p, "/ws/task", &json!({"tool_name": "apply_patch", "tool_input": {"command": patch}})).unwrap();
         assert_eq!(b.subject, "/etc/hosts");
-        let ok = json!({"tool_name": "edit", "tool_input": {"filePath": "/w/task/a.ts"}});
+        let ok = json!({"tool_name": "edit", "tool_input": {"filePath": "/ws/task/a.ts"}});
         assert_eq!(check(&r, &p, "", &ok), None);
         let arr = json!({"tool_name": "Bash", "tool_input": {"command": ["bash", "-lc", "git push"]}});
         assert!(check(&r, &p, "", &arr).is_some());
@@ -1623,10 +1623,10 @@ mod tests {
         assert!(check(&r, &p, "", &json!({"tool_name": "webfetch"})).is_some(), "names ignore case");
         assert!(check(&r, &p, "", &json!({"tool_name": "mcp__github__create_issue"})).is_some());
         assert_eq!(check(&r, &p, "", &json!({"tool_name": "Read", "tool_input": {"file_path": "src/env.rs"}})), None);
-        let b = check(&r, &p, "/w/task", &json!({"tool_name": "Read", "tool_input": {"file_path": "web/.env.local"}})).unwrap();
+        let b = check(&r, &p, "/ws/task", &json!({"tool_name": "Read", "tool_input": {"file_path": "web/.env.local"}})).unwrap();
         assert_eq!(b.rule, "secrets");
         assert!(b.reason(RulesRole::Worker).ends_with("No secrets."));
-        assert!(check(&r, &p, "/w/task", &json!({"tool_name": "Read", "tool_input": {"file_path": ".env"}})).is_some(), "**/ may be no folder");
+        assert!(check(&r, &p, "/ws/task", &json!({"tool_name": "Read", "tool_input": {"file_path": ".env"}})).is_some(), "**/ may be no folder");
     }
 
     #[test]
@@ -1679,10 +1679,10 @@ mod tests {
         assert!(text_matches("git push *", "git  push"));
         assert!(text_matches("npm test *", "npm test -- --watch"));
         assert!(!text_matches("npm test", "npm test --watch"));
-        assert!(path_matches("/w/**/*.rs", "/w/a/b/c.rs"));
-        assert!(path_matches("/w/**/*.rs", "/w/c.rs"));
-        assert!(!path_matches("/w/*.rs", "/w/a/c.rs"));
-        assert_eq!(absolute("../b/./c", "/w/a"), "/w/b/c");
+        assert!(path_matches("/ws/**/*.rs", "/ws/a/b/c.rs"));
+        assert!(path_matches("/ws/**/*.rs", "/ws/c.rs"));
+        assert!(!path_matches("/ws/*.rs", "/ws/a/c.rs"));
+        assert_eq!(absolute("../b/./c", "/ws/a"), "/ws/b/c");
         assert_eq!(absolute("C:\\x\\y", "/w"), "C:/x/y");
     }
 
