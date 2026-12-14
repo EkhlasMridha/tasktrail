@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AgentRole, Provider};
+use crate::model::{AgentRole, Provider, TaskKind};
 
 // --- per project -----------------------------------------------------------------------
 
@@ -252,19 +252,60 @@ pub struct GlobalSettings {
     /// `%APPDATA%\worktrunk\port-blocks.txt`.
     pub port_registry: Option<String>,
     pub integrations: Integrations,
-    /// Saved agent briefs, to start any card's agent with (by name).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub briefs: Vec<BriefTemplate>,
-    /// The brief every card's agent starts with when the card has none of its own.
+    /// Prompt templates: the middle of a card agent's prompt, between the user's
+    /// instruction and the story (PLAN.md, section 20). Were "saved briefs".
+    #[serde(alias = "briefs", skip_serializing_if = "Vec::is_empty")]
+    pub templates: Vec<PromptTemplate>,
+    /// The template a story card starts with (by name). Was the default brief.
+    #[serde(alias = "default_brief", skip_serializing_if = "Option::is_none")]
+    pub default_story: Option<String>,
+    /// The template an issue card starts with (by name).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub default_brief: Option<String>,
+    pub default_issue: Option<String>,
 }
 
-/// A named agent brief: guidance put before the story when a card's agent starts.
+/// A named prompt template, for stories, issues or both.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BriefTemplate {
+pub struct PromptTemplate {
     pub name: String,
     pub text: String,
+    /// Older saved briefs are for any card.
+    #[serde(default)]
+    pub kind: TemplateKind,
+}
+
+/// Which cards a template is for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TemplateKind {
+    #[default]
+    Any,
+    Story,
+    Issue,
+}
+
+impl TemplateKind {
+    pub const ALL: [TemplateKind; 3] = [TemplateKind::Story, TemplateKind::Issue, TemplateKind::Any];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TemplateKind::Any => "stories and issues",
+            TemplateKind::Story => "stories",
+            TemplateKind::Issue => "issues",
+        }
+    }
+
+    /// The kind for a card: stories are tasks.
+    pub fn of(kind: TaskKind) -> TemplateKind {
+        match kind {
+            TaskKind::Task => TemplateKind::Story,
+            TaskKind::Issue => TemplateKind::Issue,
+        }
+    }
+
+    pub fn fits(self, card: TaskKind) -> bool {
+        self == TemplateKind::Any || self == TemplateKind::of(card)
+    }
 }
 
 /// Default model per agent role (PLAN.md, Step 9). Any name `claude --model` accepts.
@@ -328,8 +369,9 @@ impl Default for GlobalSettings {
             ports: PortDefaults::default(),
             port_registry: None,
             integrations: Integrations::default(),
-            briefs: Vec::new(),
-            default_brief: None,
+            templates: Vec::new(),
+            default_story: None,
+            default_issue: None,
         }
     }
 }
@@ -360,10 +402,26 @@ impl GlobalSettings {
         }
     }
 
-    /// The default brief's text, when one is set and still exists.
-    pub fn default_brief_text(&self) -> Option<&str> {
-        let name = self.default_brief.as_deref()?;
-        self.briefs.iter().find(|b| b.name == name).map(|b| b.text.as_str()).filter(|t| !t.trim().is_empty())
+    /// A template by name.
+    pub fn template(&self, name: &str) -> Option<&PromptTemplate> {
+        self.templates.iter().find(|t| t.name == name)
+    }
+
+    /// The default template's name for a kind of card. Issues without their own default
+    /// take the story default when it is for any card (as the one default brief was).
+    pub fn default_template(&self, kind: TaskKind) -> Option<&str> {
+        let name = match kind {
+            TaskKind::Task => self.default_story.as_deref(),
+            TaskKind::Issue => self.default_issue.as_deref().or_else(|| {
+                self.default_story.as_deref().filter(|n| self.template(n).is_some_and(|t| t.kind == TemplateKind::Any))
+            }),
+        }?;
+        self.template(name).map(|t| t.name.as_str())
+    }
+
+    /// The templates offered for a kind of card.
+    pub fn templates_for(&self, kind: TaskKind) -> Vec<&PromptTemplate> {
+        self.templates.iter().filter(|t| t.kind.fits(kind)).collect()
     }
 
     pub fn problems(&self) -> Vec<String> {
@@ -379,11 +437,11 @@ impl GlobalSettings {
             }
         }
         let mut names = std::collections::HashSet::new();
-        for b in &self.briefs {
+        for b in &self.templates {
             if b.name.trim().is_empty() {
-                out.push("a saved brief needs a name".into());
+                out.push("a prompt template needs a name".into());
             } else if !names.insert(b.name.trim().to_lowercase()) {
-                out.push(format!("two saved briefs are named \"{}\"", b.name));
+                out.push(format!("two prompt templates are named \"{}\"", b.name));
             }
         }
         if !self.editor.contains("{path}") {
@@ -446,6 +504,22 @@ mod tests {
         assert_eq!(g.default_model(Provider::Opencode, AgentRole::Worker), None);
         let g: GlobalSettings = serde_json::from_str(r#"{"provider":"codex","codex":{"planner":" gpt-x "}}"#).unwrap();
         assert_eq!((g.provider, g.default_model(Provider::Codex, AgentRole::Planner).as_deref()), (Provider::Codex, Some("gpt-x")));
+    }
+
+    #[test]
+    fn old_briefs_become_templates_with_defaults_per_kind() {
+        // The saved briefs and the one default brief of older config.json files.
+        let g: GlobalSettings = serde_json::from_str(r#"{"briefs":[{"name":"Careful","text":"Read the tests."}],"default_brief":"Careful"}"#).unwrap();
+        assert_eq!(g.templates[0].kind, TemplateKind::Any);
+        assert_eq!(g.default_template(TaskKind::Task), Some("Careful"));
+        assert_eq!(g.default_template(TaskKind::Issue), Some("Careful"), "a template for any card is the issues' default too");
+        let mut g = g;
+        g.templates.push(PromptTemplate { name: "Bug".into(), text: "Reproduce first.".into(), kind: TemplateKind::Issue });
+        g.default_issue = Some("Bug".into());
+        assert_eq!(g.default_template(TaskKind::Issue), Some("Bug"));
+        assert_eq!(g.templates_for(TaskKind::Task).len(), 1, "an issue template isn't offered for stories");
+        g.default_story = Some("Gone".into());
+        assert_eq!(g.default_template(TaskKind::Task), None, "a removed template is no default");
     }
 
     #[test]

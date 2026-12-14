@@ -295,7 +295,10 @@ impl App {
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
             Some(Dialog::MakeTask(f)) => f.field = i.min(1),
             Some(Dialog::Fetch(f)) => f.in_list = false,
-            Some(Dialog::Agent(f)) if f.naming.is_none() => f.field = i.min(super::agents::PANEL_BRIEF),
+            Some(Dialog::Agent(f)) => match f.editor.as_mut() {
+                Some(e) => e.field = i.min(super::agents::EDIT_TEXT),
+                None => f.field = i.min(super::agents::PANEL_TEMPLATE),
+            },
             _ => {}
         }
     }

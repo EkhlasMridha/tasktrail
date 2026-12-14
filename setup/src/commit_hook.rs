@@ -123,7 +123,9 @@ mod tests {
             placements: vec![],
             tracker: None,
             linked: vec![],
-            brief: None,
+            instruction: None,
+            template: None,
+            prompt_ready: false,
         }
     }
 

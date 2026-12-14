@@ -89,7 +89,9 @@ impl ProjectState {
             placements: Vec::new(),
             tracker,
             linked: Vec::new(),
-            brief: None,
+            instruction: None,
+            template: None,
+            prompt_ready: false,
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());

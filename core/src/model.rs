@@ -191,10 +191,18 @@ pub struct CardMeta {
     /// PLAN.md 6.1 #3): same branch, same port block, merged along with this repo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked: Vec<Linked>,
-    /// The card's agent brief: guidance its agents start with, before the story. `None`
-    /// uses the default brief of the global settings.
+    /// The prompt's first part: the user's own instruction (optional), before the
+    /// template and the story (PLAN.md, section 20). Was the card's "brief".
+    #[serde(default, alias = "brief", skip_serializing_if = "Option::is_none")]
+    pub instruction: Option<String>,
+    /// The prompt's template, by name (global settings); `None`: the default one for the
+    /// card's kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub brief: Option<String>,
+    pub template: Option<String>,
+    /// The user saved the prompt with a template, and the card has a story: it shows as
+    /// ready on Planning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_ready: bool,
 }
 
 /// The task's branch in another repo of the linked group.
@@ -353,6 +361,11 @@ impl CardMeta {
 }
 
 impl CardMeta {
+    /// A tracker issue, else a story (local cards are stories).
+    pub fn kind(&self) -> TaskKind {
+        self.tracker.as_ref().map(|t| t.kind).unwrap_or_default()
+    }
+
     pub fn agent(&self, role: AgentRole) -> Option<&AgentRecord> {
         self.agents.iter().find(|a| a.role == role)
     }

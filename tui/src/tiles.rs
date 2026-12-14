@@ -149,13 +149,13 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
     if card.running {
         push(Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green)));
     }
-    if card.brief {
-        push(Span::styled("✎ brief", dim));
+    if card.prompt && !card.ready && card.agent.is_none() {
+        push(Span::styled("✎ prompt", dim));
     }
     // The next step, on the selected card that has no agent yet.
     if parts.is_empty() && selected && card.agent.is_none() && ctx.col.kind == ColumnKind::Planning {
         let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
-        return Some(vec![Span::styled("c", key), Span::styled(" run Planner · ", bg.fg(FAINT)), Span::styled("p", key), Span::styled(" brief", bg.fg(FAINT))]);
+        return Some(vec![Span::styled("c", key), Span::styled(" run Planner · ", bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
     }
     (!parts.is_empty()).then_some(parts)
 }
@@ -187,7 +187,13 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
     if card.busy.is_some() {
         return (spinner().to_string(), Style::default().fg(Color::Yellow));
     }
-    let Some((role, status)) = &card.agent else { return (String::new(), Style::default()) };
+    let Some((role, status)) = &card.agent else {
+        // No agent yet: the prompt is ready (PLAN.md, section 20).
+        if card.ready {
+            return (if short { "●" } else { "● ready" }.to_string(), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD));
+        }
+        return (String::new(), Style::default());
+    };
     let who = if short {
         match role {
             AgentRole::Planner => "P",

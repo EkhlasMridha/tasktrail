@@ -1,27 +1,32 @@
 //! The Run agent panel: who runs on a card, with which CLI (Claude, opencode, Codex) and
-//! model, and the brief its first prompt starts with, with the actions as buttons that
-//! act as their keys.
+//! model, and the card's prompt, laid out in the prompt's own order: [instruction]
+//! [template][story] (PLAN.md, section 20). The actions are buttons that act as their
+//! keys; a template is written in an editor drawn over the panel.
 
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
-use tasktrail_client::app::agents::{AgentForm, RunKind, PANEL_BRIEF, PANEL_MODEL, PANEL_PROVIDER, PANEL_TEMPLATE};
+use tasktrail_client::app::agents::{
+    AgentForm, RunKind, TemplateEditor, EDIT_KIND, EDIT_NAME, EDIT_TEXT, PANEL_INSTRUCTION, PANEL_MODEL, PANEL_PROVIDER, PANEL_TEMPLATE,
+};
 use tasktrail_client::app::App;
 use tasktrail_client::keys::Key;
 use tasktrail_client::mouse::Target;
-use tasktrail_proto::{AgentRole, Provider};
+use tasktrail_client::text::TextArea;
+use tasktrail_proto::{AgentRole, Provider, TaskKind};
 
 use crate::hits::Hits;
 use crate::ui::{centered, choice_hits, clip, dialog_block, set_cursor, ACCENT, DIM, FAINT, KEY_BG, SELECTED_BG};
 
 /// Width of the field labels.
-const LABEL: usize = 11;
+const LABEL: usize = 15;
+const READY: Color = Color::Green;
 
 pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut Hits) {
-    let width = area.width.saturating_sub(8).clamp(50, 96);
-    let height = area.height.saturating_sub(4).clamp(20, 26);
+    let width = area.width.saturating_sub(8).clamp(50, 100);
+    let height = area.height.saturating_sub(4).clamp(24, 32);
     let rect = centered(area, width, height);
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
@@ -32,34 +37,43 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
 
-    let title = app.model().and_then(|m| m.cards.get(&f.card)).map(|c| (c.code().to_string(), c.title.clone())).unwrap_or_default();
+    let card = app.model().and_then(|m| m.cards.get(&f.card));
+    let title = card.map(|c| (c.code().to_string(), c.title.clone())).unwrap_or_default();
     let default_model = app.default_model(f.provider, f.role).unwrap_or_else(|| "its own".into());
     let model_text = f.model.text();
     let model = if model_text.trim().is_empty() { format!("default ({default_model})") } else { model_text.clone() };
-    let templates = app.brief_templates();
-    let template = match &f.template {
-        Some(name) => name.clone(),
-        None if templates.is_empty() => "(none saved yet: Ctrl+T saves this one)".into(),
-        None => "(the card's own)".into(),
+    let kind_word = match f.kind {
+        TaskKind::Task => "story",
+        TaskKind::Issue => "issue",
     };
-    let is_default = f.template.is_some() && f.template.as_deref() == app.default_brief();
+    let chosen = f.template.as_deref().and_then(|n| app.templates().iter().find(|t| t.name == n));
+    let template = match (&f.template, app.templates_for(f.kind).is_empty()) {
+        (Some(name), _) => name.clone(),
+        (None, true) => format!("(no {kind_word} templates yet: Ctrl+T writes one)"),
+        (None, false) => "(none)".into(),
+    };
+    let is_default = f.template.is_some() && f.template.as_deref() == app.default_template(f.kind);
 
-    let [head, _, role, provider_row, model_row, run_row, template_row, _, label, text, _, note, buttons] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
+    let [head, _, role, provider_row, model_row, run_row, _, prompt_head, label, text, template_row, preview, story_row, _, note, buttons] =
+        Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+            Constraint::Length(2),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(inner);
 
     let w = inner.width as usize;
     frame.render_widget(
@@ -79,8 +93,9 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     );
 
     // The choices, as ‹ value › like the other forms.
+    let editing = f.editor.is_some();
     let choice = |i: usize, value: &str| {
-        let style = if f.field == i && f.naming.is_none() { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+        let style = if f.field == i && !editing { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
         Span::styled(format!("‹ {value} ›"), style)
     };
 
@@ -100,7 +115,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     frame.render_widget(Paragraph::new(Line::from(p)), provider_row);
 
     // Model: a choice that is also typed into (to search, or to name any model).
-    let focused_model = f.field == PANEL_MODEL && f.naming.is_none();
+    let focused_model = f.field == PANEL_MODEL && !editing;
     let choices = app.model_choices(f.provider);
     let hint = if !f.query.is_empty() {
         let q = f.query.to_lowercase();
@@ -127,7 +142,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
         None => {
             let mut t = match app.run_kind(f) {
                 RunKind::New => String::new(),
-                RunKind::Resume => "↻ resumes its earlier session".into(),
+                RunKind::Resume => "↻ resumes its earlier session (the prompt is used when it starts fresh)".into(),
                 RunKind::Fresh(p) if p != f.provider => format!("a new {} session starts; the {} one stays in the timeline", f.provider.name(), p.name()),
                 RunKind::Fresh(_) => "a new session starts (the model changed)".into(),
             };
@@ -140,85 +155,184 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     };
     frame.render_widget(Paragraph::new(run_line), run_row);
 
-    let mut t = vec![label_span(" Template", f.field == PANEL_TEMPLATE), choice(PANEL_TEMPLATE, &template)];
+    // --- the prompt, in its own order ---
+    let rule = "─".repeat(w.saturating_sub(40));
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(" Prompt ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled("[instruction] [template] [story] ", Style::default().fg(DIM)),
+            Span::styled(rule, Style::default().fg(FAINT)),
+        ])),
+        prompt_head,
+    );
+
+    // 1. The instruction.
+    let focused = f.field == PANEL_INSTRUCTION && !editing;
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            label_span(" 1 Instruction", focused),
+            Span::styled("optional · your own words, read first", Style::default().fg(DIM)),
+        ])),
+        label,
+    );
+    hits.add(label.union(text), Target::Field { index: PANEL_INSTRUCTION, step: 0 });
+    draw_text_area(frame, &f.instruction, text, focused, " e.g. \"Keep the public API. Ask before adding a dependency.\"");
+
+    // 2. The template, with the start of its text.
+    let mut t = vec![label_span(" 2 Template", f.field == PANEL_TEMPLATE && !editing), choice(PANEL_TEMPLATE, &template)];
     if is_default {
-        t.push(Span::styled("  ★ default for every card", Style::default().fg(Color::Yellow)));
+        t.push(Span::styled(format!("  ★ default for {kind_word}s"), Style::default().fg(Color::Yellow)));
     } else if f.template.is_some() {
         t.push(Span::styled("  Ctrl+D make it the default", Style::default().fg(FAINT)));
     }
     frame.render_widget(Paragraph::new(Line::from(t)), template_row);
-    // Lines of `inner`, for the hit map (in field order).
-    let line_of = |r: Rect| (r.y - inner.y) as usize;
-    choice_hits(
-        hits,
-        rect,
-        &[
-            (line_of(provider_row), LABEL as u16, format!("‹ {provider} ›").chars().count() as u16),
-            (line_of(model_row), LABEL as u16, format!("‹ {model} ›").chars().count() as u16),
-            (line_of(template_row), LABEL as u16, format!("‹ {template} ›").chars().count() as u16),
-        ],
-    );
+    let template_w = format!("‹ {template} ›").chars().count() as u16;
+    let row = Rect { height: 1, ..template_row };
+    hits.add(row, Target::Field { index: PANEL_TEMPLATE, step: 0 });
+    hits.add(Rect { x: row.x + LABEL as u16, width: 2, ..row }.intersection(row), Target::Field { index: PANEL_TEMPLATE, step: -1 });
+    hits.add(Rect { x: row.x + LABEL as u16 + template_w.saturating_sub(2), width: 2, ..row }.intersection(row), Target::Field { index: PANEL_TEMPLATE, step: 1 });
+    let preview_lines: Vec<Line> = match chosen {
+        Some(t) => t.text.lines().filter(|l| !l.trim().is_empty()).take(2).map(|l| Line::styled(format!("{:LABEL$}{}", "", clip(l, w.saturating_sub(LABEL + 1))), Style::default().fg(DIM))).collect(),
+        None => vec![Line::styled(format!("{:LABEL$}Ctrl+T writes a template · Ctrl+E edits the chosen one", ""), Style::default().fg(FAINT))],
+    };
+    frame.render_widget(Paragraph::new(preview_lines), preview);
 
-    // The brief.
-    let focused = f.field == PANEL_BRIEF && f.naming.is_none();
+    // 3. The story.
+    let source = match card.and_then(|c| c.tracker.as_ref()) {
+        Some(t) => format!("from {} {}", t.adapter.to_uppercase().replace("VIVAOS", "VivaOS"), t.code),
+        None => "the card's own story".into(),
+    };
+    let story = app.card.as_ref().filter(|v| v.id == f.card).and_then(|v| v.story.as_deref());
+    let (detail, warn) = match story.map(|s| s.split_whitespace().count()) {
+        Some(0) => (" · ⚠ no story yet: the card can't be ready".to_string(), true),
+        Some(n) => (format!(" · {n} words"), false),
+        None => (String::new(), false),
+    };
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            label_span(" Brief", focused),
-            Span::styled("guidance the agent reads first, before the story", Style::default().fg(DIM)),
+            label_span(" 3 Story", false),
+            Span::raw(source),
+            Span::styled(detail, Style::default().fg(if warn { Color::Yellow } else { DIM })),
         ])),
-        label,
+        story_row,
     );
-    hits.add(label.union(text), Target::Field { index: PANEL_BRIEF, step: 0 });
-    let (row, col) = f.brief.cursor();
-    let skip = row.saturating_sub(text.height.saturating_sub(1) as usize);
-    let body: Vec<Line> = if f.brief.text().is_empty() && !focused {
-        vec![Line::styled(" e.g. \"Read the existing tests first. Keep the public API. Ask before adding a dependency.\"", Style::default().fg(FAINT))]
-    } else {
-        f.brief.lines().into_iter().skip(skip).map(|l| Line::raw(format!(" {l}"))).collect()
-    };
-    frame.render_widget(Paragraph::new(Text::from(body)).bg(Color::Indexed(235)), text);
-    if focused {
-        set_cursor(frame, text, 1 + col as u16, (row - skip) as u16);
-    }
 
-    // A note: naming the template, why it can't run, or where the brief applies.
-    match &f.naming {
-        Some(name) => {
-            let lead = " Save as template named: ";
-            let [l, input] = Layout::horizontal([Constraint::Length(lead.chars().count() as u16), Constraint::Min(1)]).areas(note);
-            frame.render_widget(Paragraph::new(lead).fg(ACCENT).add_modifier(Modifier::BOLD), l);
-            frame.render_widget(Paragraph::new(format!(" {}", name.text())).bg(SELECTED_BG), input);
-            set_cursor(frame, input, 1 + name.cursor() as u16, 0);
-        }
-        None => {
-            let line = match &f.blocked {
-                Some(why) => Line::styled(format!(" ⚠ The {} can't start: {why}", f.role.name()), Style::default().fg(Color::Yellow)),
-                None => Line::styled(" The brief is used when the agent starts fresh; a resumed agent keeps its conversation.", Style::default().fg(FAINT)),
-            };
-            frame.render_widget(Paragraph::new(line), note);
-        }
-    }
+    // Ready, or what is missing; or why it can't run.
+    let unchanged = f.template.as_deref() == card.and_then(|c| c.template.as_deref())
+        && f.instruction.text().trim() == card.and_then(|c| c.instruction.as_deref()).unwrap_or("").trim();
+    let ready_now = card.is_some_and(|c| app.prompt_ready(c)) && unchanged;
+    let line = match (&f.blocked, &f.template) {
+        (Some(why), _) => Line::styled(format!(" ⚠ The {} can't start: {why}", f.role.name()), Style::default().fg(Color::Yellow)),
+        (None, _) if ready_now => Line::styled(" ● Ready: the prompt is saved", Style::default().fg(READY).add_modifier(Modifier::BOLD)),
+        (None, Some(_)) => Line::styled(" ○ Ctrl+S saves the prompt and marks the card ready", Style::default().fg(ACCENT)),
+        (None, None) => Line::styled(" ○ Not ready: choose a template (← → on Template, or Ctrl+T to write one)", Style::default().fg(DIM)),
+    };
+    frame.render_widget(Paragraph::new(line), note);
 
     // Buttons that act as their keys.
     let mut x = buttons.x + 1;
     let mut spans = vec![Span::raw(" ")];
     let cant_run = f.blocked.is_some() || app.provider_problem(f.provider).is_some();
     let run_style = if cant_run { Style::default().fg(DIM).bg(KEY_BG) } else { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) };
+    let key_style = Style::default().fg(Color::Indexed(252)).bg(KEY_BG);
     for (text, key, style) in [
         (format!(" ▶ Run the {}  Ctrl+R ", f.role.name()), AgentForm::RUN, run_style),
-        (" Save  Ctrl+S ".to_string(), AgentForm::SAVE, Style::default().fg(Color::Indexed(252)).bg(KEY_BG)),
-        (" Save as template  Ctrl+T ".to_string(), AgentForm::SAVE_TEMPLATE, Style::default().fg(Color::Indexed(252)).bg(KEY_BG)),
+        (" Save prompt  Ctrl+S ".to_string(), AgentForm::SAVE, key_style),
+        (" New template  Ctrl+T ".to_string(), AgentForm::NEW_TEMPLATE, key_style),
+        (" Edit template  Ctrl+E ".to_string(), AgentForm::EDIT_TEMPLATE, key_style),
     ] {
         let n = text.chars().count() as u16;
         if x + n > buttons.right() {
             break;
         }
-        button_hit(hits, Rect { x, width: n, ..buttons }, key);
+        if !editing {
+            button_hit(hits, Rect { x, width: n, ..buttons }, key);
+        }
         spans.push(Span::styled(text, style));
         spans.push(Span::raw("  "));
         x += n + 2;
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), buttons);
+
+    // Choices the mouse can step (provider, model: fields 0 and 1).
+    let line_of = |r: Rect| (r.y - inner.y) as usize;
+    if !editing {
+        choice_hits(
+            hits,
+            rect,
+            &[
+                (line_of(provider_row), LABEL as u16, format!("‹ {provider} ›").chars().count() as u16),
+                (line_of(model_row), LABEL as u16, format!("‹ {model} ›").chars().count() as u16),
+            ],
+        );
+    }
+
+    if let Some(e) = &f.editor {
+        draw_editor(frame, e, rect.inner(Margin { horizontal: 3, vertical: 3 }), hits);
+    }
+}
+
+/// A template being written, over the panel.
+fn draw_editor(frame: &mut Frame, e: &TemplateEditor, area: Rect, hits: &mut Hits) {
+    hits.add(area, Target::Dialog);
+    frame.render_widget(Clear, area);
+    let title = match &e.original {
+        Some(name) => format!("Edit template \"{name}\""),
+        None => "New prompt template".to_string(),
+    };
+    let block = dialog_block(&title);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let [name_row, kind_row, _, label, text, _, note] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(3),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+    let name_focus = e.field == EDIT_NAME;
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![label_span(" Name", name_focus), Span::styled(format!(" {} ", e.name.text()), Style::default().bg(SELECTED_BG))])),
+        name_row,
+    );
+    if name_focus {
+        set_cursor(frame, name_row, (LABEL + 1 + e.name.cursor()) as u16, 0);
+    }
+    let kind_focus = e.field == EDIT_KIND;
+    let kind_style = if kind_focus { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![label_span(" For", kind_focus), Span::styled(format!("‹ {} ›", e.kind.label()), kind_style)])),
+        kind_row,
+    );
+    let text_focus = e.field == EDIT_TEXT;
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![label_span(" Text", text_focus), Span::styled("goes between your instruction and the story", Style::default().fg(DIM))])),
+        label,
+    );
+    for (i, r) in [name_row, kind_row].into_iter().enumerate() {
+        hits.add(r, Target::Field { index: i, step: 0 });
+    }
+    hits.add(label.union(text), Target::Field { index: EDIT_TEXT, step: 0 });
+    draw_text_area(frame, &e.text, text, text_focus, " e.g. \"Plan this story in small steps; list the files you will touch and the tests to add.\"");
+    frame.render_widget(Paragraph::new(" Ctrl+S save the template · Tab next field · Esc back").fg(DIM), note);
+}
+
+/// A multi-line text box with its cursor, or a dim example while empty.
+fn draw_text_area(frame: &mut Frame, area: &TextArea, rect: Rect, focused: bool, example: &str) {
+    let (row, col) = area.cursor();
+    let skip = row.saturating_sub(rect.height.saturating_sub(1) as usize);
+    let body: Vec<Line> = if area.text().is_empty() && !focused {
+        vec![Line::styled(example.to_string(), Style::default().fg(FAINT))]
+    } else {
+        area.lines().into_iter().skip(skip).map(|l| Line::raw(format!(" {l}"))).collect()
+    };
+    frame.render_widget(Paragraph::new(Text::from(body)).bg(Color::Indexed(235)), rect);
+    if focused {
+        set_cursor(frame, rect, 1 + col as u16, (row - skip) as u16);
+    }
 }
 
 fn label_span(text: &str, focused: bool) -> Span<'static> {

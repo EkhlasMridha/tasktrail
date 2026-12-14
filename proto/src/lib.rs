@@ -10,13 +10,13 @@ pub use tasktrail_core::model::{
     AgentRecord, AgentRole, AgentStatus, Provider, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
-pub use tasktrail_core::settings::{Adapter, BriefTemplate, GlobalSettings, ProjectSettings, ProviderModels};
+pub use tasktrail_core::settings::{Adapter, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Longest line accepted from the other side, so a broken peer can't make us
 /// buffer without limit.
@@ -110,8 +110,10 @@ pub enum ClientMsg {
     /// Start the card's agent for the role, resume it, or return the running one
     /// (answered with SessionStarted, which opens it).
     StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
-    /// The card's agent brief (`None`: the default brief), used from its agent's next start.
-    SetCardBrief { project: ProjectId, card: CardId, brief: Option<String> },
+    /// The card's prompt (PLAN.md, section 20): the user's instruction (optional) and the
+    /// template (`None`: the default for the card's kind), used from its agent's next
+    /// start. Saving it with a template on a card with a story makes the card ready.
+    SetCardPrompt { project: ProjectId, card: CardId, instruction: Option<String>, template: Option<String> },
     /// The card's model for a role (`None`: the default); it also becomes the default.
     SetCardModel { project: ProjectId, card: CardId, role: AgentRole, model: Option<String> },
     /// The card's provider for a role (`None`: the default one). A change clears the card's

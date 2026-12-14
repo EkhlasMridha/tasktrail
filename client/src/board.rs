@@ -73,8 +73,11 @@ pub struct CardRow {
     pub branch: Option<String>,
     /// It is a tracker issue (not a task).
     pub issue: bool,
-    /// The card has its own agent brief.
-    pub brief: bool,
+    /// The card has a saved prompt (instruction or template).
+    pub prompt: bool,
+    /// Its prompt is ready: saved with a template, and the card has a story (PLAN.md,
+    /// section 20).
+    pub ready: bool,
     /// Something the front end is doing for this card right now ("starting the Planner").
     pub busy: Option<String>,
     /// What its live agent did last ("Edit src/main.rs").
@@ -137,7 +140,8 @@ impl ProjectModel {
                         placed_only: !b.card_ids.contains(&c.id),
                         branch: c.workspace.as_ref().map(|w| w.branch.clone()),
                         issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
-                        brief: c.brief.as_deref().is_some_and(|b| !b.trim().is_empty()),
+                        prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
+                        ready: c.prompt_ready,
                         busy: None,
                         activity: None,
                     })

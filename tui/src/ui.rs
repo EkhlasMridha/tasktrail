@@ -600,6 +600,33 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
         }
     }
     lines.push(Line::raw(""));
+    // The prompt, in its order: [instruction][template][story] (PLAN.md, section 20).
+    let ready = app.prompt_ready(card);
+    let state = if ready {
+        Span::styled("  ● ready", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled("  not ready · p prepares it", Style::default().fg(DIM))
+    };
+    lines.push(Line::from(vec![Span::styled(" Prompt", heading), state]));
+    let instruction = card.instruction.as_deref().map(str::trim).filter(|i| !i.is_empty());
+    let first = instruction.map(|i| clip(i.lines().next().unwrap_or(""), 70)).unwrap_or_else(|| "—".into());
+    lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Instruction"), Style::default().fg(DIM)), Span::raw(first)]));
+    let template = match card.template.as_deref() {
+        Some(t) if app.templates().iter().any(|x| x.name == t) => t.to_string(),
+        Some(t) => format!("{t} (removed)"),
+        None => match app.default_template(card.kind()) {
+            Some(d) => format!("— (the default, {d}, until one is saved)"),
+            None => "—".into(),
+        },
+    };
+    lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Template"), Style::default().fg(DIM)), Span::raw(template)]));
+    let story = match view.story.as_deref().map(|s| s.split_whitespace().count()) {
+        Some(0) => "⚠ empty".to_string(),
+        Some(n) => format!("{n} words"),
+        None => "…".into(),
+    };
+    lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Story"), Style::default().fg(DIM)), Span::raw(story)]));
+    lines.push(Line::raw(""));
     lines.push(Line::styled(" Agents", heading));
     let now_role = app.agent_role(&card.id);
     for role in [AgentRole::Planner, AgentRole::Worker] {
@@ -1875,6 +1902,39 @@ mod tests {
     }
 
     #[test]
+    fn a_ready_prompt_shows_on_the_tile_and_the_card() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        let c = p.create_card("Login", 0).unwrap();
+        let card = p.cards.get_mut(&c.id).unwrap();
+        (card.instruction, card.template, card.prompt_ready) = (Some("Keep the API.".into()), Some("Story plan".into()), true);
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let settings = tasktrail_proto::GlobalSettings {
+            templates: vec![tasktrail_proto::PromptTemplate { name: "Story plan".into(), text: "Plan it.".into(), kind: tasktrail_proto::TemplateKind::Story }],
+            ..Default::default()
+        };
+        app.on_daemon(DaemonMsg::Config { settings, groups: Default::default(), profiles: vec![] });
+        let s = screen(&app, 110, 14);
+        assert!(s.contains("● ready"), "{s}");
+
+        app.on_key(Key::plain(KeyCode::Enter));
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "As a user I want to log in.".into(), plan: None, timeline: vec![] });
+        let s = screen(&app, 110, 40);
+        assert!(s.contains("Prompt  ● ready") && s.contains("Keep the API.") && s.contains("Story plan") && s.contains("8 words"), "{s}");
+    }
+
+    #[test]
     fn tiles_show_their_own_status_and_the_run_panel() {
         use tasktrail_client::app::agents::AgentForm;
         let mut p = ProjectState::new(ProjectMeta {
@@ -1897,11 +1957,12 @@ mod tests {
         // c: the Run agent panel, with buttons that act as their keys.
         app.on_key(Key::plain(KeyCode::Char('c')));
         let (s, hits) = drawn(&app, 110, 30);
-        assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("guidance the agent reads first"), "{s}");
+        assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("[instruction] [template] [story]"), "{s}");
+        assert!(s.contains("1 Instruction") && s.contains("2 Template") && s.contains("3 Story") && s.contains("Not ready: choose a template"), "{s}");
         let (x, y) = find(&s, "▶ Run the Planner");
         assert_eq!(hits.at(x + 1, y).map(|(_, t)| t), Some(Target::Key(AgentForm::RUN)), "{s}");
-        let (x, y) = find(&s, "Save as template");
-        assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Key(AgentForm::SAVE_TEMPLATE)), "{s}");
+        let (x, y) = find(&s, "New template");
+        assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Key(AgentForm::NEW_TEMPLATE)), "{s}");
 
         // The provider row: the choice, and which CLIs are installed.
         let found = |p: tasktrail_proto::Provider, ok: bool| tasktrail_proto::ProviderInfo {
@@ -1913,7 +1974,7 @@ mod tests {
         use tasktrail_proto::Provider;
         app.on_daemon(DaemonMsg::Providers { list: vec![found(Provider::Claude, true), found(Provider::Opencode, true), found(Provider::Codex, false)] });
         let s = screen(&app, 110, 30);
-        assert!(s.contains("Provider  ‹ Claude ›  Claude ✓  opencode ✓  Codex ✗"), "{s}");
+        assert!(s.contains("‹ Claude ›  Claude ✓  opencode ✓  Codex ✗"), "{s}");
         // Clicking › on the provider moves to the next CLI.
         let (s, hits) = drawn(&app, 110, 30);
         let (x, y) = find(&s, "‹ Claude ›");

@@ -114,7 +114,7 @@ pub enum Dialog {
     StatusRule(Box<tracker::RuleForm>),
     /// Making a local task a VivaOS story (`T`).
     MakeTask(Box<tracker::MakeTaskForm>),
-    /// Running a card's agent: role, model and brief (`c`, `p`).
+    /// Running a card's agent: role, provider, model and the prompt (`c`, `p`).
     Agent(Box<agents::AgentForm>),
     /// A merge would bring other tasks' commits: the whole branch (0) or only the task's own (1).
     MergeChoice {
@@ -242,6 +242,8 @@ impl App {
         let mut cols = self.model().map(|m| m.columns(&self.filter.text())).unwrap_or_default();
         for row in cols.iter_mut().flat_map(|c| c.cards.iter_mut()) {
             row.running = self.dev_session(&row.id).is_some();
+            // Ready only while its template still exists.
+            row.ready = row.ready && self.model().and_then(|m| m.cards.get(&row.id)).is_some_and(|c| self.prompt_ready(c));
             if let Some(s) = self.agent_sessions(&row.id).last() {
                 row.agent = Some((s.role.expect("agent"), s.status.clone()));
                 row.activity = s.last_event.clone();
@@ -602,7 +604,7 @@ impl App {
             }
             KeyCode::Char('p') => {
                 if let Some(card) = self.selected_card() {
-                    return self.open_agent_panel(card, agents::PANEL_BRIEF);
+                    return self.open_agent_panel(card, agents::PANEL_INSTRUCTION);
                 }
             }
             KeyCode::Char('/') => self.filtering = true,
@@ -772,7 +774,7 @@ impl App {
             KeyCode::Char('p') => {
                 if let Some(view) = &self.card {
                     let id = view.id.clone();
-                    return self.open_agent_panel(id, agents::PANEL_BRIEF);
+                    return self.open_agent_panel(id, agents::PANEL_INSTRUCTION);
                 }
             }
             KeyCode::Char('M') => {
@@ -1034,12 +1036,15 @@ impl App {
                 f.query.insert_str(text.trim());
                 f.in_list = false;
             }
-            Some(Dialog::Agent(f)) => match &mut f.naming {
-                Some(name) => name.insert_str(&text.replace(['\r', '\n'], " ")),
+            Some(Dialog::Agent(f)) => match &mut f.editor {
+                Some(e) if e.field == agents::EDIT_NAME => e.name.insert_str(&text.replace(['\r', '\n'], " ")),
+                Some(e) => {
+                    e.field = agents::EDIT_TEXT;
+                    e.text.insert_str(&text);
+                }
                 None => {
-                    f.field = agents::PANEL_BRIEF;
-                    f.brief.insert_str(&text);
-                    f.template = None;
+                    f.field = agents::PANEL_INSTRUCTION;
+                    f.instruction.insert_str(&text);
                 }
             },
             Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
@@ -1207,9 +1212,10 @@ impl App {
             Some(Dialog::Fetch(_)) => return "type a code (ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
-            Some(Dialog::Agent(f)) if f.naming.is_some() => return "type the template's name · Enter save · Esc back",
-            Some(Dialog::Agent(f)) if f.field == agents::PANEL_BRIEF => return "type the brief · Tab next · Ctrl+R run · Ctrl+S save · Ctrl+T save as template · Esc cancel",
-            Some(Dialog::Agent(f)) if f.field == agents::PANEL_TEMPLATE => return "←→ choose a saved brief · Ctrl+D default for every card · Del remove · Enter run · Tab brief · Esc cancel",
+            Some(Dialog::Agent(f)) if f.editor.as_ref().is_some_and(|e| e.field == agents::EDIT_KIND) => return "←→ stories · issues · both · Tab next · Ctrl+S save the template · Esc back",
+            Some(Dialog::Agent(f)) if f.editor.is_some() => return "Tab name · for · text · Ctrl+S save the template · Esc back",
+            Some(Dialog::Agent(f)) if f.field == agents::PANEL_INSTRUCTION => return "your own words, first in the prompt (optional) · Tab template · Ctrl+S save prompt · Ctrl+R run · Esc cancel",
+            Some(Dialog::Agent(f)) if f.field == agents::PANEL_TEMPLATE => return "←→ choose · Ctrl+E edit · Ctrl+T new · Ctrl+D default · Del remove · Ctrl+S save prompt · Enter run",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROVIDER => return "←→ Claude · opencode · Codex · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
@@ -1229,7 +1235,7 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
-            Screen::Card => "c agent · p brief · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R resolve · E editor · C commit · X cancel merge · Esc back",
+            Screen::Card => "c agent · p prompt · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R resolve · E editor · C commit · X cancel merge · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1237,7 +1243,7 @@ impl App {
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move · Enter open · n new task · c agent · p brief · e edit · m move card · v editor · b add column · z minimize · / filter · s settings · ? help · q quit"
+                    "←→↑↓ move · Enter open · n new task · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · s settings · ? help · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
                     "i set up this repo · s settings · a agent sessions · q quit"
@@ -1280,8 +1286,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Branches & agents", &[
         ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment)"),
         ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting it again moves it back. Move cards there by hand too"),
-        ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; brief; Enter runs)"),
-        ("p", "the card's agent brief: guidance the agent starts with, before the story; save it as a template (Ctrl+T), make one the default for every card (Ctrl+D)"),
+        ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; prompt; Enter runs)"),
+        ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
         ("M  (card)", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
         ("r / x  (card)", "run / stop the task's dev server"),
         ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),

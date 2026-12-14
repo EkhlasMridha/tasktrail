@@ -156,7 +156,10 @@ fn planner_and_worker_run_as_card_agents() {
         let planner_uuid = info.agent_session_id.clone().unwrap();
         let first = wait_calls(&log, 1).await.remove(0);
         assert!(first.contains("--model opus") && first.contains(&format!("--session-id {planner_uuid}")), "{first}");
-        assert!(first.contains("plan.md") && first.contains("Planner"), "{first}");
+        // The prompt has line breaks (the story), so a .cmd gets it through a file.
+        assert!(first.contains("prompt.md"), "{first}");
+        let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&info.id).join("prompt.md")).unwrap();
+        assert!(prompt.contains("plan.md") && prompt.contains("Planner") && prompt.contains("As a user I want X."), "{prompt}");
 
         // A question from Claude: the session and the card wait for the user.
         hook(&info.id, r#"{"hook_event_name":"Notification","message":"May I read src?"}"#);
@@ -188,7 +191,9 @@ fn planner_and_worker_run_as_card_agents() {
             unreachable!()
         };
         let second = wait_calls(&log, 2).await.remove(1);
-        assert!(second.contains("--model haiku") && second.contains("brief.md") && second.contains("feature/plan-me"), "{second}");
+        assert!(second.contains("--model haiku") && second.contains("prompt.md"), "{second}");
+        let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&worker.id).join("prompt.md")).unwrap();
+        assert!(prompt.contains("brief.md") && prompt.contains("feature/plan-me"), "{prompt}");
         assert_eq!(std::fs::read_to_string(card_dir.join("brief.md")).unwrap(), "1. Do X\n2. Test X\n");
 
         // Planning is locked now.

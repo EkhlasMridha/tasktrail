@@ -117,6 +117,15 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
     let argv = argv(launch.provider);
     let mut b = CommandBuilder::new(&argv[0]);
     b.args(&argv[1..]);
+    // cmd.exe (a `.cmd` that isn't an npm shim) would cut the prompt at a line break and
+    // treat `&`, `|`, `%` in it as its own: the prompt goes in a file, the CLI is told to read it.
+    let through_cmd = argv[0].to_string_lossy().eq_ignore_ascii_case("cmd.exe");
+    let launch = &match &launch.prompt {
+        Some(p) if through_cmd && p.contains(['\r', '\n', '&', '|', '<', '>', '^', '%', '"']) => {
+            AgentLaunch { prompt: Some(prompt_file(session, p)?), ..launch.clone() }
+        }
+        _ => launch.clone(),
+    };
     for a in args(launch, session)? {
         b.arg(a);
     }
@@ -126,6 +135,15 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
         b.env("TASKTRAIL_AGENT_SESSION", &launch.session_id);
     }
     Ok(b)
+}
+
+/// Writes a prompt to the session's folder; returns the one-line prompt that points to it.
+fn prompt_file(session: &str, prompt: &str) -> Result<String> {
+    let dir = tasktrail_core::paths::daemon_dir().join("sessions").join(session);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let path = dir.join("prompt.md");
+    tasktrail_core::store::write_atomic(&path, prompt.as_bytes())?;
+    Ok(format!("Your full instructions are in {}: read that file and follow it.", slashes(&path)))
 }
 
 /// The arguments after the program.

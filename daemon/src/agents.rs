@@ -42,7 +42,7 @@ impl Daemon {
                 })
             }
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
-            ClientMsg::SetCardBrief { project, card, brief } => self.set_card_brief(&project, &card, brief),
+            ClientMsg::SetCardPrompt { project, card, instruction, template } => self.set_card_prompt(&project, &card, instruction, template),
             ClientMsg::SetCardProvider { project, card, role, provider } => self.set_card_provider(&project, &card, role, provider),
             ClientMsg::ListProviders { refresh } => {
                 self.list_providers(client, refresh);
@@ -83,7 +83,8 @@ impl Daemon {
                 if meta.stage != CardStage::Planning {
                     bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
                 }
-                (repo, planner_prompt(&meta, &dir))
+                let story = store.read_story(project, card);
+                (repo, format!("{}\n\n---\n\n{}", story_part(&story, &dir), planner_prompt(&meta, &dir)))
             }
             AgentRole::Worker => {
                 let Some(ws) = meta.workspace.clone() else {
@@ -100,8 +101,11 @@ impl Daemon {
                 (ws.worktree.clone(), prompt)
             }
         };
-        // The brief goes first, so the agent reads the story with it in mind.
-        let prompt = with_brief(meta.brief.as_deref(), global.default_brief_text(), prompt);
+        // [instruction][template][story and the role's job] (PLAN.md, section 20).
+        let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
+            global.default_template(meta.kind()).and_then(|n| global.template(n))
+        });
+        let prompt = compose(meta.instruction.as_deref(), template.map(|t| t.text.as_str()), prompt);
         let provider = meta.providers.get(&role).copied().unwrap_or(global.provider);
         // The card's model belongs to its provider; else that provider's default.
         let model = meta.models.get(&role).cloned().or_else(|| global.default_model(provider, role)).unwrap_or_default();
@@ -137,23 +141,62 @@ impl Daemon {
         Ok(id)
     }
 
-    /// The card's own brief; an empty one goes back to the default.
-    fn set_card_brief(&mut self, project: &str, card: &str, brief: Option<String>) -> Result<()> {
+    /// The card's prompt: the instruction (empty: none) and the template (`None`: the
+    /// default for its kind). Saved with a template on a card with a story, the card is
+    /// ready (PLAN.md, section 20).
+    fn set_card_prompt(&mut self, project: &str, card: &str, instruction: Option<String>, template: Option<String>) -> Result<()> {
         let store = self.store.clone();
+        let global = store.global_settings();
+        let instruction = instruction.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        let template = template.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        if let Some(t) = &template {
+            if global.template(t).is_none() {
+                bail!("there is no prompt template \"{t}\"");
+            }
+        }
+        let has_story = !store.read_story(project, card).trim().is_empty();
         let p = self.project_mut(project)?;
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
-        let brief = brief.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
-        if c.brief == brief {
+        let ready = template.is_some() && has_story;
+        if c.instruction == instruction && c.template == template && c.prompt_ready == ready {
             return Ok(());
         }
-        c.brief = brief;
+        c.instruction = instruction;
+        c.template = template;
+        c.prompt_ready = ready;
         c.updated_at = now();
         let meta = c.clone();
         store.save_card(project, &meta)?;
-        let what = if meta.brief.is_some() { "agent brief set" } else { "agent brief cleared (the default applies)" };
-        timeline(&store, project, card, meta.updated_at, "brief", what);
-        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        let what = match (&meta.template, ready) {
+            (Some(t), true) => format!("prompt ready (template \"{t}\")"),
+            (Some(_), false) => "prompt saved; not ready: the card has no story yet".into(),
+            (None, _) => "prompt saved; not ready: no template chosen".into(),
+        };
+        timeline(&store, project, card, meta.updated_at, "prompt", &what);
+        let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta.clone() }];
+        if meta.template.is_some() && !ready {
+            msgs.push(DaemonMsg::Notice { text: format!("{card}: {what}") });
+        }
+        self.notify(project, &msgs);
         Ok(())
+    }
+
+    /// The story changed: a card with a prompt template is ready while it has a story.
+    pub(crate) fn recheck_prompt(&mut self, project: &str, card: &str) {
+        let store = self.store.clone();
+        let has_story = !store.read_story(project, card).trim().is_empty();
+        let Ok(p) = self.project_mut(project) else { return };
+        let Some(c) = p.state.cards.get_mut(card) else { return };
+        let ready = c.template.is_some() && has_story;
+        if c.prompt_ready == ready {
+            return;
+        }
+        c.prompt_ready = ready;
+        let meta = c.clone();
+        if let Err(e) = store.save_card(project, &meta) {
+            warn!(card, "not saved: {e:#}");
+        }
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
     }
 
     /// Keeps the card's record for the role (one per role) and tells the windows.
@@ -422,11 +465,28 @@ pub(crate) fn describe(provider: Provider, model: &str) -> String {
     }
 }
 
-/// The card's brief (else the default one) before the agent's prompt.
-fn with_brief(own: Option<&str>, default: Option<&str>, prompt: String) -> String {
-    match own.filter(|b| !b.trim().is_empty()).or(default) {
-        Some(b) => format!("{}\n\n---\n\n{prompt}", b.trim()),
-        None => prompt,
+/// The prompt in the user's order: [instruction][template][the rest], each part
+/// separated by a rule, empty parts left out (PLAN.md, section 20).
+fn compose(instruction: Option<&str>, template: Option<&str>, rest: String) -> String {
+    let mut parts: Vec<&str> = [instruction, template].into_iter().flatten().map(str::trim).filter(|p| !p.is_empty()).collect();
+    parts.push(&rest);
+    parts.join("\n\n---\n\n")
+}
+
+/// Longer stories stay in their file: the whole prompt goes on a command line, which
+/// Windows caps at 32K characters.
+const STORY_INLINE: usize = 8000;
+
+/// The story part of the Planner's prompt: the story itself, or where to read it.
+fn story_part(story: &str, dir: &std::path::Path) -> String {
+    let file = dir.join("story.md");
+    let story = story.trim();
+    if story.is_empty() {
+        format!("## Story\n\n(The card has no story yet: {} is empty.)", file.display())
+    } else if story.chars().count() > STORY_INLINE {
+        format!("## Story\n\nThe story is long: read it in {}.", file.display())
+    } else {
+        format!("## Story\n\n{story}")
     }
 }
 
@@ -434,7 +494,7 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     let story = dir.join("story.md");
     let plan = dir.join("plan.md");
     format!(
-        "You are the Planner for task {id} \"{title}\". The original story is in {story} (leave it unchanged). \
+        "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
          Rewrite it into a clear plan of what will actually be done: scope, steps, files likely touched, open questions. \
          Read the code to make the plan concrete, but change no code and make no commits. \
          Write the plan as Markdown to {plan}, replacing the whole file each time. \
@@ -464,12 +524,20 @@ fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: 
 
 #[cfg(test)]
 mod tests {
-    use super::with_brief;
+    use super::{compose, story_part, STORY_INLINE};
 
     #[test]
-    fn the_brief_comes_before_the_prompt() {
-        assert_eq!(with_brief(Some(" Keep the API. "), Some("default"), "Plan it.".into()), "Keep the API.\n\n---\n\nPlan it.");
-        assert_eq!(with_brief(Some("  "), Some("Be brief."), "Plan it.".into()), "Be brief.\n\n---\n\nPlan it.");
-        assert_eq!(with_brief(None, None, "Plan it.".into()), "Plan it.");
+    fn the_prompt_is_instruction_then_template_then_the_rest() {
+        assert_eq!(compose(Some(" Keep the API. "), Some("Plan in steps."), "Story".into()), "Keep the API.\n\n---\n\nPlan in steps.\n\n---\n\nStory");
+        assert_eq!(compose(Some("  "), Some("Plan in steps."), "Story".into()), "Plan in steps.\n\n---\n\nStory", "no instruction: optional");
+        assert_eq!(compose(None, None, "Story".into()), "Story");
+    }
+
+    #[test]
+    fn long_stories_stay_in_their_file() {
+        let dir = std::path::Path::new("C:/cards/TT-1");
+        assert_eq!(story_part(" As a user I want X. ", dir), "## Story\n\nAs a user I want X.");
+        assert!(story_part(&"x".repeat(STORY_INLINE + 1), dir).contains("read it in"));
+        assert!(story_part("", dir).contains("no story yet"));
     }
 }

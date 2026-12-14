@@ -1,7 +1,11 @@
-//! Card agents in the client: the Run agent panel (role, provider, model and brief in one
-//! place), opening a running agent, and the brief templates kept in the global settings.
+//! Card agents in the client: the Run agent panel (role, provider, model and the card's
+//! prompt in one place), opening a running agent, and the prompt templates kept in the
+//! global settings.
+//!
+//! A card's prompt is [instruction (optional)][template][story] (PLAN.md, section 20):
+//! saved with a template on a card with a story, the card shows as ready.
 
-use tasktrail_proto::{AgentRole, BriefTemplate, CardId, CardMeta, CardStage, ClientMsg, Provider, ProviderInfo, SessionInfo};
+use tasktrail_proto::{AgentRole, CardId, CardMeta, CardStage, ClientMsg, GlobalSettings, PromptTemplate, Provider, ProviderInfo, SessionInfo, TaskKind, TemplateKind};
 
 use super::busy::Until;
 use super::{App, Dialog, Effect};
@@ -14,16 +18,24 @@ pub const MODELS: [&str; 3] = ["opus", "sonnet", "haiku"];
 /// The Run agent panel's fields, top to bottom.
 pub const PANEL_PROVIDER: usize = 0;
 pub const PANEL_MODEL: usize = 1;
-pub const PANEL_TEMPLATE: usize = 2;
-pub const PANEL_BRIEF: usize = 3;
+/// The prompt's parts in its own order: instruction, then template (then the story).
+pub const PANEL_INSTRUCTION: usize = 2;
+pub const PANEL_TEMPLATE: usize = 3;
 const PANEL_FIELDS: usize = 4;
 
-/// Starting a card's agent (`c`) or editing its brief (`p`): who runs, with which CLI and
-/// model, and the brief its first prompt starts with.
+/// The template editor's fields.
+pub const EDIT_NAME: usize = 0;
+pub const EDIT_KIND: usize = 1;
+pub const EDIT_TEXT: usize = 2;
+
+/// Starting a card's agent (`c`) or preparing its prompt (`p`): who runs, with which CLI
+/// and model, and the prompt it starts with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentForm {
     pub card: CardId,
     pub role: AgentRole,
+    /// Story or issue: which templates fit.
+    pub kind: TaskKind,
     pub field: usize,
     /// The CLI that runs it (PLAN.md, section 19).
     pub provider: Provider,
@@ -32,25 +44,40 @@ pub struct AgentForm {
     /// What was typed on the Model row: ← → go through the provider's models that
     /// contain it.
     pub query: String,
-    /// The saved brief the text came from; `None` once the text is the card's own.
+    /// The prompt's template; `None`: none chosen (the card isn't ready).
     pub template: Option<String>,
-    pub brief: TextArea,
-    /// Naming the brief to save it as a template.
-    pub naming: Option<TextInput>,
+    /// The prompt's first part, the user's own words (optional).
+    pub instruction: TextArea,
+    /// A template being written or changed (Ctrl+T, Ctrl+E).
+    pub editor: Option<TemplateEditor>,
     /// Delete was pressed once on the template.
     pub confirm_delete: bool,
-    /// Why the agent can't start now, whatever the provider (the brief can still be saved).
+    /// Why the agent can't start now, whatever the provider (the prompt can still be saved).
     pub blocked: Option<String>,
     /// As the panel opened, to send only what changed.
     provider0: Provider,
     model0: String,
-    brief0: String,
+    instruction0: String,
+    template0: Option<String>,
+    ready0: bool,
+}
+
+/// Writing a prompt template, in the Run agent panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TemplateEditor {
+    /// The template being changed; `None`: a new one.
+    pub original: Option<String>,
+    pub name: TextInput,
+    pub kind: TemplateKind,
+    pub text: TextArea,
+    pub field: usize,
 }
 
 impl AgentForm {
     pub const RUN: Key = Key { code: KeyCode::Char('r'), mods: Mods { ctrl: true, alt: false, shift: false } };
     pub const SAVE: Key = Key { code: KeyCode::Char('s'), mods: Mods { ctrl: true, alt: false, shift: false } };
-    pub const SAVE_TEMPLATE: Key = Key { code: KeyCode::Char('t'), mods: Mods { ctrl: true, alt: false, shift: false } };
+    pub const NEW_TEMPLATE: Key = Key { code: KeyCode::Char('t'), mods: Mods { ctrl: true, alt: false, shift: false } };
+    pub const EDIT_TEMPLATE: Key = Key { code: KeyCode::Char('e'), mods: Mods { ctrl: true, alt: false, shift: false } };
     pub const DEFAULT: Key = Key { code: KeyCode::Char('d'), mods: Mods { ctrl: true, alt: false, shift: false } };
 
     /// The model asked for; `None`: the provider's default.
@@ -95,13 +122,25 @@ impl App {
         self.open_agent_panel(card, PANEL_PROVIDER)
     }
 
-    /// The saved briefs.
-    pub fn brief_templates(&self) -> &[BriefTemplate] {
-        self.config.as_ref().map(|c| c.settings.briefs.as_slice()).unwrap_or_default()
+    /// The prompt templates.
+    pub fn templates(&self) -> &[PromptTemplate] {
+        self.config.as_ref().map(|c| c.settings.templates.as_slice()).unwrap_or_default()
     }
 
-    pub fn default_brief(&self) -> Option<&str> {
-        self.config.as_ref().and_then(|c| c.settings.default_brief.as_deref())
+    /// The templates offered for a kind of card.
+    pub fn templates_for(&self, kind: TaskKind) -> Vec<&PromptTemplate> {
+        self.templates().iter().filter(|t| t.kind.fits(kind)).collect()
+    }
+
+    /// The default template's name for a kind of card.
+    pub fn default_template(&self, kind: TaskKind) -> Option<&str> {
+        self.config.as_ref()?.settings.default_template(kind)
+    }
+
+    /// The card's prompt is ready: saved with a template that still exists, and a story.
+    pub fn prompt_ready(&self, card: &CardMeta) -> bool {
+        card.prompt_ready
+            && card.template.as_deref().is_some_and(|t| self.config.is_none() || self.templates().iter().any(|x| x.name == t))
     }
 
     /// The provider that runs the card's agent for the role: the card's own, else the
@@ -164,32 +203,32 @@ impl App {
             AgentRole::Worker if meta.workspace.is_none() => Some("no workspace yet: w picks its branch first".to_string()),
             _ => None,
         };
-        // The card's own brief, else the default one.
-        let (text, template) = match meta.brief.clone().filter(|b| !b.trim().is_empty()) {
-            Some(own) => {
-                let from = self.brief_templates().iter().find(|t| t.text == own).map(|t| t.name.clone());
-                (own, from)
-            }
-            None => match self.default_brief().and_then(|d| self.brief_templates().iter().find(|t| t.name == d)) {
-                Some(t) => (t.text.clone(), Some(t.name.clone())),
-                None => (String::new(), None),
-            },
-        };
+        // The card's template, else the default one for its kind (saving confirms it).
+        let kind = meta.kind();
+        let template = meta
+            .template
+            .clone()
+            .filter(|t| self.templates().iter().any(|x| x.name == *t))
+            .or_else(|| self.default_template(kind).map(str::to_string));
+        let instruction = meta.instruction.clone().unwrap_or_default();
         self.dialog = Some(Dialog::Agent(Box::new(AgentForm {
             card,
             role,
+            kind,
             field,
             provider,
             model: TextInput::new(&model),
             query: String::new(),
             template,
-            brief: TextArea::new(&text),
-            naming: None,
+            instruction: TextArea::new(&instruction),
+            editor: None,
             confirm_delete: false,
             blocked,
             provider0: provider,
             model0: model,
-            brief0: meta.brief.unwrap_or_default(),
+            instruction0: instruction,
+            template0: meta.template.clone(),
+            ready0: meta.prompt_ready,
         })));
         let mut out = self.want_providers();
         if self.config.is_none() {
@@ -199,50 +238,60 @@ impl App {
     }
 
     pub(super) fn on_key_agent_panel(&mut self, key: Key) -> Vec<Effect> {
-        let templates: Vec<BriefTemplate> = self.brief_templates().to_vec();
         let Some(Dialog::Agent(f)) = self.dialog.as_mut() else { return vec![] };
-        if let Some(name) = &mut f.naming {
-            match key.code {
-                KeyCode::Esc => f.naming = None,
-                KeyCode::Enter => {
-                    let name = name.text().trim().to_string();
-                    if name.is_empty() {
-                        return vec![];
-                    }
-                    let text = f.brief.text().trim().to_string();
-                    f.naming = None;
-                    f.template = Some(name.clone());
-                    return self.edit_templates(|briefs, _| match briefs.iter_mut().find(|b| b.name.eq_ignore_ascii_case(&name)) {
-                        Some(b) => b.text = text,
-                        None => briefs.push(BriefTemplate { name, text }),
-                    });
-                }
-                _ => {
-                    name.on_key(&key);
-                }
-            }
-            return vec![];
+        if f.editor.is_some() {
+            return self.on_key_template_editor(key);
         }
+        let kind = f.kind;
+        let templates: Vec<PromptTemplate> = self.templates_for(kind).into_iter().cloned().collect();
+        let default = self.default_template(kind).map(str::to_string);
+        let Some(Dialog::Agent(f)) = self.dialog.as_mut() else { return vec![] };
         if key.code != KeyCode::Delete {
             f.confirm_delete = false;
         }
         match key {
             k if k == AgentForm::RUN => return self.finish_agent_panel(true),
             k if k == AgentForm::SAVE => return self.finish_agent_panel(false),
-            k if k == AgentForm::SAVE_TEMPLATE => {
-                if f.brief.text().trim().is_empty() {
-                    self.message = Some("write the brief first, then save it as a template".into());
+            k if k == AgentForm::NEW_TEMPLATE => {
+                let kind = TemplateKind::of(kind);
+                f.editor = Some(TemplateEditor { original: None, name: TextInput::new(""), kind, text: TextArea::new(""), field: EDIT_NAME });
+                return vec![];
+            }
+            k if k == AgentForm::EDIT_TEMPLATE => {
+                let Some(t) = f.template.as_ref().and_then(|n| templates.iter().find(|t| t.name == *n)) else {
+                    self.message = Some("choose a template first (← → on Template), or Ctrl+T writes a new one".into());
                     return vec![];
-                }
-                f.naming = Some(TextInput::new(f.template.as_deref().unwrap_or("")));
+                };
+                f.editor = Some(TemplateEditor {
+                    original: Some(t.name.clone()),
+                    name: TextInput::new(&t.name),
+                    kind: t.kind,
+                    text: TextArea::new(&t.text),
+                    field: EDIT_TEXT,
+                });
                 return vec![];
             }
             k if k == AgentForm::DEFAULT => {
                 let Some(name) = f.template.clone() else {
-                    self.message = Some("choose a saved brief first (← → on Template)".into());
+                    self.message = Some("choose a template first (← → on Template)".into());
                     return vec![];
                 };
-                return self.edit_templates(|_, default| *default = if default.as_deref() == Some(name.as_str()) { None } else { Some(name) });
+                let on = default.as_deref() != Some(name.as_str());
+                let what = match kind {
+                    TaskKind::Task => "story",
+                    TaskKind::Issue => "issue",
+                };
+                self.message = Some(match on {
+                    true => format!("\"{name}\" is the template every new {what} starts with"),
+                    false => format!("\"{name}\" is no longer the {what} default"),
+                });
+                return self.edit_templates(|s| {
+                    let slot = match kind {
+                        TaskKind::Task => &mut s.default_story,
+                        TaskKind::Issue => &mut s.default_issue,
+                    };
+                    *slot = on.then_some(name);
+                });
             }
             _ => {}
         }
@@ -251,9 +300,9 @@ impl App {
             KeyCode::Esc => self.dialog = None,
             KeyCode::Tab => f.field = (f.field + 1) % PANEL_FIELDS,
             KeyCode::BackTab => f.field = (f.field + PANEL_FIELDS - 1) % PANEL_FIELDS,
-            KeyCode::Enter if f.field != PANEL_BRIEF => return self.finish_agent_panel(true),
-            KeyCode::Up if f.field != PANEL_BRIEF => f.field = f.field.saturating_sub(1),
-            KeyCode::Down if f.field != PANEL_BRIEF => f.field += 1,
+            KeyCode::Enter if f.field != PANEL_INSTRUCTION => return self.finish_agent_panel(true),
+            KeyCode::Up if f.field != PANEL_INSTRUCTION => f.field = f.field.saturating_sub(1),
+            KeyCode::Down if f.field != PANEL_INSTRUCTION => f.field = (f.field + 1).min(PANEL_FIELDS - 1),
             KeyCode::Left | KeyCode::Right if f.field == PANEL_PROVIDER => {
                 let back = key.code == KeyCode::Left;
                 let provider = f.provider.cycle(back);
@@ -294,57 +343,110 @@ impl App {
                 }
             }
             KeyCode::Left | KeyCode::Right if f.field == PANEL_TEMPLATE => {
-                // (own brief), then each saved one; choosing one puts its text in.
+                // (none), then each template for the card's kind.
                 let at = f.template.as_ref().and_then(|n| templates.iter().position(|t| t.name == *n)).map_or(0, |i| i + 1);
                 let next = if key.code == KeyCode::Left { (at + choices - 1) % choices } else { (at + 1) % choices };
-                match next.checked_sub(1).and_then(|i| templates.get(i)) {
-                    Some(t) => {
-                        f.template = Some(t.name.clone());
-                        f.brief = TextArea::new(&t.text);
-                    }
-                    None => {
-                        f.template = None;
-                        f.brief = TextArea::new(&f.brief0);
-                    }
-                }
+                f.template = next.checked_sub(1).and_then(|i| templates.get(i)).map(|t| t.name.clone());
             }
             KeyCode::Delete if f.field == PANEL_TEMPLATE => {
                 let Some(name) = f.template.clone() else { return vec![] };
                 if !f.confirm_delete {
                     f.confirm_delete = true;
-                    self.message = Some(format!("Delete again to remove the saved brief \"{name}\" (cards keep their own text)"));
+                    self.message = Some(format!("Delete again to remove the template \"{name}\" (cards that use it are no longer ready)"));
                     return vec![];
                 }
                 f.confirm_delete = false;
                 f.template = None;
-                self.message = Some(format!("Removed the saved brief \"{name}\""));
-                return self.edit_templates(|briefs, default| {
-                    briefs.retain(|b| b.name != name);
-                    if default.as_deref() == Some(name.as_str()) {
-                        *default = None;
+                self.message = Some(format!("Removed the template \"{name}\""));
+                return self.edit_templates(|s| {
+                    s.templates.retain(|b| b.name != name);
+                    for d in [&mut s.default_story, &mut s.default_issue] {
+                        if d.as_deref() == Some(name.as_str()) {
+                            *d = None;
+                        }
                     }
                 });
             }
-            // Edited: it is the card's own brief now.
-            _ if f.field == PANEL_BRIEF
-                && f.brief.on_key(&key)
-                && f.template.as_ref().is_some_and(|n| templates.iter().find(|t| t.name == *n).is_none_or(|t| t.text != f.brief.text())) =>
-            {
-                f.template = None;
+            _ if f.field == PANEL_INSTRUCTION => {
+                f.instruction.on_key(&key);
             }
             _ => {}
         }
         vec![]
     }
 
-    /// Changes the saved briefs (and the default) in the global settings.
-    fn edit_templates(&mut self, change: impl FnOnce(&mut Vec<BriefTemplate>, &mut Option<String>)) -> Vec<Effect> {
+    /// The template editor: name, which cards it is for, and its text.
+    fn on_key_template_editor(&mut self, key: Key) -> Vec<Effect> {
+        let Some(Dialog::Agent(f)) = self.dialog.as_mut() else { return vec![] };
+        let Some(e) = f.editor.as_mut() else { return vec![] };
+        if key == AgentForm::SAVE {
+            let name = e.name.text().trim().to_string();
+            let text = e.text.text().trim().to_string();
+            if name.is_empty() || text.is_empty() {
+                self.message = Some("a template needs a name and some text".into());
+                return vec![];
+            }
+            let taken = e.original.as_deref() != Some(name.as_str()) && self.templates().iter().any(|t| t.name.eq_ignore_ascii_case(&name));
+            if taken {
+                self.message = Some(format!("there is already a template named \"{name}\""));
+                return vec![];
+            }
+            let Some(Dialog::Agent(f)) = self.dialog.as_mut() else { return vec![] };
+            let Some(e) = f.editor.take() else { return vec![] };
+            let fits = e.kind.fits(f.kind);
+            f.template = fits.then(|| name.clone()).or(f.template.take().filter(|t| Some(t) != e.original.as_ref()));
+            let t = PromptTemplate { name: name.clone(), text, kind: e.kind };
+            let original = e.original.clone();
+            self.message = Some(match fits {
+                true => format!("Template \"{name}\" saved and chosen for this card"),
+                false => format!("Template \"{name}\" saved (it is for {}, not this card)", e.kind.label()),
+            });
+            return self.edit_templates(move |s| {
+                match original.as_deref().and_then(|o| s.templates.iter_mut().find(|x| x.name == o)) {
+                    Some(x) => *x = t,
+                    None => s.templates.push(t),
+                }
+                // A renamed template stays the default it was.
+                if let Some(o) = original.filter(|o| *o != name) {
+                    for d in [&mut s.default_story, &mut s.default_issue] {
+                        if d.as_deref() == Some(o.as_str()) {
+                            *d = Some(name.clone());
+                        }
+                    }
+                }
+            });
+        }
+        match key.code {
+            KeyCode::Esc => f.editor = None,
+            KeyCode::Tab => e.field = (e.field + 1) % 3,
+            KeyCode::BackTab => e.field = (e.field + 2) % 3,
+            KeyCode::Up if e.field != EDIT_TEXT => e.field = e.field.saturating_sub(1),
+            KeyCode::Down | KeyCode::Enter if e.field != EDIT_TEXT => e.field += 1,
+            KeyCode::Left | KeyCode::Right if e.field == EDIT_KIND => {
+                let all = TemplateKind::ALL;
+                let i = all.iter().position(|k| *k == e.kind).unwrap_or(0);
+                let n = all.len();
+                e.kind = all[if key.code == KeyCode::Left { (i + n - 1) % n } else { (i + 1) % n }];
+            }
+            _ if e.field == EDIT_NAME => {
+                e.name.on_key(&key);
+            }
+            _ if e.field == EDIT_TEXT => {
+                e.text.on_key(&key);
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// Changes the templates (and the defaults) in the global settings.
+    fn edit_templates(&mut self, change: impl FnOnce(&mut GlobalSettings)) -> Vec<Effect> {
         let Some(config) = self.config.as_mut() else {
             self.message = Some("the settings haven't loaded yet: try again in a moment".into());
             return vec![];
         };
         let mut settings = config.settings.clone();
-        change(&mut settings.briefs, &mut settings.default_brief);
+        change(&mut settings);
         if let Some(p) = settings.problems().into_iter().next() {
             self.message = Some(p);
             return vec![];
@@ -377,12 +479,16 @@ impl App {
         if f.provider != f.provider0 && model.is_some() || f.provider == f.provider0 && model.as_deref().unwrap_or("") != f.model0.trim() {
             out.push(Effect::Send(ClientMsg::SetCardModel { project: project.clone(), card: f.card.clone(), role: f.role, model }));
         }
-        // The default brief, untouched, stays the default (it follows later changes).
-        let text = f.brief.text().trim().to_string();
-        let default_text = self.default_brief().and_then(|d| self.brief_templates().iter().find(|t| t.name == d)).map(|t| t.text.trim().to_string());
-        let own = if f.brief0.trim().is_empty() && default_text.as_deref() == Some(text.as_str()) { String::new() } else { text };
-        if own != f.brief0.trim() {
-            out.push(Effect::Send(ClientMsg::SetCardBrief { project: project.clone(), card: f.card.clone(), brief: (!own.is_empty()).then_some(own) }));
+        // The prompt: saving it (or running) confirms the template, which makes it ready.
+        let instruction = f.instruction.text().trim().to_string();
+        let changed = instruction != f.instruction0.trim() || f.template != f.template0;
+        if changed || (!f.ready0 && f.template.is_some()) {
+            out.push(Effect::Send(ClientMsg::SetCardPrompt {
+                project: project.clone(),
+                card: f.card.clone(),
+                instruction: (!instruction.is_empty()).then_some(instruction),
+                template: f.template.clone(),
+            }));
         }
         self.dialog = None;
         if run {
@@ -391,7 +497,10 @@ impl App {
             self.set_busy(&f.card, format!("starting the {}…", f.role.name()), Until::Session);
             out.push(Effect::Send(ClientMsg::StartAgent { project, card: f.card, role: f.role, cols, rows }));
         } else {
-            self.message = Some(format!("{}: brief saved; the {} starts with it", f.card, f.role.name()));
+            self.message = Some(match &f.template {
+                Some(t) => format!("{}: prompt saved with \"{t}\": ready once the card has a story", f.card),
+                None => format!("{}: prompt saved; choose a template to make it ready", f.card),
+            });
         }
         out
     }
@@ -479,10 +588,10 @@ mod tests {
         assert!(matches!(sent(&effects)[..], [ClientMsg::Attach { .. }, ..]), "{effects:?}");
     }
 
-    fn config(app: &mut App, briefs: &[(&str, &str)], default: Option<&str>) {
+    fn config(app: &mut App, templates: &[(&str, &str, TemplateKind)], default_story: Option<&str>) {
         let settings = tasktrail_proto::GlobalSettings {
-            briefs: briefs.iter().map(|(n, t)| BriefTemplate { name: n.to_string(), text: t.to_string() }).collect(),
-            default_brief: default.map(str::to_string),
+            templates: templates.iter().map(|(n, t, k)| PromptTemplate { name: n.to_string(), text: t.to_string(), kind: *k }).collect(),
+            default_story: default_story.map(str::to_string),
             ..Default::default()
         };
         app.on_daemon(tasktrail_proto::DaemonMsg::Config { settings, groups: Default::default(), profiles: vec![] });
@@ -493,61 +602,93 @@ mod tests {
         f
     }
 
+    fn settings_sent(effects: &[Effect]) -> GlobalSettings {
+        match sent(effects)[..] {
+            [ClientMsg::SetGlobalSettings { settings }] => (**settings).clone(),
+            _ => panic!("{effects:?}"),
+        }
+    }
+
     #[test]
-    fn the_panel_sets_model_and_brief_then_runs() {
-        let (mut app, _) = open_app(&["a"]);
-        config(&mut app, &[("Careful", "Read the tests first.")], None);
+    fn the_prompt_is_saved_and_the_card_shows_ready() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        config(&mut app, &[("Story plan", "Plan it in steps.", TemplateKind::Story), ("Bug fix", "Reproduce first.", TemplateKind::Issue)], Some("Story plan"));
+        // p: the instruction first; the story default is chosen already.
         app.on_key(Key::plain(KeyCode::Char('p')));
-        assert_eq!(panel(&app).field, PANEL_BRIEF, "p goes straight to the brief");
+        assert_eq!((panel(&app).field, panel(&app).template.as_deref()), (PANEL_INSTRUCTION, Some("Story plan")));
+        // Only story templates are offered for a story: (none) and "Story plan".
+        app.on_key(Key::plain(KeyCode::Tab));
+        assert_eq!(panel(&app).field, PANEL_TEMPLATE);
+        app.on_key(Key::plain(KeyCode::Right));
+        assert_eq!(panel(&app).template, None);
+        app.on_key(Key::plain(KeyCode::Right));
+        assert_eq!(panel(&app).template.as_deref(), Some("Story plan"));
+        app.on_key(Key::plain(KeyCode::BackTab));
         app.on_paste("Keep the API.".into());
-        app.on_key(Key::plain(KeyCode::Tab)); // provider
-        app.on_key(Key::plain(KeyCode::Down)); // model
+        let effects = app.on_key(AgentForm::SAVE);
+        let [ClientMsg::SetCardPrompt { instruction, template, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!((instruction.as_deref(), template.as_deref()), (Some("Keep the API."), Some("Story plan")));
+        assert!(app.dialog.is_none());
+
+        // The daemon says it is ready: the tile shows it, while the template exists.
+        let c = p.cards.get_mut(&card).unwrap();
+        (c.template, c.instruction, c.prompt_ready) = (Some("Story plan".into()), Some("Keep the API.".into()), true);
+        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        assert!(app.columns()[0].cards[0].ready);
+        config(&mut app, &[], None);
+        assert!(!app.columns()[0].cards[0].ready, "its template was removed");
+    }
+
+    #[test]
+    fn templates_are_written_chosen_and_made_the_default() {
+        let (mut app, _) = open_app(&["a"]);
+        config(&mut app, &[], None);
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        assert_eq!(panel(&app).template, None);
+        // Ctrl+T: a new template, for stories (this card's kind) unless changed.
+        app.on_key(AgentForm::NEW_TEMPLATE);
+        app.on_paste("Story plan".into());
+        app.on_key(Key::plain(KeyCode::Tab));
+        assert_eq!(panel(&app).editor.as_ref().unwrap().kind, TemplateKind::Story);
+        app.on_key(Key::plain(KeyCode::Tab));
+        app.on_paste("Plan it in small steps.".into());
+        let s = settings_sent(&app.on_key(AgentForm::SAVE));
+        assert_eq!(s.templates, vec![PromptTemplate { name: "Story plan".into(), text: "Plan it in small steps.".into(), kind: TemplateKind::Story }]);
+        assert!(panel(&app).editor.is_none());
+        assert_eq!(panel(&app).template.as_deref(), Some("Story plan"), "a new template is chosen for the card");
+
+        // Ctrl+D: the default for stories; Ctrl+E renames it and it stays the default.
+        let s = settings_sent(&app.on_key(AgentForm::DEFAULT));
+        assert_eq!((s.default_story.as_deref(), s.default_issue.as_deref()), (Some("Story plan"), None));
+        app.on_key(AgentForm::EDIT_TEMPLATE);
+        assert_eq!(panel(&app).editor.as_ref().unwrap().field, EDIT_TEXT);
+        app.on_key(Key::plain(KeyCode::BackTab));
+        app.on_key(Key::plain(KeyCode::BackTab));
+        app.on_paste(" v2".into());
+        let s = settings_sent(&app.on_key(AgentForm::SAVE));
+        assert_eq!((s.templates.len(), s.default_story.as_deref()), (1, Some("Story plan v2")));
+
+        // Delete twice on the Template row removes it, and the default with it.
+        app.on_key(Key::plain(KeyCode::Tab)); // template (from the instruction)
+        assert!(app.on_key(Key::plain(KeyCode::Delete)).is_empty());
+        let s = settings_sent(&app.on_key(Key::plain(KeyCode::Delete)));
+        assert!(s.templates.is_empty() && s.default_story.is_none());
+    }
+
+    #[test]
+    fn the_panel_sets_model_and_instruction_then_runs() {
+        let (mut app, _) = open_app(&["a"]);
+        config(&mut app, &[], None);
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        app.on_paste("Keep the API.".into());
+        app.on_key(Key::plain(KeyCode::BackTab)); // model
         app.on_key(Key::plain(KeyCode::Right)); // opus
         let effects = app.on_key(AgentForm::RUN);
         let msgs = sent(&effects);
         assert!(matches!(msgs[0], ClientMsg::SetCardModel { model: Some(m), .. } if m == "opus"), "{msgs:?}");
-        assert!(matches!(msgs[1], ClientMsg::SetCardBrief { brief: Some(b), .. } if b == "Keep the API."), "{msgs:?}");
+        assert!(matches!(msgs[1], ClientMsg::SetCardPrompt { instruction: Some(b), template: None, .. } if b == "Keep the API."), "{msgs:?}");
         assert!(matches!(msgs[2], ClientMsg::StartAgent { .. }), "{msgs:?}");
-
-        // A saved brief fills the text; Ctrl+S saves without running.
-        app.on_key(Key::plain(KeyCode::Char('p')));
-        app.on_key(Key::plain(KeyCode::BackTab)); // template
-        app.on_key(Key::plain(KeyCode::Right));
-        assert_eq!((panel(&app).template.as_deref(), panel(&app).brief.text()), (Some("Careful"), "Read the tests first.".to_string()));
-        let effects = app.on_key(AgentForm::SAVE);
-        assert!(matches!(sent(&effects)[..], [ClientMsg::SetCardBrief { brief: Some(b), .. }] if b == "Read the tests first."), "{effects:?}");
-        assert!(app.dialog.is_none());
-    }
-
-    #[test]
-    fn briefs_become_templates_and_a_default() {
-        let (mut app, _) = open_app(&["a"]);
-        config(&mut app, &[], None);
-        app.on_key(Key::plain(KeyCode::Char('p')));
-        app.on_paste("Small commits.".into());
-        app.on_key(AgentForm::SAVE_TEMPLATE);
-        app.on_paste("Tidy".into());
-        let effects = app.on_key(Key::plain(KeyCode::Enter));
-        let [ClientMsg::SetGlobalSettings { settings }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert_eq!(settings.briefs, vec![BriefTemplate { name: "Tidy".into(), text: "Small commits.".into() }]);
-        let effects = app.on_key(AgentForm::DEFAULT);
-        let [ClientMsg::SetGlobalSettings { settings }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert_eq!(settings.default_brief.as_deref(), Some("Tidy"));
-        app.on_key(Key::plain(KeyCode::Esc));
-
-        // A card without its own brief opens with the default; running keeps it the default.
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        assert_eq!(panel(&app).brief.text(), "Small commits.");
-        let effects = app.on_key(Key::plain(KeyCode::Enter));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { .. }]), "{effects:?}");
-
-        // Delete twice removes it, and the default with it.
-        app.on_key(Key::plain(KeyCode::Char('p')));
-        app.on_key(Key::plain(KeyCode::BackTab));
-        assert!(app.on_key(Key::plain(KeyCode::Delete)).is_empty());
-        let effects = app.on_key(Key::plain(KeyCode::Delete));
-        let [ClientMsg::SetGlobalSettings { settings }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert!(settings.briefs.is_empty() && settings.default_brief.is_none());
     }
 
     #[test]

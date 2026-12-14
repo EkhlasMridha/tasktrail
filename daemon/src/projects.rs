@@ -76,7 +76,7 @@ impl Daemon {
             | ClientMsg::SetCardModel { .. }
             | ClientMsg::SetCardProvider { .. }
             | ClientMsg::ListProviders { .. }
-            | ClientMsg::SetCardBrief { .. }) => {
+            | ClientMsg::SetCardPrompt { .. }) => {
                 self.on_agent_message(client, msg);
                 Ok(())
             }
@@ -303,6 +303,9 @@ impl Daemon {
         }
         store.save_card(project, &meta)?;
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        if story.is_some() {
+            self.recheck_prompt(project, card);
+        }
         Ok(())
     }
 
