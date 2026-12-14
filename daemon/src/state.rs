@@ -126,6 +126,9 @@ pub struct Daemon {
     pub(crate) plans_seen: HashMap<String, String>,
     /// Agent sessions TaskTrail stopped itself (their exit is not a failure).
     pub(crate) stopped_agents: HashSet<SessionId>,
+    /// The card whose agent started last in each shared worktree (`project/worktree`),
+    /// exact where the agents' start times (whole seconds) can tie.
+    pub(crate) worktree_last: HashMap<String, String>,
     /// "Resolve with Claude" runs, by project/card/branch.
     pub(crate) resolve_runs: HashMap<String, std::sync::Arc<tasktrail_resolver::claude::Control>>,
     /// The agent CLIs found, once checked.
@@ -167,6 +170,7 @@ impl Daemon {
             agent_links: HashMap::new(),
             plans_seen: HashMap::new(),
             stopped_agents: HashSet::new(),
+            worktree_last: HashMap::new(),
             resolve_runs: HashMap::new(),
             providers: None,
             providers_waiting: None,

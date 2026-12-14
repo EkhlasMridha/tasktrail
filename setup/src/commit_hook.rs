@@ -105,7 +105,15 @@ fi\n";
 
 /// The task a commit belongs to: an id in the branch name, else the card whose worktree
 /// this is.
-pub fn task_for<'a>(cards: impl Iterator<Item = &'a CardMeta> + Clone, branch: Option<&str>, worktree: &str) -> Option<String> {
+pub fn task_for<'a>(cards: impl Iterator<Item = &'a CardMeta> + Clone, hint: Option<&str>, branch: Option<&str>, worktree: &str) -> Option<String> {
+    // The card whose agent or commit run is committing (TASKTRAIL_CARD): in a worktree
+    // several cards share, neither the branch nor the folder tells them apart (23.6).
+    if let Some(h) = hint.map(str::trim).filter(|h| !h.is_empty()) {
+        let hit = cards.clone().find(|c| c.id.eq_ignore_ascii_case(h) || c.tags().iter().any(|t| t.eq_ignore_ascii_case(h)));
+        if let Some(c) = hit {
+            return Some(c.code().to_string());
+        }
+    }
     if let Some(b) = branch {
         let upper = b.to_uppercase();
         let by_name = cards.clone().find(|c| c.tags().iter().any(|id| upper.contains(&id.to_uppercase())));
@@ -196,9 +204,12 @@ mod tests {
     #[test]
     fn finds_the_task_and_tags_once() {
         let cards = [card("TT-1A2B3C", Some("D:\\code\\app.feature-dev-x")), card("TT-FFFFFF", None)];
-        assert_eq!(task_for(cards.iter(), Some("fix/dev@tt-ffffff-crash"), "X:/other").as_deref(), Some("TT-FFFFFF"));
-        assert_eq!(task_for(cards.iter(), Some("feature/dev@x"), "d:/code/app.feature-dev-x/").as_deref(), Some("TT-1A2B3C"));
-        assert_eq!(task_for(cards.iter(), Some("main"), "X:/other"), None);
+        assert_eq!(task_for(cards.iter(), None, Some("fix/dev@tt-ffffff-crash"), "X:/other").as_deref(), Some("TT-FFFFFF"));
+        assert_eq!(task_for(cards.iter(), None, Some("feature/dev@x"), "d:/code/app.feature-dev-x/").as_deref(), Some("TT-1A2B3C"));
+        assert_eq!(task_for(cards.iter(), None, Some("main"), "X:/other"), None);
+        // In a shared worktree the committing card's hint wins over the folder.
+        assert_eq!(task_for(cards.iter(), Some("tt-ffffff"), Some("feature/dev@x"), "d:/code/app.feature-dev-x/").as_deref(), Some("TT-FFFFFF"));
+        assert_eq!(task_for(cards.iter(), Some("TT-000000"), Some("main"), "X:/other"), None, "an unknown hint is ignored");
 
         assert_eq!(tag_message("Fix login\n", Some("message"), "#TT-1A2B3C: ").as_deref(), Some("#TT-1A2B3C: Fix login\n"));
         assert_eq!(tag_message("#TT-1A2B3C: Fix", Some("message"), "#TT-1A2B3C: "), None);

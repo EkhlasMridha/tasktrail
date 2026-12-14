@@ -900,7 +900,7 @@ mod tests {
         let card = app.selected_card().unwrap();
         p.cards.get_mut(&card).unwrap().stage = CardStage::WorkInProgress;
         app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
-        app.on_daemon(tasktrail_proto::DaemonMsg::AgentQueued { project: "p".into(), card: card.clone(), role: AgentRole::Worker, position: 2, limit: 3 });
+        app.on_daemon(tasktrail_proto::DaemonMsg::AgentQueued { project: "p".into(), card: card.clone(), role: AgentRole::Worker, position: 2, limit: 3, waits: None });
         assert!(app.message.as_deref().unwrap().contains("2nd in the queue; 3 run at once"), "{:?}", app.message);
         let queued = |pos: u32| tasktrail_proto::DaemonMsg::Queue {
             list: vec![tasktrail_proto::QueuedAgent { project: "p".into(), card: card.clone(), role: AgentRole::Worker, position: pos }],

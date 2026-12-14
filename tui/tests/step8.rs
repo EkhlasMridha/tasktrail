@@ -153,7 +153,7 @@ fn own_commits_only_and_reopen() {
         assert_eq!(own.len(), 2, "{own:?}");
         assert_eq!(git(&repo, &["log", "-1", "--format=%s", "main"]), "first", "nothing merged before the choice");
 
-        c.link.send(ClientMsg::MergeCard { project: p.clone(), card: id.clone(), board: "dest:main".into(), mode: MergeMode::OwnCommits });
+        c.link.send(ClientMsg::MergeCard { project: p.clone(), card: id.clone(), board: "dest:main".into(), mode: MergeMode::OwnCommits, with: vec![] });
         let card = placed(&mut c, "own commits merged into main", "main", |s| matches!(s, PlacementState::Merged { .. })).await;
         let pl = card.placement("main").unwrap();
         assert_eq!(pl.picked.as_ref().unwrap().branch, "feature/login-only-main");

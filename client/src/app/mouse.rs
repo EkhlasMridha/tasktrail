@@ -242,13 +242,14 @@ impl App {
         }
         match &mut self.dialog {
             Some(Dialog::PickModel { index, .. } | Dialog::PickProfile { index, .. } | Dialog::AlsoOpen { index, .. }) => *index = i,
-            Some(Dialog::MergeChoice { index, .. }) => *index = i.min(1),
+            Some(Dialog::MergeChoice { index, needs, .. }) => *index = i.min(if needs.is_empty() { 1 } else { 2 }),
             Some(Dialog::AddColumn(f)) => f.selected = i,
             Some(Dialog::Projects { list, index }) => *index = i.min(list.as_ref().map_or(0, Vec::len).saturating_sub(1)),
             Some(Dialog::Work(f)) if f.tab == WorkTab::New => {
                 f.source = i.min(f.source_matches().len().saturating_sub(1));
                 f.field = NewField::Source;
             }
+            Some(Dialog::Work(f)) if f.tab == WorkTab::Share => f.share = i.min(f.shares.len().saturating_sub(1)),
             Some(Dialog::Work(f)) => f.selected = i,
             Some(Dialog::Fetch(f)) => {
                 if f.hits.as_ref().is_some_and(|h| i < h.len()) {
@@ -274,9 +275,10 @@ impl App {
                 }
             }
             Some(Dialog::Work(f)) => {
-                let tab = if i == 0 { WorkTab::New } else { WorkTab::Existing };
-                if f.tab != tab {
-                    f.on_key(&Key::plain(KeyCode::Tab));
+                if let Some(&tab) = f.tabs().get(i) {
+                    while f.tab != tab {
+                        f.on_key(&Key::plain(KeyCode::Tab));
+                    }
                 }
             }
             Some(_) => {}

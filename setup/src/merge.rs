@@ -164,6 +164,7 @@ fn finish_commit(ctx: &MergeCtx, worktree: &Path, into: &str, base: &str) -> Res
 pub fn cancel(ctx: &MergeCtx, worktree: &Path) {
     if worktree.exists() {
         let _ = git(worktree, &["merge", "--abort"]);
+        let _ = git(worktree, &["cherry-pick", "--abort"]);
     }
     remove_worktree(&ctx.primary, worktree);
 }
@@ -287,9 +288,10 @@ pub struct Incoming {
 }
 
 /// The commits `task` has that `into` (and `origin/into`) don't. Own = tagged with one of
-/// `tags` (`#<CARD>:`), or untagged and made on the task branch after `fork`; merge
-/// commits and commits tagged for another task are others.
-pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Option<&str>) -> Result<Incoming> {
+/// `tags` (`#<CARD>:`), or (with `untagged`, a branch that is the card's alone) untagged
+/// and made on the task branch after `fork`; merge commits and commits tagged for another
+/// task are others.
+pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Option<&str>, untagged: bool) -> Result<Incoming> {
     let mut args = vec!["log".to_string(), "--reverse".into(), "--format=%H%x1f%P%x1f%s".into(), task.to_string(), "--not".into()];
     for r in [into.to_string(), format!("origin/{into}")] {
         if g::exists(dir, &format!("refs/heads/{r}")) || g::exists(dir, &format!("refs/remotes/{r}")) {
@@ -308,7 +310,7 @@ pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Optio
         let (hash, parents, subject) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         let upper = subject.to_uppercase();
         let tagged = tags.iter().any(|t| upper.starts_with(&format!("#{}:", t.to_uppercase())));
-        let own = tagged || (!crate::commit_hook::looks_tagged(subject) && parents.split_whitespace().count() < 2 && after_fork.contains(hash));
+        let own = tagged || (untagged && !crate::commit_hook::looks_tagged(subject) && parents.split_whitespace().count() < 2 && after_fork.contains(hash));
         let c = CommitLine { hash: hash.to_string(), subject: subject.to_string() };
         if own {
             out.own.push(c);
@@ -357,46 +359,121 @@ pub fn picked_branch(task: &str, into: &str) -> String {
     format!("{task}-only-{}", into.replace('/', "-"))
 }
 
+/// How a pick of the task's own commits ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picking {
+    /// Every commit is on the helper branch (named here), ready to merge.
+    Done(String),
+    /// A commit stopped on conflicts in `worktree`; `rest` are still to pick after it.
+    /// The built-in resolver resolves them, then [`continue_pick`] goes on (PLAN.md, 23.6).
+    Conflicts { worktree: String, base: String, files: Vec<String>, rest: Vec<String> },
+}
+
 /// Cherry-picks `commits` (oldest first) onto a new branch from `into`, in a temporary
-/// worktree, and returns the branch. Commits `into` already has are skipped; one that
-/// doesn't apply cleanly stops it (nothing is left behind).
-pub fn pick_own(ctx: &MergeCtx, task: &str, into: &str, commits: &[String], progress: &mut dyn FnMut(&str)) -> Result<String> {
+/// worktree. Commits `into` already has are skipped. One that conflicts leaves the pick
+/// open in its worktree, for the resolver; one that fails for another reason stops it
+/// (nothing is left behind).
+pub fn pick_own(ctx: &MergeCtx, task: &str, into: &str, commits: &[String], progress: &mut dyn FnMut(&str)) -> Result<Picking> {
     let dir = &ctx.primary;
     progress(&format!("Updating {into}…"));
     update_destination(dir, into)?;
-    let name = picked_branch(task, into);
     let base = g::commit_of(dir, into)?;
-    let worktree = merge_worktree_path(ctx, &name, "pick");
+    let worktree = pick_worktree(ctx, task, into);
     remove_worktree(dir, &worktree);
     std::fs::create_dir_all(worktree.parent().expect("parent"))?;
     git(dir, &["worktree", "add", "--quiet", "--detach", &worktree.display().to_string(), &base])?;
     progress(&format!("Picking {} commit(s) of {task} onto {into}…", commits.len()));
-    let picked = (|| -> Result<String> {
-        for c in commits {
-            if let Err(e) = git(&worktree, &["cherry-pick", "-x", c]) {
-                // Already in `into`: an empty pick is skipped.
-                if conflicted(&worktree).is_empty() && is_clean(&worktree) && git(&worktree, &["cherry-pick", "--skip"]).is_ok() {
-                    continue;
+    picks(ctx, task, into, &worktree, &base, commits)
+}
+
+/// Goes on with a pick whose conflicts are resolved and staged: commits that one, then
+/// picks the `rest`.
+pub fn continue_pick(ctx: &MergeCtx, task: &str, into: &str, worktree: &Path, base: &str, rest: &[String]) -> Result<Picking> {
+    let wt = worktree.display().to_string();
+    let files = conflicted(worktree);
+    if !files.is_empty() {
+        return Ok(Picking::Conflicts { worktree: wt, base: base.into(), files, rest: rest.to_vec() });
+    }
+    if git(worktree, &["rev-parse", "-q", "--verify", "CHERRY_PICK_HEAD"]).is_ok() {
+        // The resolution may leave nothing to commit (the change is in `into` already).
+        if git(worktree, &["-c", "core.editor=true", "cherry-pick", "--continue"]).is_err() {
+            if is_clean(worktree) {
+                git(worktree, &["cherry-pick", "--skip"])?;
+            } else {
+                let mut args = vec!["commit", "--no-edit"];
+                if !ctx.settings.run_hooks {
+                    args.push("--no-verify");
                 }
-                let _ = git(&worktree, &["cherry-pick", "--abort"]);
-                let subject = git(dir, &["log", "-1", "--format=%s", c]).unwrap_or_default();
-                bail!(
-                    "{} \"{}\" doesn't apply cleanly onto {into}: merge the whole branch, or cherry-pick by hand ({})",
-                    &c[..c.len().min(10)],
-                    subject.trim(),
-                    e.to_string().lines().next().unwrap_or_default()
-                );
+                git(worktree, &args).context("committing the resolved pick")?;
             }
         }
-        let head = g::commit_of(&worktree, "HEAD")?;
+    }
+    picks(ctx, task, into, worktree, base, rest)
+}
+
+fn picks(ctx: &MergeCtx, task: &str, into: &str, worktree: &Path, base: &str, commits: &[String]) -> Result<Picking> {
+    let dir = &ctx.primary;
+    let name = picked_branch(task, into);
+    for (i, c) in commits.iter().enumerate() {
+        if let Err(e) = git(worktree, &["cherry-pick", "-x", c]) {
+            // Already in `into`: an empty pick is skipped.
+            if conflicted(worktree).is_empty() && is_clean(worktree) && git(worktree, &["cherry-pick", "--skip"]).is_ok() {
+                continue;
+            }
+            let files = conflicted(worktree);
+            if !files.is_empty() {
+                return Ok(Picking::Conflicts { worktree: worktree.display().to_string(), base: base.into(), files, rest: commits[i + 1..].to_vec() });
+            }
+            let _ = git(worktree, &["cherry-pick", "--abort"]);
+            remove_worktree(dir, worktree);
+            let subject = git(dir, &["log", "-1", "--format=%s", c]).unwrap_or_default();
+            bail!(
+                "{} \"{}\" doesn't apply onto {into}: merge the whole branch, or cherry-pick by hand ({})",
+                &c[..c.len().min(10)],
+                subject.trim(),
+                e.to_string().lines().next().unwrap_or_default()
+            );
+        }
+    }
+    let done = (|| -> Result<String> {
+        let head = g::commit_of(worktree, "HEAD")?;
         if head == base {
             bail!("{into} already has every commit of {task}");
         }
         git(dir, &["branch", "-f", &name, &head])?;
         Ok(name.clone())
     })();
-    remove_worktree(dir, &worktree);
-    picked
+    remove_worktree(dir, worktree);
+    done.map(Picking::Done)
+}
+
+/// Where a task's commits are picked for `into`.
+fn pick_worktree(ctx: &MergeCtx, task: &str, into: &str) -> PathBuf {
+    merge_worktree_path(ctx, &picked_branch(task, into), "pick")
+}
+
+/// The sharing cards (name, their commits) whose commits `own` builds on (PLAN.md, 23.6):
+/// one of theirs comes before one of `own` on the branch and changes a file it changes.
+pub fn depends_on(dir: &Path, own: &[String], others: &[(String, Vec<String>)]) -> Vec<String> {
+    let files = |c: &str| -> Vec<String> {
+        git(dir, &["diff-tree", "--no-commit-id", "--name-only", "-r", "--root", c])
+            .map(|o| o.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+            .unwrap_or_default()
+    };
+    let own: Vec<(String, Vec<String>)> = own.iter().map(|c| (c.clone(), files(c))).collect();
+    let mut out = Vec::new();
+    for (card, commits) in others {
+        let builds_on = commits.iter().any(|theirs| {
+            let touched = files(theirs);
+            own.iter().any(|(mine, mine_files)| {
+                mine != theirs && mine_files.iter().any(|f| touched.contains(f)) && is_ancestor(dir, theirs, mine)
+            })
+        });
+        if builds_on {
+            out.push(card.clone());
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -438,12 +515,15 @@ mod tests {
         git(&dir, &["checkout", "-q", "main"]).unwrap();
 
         let tags = vec!["TT-1".to_string()];
-        let into_main = incoming(&dir, "feature/x", "main", &tags, Some(&fork)).unwrap();
+        let into_main = incoming(&dir, "feature/x", "main", &tags, Some(&fork), true).unwrap();
         let subjects = |v: &[CommitLine]| v.iter().map(|c| c.subject.clone()).collect::<Vec<_>>();
         assert_eq!(subjects(&into_main.own), ["#TT-1: task work", "untagged follow-up"]);
         assert_eq!(subjects(&into_main.other), ["#TT-OTHER: other work"]);
-        let into_dev = incoming(&dir, "feature/x", "dev", &tags, Some(&fork)).unwrap();
+        let into_dev = incoming(&dir, "feature/x", "dev", &tags, Some(&fork), true).unwrap();
         assert!(into_dev.other.is_empty() && into_dev.own.len() == 2, "{into_dev:?}");
+        // On a shared branch an untagged commit is nobody's own.
+        let shared_dev = incoming(&dir, "feature/x", "dev", &tags, Some(&fork), false).unwrap();
+        assert_eq!(subjects(&shared_dev.own), ["#TT-1: task work"]);
 
         // The card keeps its own commits: tagged ones always, untagged ones only on its
         // own branch.
@@ -455,21 +535,51 @@ mod tests {
         let other = card_commits(&dir, "feature/x", &["TT-OTHER".to_string()], None, false).unwrap();
         assert_eq!(other.len(), 1, "a tagged commit is found without a fork point too");
         let hashes: Vec<String> = into_main.own.iter().map(|c| c.hash.clone()).collect();
-        let branch = pick_own(&ctx, "feature/x", "main", &hashes, &mut |_| {}).unwrap();
+        let Picking::Done(branch) = pick_own(&ctx, "feature/x", "main", &hashes, &mut |_| {}).unwrap() else { panic!() };
         assert_eq!(branch, "feature/x-only-main");
         let Outcome::Merged { .. } = start(&ctx, &branch, "main", None, &mut |_| {}).unwrap() else { panic!() };
         assert!(dir.join("b.txt").exists() && dir.join("c.txt").exists());
         assert!(!dir.join("other.txt").exists(), "the other task's work stays out of main");
         // Picking again: main has them all now.
         assert!(pick_own(&ctx, "feature/x", "main", &hashes, &mut |_| {}).unwrap_err().to_string().contains("already has every commit"));
-        // A commit that doesn't apply cleanly stops it and leaves nothing behind.
+        // A commit that conflicts leaves the pick open for the resolver; resolving it and
+        // going on picks the rest and makes the helper branch.
         git(&dir, &["checkout", "-q", "feature/x"]).unwrap();
-        commit(&dir, "other.txt", "changed by the task\n", "#TT-1: touch other");
+        commit(&dir, "b.txt", "task changed\n", "#TT-1: change b");
+        commit(&dir, "d.txt", "d\n", "#TT-1: add d");
         git(&dir, &["checkout", "-q", "main"]).unwrap();
-        let last = g::commit_of(&dir, "feature/x").unwrap();
-        let err = pick_own(&ctx, "feature/x", "main", &[last], &mut |_| {}).unwrap_err().to_string();
-        assert!(err.contains("doesn't apply cleanly"), "{err}");
-        assert!(!merge_worktree_path(&ctx, &branch, "pick").exists());
+        commit(&dir, "b.txt", "main changed\n", "main changes b");
+        let log = git(&dir, &["log", "--reverse", "--format=%H", "-2", "feature/x"]).unwrap();
+        let two: Vec<String> = log.lines().map(String::from).collect();
+        let Picking::Conflicts { worktree, base, files, rest } = pick_own(&ctx, "feature/x", "main", &two, &mut |_| {}).unwrap() else { panic!() };
+        assert_eq!((files.as_slice(), rest.len()), (["b.txt".to_string()].as_slice(), 1));
+        let wt = PathBuf::from(&worktree);
+        assert!(matches!(continue_pick(&ctx, "feature/x", "main", &wt, &base, &rest).unwrap(), Picking::Conflicts { .. }), "still conflicted");
+        std::fs::write(wt.join("b.txt"), "both\n").unwrap();
+        git(&wt, &["add", "b.txt"]).unwrap();
+        let Picking::Done(helper) = continue_pick(&ctx, "feature/x", "main", &wt, &base, &rest).unwrap() else { panic!() };
+        assert!(!wt.exists());
+        let files_on = git(&dir, &["ls-tree", "--name-only", &helper]).unwrap();
+        assert!(files_on.contains("d.txt"));
+        assert_eq!(git(&dir, &["show", &format!("{helper}:b.txt")]).unwrap().trim(), "both");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finds_the_cards_a_card_builds_on() {
+        let root = std::env::temp_dir().join(format!("tt-deps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = repo(&root);
+        git(&dir, &["checkout", "-q", "-b", "feature/shared"]).unwrap();
+        commit(&dir, "x.txt", "x\n", "#TT-A: add x");
+        let a = g::commit_of(&dir, "HEAD").unwrap();
+        commit(&dir, "y.txt", "y\n", "#TT-C: add y");
+        let c = g::commit_of(&dir, "HEAD").unwrap();
+        commit(&dir, "x.txt", "x and b\n", "#TT-B: change x");
+        let b = g::commit_of(&dir, "HEAD").unwrap();
+        let others = vec![("TT-A".to_string(), vec![a.clone()]), ("TT-C".to_string(), vec![c])];
+        assert_eq!(depends_on(&dir, &[b], &others), ["TT-A"], "B changes x after A made it; C is unrelated");
+        assert!(depends_on(&dir, &[a], &[("TT-B".to_string(), vec![g::commit_of(&dir, "HEAD").unwrap()])]).is_empty(), "later commits aren't a base");
         let _ = std::fs::remove_dir_all(&root);
     }
 

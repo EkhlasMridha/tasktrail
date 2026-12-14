@@ -26,9 +26,22 @@ fn slashes(p: &Path) -> String {
 }
 
 /// What the Reviewer is told at the start of its session.
-pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str) -> String {
+/// `shared`: the other cards on the same branch (PLAN.md, 23.6), whose commits aren't
+/// this review's.
+pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String]) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
-    let own = if commits.is_empty() { String::new() } else { format!(" Its own commits: {}.", commits.join(", ")) };
+    let changes = if shared.is_empty() {
+        let own = if commits.is_empty() { String::new() } else { format!(" Its own commits: {}.", commits.join(", ")) };
+        format!(" Its changes: `git log --oneline {base}..HEAD` and `git diff {base}...HEAD`.{own}")
+    } else if commits.is_empty() {
+        format!(" {} share this branch, and this task has no commits of its own yet: say so in your review.", shared.join(", "))
+    } else {
+        format!(
+            " {} share this branch: review only this task's own commits, {} (`git show <hash>` for each), not the rest of the branch.",
+            shared.join(", "),
+            commits.join(", ")
+        )
+    };
     let checks = match &card.checks {
         Some(c) if c.state == CheckState::Passed => format!(" TaskTrail's checks passed after the Worker's turn ({} files, +{} −{}).", c.files, c.added, c.removed),
         Some(c) if c.state == CheckState::None => " No check command is set for this project, so nothing has been run yet.".to_string(),
@@ -36,8 +49,7 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
     };
     format!(
         "You are the Reviewer for task {id} \"{title}\". Review the Worker's work in this worktree (branch {branch}) against \
-         the plan in {plan} and the story in {story}.{tracker} Its changes: `git log --oneline {base}..HEAD` and \
-         `git diff {base}...HEAD`.{own}{checks} Run the project's tests and checks, and follow the review steps in your job, \
+         the plan in {plan} and the story in {story}.{tracker}{changes}{checks} Run the project's tests and checks, and follow the review steps in your job, \
          if it has any. Don't change code. Write your review as Markdown to {review}, replacing the whole file: first a line \
          `Verdict: approve` or `Verdict: changes needed`, then what you checked, and for changes, each problem with where it \
          is and what to do.",

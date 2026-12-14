@@ -26,6 +26,7 @@ mod watch;
 mod checks;
 mod queue;
 mod review;
+mod shared;
 
 use std::time::Duration;
 

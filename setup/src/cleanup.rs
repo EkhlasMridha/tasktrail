@@ -27,6 +27,9 @@ pub struct Target {
     /// The work is in a destination even if the tip isn't (its commits were picked and
     /// nothing came after).
     pub landed_as_copies: bool,
+    /// Other cards still working in the same worktree and branch (PLAN.md, 23.6): both
+    /// stay until the last of them is done.
+    pub shared_with: Vec<String>,
 }
 
 /// What a cleanup would do, or why it can't.
@@ -54,6 +57,14 @@ fn has_changes(tree: &Path) -> bool {
 pub fn plan(t: &Target) -> Plan {
     let mut p = Plan::default();
     let name = t.repo.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if !t.shared_with.is_empty() {
+        let tree = t.worktree.as_ref().map(|w| format!("{} and ", w.display())).unwrap_or_default();
+        p.steps.push(format!("{name}: keep {tree}{} ({} still work there)", t.branch, t.shared_with.join(", ")));
+        for h in t.helpers.iter().filter(|h| g::exists(&t.repo, &format!("refs/heads/{h}"))) {
+            p.steps.push(format!("{name}: delete the helper branch {h}"));
+        }
+        return p;
+    }
     if let Some(tree) = t.worktree.as_ref().filter(|w| w.exists()) {
         if t.in_primary || !t.created {
             p.steps.push(format!("{name}: keep {} (TaskTrail didn't make it)", tree.display()));
@@ -93,6 +104,14 @@ pub fn run(t: &Target, registry: Option<&Path>) -> Result<Vec<String>> {
         anyhow::bail!("{b}");
     }
     let mut notes = Vec::new();
+    if !t.shared_with.is_empty() {
+        for h in t.helpers.iter().filter(|h| g::exists(&t.repo, &format!("refs/heads/{h}"))) {
+            git(&t.repo, &["branch", "-D", h])?;
+            notes.push(format!("deleted {h}"));
+        }
+        notes.push(format!("kept {} for {}", t.branch, t.shared_with.join(", ")));
+        return Ok(notes);
+    }
     if let Some(tree) = t.worktree.as_ref().filter(|w| w.exists() && t.created && !t.in_primary) {
         let s = tree.display().to_string();
         git(&t.repo, &["worktree", "remove", &s])?;
@@ -151,7 +170,14 @@ mod tests {
             helpers: vec!["feature/x-only-main".into()],
             destinations: vec!["main".into()],
             landed_as_copies: false,
+            shared_with: vec![],
         };
+        // Another card still works there: the worktree and the branch stay, unmerged or not.
+        let shared = Target { shared_with: vec!["TT-2".into()], ..t.clone() };
+        let p = plan(&shared);
+        assert!(p.blocked.is_empty() && p.steps[0].contains("keep") && p.steps[0].contains("TT-2"), "{p:?}");
+        assert!(run(&shared, Some(&registry)).unwrap().iter().any(|n| n.contains("kept feature/x")));
+        assert!(tree.exists() && g::exists(&repo, "refs/heads/feature/x"));
         // Not merged yet: blocked.
         let p = plan(&t);
         assert!(p.blocked.iter().any(|b| b.contains("isn't in any destination")), "{p:?}");

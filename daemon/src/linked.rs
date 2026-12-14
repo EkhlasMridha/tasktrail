@@ -245,6 +245,7 @@ impl Daemon {
         let destinations = self.destinations(project)?;
         let helpers: Vec<String> = c.placements.iter().filter_map(|p| p.picked.as_ref().map(|k| k.branch.clone())).collect();
         let copies = c.placements.iter().any(|p| p.picked.is_some() && p.state.is_in() && !p.newer_commits);
+        let shared_with: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
         let mut targets = vec![Target {
             repo: PathBuf::from(&self.project_mut(project)?.state.meta.repo_path),
             branch: ws.branch.clone(),
@@ -254,6 +255,7 @@ impl Daemon {
             helpers,
             destinations: destinations.clone(),
             landed_as_copies: copies,
+            shared_with,
         }];
         for l in &c.linked {
             targets.push(Target {
@@ -265,6 +267,7 @@ impl Daemon {
                 helpers: vec![],
                 destinations: destinations.clone(),
                 landed_as_copies: false,
+                shared_with: vec![],
             });
         }
         let registry = self.store.global_settings().port_registry_path();

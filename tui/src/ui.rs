@@ -1044,7 +1044,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("Log work")), rect);
         }
-        Dialog::MergeChoice { card, branch, own, other, index, .. } => {
+        Dialog::MergeChoice { card, branch, own, other, sharing, needs, index, .. } => {
             let short = |c: &tasktrail_proto::CommitLine| format!("   {} {}", &c.hash[..c.hash.len().min(8)], clip(&c.subject, 70));
             let option = |i: usize, text: String, enabled: bool| {
                 let mark = if *index == i { "▌" } else { " " };
@@ -1057,10 +1057,20 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                 };
                 Line::styled(format!("{mark}{} {text}", i + 1), style)
             };
-            let mut lines = vec![
-                Line::raw(format!(" Merging {card} into {branch} would also bring {} commit(s) that aren't the task's:", other.len())),
-                Line::raw(""),
-            ];
+            let mut lines = Vec::new();
+            if !sharing.is_empty() {
+                // PLAN.md, 23.6: other cards work on the same branch.
+                lines.push(Line::raw(format!(" {card} shares its branch with:")));
+                for s in sharing.iter() {
+                    let note = if needs.contains(&s.id) { " · its commits build on these" } else { "" };
+                    lines.push(Line::styled(format!("   {} {} ({} commit(s)){note}", s.code, clip(&s.title, 50), s.commits), Style::default().fg(Color::Cyan)));
+                }
+                lines.push(Line::raw(""));
+            }
+            if !other.is_empty() {
+                lines.push(Line::raw(format!(" Merging {card} into {branch} would also bring {} commit(s) that aren't the task's:", other.len())));
+                lines.push(Line::raw(""));
+            }
             let shown = 8;
             lines.extend(other.iter().take(shown).map(|c| Line::styled(short(c), Style::default().fg(Color::Yellow))));
             if other.len() > shown {
@@ -1068,14 +1078,31 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             }
             lines.push(Line::raw(""));
             let first_option = lines.len();
-            lines.push(option(0, format!("Whole branch: the task's {} commit(s) and these {}", own.len(), other.len()), true));
-            lines.push(option(1, format!("Only the task's own {} commit(s), cherry-picked onto {branch}", own.len()), !own.is_empty()));
+            let codes = |ids: &[String]| ids.iter().map(|id| sharing.iter().find(|s| s.id == *id).map_or(id.clone(), |s| s.code.clone())).collect::<Vec<_>>().join(", ");
+            let whole = if sharing.is_empty() {
+                format!("Whole branch: the task's {} commit(s) and these {}", own.len(), other.len())
+            } else {
+                let all: Vec<String> = sharing.iter().map(|s| s.id.clone()).collect();
+                format!("Whole branch: {} commit(s); {} move with it", own.len() + other.len(), codes(&all))
+            };
+            lines.push(option(0, whole, true));
+            let mut alone = format!("Only the task's own {} commit(s), cherry-picked onto {branch}", own.len());
+            if !needs.is_empty() {
+                alone.push_str(&format!(" (they build on {}'s)", codes(needs)));
+            }
+            lines.push(option(1, alone, !own.is_empty()));
+            if !needs.is_empty() {
+                lines.push(option(2, format!("The task's own commits and {}'s, cherry-picked; {} move with it", codes(needs), codes(needs)), !own.is_empty()));
+            }
             lines.extend(own.iter().take(shown).map(|c| Line::styled(short(c), Style::default().fg(DIM))));
             let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), lines.len() as u16 + 2);
             hits.add(rect, Target::Dialog);
             let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
             hits.line(inner, first_option, Target::Row(0));
             hits.line(inner, first_option + 1, Target::Row(1));
+            if !needs.is_empty() {
+                hits.line(inner, first_option + 2, Target::Row(2));
+            }
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("What should the merge bring?")), rect);
         }
@@ -1478,8 +1505,46 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
         }
     };
     let (new_tab, existing_tab) = (tab(WorkTab::New, "New branch + worktree"), tab(WorkTab::Existing, "Existing branch"));
-    hits.spans(tabs, [(1, None), (new_tab.width() as u16, Some(Target::Tab(0))), (1, None), (existing_tab.width() as u16, Some(Target::Tab(1)))]);
-    frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), new_tab, Span::raw(" "), existing_tab])), tabs);
+    let share_tab = (!form.shares.is_empty()).then(|| tab(WorkTab::Share, "Share a card's worktree"));
+    let mut spans_at = vec![(1, None), (new_tab.width() as u16, Some(Target::Tab(0))), (1, None), (existing_tab.width() as u16, Some(Target::Tab(1)))];
+    let mut tab_line = vec![Span::raw(" "), new_tab, Span::raw(" "), existing_tab];
+    if let Some(t) = share_tab {
+        spans_at.extend([(1, None), (t.width() as u16, Some(Target::Tab(2)))]);
+        tab_line.extend([Span::raw(" "), t]);
+    }
+    hits.spans(tabs, spans_at);
+    frame.render_widget(Paragraph::new(Line::from(tab_line)), tabs);
+    if form.tab == WorkTab::Share {
+        // PLAN.md, 23.6: the card works on that card's branch, in its worktree.
+        let [about, rows] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(body);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::raw(" Work in another card's worktree, on its branch: each card keeps its own commits,"),
+                Line::raw(" and one agent works there at a time (the others wait in the queue)."),
+            ])
+            .fg(DIM),
+            about,
+        );
+        let items: Vec<ListItem> = form
+            .shares
+            .iter()
+            .map(|o| {
+                let mut spans = vec![Span::raw(format!(" {} {}", o.code, clip(&o.title, 40))), Span::styled(format!("  {}", o.branch), Style::default().fg(DIM))];
+                if !o.with.is_empty() {
+                    spans.push(Span::styled(format!("  also {}", o.with.join(", ")), Style::default().fg(Color::Yellow)));
+                }
+                ListItem::new(Line::from(spans))
+            })
+            .collect();
+        let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+        let mut state = ListState::default().with_selected(Some(form.share));
+        frame.render_stateful_widget(l, rows, &mut state);
+        hits.rows(rows, state.offset(), form.shares.len(), Target::Row);
+        if let Some(p) = &form.problem {
+            frame.render_widget(Paragraph::new(Span::styled(format!(" {p}"), Style::default().fg(Color::Red))), foot);
+        }
+        return;
+    }
     let Some(list) = &form.list else {
         frame.render_widget(Paragraph::new(" Reading the branches…").fg(DIM), body);
         return;
@@ -1619,6 +1684,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
             frame.render_stateful_widget(l, rows, &mut state);
             hits.rows(rows, state.offset(), len, Target::Row);
         }
+        WorkTab::Share => {}
     }
     let foot_text = if form.confirm_primary {
         Span::styled(" That's your own checkout: the agent would work in your files. Enter to accept, Esc to cancel.", Style::default().fg(Color::Yellow))
@@ -2215,6 +2281,15 @@ mod tests {
         let s = screen(&app, 100, 24);
         assert!(s.contains("your checkout") && s.contains("your own checkout"), "{s}");
         app.on_key(Key::plain(KeyCode::Esc));
+        // Another card's worktree to share (PLAN.md, 23.6): a third tab.
+        app.on_key(Key::plain(KeyCode::Char('w')));
+        if let Some(Dialog::Work(f)) = app.dialog.as_mut() {
+            f.shares = vec![tasktrail_client::work::ShareOption { card: "TT-9".into(), code: "TT-9".into(), title: "Reports".into(), branch: "feature/dev@tt-9".into(), with: vec!["TT-8".into()] }];
+            f.tab = tasktrail_client::work::WorkTab::Share;
+        }
+        let s = screen(&app, 120, 24);
+        assert!(s.contains("Share a card's worktree") && s.contains("TT-9 Reports  feature/dev@tt-9  also TT-8") && s.contains("one agent works there at a time"), "{s}");
+        app.on_key(Key::plain(KeyCode::Esc));
 
         let ws = tasktrail_proto::Workspace {
             branch: "fix/dev@login-page".into(),
@@ -2640,10 +2715,29 @@ mod tests {
             branch: "main".into(),
             own: vec![line("aaaaaaaaaa", "#TT-1: login form")],
             other: vec![line("bbbbbbbbbb", "#TT-2: unapproved report")],
+            sharing: vec![],
+            needs: vec![],
         });
         let s = screen(&app, 120, 24);
         assert!(s.contains("would also bring 1 commit(s)") && s.contains("bbbbbbbb #TT-2: unapproved report"), "{s}");
         assert!(s.contains("1 Whole branch") && s.contains("▌2 Only the task's own 1 commit(s)"), "{s}");
+        // A branch shared with another card (PLAN.md, 23.6): whole by default, and the
+        // card its commits build on can come along.
+        app.on_key(Key::plain(KeyCode::Esc));
+        app.on_daemon(DaemonMsg::MergeChoice {
+            project: "p".into(),
+            card: c.id.clone(),
+            board: "dest:main".into(),
+            branch: "main".into(),
+            own: vec![line("aaaaaaaaaa", "#TT-1: login form")],
+            other: vec![line("bbbbbbbbbb", "#TT-2: report")],
+            sharing: vec![tasktrail_proto::SharingCard { id: "TT-2".into(), code: "TT-2".into(), title: "Reports".into(), commits: 1 }],
+            needs: vec!["TT-2".into()],
+        });
+        let s = screen(&app, 140, 30);
+        assert!(s.contains("shares its branch with") && s.contains("TT-2 Reports (1 commit(s)) · its commits build on these"), "{s}");
+        assert!(s.contains("▌1 Whole branch: 2 commit(s); TT-2 move with it"), "{s}");
+        assert!(s.contains("3 The task's own commits and TT-2's"), "{s}");
     }
 
     #[test]

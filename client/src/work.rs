@@ -15,6 +15,19 @@ use crate::text::TextInput;
 pub enum WorkTab {
     New,
     Existing,
+    /// Another card's worktree and branch (PLAN.md, 23.6).
+    Share,
+}
+
+/// A card whose worktree this one can share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareOption {
+    pub card: CardId,
+    pub code: String,
+    pub title: String,
+    pub branch: String,
+    /// Other cards already sharing it.
+    pub with: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +66,9 @@ pub struct WorkForm {
     pub last_env: Option<String>,
     /// Quick start (`W`): submit as soon as the branches arrive, if nothing is wrong.
     pub quick: bool,
+    /// Cards with a worktree of their own this card can work in too.
+    pub shares: Vec<ShareOption>,
+    pub share: usize,
 }
 
 /// What a new branch starts from by default: the choices made last time.
@@ -90,6 +106,8 @@ impl WorkForm {
             last_source: last.source.map(str::to_string),
             last_env: last.env.map(str::to_string),
             quick: false,
+            shares: Vec::new(),
+            share: 0,
         }
     }
 
@@ -193,11 +211,17 @@ impl WorkForm {
         match key.code {
             KeyCode::Esc => return FormResult::Cancel,
             KeyCode::Tab | KeyCode::BackTab => {
-                self.tab = if self.tab == WorkTab::New { WorkTab::Existing } else { WorkTab::New };
+                let tabs = self.tabs();
+                let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
+                let next = if key.code == KeyCode::Tab { at + 1 } else { at + tabs.len() - 1 };
+                self.tab = tabs[next % tabs.len()];
                 self.confirm_primary = false;
                 return FormResult::Stay;
             }
             _ => {}
+        }
+        if self.tab == WorkTab::Share {
+            return self.on_key_share(key);
         }
         if self.list.is_none() {
             return FormResult::Stay;
@@ -205,7 +229,30 @@ impl WorkForm {
         match self.tab {
             WorkTab::New => self.on_key_new(key),
             WorkTab::Existing => self.on_key_existing(key),
+            WorkTab::Share => FormResult::Stay,
         }
+    }
+
+    /// The tabs shown: Share only when there is a worktree to share.
+    pub fn tabs(&self) -> Vec<WorkTab> {
+        let mut t = vec![WorkTab::New, WorkTab::Existing];
+        if !self.shares.is_empty() {
+            t.push(WorkTab::Share);
+        }
+        t
+    }
+
+    fn on_key_share(&mut self, key: &Key) -> FormResult {
+        match key.code {
+            KeyCode::Up => self.share = self.share.saturating_sub(1),
+            KeyCode::Down => self.share = (self.share + 1).min(self.shares.len().saturating_sub(1)),
+            KeyCode::Enter => match self.shares.get(self.share) {
+                Some(s) => return FormResult::Submit(WorkChoice::Share { card: s.card.clone() }),
+                None => self.problem = Some("no other card has a worktree to share".into()),
+            },
+            _ => {}
+        }
+        FormResult::Stay
     }
 
     fn on_key_new(&mut self, key: &Key) -> FormResult {
@@ -380,5 +427,19 @@ mod tests {
         f.field = NewField::Env;
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
         assert!(f.problem.as_deref().unwrap().contains("already exists"));
+    }
+
+    #[test]
+    fn shares_another_cards_worktree() {
+        let mut f = WorkForm::new("TT-2".into(), "TT-2", LastChoice::default(), "{prefix}/{env}@{feature}");
+        assert_eq!(f.tabs(), [WorkTab::New, WorkTab::Existing], "nothing to share: no Share tab");
+        f.shares = vec![ShareOption { card: "TT-1".into(), code: "TT-1".into(), title: "Login".into(), branch: "feature/dev@tt-1".into(), with: vec![] }];
+        press(&mut f, KeyCode::BackTab);
+        assert_eq!(f.tab, WorkTab::Share, "BackTab goes round to the last tab");
+        // It needs no branch list.
+        let FormResult::Submit(WorkChoice::Share { card }) = press(&mut f, KeyCode::Enter) else { panic!() };
+        assert_eq!(card, "TT-1");
+        press(&mut f, KeyCode::Tab);
+        assert_eq!(f.tab, WorkTab::New);
     }
 }

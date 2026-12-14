@@ -83,7 +83,7 @@ impl Daemon {
     }
 
     /// Puts a Worker in the queue (once) and keeps "queued" on its card. Returns its place.
-    pub(crate) fn enqueue(&mut self, waiting: Waiting, record: AgentRecord) -> u32 {
+    pub(crate) fn enqueue(&mut self, waiting: Waiting, record: AgentRecord, why: &str) -> u32 {
         let (project, card) = (waiting.project.clone(), waiting.card.clone());
         if let Some(pos) = self.queue_position(&project, &card) {
             return pos;
@@ -91,8 +91,9 @@ impl Daemon {
         self.queue_seq += 1;
         let seq = self.queue_seq;
         self.queue.push(Waiting { seq, ..waiting });
-        info!(project, card, "the Worker waits for a free slot");
-        timeline(&self.store, &project, &card, now(), "agent", "Worker queued: every slot is taken");
+        let who = waiting.role.name();
+        info!(project, card, role = who, "queued: {why}");
+        timeline(&self.store, &project, &card, now(), "agent", &format!("{who} queued: {why}"));
         if let Err(e) = self.save_agent(&project, &card, AgentRecord { status: AgentStatus::Queued, ..record }) {
             warn!(card, "queued status not saved: {e:#}");
         }
@@ -108,6 +109,7 @@ impl Daemon {
         if restore {
             self.put_back(&w);
         }
+        self.clear_worktree_wait(project, card);
         self.broadcast_queue();
         true
     }
@@ -202,13 +204,38 @@ impl Daemon {
 
     /// Starts waiting Workers while there is room (closing idle ones for them), in queue
     /// order. Runs whenever a slot may have come free or the order may have changed.
+    /// A card whose shared worktree is taken (PLAN.md, 23.6) keeps its place and lets the
+    /// ones after it go first; one idle a minute in that worktree is closed for it.
     pub(crate) fn pump_queue(&mut self) {
         let mut changed = false;
-        while let Some(&next) = self.queue_order().first() {
-            let card = self.queue[next].card.clone();
+        let mut skipped: Vec<(ProjectId, CardId)> = Vec::new();
+        loop {
+            let order = self.queue_order();
+            let Some(&next) = order.iter().find(|&&i| !skipped.contains(&(self.queue[i].project.clone(), self.queue[i].card.clone()))) else { break };
+            let (project, card) = (self.queue[next].project.clone(), self.queue[next].card.clone());
+            // A card waiting for the same shared worktree is ahead of it: it goes first.
+            let sharers = self.sharers(&project, &card);
+            if let Some(ahead) = skipped.iter().find(|(p, c)| *p == project && sharers.iter().any(|s| s.id == *c)) {
+                let code = sharers.iter().find(|s| s.id == ahead.1).map(|s| s.code().to_string()).unwrap_or_default();
+                self.set_waits(&project, &card, Some(crate::shared::Block::Ahead { code }.text()));
+                skipped.push((project, card));
+                continue;
+            }
+            if let Some(block) = self.worktree_block(&project, &card) {
+                if let Some(id) = self.idle_holder(&block) {
+                    self.close_holder(&id, &card);
+                }
+                // Closing it may leave uncommitted changes: look again.
+                if let Some(block) = self.worktree_block(&project, &card) {
+                    self.set_waits(&project, &card, Some(block.text()));
+                    skipped.push((project, card));
+                    continue;
+                }
+            }
             if !self.has_free_slot() && !self.close_idle_worker(&card) {
                 break;
             }
+            let Some(next) = self.queue.iter().position(|w| w.project == project && w.card == card) else { break };
             let w = self.queue.remove(next);
             changed = true;
             match self.start_agent(&w.project, &w.card, w.role, w.cols, w.rows, true) {
@@ -231,6 +258,18 @@ impl Daemon {
         if changed {
             self.broadcast_queue();
         }
+    }
+
+    /// Closes the idle agent holding a shared worktree another card waits for.
+    fn close_holder(&mut self, id: &SessionId, for_card: &str) {
+        let Some(link) = self.agent_links.get(id).cloned() else { return };
+        let who = link.role.name();
+        info!(card = link.card, session = id, for_card, role = who, "closing an idle agent in a shared worktree");
+        self.stop_agent(&link.card, link.role);
+        timeline(&self.store, &link.project, &link.card, now(), "agent", &format!("idle {who} closed: {for_card} waits for the shared worktree; c resumes it"));
+        self.notify(&link.project, &[DaemonMsg::Notice {
+            text: format!("{}'s idle {who} closed: {for_card} waits for the shared worktree; c resumes it", link.card),
+        }]);
     }
 
     /// The queue as it stands, in order.

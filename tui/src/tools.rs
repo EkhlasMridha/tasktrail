@@ -111,7 +111,8 @@ fn tag_commit(args: &[String]) -> Result<()> {
     let branch = tasktrail_core::proc::git(&repo.checkout, &["branch", "--show-current"]).ok();
     let branch = branch.as_deref().map(str::trim).filter(|b| !b.is_empty());
     let checkout = repo.checkout.display().to_string();
-    let Some(id) = commit_hook::task_for(state.cards.values(), branch, &checkout) else { return Ok(()) };
+    let hint = std::env::var("TASKTRAIL_CARD").ok();
+    let Some(id) = commit_hook::task_for(state.cards.values(), hint.as_deref(), branch, &checkout) else { return Ok(()) };
     let tag = state.meta.settings.commit.tag.replace("{id}", &id);
     let message = std::fs::read_to_string(file)?;
     if let Some(tagged) = commit_hook::tag_message(&message, source, &tag) {

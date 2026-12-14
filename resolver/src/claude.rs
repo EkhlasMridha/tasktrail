@@ -83,7 +83,7 @@ pub fn fix_prompt(job: &FixJob) -> String {
         "Help resolve the merge conflicts of task {card}: \"{title}\". The task branch `{task}` is being merged \
          into `{into}`, and the working directory is that merge in progress: the conflicted files contain \
          conflict markers. LEFT is `{into}` (the `<<<<<<<` part, HEAD); RIGHT is the task branch `{task}` \
-         (MERGE_HEAD). Read the files, the code around them and the history (`git log --oneline -n 20 HEAD`, \
+         (MERGE_HEAD; CHERRY_PICK_HEAD when only the task's own commits are being picked). Read the files, the code around them and the history (`git log --oneline -n 20 HEAD`, \
          `git log --oneline -n 20 MERGE_HEAD`, `git diff`, `git show`) to understand what each side meant to do. \
          Do not change any files: return your resolutions instead.\n\n\
          For each conflict give one resolution: left, right, left_then_right, right_then_left, or custom with the \

@@ -576,6 +576,14 @@ pub struct Picked {
     pub branch: String,
     /// The task branch's tip when it was picked: newer commits since show as "+".
     pub task_tip: String,
+    /// While a pick waits on its conflicts (23.6): the commits still to pick after the
+    /// one in conflict, oldest first. `None` once picked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picking: Option<Vec<String>>,
+    /// Cards sharing the branch whose commits were picked with these (23.6): they moved
+    /// with the card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
 }
 
 /// What a merge into a destination brings.
@@ -839,6 +847,11 @@ pub struct Workspace {
 }
 
 impl Workspace {
+    /// Whether two workspaces are the same worktree folder (cards sharing it, 23.6).
+    pub fn same_worktree(&self, other: &Workspace) -> bool {
+        same_path(&self.worktree, &other.worktree)
+    }
+
     /// The dev server's address.
     pub fn url(&self) -> Option<String> {
         let port = self.port?;
@@ -895,6 +908,12 @@ pub struct TimelineEvent {
     pub at: u64,
     pub kind: String,
     pub detail: String,
+}
+
+/// Two folder paths name the same folder (slashes, case and a trailing slash aside).
+pub fn same_path(a: &str, b: &str) -> bool {
+    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
+    norm(a) == norm(b)
 }
 
 pub fn now() -> u64 {

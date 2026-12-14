@@ -37,6 +37,7 @@ impl App {
         let last = LastChoice { prefix: m.meta.last_prefix.as_deref(), source: m.meta.last_source.as_deref(), env: m.meta.last_env.as_deref() };
         let mut form = WorkForm::new(card.clone(), &code, last, &m.meta.settings.branch_pattern);
         form.quick = quick;
+        form.shares = share_options(m, &card);
         if quick {
             self.set_busy(&card, "reading the branches…", super::busy::Until::WorkDone);
         } else {
@@ -171,6 +172,24 @@ impl App {
         };
         vec![Effect::Send(msg)]
     }
+}
+
+/// The cards whose worktree `card` can share (PLAN.md, 23.6): a worktree of their own,
+/// there, not merged. One shared by several cards is offered once.
+pub(crate) fn share_options(m: &crate::board::ProjectModel, card: &str) -> Vec<crate::work::ShareOption> {
+    use tasktrail_core::model::CardStage;
+    let mut out: Vec<crate::work::ShareOption> = Vec::new();
+    let mut cards: Vec<_> = m.cards.values().filter(|c| c.id != card && c.stage != CardStage::Merged).collect();
+    cards.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    for c in cards {
+        let Some(ws) = c.workspace.as_ref().filter(|w| !w.missing && !w.in_primary) else { continue };
+        if let Some(o) = out.iter_mut().find(|o| m.cards.get(&o.card).and_then(|x| x.workspace.as_ref()).is_some_and(|w| w.same_worktree(ws))) {
+            o.with.push(c.code().to_string());
+            continue;
+        }
+        out.push(crate::work::ShareOption { card: c.id.clone(), code: c.code().to_string(), title: c.title.clone(), branch: ws.branch.clone(), with: Vec::new() });
+    }
+    out
 }
 
 #[cfg(test)]

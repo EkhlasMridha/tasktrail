@@ -17,7 +17,7 @@ pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -182,7 +182,15 @@ pub enum ClientMsg {
     SaveStatusRule { project: ProjectId, branch: String, rule: Option<StatusRule> },
     /// Merge the card into a destination board's branch, the way the user chose after a
     /// MergeChoice (build step 8).
-    MergeCard { project: ProjectId, card: CardId, board: BoardId, mode: MergeMode },
+    MergeCard {
+        project: ProjectId,
+        card: CardId,
+        board: BoardId,
+        mode: MergeMode,
+        /// With `OwnCommits`: other cards sharing the branch whose commits are picked too.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with: Vec<CardId>,
+    },
 
     // --- the built-in resolver (build step 7) ---
     /// Load an open merge's conflicts (answered with ResolverOpened).
@@ -261,8 +269,17 @@ pub enum DaemonMsg {
     /// The agent CLIs, on ListProviders.
     Providers { list: Vec<ProviderInfo> },
     /// StartAgent couldn't start the Worker now: every slot is taken by a Worker that
-    /// isn't idle, so it waits in the queue at `position` (1: next).
-    AgentQueued { project: ProjectId, card: CardId, role: AgentRole, position: u32, limit: u32 },
+    /// isn't idle, so it waits in the queue at `position` (1: next). `waits`: it waits for
+    /// its shared worktree instead (PLAN.md, 23.6), and why.
+    AgentQueued {
+        project: ProjectId,
+        card: CardId,
+        role: AgentRole,
+        position: u32,
+        limit: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        waits: Option<String>,
+    },
     /// The Worker queue, in the order the Workers will start (sent when a project opens
     /// and whenever it changes). Cards in it show as queued, with their place.
     Queue { list: Vec<QueuedAgent> },
@@ -289,11 +306,35 @@ pub enum DaemonMsg {
     StatusRules { project: ProjectId, rules: StatusRules },
     /// A move to a destination would bring other tasks' commits too: choose the whole
     /// branch or only the task's own commits (answered with MergeCard).
-    MergeChoice { project: ProjectId, card: CardId, board: BoardId, branch: String, own: Vec<CommitLine>, other: Vec<CommitLine> },
+    MergeChoice {
+        project: ProjectId,
+        card: CardId,
+        board: BoardId,
+        branch: String,
+        own: Vec<CommitLine>,
+        other: Vec<CommitLine>,
+        /// Other cards working on the same branch (PLAN.md, 23.6): the whole branch moves
+        /// them along.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sharing: Vec<SharingCard>,
+        /// Sharing cards whose unmerged commits this card's own commits build on.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        needs: Vec<CardId>,
+    },
     /// An open merge's conflicts, with the choices saved earlier.
     ResolverOpened { project: ProjectId, card: CardId, branch: String, session: ConflictSession, saved: Option<MergeProgress> },
     /// Claude's resolutions, or why there are none.
     ResolverFixes { project: ProjectId, card: CardId, branch: String, result: Result<FixOutcome, String> },
+}
+
+/// Another card on the same branch and worktree, as a merge choice names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharingCard {
+    pub id: CardId,
+    pub code: String,
+    pub title: String,
+    /// Its own commits the destination doesn't have yet.
+    pub commits: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -303,6 +344,8 @@ pub enum WorkChoice {
     New { source: String, branch: String, prefix: String },
     /// Option A: an existing branch; `use_primary` accepts the user's own checkout.
     Existing { branch: String, use_primary: bool },
+    /// Work in another card's worktree and branch, shared with it (PLAN.md, 23.6).
+    Share { card: CardId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

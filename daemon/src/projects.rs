@@ -130,14 +130,14 @@ impl Daemon {
                         && p.state.cards.get(&card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
                 });
                 if to_destination {
-                    self.request_merge(client, &project, &card, &board, None)
+                    self.request_merge(client, &project, &card, &board, None, Vec::new())
                 } else if reopen {
                     self.reopen(client, &project, &card)
                 } else {
                     self.move_card(&project, &card, &board, index.map(|i| i as usize))
                 }
             }
-            ClientMsg::MergeCard { project, card, board, mode } => self.request_merge(client, &project, &card, &board, Some(mode)),
+            ClientMsg::MergeCard { project, card, board, mode, with } => self.request_merge(client, &project, &card, &board, Some(mode), with),
             ClientMsg::DeleteCard { project, card } => self.delete_card(&project, &card),
             ClientMsg::GetCard { project, card } => self.card_detail(client, &project, &card),
             ClientMsg::AddBoard { project, branch, stage } => self.change_boards(&project, |p| {

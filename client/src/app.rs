@@ -121,13 +121,17 @@ pub enum Dialog {
     MakeTask(Box<tracker::MakeTaskForm>),
     /// Running a card's agent: role, provider, model and the prompt (`c`, `p`).
     Agent(Box<agents::AgentForm>),
-    /// A merge would bring other tasks' commits: the whole branch (0) or only the task's own (1).
+    /// A merge would bring other tasks' commits, or other cards share the branch: the
+    /// whole branch (0), only the task's own (1), or its own and those of the sharing
+    /// cards it builds on (2, only with `needs`).
     MergeChoice {
         card: CardId,
         board: BoardId,
         branch: String,
         own: Vec<tasktrail_proto::CommitLine>,
         other: Vec<tasktrail_proto::CommitLine>,
+        sharing: Vec<tasktrail_proto::SharingCard>,
+        needs: Vec<CardId>,
         index: usize,
     },
     /// Logging time on the card's tracker task (`U`).
@@ -464,6 +468,10 @@ impl App {
                 self.fix_selection();
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
+            DaemonMsg::AgentQueued { card, role, waits: Some(why), .. } => {
+                // PLAN.md, 23.6: another card's agent works in the shared worktree.
+                self.message = Some(format!("{card}'s {} {why}: it starts when the worktree is free · ! changes its priority", role.name()));
+            }
             DaemonMsg::AgentQueued { card, role, position, limit, .. } => {
                 let max = if limit == 1 { "1 runs".to_string() } else { format!("{limit} run") };
                 self.message = Some(format!(
@@ -478,11 +486,12 @@ impl App {
             msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. }) => self.on_tracker_daemon(msg),
             DaemonMsg::FetchFailed { .. } => {}
             msg @ DaemonMsg::CleanupPlan { .. } => self.on_linked_daemon(msg),
-            DaemonMsg::MergeChoice { project, card, board, branch, own, other } => {
+            DaemonMsg::MergeChoice { project, card, board, branch, own, other, sharing, needs } => {
                 if self.project_id().as_deref() == Some(project.as_str()) {
-                    let index = if own.is_empty() { 0 } else { 1 };
+                    // A shared branch merges whole by default (PLAN.md, 23.6).
+                    let index = if own.is_empty() || !sharing.is_empty() { 0 } else { 1 };
                     self.message = None;
-                    self.dialog = Some(Dialog::MergeChoice { card, board, branch, own, other, index });
+                    self.dialog = Some(Dialog::MergeChoice { card, board, branch, own, other, sharing, needs, index });
                 }
             }
             DaemonMsg::PlanChanged { card, plan, .. } => {
@@ -1276,6 +1285,7 @@ impl App {
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
+            Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
             Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
             Some(Dialog::Cleanup { blocked, .. }) if blocked.is_empty() => return "y clean up · any other key cancels",
@@ -1297,7 +1307,9 @@ impl App {
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter next · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New => "←→ env · Enter create the worktree (c then starts the Worker) · ↑↓ field · Esc cancel",
+                    crate::work::WorkTab::Existing if !f.shares.is_empty() => "Tab share a worktree · type to filter · ↑↓ select · Enter use it · Esc cancel",
                     crate::work::WorkTab::Existing => "Tab new branch · type to filter · ↑↓ select · Enter use it · Esc cancel",
+                    crate::work::WorkTab::Share => "↑↓ select · Enter share its worktree (one agent works there at a time) · Tab new branch · Esc cancel",
                 }
             }
             None => {}

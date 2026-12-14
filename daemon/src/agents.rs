@@ -55,7 +55,8 @@ impl Daemon {
                     }
                     Started::Queued(position) => {
                         let limit = self.worker_limit().unwrap_or(0) as u32;
-                        self.send(client, &DaemonMsg::AgentQueued { project, card, role, position, limit });
+                        let waits = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).and_then(|c| c.waits.clone()).filter(|w| crate::shared::is_worktree_wait(w));
+                        self.send(client, &DaemonMsg::AgentQueued { project, card, role, position, limit, waits });
                     }
                 })
             }
@@ -135,7 +136,8 @@ impl Daemon {
                     tasktrail_core::store::write_atomic(&brief, text.as_bytes())?;
                 }
                 let commit = self.projects.get(project).map(|p| p.state.meta.settings.commit.clone()).unwrap_or_default();
-                let prompt = worker_prompt(&meta, &ws, &brief, &commit);
+                let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
+                let prompt = worker_prompt(&meta, &ws, &brief, &commit, &shared);
                 (ws.worktree.clone(), prompt)
             }
             AgentRole::Reviewer => {
@@ -146,7 +148,8 @@ impl Daemon {
                     bail!("{card}'s worktree folder {} is gone: w makes it again from {}", ws.worktree, ws.branch);
                 }
                 let base = crate::checks::base_of(&ws);
-                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta));
+                let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
+                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta), &shared);
                 (ws.worktree.clone(), prompt)
             }
         };
@@ -174,17 +177,32 @@ impl Daemon {
             (Some(a), true) => a.session_id.clone(),
             _ => providers::new_session_id(provider),
         };
-        // Over the Worker limit, or others already waiting: it joins the queue, and the
-        // queue starts what it can (closing an idle Worker if that makes room).
-        if role.uses_slot() && !from_queue && self.worker_limit().is_some() {
+        // Over the Worker limit, others already waiting, or another card's agent in its
+        // shared worktree (PLAN.md, 23.6): it joins the queue, and the queue starts what it
+        // can (closing an idle Worker if that makes room).
+        let blocked = if role.uses_slot() && !from_queue {
+            self.worktree_block(project, card).or_else(|| self.sharer_waiting(project, card))
+        } else {
+            None
+        };
+        if role.uses_slot() && !from_queue && (blocked.is_some() || self.worker_limit().is_some()) {
             let full = self.worker_limit().is_some_and(|limit| self.workers_running() >= limit);
-            if full || !self.queue.is_empty() {
+            let others_wait = self.worker_limit().is_some() && !self.queue.is_empty();
+            if blocked.is_some() || full || others_wait {
                 let record = match previous.clone() {
                     Some(a) => a,
                     None => AgentRecord { role, provider, model: model.clone(), session_id: String::new(), status: AgentStatus::Queued, started_at: now() },
                 };
                 let waiting = crate::queue::Waiting { project: project.into(), card: card.into(), role, cols, rows, seq: 0, previous: previous.clone() };
-                let pos = self.enqueue(waiting, record);
+                let why = match &blocked {
+                    Some(b) => b.text(),
+                    None if full => "every slot is taken".to_string(),
+                    None => "others wait for a slot before it".to_string(),
+                };
+                let pos = self.enqueue(waiting, record, &why);
+                if let Some(b) = &blocked {
+                    self.set_waits(project, card, Some(b.text()));
+                }
                 self.pump_queue();
                 return Ok(match self.agent_session(card, role) {
                     Some(id) => Started::Session(id),
@@ -226,6 +244,10 @@ impl Daemon {
         };
         if let (Some(text), true) = (followup, resume) {
             self.queue_input(&id, text);
+        }
+        self.clear_worktree_wait(project, card);
+        if role.uses_slot() {
+            self.note_worktree_start(project, card);
         }
         info!(project, card, role = role.name(), session = id, resume, "agent started");
 
@@ -711,10 +733,14 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     )
 }
 
-fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path, commit: &tasktrail_core::settings::CommitSettings) -> String {
+fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path, commit: &tasktrail_core::settings::CommitSettings, shared: &[String]) -> String {
     let mut run = String::new();
+    if !shared.is_empty() {
+        // PLAN.md, 23.6: one agent at a time works here, and commits are told apart by card.
+        run = format!(" {} share this branch and worktree: work only on this task, and leave no uncommitted changes when you finish.", shared.join(", "));
+    }
     if let Some(url) = ws.url() {
-        run = format!(" Its dev server runs on {url} (PORT is set).");
+        run.push_str(&format!(" Its dev server runs on {url} (PORT is set)."));
     }
     // With Commit & log after the Worker, one commit per finished turn, made by it.
     let commits = if commit.commits_for_worker() {

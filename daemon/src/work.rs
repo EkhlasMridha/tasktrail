@@ -163,6 +163,9 @@ impl Daemon {
     }
 
     fn start_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice) -> Result<()> {
+        if let WorkChoice::Share { card: with } = &choice {
+            return self.share_workspace(client, project, card, with);
+        }
         if !self.busy.insert(key(&project, &card)) {
             bail!("{card}'s workspace is already being made");
         }
@@ -177,6 +180,7 @@ impl Daemon {
         let (choice, prefix, source) = match choice {
             WorkChoice::New { source, branch, prefix } => (Choice::New { source: source.clone(), branch }, Some(prefix), Some(source)),
             WorkChoice::Existing { branch, use_primary } => (Choice::Existing { branch, use_primary }, None, None),
+            WorkChoice::Share { .. } => unreachable!("shared above"),
         };
         let events = self.events.clone();
         let tasktrail_exe = tasktrail_core::paths::sibling_exe("tasktrail");
@@ -194,6 +198,37 @@ impl Daemon {
             let result = result.map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, source, remade: None, result }));
         });
+        Ok(())
+    }
+
+    /// The card works in another card's worktree, on its branch (PLAN.md, 23.6): nothing
+    /// is made, the workspace is the same. One agent at a time works there.
+    fn share_workspace(&mut self, client: ClientId, project: ProjectId, card: CardId, with: &str) -> Result<()> {
+        if with == card {
+            bail!("{card} can't share its own worktree");
+        }
+        let p = self.project_mut(&project)?;
+        let me = p.state.cards.get(&card).with_context(|| format!("no card {card}"))?;
+        if me.workspace.is_some() {
+            bail!("{card} has a branch already");
+        }
+        let other = p.state.cards.get(with).with_context(|| format!("no card {with}"))?;
+        let code = other.code().to_string();
+        let Some(ws) = other.workspace.clone() else { bail!("{code} has no worktree to share yet") };
+        if other.stage == CardStage::Merged {
+            bail!("{code} is merged: its worktree is done with");
+        }
+        if ws.in_primary {
+            bail!("{code} works in the main checkout: only a worktree of its own can be shared");
+        }
+        if ws.missing || !std::path::Path::new(&ws.worktree).exists() {
+            bail!("{code}'s worktree folder {} is gone: w on {code} makes it again first", ws.worktree);
+        }
+        let notes = vec![format!("sharing {code}'s worktree: one agent works there at a time")];
+        self.adopt_workspace(&project, &card, ws, None, None, None)?;
+        timeline(&self.store, &project, &card, now(), "workspace", &format!("shares {code}'s worktree"));
+        timeline(&self.store, &project, with, now(), "workspace", &format!("{card} shares this worktree"));
+        self.send(client, &DaemonMsg::WorkDone { project, card, notes });
         Ok(())
     }
 

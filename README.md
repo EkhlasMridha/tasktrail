@@ -22,6 +22,7 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
   - [Agent sessions, commits and the team](#agent-sessions-commits-and-the-team)
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
+  - [Shared worktrees](#shared-worktrees)
   - [Merging](#merging)
   - [VivaOS integration](#vivaos-integration)
 - [Keyboard reference](#keyboard-reference)
@@ -319,10 +320,26 @@ TaskTrail's built-in setup prepares each task's worktree:
 
 Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script, or a plain `git worktree` (see `setup.provider` under [Configuration](#configuration)).
 
+### Shared worktrees
+
+Several cards can work on one branch in one worktree, for example a feature split into smaller tasks.
+
+- **Sharing:** in the branch dialog (**`w`**), the **Share a card's worktree** tab lists the cards that already have a worktree. Pick one, and the new card uses its branch and folder. **Tab** moves between the dialog's tabs.
+- **One agent at a time:** only one Worker or Reviewer works in a shared worktree at a time, across all boards. The others wait in the same queue as the Worker limit, by priority and then first come, first served. The waiting card's tile shows why, for example **⏸ waits for TT-12's Worker**.
+- **Making room:** an agent that has been idle for a minute, with nobody looking at it, is closed so the next one can start. **`c`** resumes it later.
+- **Hand-over:** after another card's agent, the next one starts only once the worktree has no uncommitted changes. The tile says **waits on TT-12's uncommitted changes** until then.
+- **Own commits:** every commit is tagged with the card whose agent made it, so each card keeps its own commit list. Agents are told which cards share the branch and to work only on their own task. The Reviewer reviews only the card's own commits, not the whole branch.
+- **Cleaning up:** **`D`** keeps the worktree and branch until the last card sharing them is done.
+
 ### Merging
 
 - **Moving a card onto a destination column** merges the task's branch into that branch locally. TaskTrail never pushes.
-- **Conflicts:** **`R`** opens the built-in resolver. Keys **1-4** keep a side, **v** chooses individual lines, **e** edits, **c** asks Claude, and **s** commits. Alternatively, **E** opens the merge in your editor, **C** commits it and **X** cancels it.
+- **Shared branches:** merging a card that shares its branch asks how:
+  - **Whole branch** (the default) merges the branch, and every card sharing it moves to the same column.
+  - **This task's commits only:** TaskTrail cherry-picks the card's own commits onto a helper branch and merges that. If the commits build on another card's commits (they come after them and change the same files), the dialog names that card.
+  - **This task's commits and the cards it builds on:** picks those cards' commits too, and they move with it.
+  - The same choice comes up for a branch with commits from outside TaskTrail.
+- **Conflicts:** **`R`** opens the built-in resolver. This includes conflicts while TaskTrail cherry-picks a card's commits; once they're resolved, it picks the rest and merges. Keys **1-4** keep a side, **v** chooses individual lines, **e** edits, **c** asks Claude, and **s** commits. Alternatively, **E** opens the merge in your editor, **C** commits it and **X** cancels it.
 - **Reopening:** moving a merged card back to Work in Progress recreates its worktree from the task branch.
 - **Checking where a task is:** **`F`** fetches, then checks which branches contain each task. In a destination column, **`f`** shows what that branch has that the next stage doesn't yet.
 - **Cleaning up:** **`D`** on a finished card removes its worktrees, local branches and port block.
