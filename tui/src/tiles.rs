@@ -176,6 +176,12 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
     if card.prompt && !card.ready && card.agent.is_none() {
         push(Span::styled("✎ prompt", dim));
     }
+    // In Work in Progress the Worker waits for the user: say how to start it.
+    let no_worker = !matches!(card.agent, Some((AgentRole::Worker, _)));
+    if selected && no_worker && ctx.col.kind == ColumnKind::WorkInProgress && card.busy.is_none() {
+        let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
+        push_all(vec![Span::styled("c", key), Span::styled(" run Worker", bg.fg(FAINT))]);
+    }
     // The next step, on the selected card that has no agent yet.
     if parts.is_empty() && selected && card.agent.is_none() && ctx.col.kind == ColumnKind::Planning {
         let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);

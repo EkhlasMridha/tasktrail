@@ -96,6 +96,11 @@ impl Daemon {
                 self.unsubscribe(client, &project);
                 Ok(())
             }
+            ClientMsg::ListProjects => {
+                let list = self.project_entries();
+                self.send(client, &DaemonMsg::Projects { list });
+                Ok(())
+            }
             ClientMsg::CreateCard { project, title, story } if self.uses_vivaos(&project) => self.create_vivaos_card(client, &project, &title, &story),
             ClientMsg::CreateCard { project, title, story } => self.create_card(&project, &title, &story),
             ClientMsg::UpdateCard { project, card, title, story } => {
@@ -231,6 +236,35 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    /// Every registered project, by name, with its sessions running now.
+    fn project_entries(&self) -> Vec<tasktrail_proto::ProjectEntry> {
+        let mut list: Vec<tasktrail_proto::ProjectEntry> = self
+            .store
+            .projects()
+            .into_iter()
+            .map(|p| {
+                let live: Vec<&tasktrail_proto::SessionInfo> = self
+                    .sessions
+                    .values()
+                    .filter(|s| s.pty.is_some() && s.info.project.as_deref() == Some(p.id.as_str()))
+                    .map(|s| &s.info)
+                    .collect();
+                // The name as it is now (a rename changes the open copy first).
+                let name = self.projects.get(&p.id).map(|l| l.state.meta.name.clone()).unwrap_or(p.name);
+                tasktrail_proto::ProjectEntry {
+                    exists: std::path::Path::new(&p.repo_path).exists(),
+                    running: live.len() as u32,
+                    waiting: live.iter().filter(|s| s.status == tasktrail_proto::AgentStatus::WaitingForInput).count() as u32,
+                    id: p.id,
+                    name,
+                    repo_path: p.repo_path,
+                }
+            })
+            .collect();
+        list.sort_by_key(|p| p.name.to_lowercase());
+        list
     }
 
     /// Keeps the copy already in memory, if there is one.

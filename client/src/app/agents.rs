@@ -606,6 +606,7 @@ mod tests {
                 provider: None,
                 card: Some(card.clone()),
                 role: Some(AgentRole::Planner),
+                project: Some("p".into()),
             },
         });
         assert_eq!(app.columns()[0].cards[0].agent, Some((AgentRole::Planner, tasktrail_proto::AgentStatus::Working)));

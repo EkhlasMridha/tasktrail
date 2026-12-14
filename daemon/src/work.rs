@@ -54,6 +54,12 @@ pub struct DevPlan {
     already: bool,
 }
 
+/// A dev server session's title is `dev · <card>`: the card's agents and Commit & log
+/// sessions are the card's too, but aren't its dev server.
+pub(crate) fn is_dev_title(title: &str) -> bool {
+    title.starts_with(tasktrail_proto::DEV_TITLE)
+}
+
 fn key(project: &str, card: &str) -> String {
     format!("{project}/{card}")
 }
@@ -279,7 +285,7 @@ impl Daemon {
     fn dev_session(&self, card: &str) -> Option<SessionId> {
         self.sessions
             .iter()
-            .find(|(_, s)| s.info.card.as_deref() == Some(card) && s.pty.is_some())
+            .find(|(_, s)| s.info.card.as_deref() == Some(card) && s.pty.is_some() && is_dev_title(&s.info.title))
             .map(|(id, _)| id.clone())
     }
 
@@ -445,8 +451,8 @@ impl Daemon {
         if let Some(port) = ws.port {
             env.push(("PORT".into(), port.to_string()));
         }
-        let title = format!("dev · {card}");
-        let extra = SessionExtra { env, card: Some(card.to_string()), ..Default::default() };
+        let title = format!("{}{card}", tasktrail_proto::DEV_TITLE);
+        let extra = SessionExtra { env, project: Some(project.to_string()), card: Some(card.to_string()), ..Default::default() };
         let id = self.start_session(Some(argv), Some(ws.worktree.clone()), title, 120, 30, extra)?;
         info!(project, card, session = id, command, "dev server started");
         let info = self.sessions[&id].info.clone();

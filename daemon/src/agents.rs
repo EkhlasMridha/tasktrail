@@ -99,7 +99,8 @@ impl Daemon {
                     let text = brief_text(&meta.title, store.read_plan(project, card).as_deref(), &store.read_story(project, card));
                     tasktrail_core::store::write_atomic(&brief, text.as_bytes())?;
                 }
-                let prompt = worker_prompt(&meta, &ws, &brief);
+                let commit = self.projects.get(project).map(|p| p.state.meta.settings.commit.clone()).unwrap_or_default();
+                let prompt = worker_prompt(&meta, &ws, &brief, &commit);
                 (ws.worktree.clone(), prompt)
             }
         };
@@ -124,6 +125,7 @@ impl Daemon {
         let title = format!("{card} {} · {}", role.name(), meta.title);
         let extra = SessionExtra {
             env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
+            project: Some(project.to_string()),
             card: Some(card.to_string()),
             role: Some(role),
             agent: Some(AgentLaunch {
@@ -385,26 +387,11 @@ impl Daemon {
         }
     }
 
-    /// Moving a card into Work in Progress hands it to the Worker (PLAN.md, Step 5): the
-    /// Planner stops (planning is locked) and the Worker starts.
-    pub(crate) fn hand_to_worker(&mut self, project: &str, card: &str) {
+    /// Moving a card into Work in Progress ends its planning (PLAN.md, Step 5): the
+    /// Planner stops (planning is locked). The Worker doesn't start by itself: the user
+    /// starts it (`c`) when they want it.
+    pub(crate) fn hand_to_worker(&mut self, _project: &str, card: &str) {
         self.stop_agent(card, AgentRole::Planner);
-        let ready = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| {
-            c.stage == CardStage::WorkInProgress && c.workspace.is_some() && c.agent(AgentRole::Worker).is_none()
-        });
-        if !ready {
-            return;
-        }
-        match self.start_agent(project, card, AgentRole::Worker, 120, 30) {
-            Ok(id) => {
-                let info = self.sessions[&id].info.clone();
-                self.broadcast_ui(&DaemonMsg::SessionChanged { info });
-            }
-            Err(e) => {
-                warn!(card, "the Worker didn't start: {e:#}");
-                self.notify(project, &[DaemonMsg::Notice { text: format!("{card}: the Worker didn't start: {e:#}") }]);
-            }
-        }
     }
 
     /// The Review board follows the Worker (as Vibe Kanban's "In Review"): a card in Work
@@ -552,15 +539,24 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     )
 }
 
-fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path) -> String {
+fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path, commit: &tasktrail_core::settings::CommitSettings) -> String {
     let mut run = String::new();
     if let Some(url) = ws.url() {
         run = format!(" Its dev server runs on {url} (PORT is set).");
     }
+    // With Commit & log after the Worker, one commit per finished turn, made by it.
+    let commits = if commit.commits_for_worker() {
+        format!(
+            "Don't commit: when you finish, TaskTrail runs {} on your changes, which commits them tagged with {}.",
+            commit.action().unwrap_or_default(),
+            card.code()
+        )
+    } else {
+        "Commit your work on this branch with clear messages as you go (TaskTrail tags them with the task id).".to_string()
+    };
     format!(
         "You are the Worker for task {id} \"{title}\". Your brief is in {brief}: do that work in this worktree, \
-         on branch {branch}.{run} Commit your work on this branch with clear messages as you go \
-         (TaskTrail tags them with the task id). When you are done, say what you changed and what is left.{tracker}",
+         on branch {branch}.{run} {commits} When you are done, say what you changed and what is left.{tracker}",
         id = card.id,
         title = card.title.replace('"', "'"),
         brief = brief.display(),

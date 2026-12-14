@@ -70,6 +70,8 @@ pub(crate) struct Client {
 #[derive(Default)]
 pub(crate) struct SessionExtra {
     pub env: Vec<(String, String)>,
+    /// The project it belongs to.
+    pub project: Option<tasktrail_proto::ProjectId>,
     /// The card whose dev server or agent it is.
     pub card: Option<tasktrail_proto::CardId>,
     pub role: Option<tasktrail_proto::AgentRole>,
@@ -122,6 +124,8 @@ pub struct Daemon {
     pub(crate) watch_ticks: u64,
     /// Checks failures sent back to the Worker in a row, per `project/card`.
     pub(crate) check_retries: HashMap<String, u32>,
+    /// The Commit & log session per `project/card`, so one runs at a time.
+    pub(crate) commit_runs: HashMap<String, SessionId>,
 }
 
 impl Daemon {
@@ -146,6 +150,7 @@ impl Daemon {
             started: Instant::now(),
             watch_ticks: 0,
             check_retries: HashMap::new(),
+            commit_runs: HashMap::new(),
         }
     }
 
@@ -284,8 +289,8 @@ impl Daemon {
                 let list = self.session_list();
                 self.send(client, &DaemonMsg::Sessions { list });
             }
-            ClientMsg::StartSession { cmd, cwd, title, cols, rows } => {
-                match self.start_session(cmd, cwd, title, cols, rows, SessionExtra::default()) {
+            ClientMsg::StartSession { cmd, cwd, title, cols, rows, project } => {
+                match self.start_session(cmd, cwd, title, cols, rows, SessionExtra { project, ..Default::default() }) {
                     Ok(id) => {
                         // The asking front end opens it; the others just list it.
                         let info = self.sessions[&id].info.clone();
@@ -354,7 +359,7 @@ impl Daemon {
         rows: u16,
         extra: SessionExtra,
     ) -> Result<SessionId> {
-        let SessionExtra { env, card, role, agent } = extra;
+        let SessionExtra { env, project, card, role, agent } = extra;
         let id = format!("s{}", self.next_session);
         self.next_session += 1;
         let (rows, cols) = (rows.max(2), cols.max(10));
@@ -425,6 +430,7 @@ impl Daemon {
                     provider,
                     card,
                     role,
+                    project,
                 },
                 pty: Some(pty),
                 parser,

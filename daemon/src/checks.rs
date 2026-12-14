@@ -31,6 +31,8 @@ pub struct CheckDone {
     pub command: Option<String>,
     pub log: PathBuf,
     pub checks: Checks,
+    /// The worktree has changes not committed yet.
+    pub dirty: bool,
 }
 
 /// Where the task's change starts: its fork point, else its source branch.
@@ -136,15 +138,17 @@ impl Daemon {
         info!(project, card, ?command, auto, "running the checks");
         tokio::task::spawn_blocking(move || {
             let checks = run(Path::new(&ws.worktree), &base, command.as_deref(), &log);
-            let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks }));
+            let dirty = proc::git(Path::new(&ws.worktree), &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
+            let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks, dirty }));
         });
         Ok(())
     }
 
     pub(crate) fn on_checked(&mut self, done: CheckDone) {
-        let CheckDone { client, project, card, auto, command, log, checks } = done;
+        let CheckDone { client, project, card, auto, command, log, checks, dirty } = done;
         let store = self.store.clone();
         let max = self.projects.get(&project).map(|p| p.state.meta.settings.checks.retries).unwrap_or(0);
+        let commit = self.projects.get(&project).map(|p| p.state.meta.settings.commit.clone()).unwrap_or_default();
         let Ok(p) = self.project_mut(&project) else { return };
         let Some(c) = p.state.cards.get_mut(&card) else { return };
         c.checks = Some(checks.clone());
@@ -172,6 +176,20 @@ impl Daemon {
         let mut kind = if checks.state == CheckState::Failed { Toast::Problem } else { Toast::Finished };
         if checks.state != CheckState::Failed {
             self.check_retries.remove(&key);
+            // The Worker's turn is done and checked: Commit & log takes its changes.
+            if auto && dirty && commit.commits_for_worker() {
+                match self.start_commit_log(&project, &card, 120, 30, "after the Worker") {
+                    Ok(_) => {
+                        let on = if commit.model.trim().is_empty() { String::new() } else { format!(" on {}", commit.model.trim()) };
+                        text = format!("{text} · committing with {}{on}", commit.action().unwrap_or_default());
+                    }
+                    Err(e) => {
+                        warn!(card, "commit & log didn't start: {e:#}");
+                        text = format!("{text} · Commit & log didn't start: {e:#}");
+                        kind = Toast::Problem;
+                    }
+                }
+            }
         } else if auto {
             let tries = self.check_retries.get(&key).copied().unwrap_or(0);
             let idle = worker.as_ref().and_then(|id| self.sessions.get(id)).is_some_and(|s| matches!(s.info.status, AgentStatus::Idle | AgentStatus::Done));

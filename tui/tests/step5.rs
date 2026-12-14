@@ -183,8 +183,11 @@ fn planner_and_worker_run_as_card_agents() {
         // To Work in Progress: the workspace, then the Worker starts from the plan.
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/plan-me".into(), prefix: "feature".into() };
         c.link.send(ClientMsg::StartWork { project: p.clone(), card: id.clone(), choice });
-        let DaemonMsg::SessionChanged { info: worker } = next(&mut c, "Worker", |m| {
-            matches!(m, DaemonMsg::SessionChanged { info } if info.role == Some(AgentRole::Worker))
+        // The worktree is made; the Worker waits for the user to start it.
+        next(&mut c, "WorkDone", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 100, rows: 30 });
+        let DaemonMsg::SessionStarted { info: worker } = next(&mut c, "Worker", |m| {
+            matches!(m, DaemonMsg::SessionStarted { info } if info.role == Some(AgentRole::Worker))
         })
         .await
         else {

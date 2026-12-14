@@ -321,13 +321,16 @@ fn draw_editor(frame: &mut Frame, e: &TemplateEditor, area: Rect, hits: &mut Hit
 }
 
 /// A multi-line text box with its cursor, or a dim example while empty.
+/// Long lines wrap at the box's edge.
 fn draw_text_area(frame: &mut Frame, area: &TextArea, rect: Rect, focused: bool, example: &str) {
-    let (row, col) = area.cursor();
+    let width = crate::ui::wrap_width(rect);
+    area.set_width(width);
+    let (rows, (row, col)) = area.layout(width);
     let skip = row.saturating_sub(rect.height.saturating_sub(1) as usize);
     let body: Vec<Line> = if area.text().is_empty() && !focused {
         vec![Line::styled(example.to_string(), Style::default().fg(FAINT))]
     } else {
-        area.lines().into_iter().skip(skip).map(|l| Line::raw(format!(" {l}"))).collect()
+        rows.into_iter().skip(skip).map(|r| Line::raw(format!(" {}", r.text))).collect()
     };
     frame.render_widget(Paragraph::new(Text::from(body)).bg(Color::Indexed(235)), rect);
     if focused {

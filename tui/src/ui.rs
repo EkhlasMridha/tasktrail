@@ -103,7 +103,7 @@ fn header(app: &App, area: Rect, hits: &mut Hits) -> Line<'static> {
 
     let mut right: Vec<Span<'static>> = Vec::new();
     // A card's agents show on its tile; the header counts only sessions of no card.
-    let loose = || app.sessions.iter().filter(|s| s.card.is_none());
+    let loose = || app.project_sessions().into_iter().filter(|s| s.card.is_none());
     let working = loose().filter(|s| s.status == AgentStatus::Working).count();
     let waiting = loose().filter(|s| s.status == AgentStatus::WaitingForInput).count();
     if waiting > 0 {
@@ -868,6 +868,47 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("Make it a VivaOS task")), rect);
         }
+        Dialog::Projects { list, index } => {
+            let open = app.model().map(|m| m.meta.id.clone());
+            let mut lines = vec![Line::styled(" Open another project in this window; agents keep running.", Style::default().fg(DIM)), Line::raw("")];
+            let first = lines.len();
+            match list {
+                None => lines.push(Line::styled(" Reading the projects…", Style::default().fg(DIM))),
+                Some(l) if l.is_empty() => lines.push(Line::styled(" No projects yet: run tasktrail init in a repo.", Style::default().fg(DIM))),
+                Some(l) => {
+                    for (i, p) in l.iter().enumerate() {
+                        let on = i == *index;
+                        let style = if on { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                        let mut spans = vec![
+                            Span::styled(if on { "▌" } else { " " }, Style::default().fg(ACCENT)),
+                            Span::styled(format!("{} {:<24}", if i < 9 { (i + 1).to_string() } else { " ".into() }, clip(&p.name, 24)), style),
+                            Span::styled(format!(" {}", clip(&p.repo_path, 44)), Style::default().fg(DIM)),
+                        ];
+                        if open.as_deref() == Some(p.id.as_str()) {
+                            spans.push(Span::styled("  open here", Style::default().fg(ACCENT)));
+                        }
+                        if p.waiting > 0 {
+                            spans.push(Span::styled(format!("  ? {} waiting", p.waiting), Style::default().fg(Color::Black).bg(Color::Yellow)));
+                        }
+                        if p.running > 0 {
+                            spans.push(Span::styled(format!("  ● {} running", p.running), Style::default().fg(Color::Green)));
+                        }
+                        if !p.exists {
+                            spans.push(Span::styled("  folder gone", Style::default().fg(Color::Red)));
+                        }
+                        lines.push(Line::from(spans));
+                    }
+                }
+            }
+            let rect = centered(area, area.width.saturating_sub(6).clamp(40, 110), (lines.len() as u16 + 2).min(area.height.saturating_sub(2)));
+            hits.add(rect, Target::Dialog);
+            if let Some(l) = list {
+                let rows = Rect { x: rect.x + 1, y: rect.y + 1 + first as u16, width: rect.width.saturating_sub(2), height: rect.height.saturating_sub(2 + first as u16) };
+                hits.rows(rows, 0, l.len(), Target::Row);
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Projects")), rect);
+        }
         Dialog::LogWork(f) => {
             let field = |i: usize, label: &str, value: String| {
                 let on = f.field == i;
@@ -1032,12 +1073,15 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let title: String = form.title.text().chars().skip(tskip).collect();
             frame.render_widget(Paragraph::new(format!(" {title}")).bg(SELECTED_BG), ti);
             frame.render_widget(label(Field::Story, " Story (what to build and why; Enter adds a line)"), sl);
-            let (row, col) = form.story.cursor();
+            // Long lines wrap at the box's edge.
+            let width = wrap_width(sa);
+            form.story.set_width(width);
+            let (rows, (row, col)) = form.story.layout(width);
             let skip = row.saturating_sub(sa.height.saturating_sub(1) as usize);
             // Shown as typed, coloured by its Markdown, so the cursor lines up with the text.
             let source = form.story.lines();
             let code = crate::markdown::code_lines(&source);
-            let story: Vec<Line> = source.iter().zip(code).skip(skip).map(|(l, c)| crate::markdown::source_line(l, c)).collect();
+            let story: Vec<Line> = rows.iter().skip(skip).map(|r| crate::markdown::source_line(&r.text, code[r.line])).collect();
             frame.render_widget(Paragraph::new(Text::from(story)).bg(Color::Indexed(235)), sa);
             match form.focus {
                 Field::Title => set_cursor(frame, ti, 1 + (form.title.cursor() - tskip) as u16, 0),
@@ -1435,7 +1479,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                         Span::styled(" from ", Style::default().fg(DIM)),
                         Span::styled(from, Style::default().add_modifier(Modifier::BOLD)),
                     ]),
-                    Line::styled(" in a worktree of its own (your checkout is left as it is), then starts the Worker there.", Style::default().fg(DIM)),
+                    Line::styled(" in a worktree of its own (your checkout is left as it is); c then starts the Worker there.", Style::default().fg(DIM)),
                 ]),
                 summary,
             );
@@ -1601,6 +1645,12 @@ fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str, hits: &mut Hi
     frame.render_widget(Paragraph::new(line), buttons);
 }
 
+/// The width a text box's lines wrap at: one column of margin on the left, one for the
+/// cursor at the end of a full row.
+pub(crate) fn wrap_width(rect: Rect) -> usize {
+    rect.width.saturating_sub(2).max(1) as usize
+}
+
 pub(crate) fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
     if x < area.width && y < area.height {
         frame.set_cursor_position(Position { x: area.x + x, y: area.y + y });
@@ -1610,13 +1660,24 @@ pub(crate) fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
 // --- agent sessions --------------------------------------------------------------------
 
 fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
-    if app.sessions.is_empty() {
-        let text = "\n  No sessions yet. Press n to start Claude, or t for a shell.";
+    let sessions = app.project_sessions();
+    let [head, area] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
+    // Whose sessions these are, and that the others are a project switch away.
+    let whose = match app.model() {
+        Some(m) => {
+            let others = app.sessions.len() - sessions.len();
+            let rest = if others > 0 { format!(" · {others} more in other projects (P switches)") } else { String::new() };
+            format!(" Sessions of {}{rest}", m.meta.name)
+        }
+        None => " Every session".to_string(),
+    };
+    frame.render_widget(Paragraph::new(whose).fg(DIM), head);
+    if sessions.is_empty() {
+        let text = "\n  No sessions in this project yet. Press n to start Claude, or t for a shell.";
         frame.render_widget(Paragraph::new(text), area);
         return;
     }
-    let items: Vec<ListItem> = app
-        .sessions
+    let items: Vec<ListItem> = sessions
         .iter()
         .map(|s| {
             let badge = status_style(&s.status);
@@ -1638,7 +1699,7 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         .highlight_symbol("▶");
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(list, area, &mut state);
-    hits.rows(area, state.offset(), app.sessions.len(), Target::Row);
+    hits.rows(area, state.offset(), sessions.len(), Target::Row);
 }
 
 fn draw_terminal(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
@@ -1965,7 +2026,7 @@ mod tests {
         let s = screen(&app, 100, 24);
         let branch = format!("fix/dev@{}", c.code().to_lowercase());
         assert!(s.contains("New branch") && s.contains("develop") && s.contains(&format!("Creates {branch} from develop")), "{s}");
-        assert!(s.contains("main  your checkout") && s.contains("the task number") && s.contains("starts the Worker"), "{s}");
+        assert!(s.contains("main  your checkout") && s.contains("the task number") && s.contains("c then starts the Worker"), "{s}");
         app.on_key(Key::plain(KeyCode::Tab));
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 100, 24);
@@ -2005,6 +2066,7 @@ mod tests {
                 provider: None,
                 card: Some(c.id.clone()),
                 role: Some(AgentRole::Planner),
+                project: Some("p".into()),
             },
         });
         assert!(screen(&app, 100, 40).contains("waiting for you · May I?"));
@@ -2195,6 +2257,7 @@ mod tests {
                 provider: None,
                 card: Some(c.id.clone()),
                 role: Some(AgentRole::Planner),
+                project: Some("p".into()),
             },
         });
         assert!(app.animating());
@@ -2205,6 +2268,72 @@ mod tests {
         app.fetching.push(tasktrail_client::board::PendingTile { code: "ST-0050".into(), title: "GRN filter".into() });
         let s = screen(&app, 140, 16);
         assert!(s.contains("ST-0050") && s.contains("loading") && s.contains("reading the story from VivaOS"), "{s}");
+    }
+
+    #[test]
+    fn typed_instructions_wrap_at_the_box_edge() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        p.create_card("Production stages", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default(), profiles: vec![] });
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        let text = "Production stage is already implemented, this feature is an addition and upgrade to it. \
+                    Current production stage features are inside Production operations on the sidebar.";
+        for c in text.chars() {
+            app.on_key(Key::plain(KeyCode::Char(c)));
+        }
+        let s = screen(&app, 80, 30);
+        // Every word is on screen, over several rows: nothing runs past the edge.
+        for word in ["Production", "upgrade", "sidebar."] {
+            assert!(s.contains(word), "{word} missing:\n{s}");
+        }
+        let rows = s.lines().filter(|l| l.contains("stage")).count();
+        assert!(rows >= 2, "the text wraps onto more rows:\n{s}");
+        // ↑ moves up a row on screen, still in the same line of text.
+        app.on_key(Key::plain(KeyCode::Up));
+        app.on_key(Key::plain(KeyCode::Char('#')));
+        let Some(tasktrail_client::app::Dialog::Agent(f)) = &app.dialog else { panic!() };
+        let typed = f.instruction.text();
+        assert!(!typed.contains('\n') && typed.contains('#') && !typed.ends_with('#'), "{typed}");
+    }
+
+    #[test]
+    fn draws_the_project_switcher() {
+        let p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "financfy_frontend".into(),
+            repo_path: "D:/financfy_frontend".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
+        app.on_key(Key::plain(KeyCode::Char('P')));
+        assert!(screen(&app, 100, 20).contains("Reading the projects"));
+        let entry = |id: &str, name: &str, running, waiting, exists| tasktrail_proto::ProjectEntry { id: id.into(), name: name.into(), repo_path: format!("D:/{name}"), exists, running, waiting };
+        app.on_daemon(DaemonMsg::Projects { list: vec![entry("p", "financfy_frontend", 2, 0, true), entry("i", "inventory-frontend", 1, 1, true), entry("o", "old-app", 0, 0, false)] });
+        let s = screen(&app, 120, 20);
+        assert!(s.contains("1 financfy_frontend") && s.contains("open here") && s.contains("● 2 running"), "{s}");
+        assert!(s.contains("2 inventory-frontend") && s.contains("? 1 waiting") && s.contains("folder gone"), "{s}");
     }
 
     #[test]
@@ -2405,6 +2534,7 @@ mod tests {
                 provider: None,
             card: None,
             role: None,
+            project: Some("p".into()),
         };
         app.on_daemon(DaemonMsg::Sessions { list: vec![info] });
         app.on_key(Key::plain(KeyCode::Char('a')));

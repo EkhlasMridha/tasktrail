@@ -89,24 +89,93 @@ fn word_end(chars: &[char], mut i: usize) -> usize {
     i
 }
 
-/// Several lines of text, for a task's story.
+/// Several lines of text, for a task's story. Long lines wrap where they are drawn, like
+/// a normal editor: the box tells its width ([`TextArea::set_width`]), and ↑↓ then move
+/// by the rows on screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextArea {
     lines: Vec<TextInput>,
     row: usize,
+    /// The width lines wrap at, as last drawn (0: not drawn yet, no wrapping).
+    width: std::cell::Cell<usize>,
 }
 
 impl Default for TextArea {
     fn default() -> Self {
-        TextArea { lines: vec![TextInput::default()], row: 0 }
+        TextArea { lines: vec![TextInput::default()], row: 0, width: Default::default() }
     }
+}
+
+/// One row on screen: a piece of one line of the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisualRow {
+    /// The line it is part of.
+    pub line: usize,
+    /// Where it starts in that line (in characters).
+    pub start: usize,
+    pub text: String,
+}
+
+/// Where a line breaks to fit `width`: after the last space that fits, else mid-word.
+/// Pieces as (start, end); always at least one.
+pub fn wrap_points(chars: &[char], width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut start = 0;
+    while chars.len() - start > width {
+        let limit = start + width;
+        let end = (start + 1..=limit).rev().find(|&i| chars[i - 1] == ' ').unwrap_or(limit);
+        out.push((start, end));
+        start = end;
+    }
+    out.push((start, chars.len()));
+    out
 }
 
 impl TextArea {
     pub fn new(text: &str) -> Self {
         let lines: Vec<TextInput> = text.split('\n').map(|l| TextInput::new(l.trim_end_matches('\r'))).collect();
         let row = lines.len() - 1;
-        TextArea { lines, row }
+        TextArea { lines, row, width: Default::default() }
+    }
+
+    /// The width the box wraps at; the drawing code tells it each time it draws.
+    pub fn set_width(&self, width: usize) {
+        self.width.set(width);
+    }
+
+    /// The rows on screen at `width`, and the cursor's (row, column) among them.
+    pub fn layout(&self, width: usize) -> (Vec<VisualRow>, (usize, usize)) {
+        let mut rows = Vec::new();
+        let mut cursor = (0, 0);
+        for (i, line) in self.lines.iter().enumerate() {
+            let pieces = wrap_points(&line.chars, width);
+            let last = pieces.len() - 1;
+            for (k, (start, end)) in pieces.into_iter().enumerate() {
+                // The cursor sits on the piece it is in; at a break, on the next one.
+                if i == self.row && line.cursor >= start && (line.cursor < end || k == last) {
+                    cursor = (rows.len(), line.cursor - start);
+                }
+                rows.push(VisualRow { line: i, start, text: line.chars[start..end].iter().collect() });
+            }
+        }
+        (rows, cursor)
+    }
+
+    /// ↑↓ by rows on screen: the same column on the row above or below. False at the
+    /// first or last row.
+    fn move_visual(&mut self, up: bool, width: usize) -> bool {
+        let (rows, (r, col)) = self.layout(width);
+        let target = if up { r.checked_sub(1) } else { Some(r + 1).filter(|t| *t < rows.len()) };
+        let Some(t) = target else { return false };
+        let row = &rows[t];
+        let len = row.text.chars().count();
+        // Not past the piece's end, unless it is the line's last piece.
+        let last_piece = rows.get(t + 1).is_none_or(|n| n.line != row.line);
+        let max = if last_piece { len } else { len.saturating_sub(1) };
+        self.row = row.line;
+        self.lines[self.row].cursor = row.start + col.min(max);
+        true
     }
 
     pub fn text(&self) -> String {
@@ -147,6 +216,9 @@ impl TextArea {
     pub fn on_key(&mut self, key: &Key) -> bool {
         match key.code {
             KeyCode::Enter if !key.mods.ctrl => self.newline(),
+            KeyCode::Up | KeyCode::Down if self.width.get() > 0 => {
+                self.move_visual(key.code == KeyCode::Up, self.width.get());
+            }
             KeyCode::Up | KeyCode::Down => {
                 let col = self.lines[self.row].cursor;
                 if key.code == KeyCode::Up && self.row > 0 {
@@ -198,6 +270,40 @@ mod tests {
         t.on_key(&k(KeyCode::Char('¡')));
         assert_eq!(t.text(), "¡hello ");
         assert!(!t.on_key(&Key::ctrl('s')));
+    }
+
+    #[test]
+    fn long_lines_wrap_at_spaces() {
+        let chars: Vec<char> = "the quick brown fox".chars().collect();
+        assert_eq!(wrap_points(&chars, 10), [(0, 10), (10, 19)], "'brown fox' fits");
+        assert_eq!(wrap_points(&chars, 6), [(0, 4), (4, 10), (10, 16), (16, 19)], "breaks after spaces");
+        let word: Vec<char> = "abcdefghij".chars().collect();
+        assert_eq!(wrap_points(&word, 4), [(0, 4), (4, 8), (8, 10)], "no space: mid-word");
+        assert_eq!(wrap_points(&[], 4), [(0, 0)]);
+
+        let mut a = TextArea::new("the quick brown fox\nend");
+        let (rows, cursor) = a.layout(6);
+        let texts: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["the ", "quick ", "brown ", "fox", "end"]);
+        assert_eq!(cursor, (4, 3), "at the end of the last line");
+        // ↑ moves by rows on screen once the box told its width.
+        a.set_width(6);
+        a.on_key(&k(KeyCode::Up));
+        assert_eq!(a.layout(6).1, (3, 3));
+        a.on_key(&k(KeyCode::Up));
+        assert_eq!(a.layout(6).1, (2, 3));
+        a.insert_str("X");
+        assert_eq!(a.text(), "the quick broXwn fox\nend");
+        a.set_width(0);
+        a.on_key(&k(KeyCode::Down));
+        assert_eq!(a.cursor(), (1, 3), "without a width, ↓ goes to the next line");
+    }
+
+    #[test]
+    fn typing_past_the_edge_wraps_the_cursor() {
+        let mut a = TextArea::default();
+        a.insert_str("hello world");
+        assert_eq!(a.layout(8).1, (1, 5), "'hello ' then 'world'");
     }
 
     #[test]

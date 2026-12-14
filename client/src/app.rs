@@ -21,6 +21,7 @@ pub use agents::MODELS;
 pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
+mod projects;
 mod mouse;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
@@ -127,6 +128,8 @@ pub enum Dialog {
     },
     /// Logging time on the card's tracker task (`U`).
     LogWork(Box<crate::worklog::LogForm>),
+    /// Switching to another project (`P`); `None` until the daemon sends the list.
+    Projects { list: Option<Vec<tasktrail_proto::ProjectEntry>>, index: usize },
     /// The keys, grouped; `scroll` is the first line shown.
     Help { scroll: u16 },
 }
@@ -263,7 +266,7 @@ impl App {
 
     /// The card's running dev server session.
     pub fn dev_session(&self, card: &str) -> Option<&SessionInfo> {
-        self.sessions.iter().find(|s| s.card.as_deref() == Some(card) && s.status.is_running())
+        self.sessions.iter().find(|s| s.card.as_deref() == Some(card) && s.status.is_running() && s.title.starts_with(tasktrail_proto::DEV_TITLE))
     }
 
     /// Selected row in column `col`.
@@ -278,7 +281,7 @@ impl App {
     }
 
     pub fn selected_session(&self) -> Option<&SessionInfo> {
-        self.sessions.get(self.selected)
+        self.project_sessions().get(self.selected).copied()
     }
 
     pub fn attached_info(&self) -> Option<&SessionInfo> {
@@ -296,6 +299,7 @@ impl App {
         match msg {
             DaemonMsg::Welcome { pid, .. } => self.daemon_pid = Some(pid),
 
+            DaemonMsg::Projects { list } => self.on_projects(list),
             DaemonMsg::ProjectOpened { project } => {
                 self.project = ProjectStatus::Open(Box::new(ProjectModel::new(project)));
                 self.fix_selection();
@@ -414,7 +418,7 @@ impl App {
                 self.setting_up = None;
                 let ws = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.clone());
                 let mut text = match ws {
-                    Some(w) => format!("{card} works on {}{}", w.branch, w.port.map(|p| format!(" · port {p}")).unwrap_or_default()),
+                    Some(w) => format!("{card} works on {}{} · c starts its Worker", w.branch, w.port.map(|p| format!(" · port {p}")).unwrap_or_default()),
                     None => format!("{card}'s workspace is ready"),
                 };
                 if !notes.is_empty() {
@@ -506,6 +510,9 @@ impl App {
             return self.on_key_moving(key);
         }
         self.message = None;
+        if key.code == KeyCode::Char('P') && !key.mods.ctrl && !key.mods.alt && matches!(self.screen, Screen::Board | Screen::Sessions) {
+            return self.open_projects();
+        }
         match self.screen {
             Screen::Sessions => self.on_key_sessions(key),
             Screen::Settings => self.on_key_settings(key),
@@ -883,6 +890,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::LogWork(_))) {
             return self.on_key_log_work(key);
         }
+        if matches!(self.dialog, Some(Dialog::Projects { .. })) {
+            return self.on_key_projects(key);
+        }
         if matches!(self.dialog, Some(Dialog::PickModel { .. })) {
             return self.on_key_model_dialog(key);
         }
@@ -900,7 +910,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1064,7 +1074,7 @@ impl App {
                 vec![]
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected + 1 < self.sessions.len() {
+                if self.selected + 1 < self.project_sessions().len() {
                     self.selected += 1;
                 }
                 vec![]
@@ -1150,13 +1160,14 @@ impl App {
             NewSession::Claude => (None, "Claude".to_string()),
             NewSession::Shell => (Some(vec![default_shell()]), "Shell".to_string()),
         };
-        let n = self.sessions.len() + 1;
+        let n = self.project_sessions().len() + 1;
         vec![Effect::Send(ClientMsg::StartSession {
             cmd,
             cwd: self.path.clone(),
             title: format!("{title} {n}"),
             cols: cols.max(20),
             rows: rows.max(5),
+            project: self.project_id(),
         })]
     }
 
@@ -1168,8 +1179,9 @@ impl App {
     }
 
     fn clamp_session(&mut self) {
-        if self.selected >= self.sessions.len() {
-            self.selected = self.sessions.len().saturating_sub(1);
+        let len = self.project_sessions().len();
+        if self.selected >= len {
+            self.selected = len.saturating_sub(1);
         }
     }
 
@@ -1206,6 +1218,7 @@ impl App {
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
             Some(Dialog::LogWork(_)) => return "Tab time · note · Enter log it in VivaOS · Esc cancel",
+            Some(Dialog::Projects { .. }) => return "↑↓ choose · Enter or 1-9 open it here · Esc cancel",
             Some(Dialog::Agent(f)) if f.editor.as_ref().is_some_and(|e| e.field == agents::EDIT_KIND) => return "←→ stories · issues · both · Tab next · Ctrl+S save the template · Esc back",
             Some(Dialog::Agent(f)) if f.editor.is_some() => return "Tab name · for · text · Ctrl+S save the template · Esc back",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_INSTRUCTION => return "your own words, first in the prompt (optional) · Tab template · Ctrl+S save prompt · Ctrl+R run · Esc cancel",
@@ -1216,7 +1229,7 @@ impl App {
                 return match f.tab {
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter next · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New => "←→ env · Enter create the worktree and start the Worker · ↑↓ field · Esc cancel",
+                    crate::work::WorkTab::New => "←→ env · Enter create the worktree (c then starts the Worker) · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::Existing => "Tab new branch · type to filter · ↑↓ select · Enter use it · Esc cancel",
                 }
             }
@@ -1230,7 +1243,7 @@ impl App {
         }
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
-            Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
+            Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · P projects · Esc board · q quit",
             Screen::Card => "p prompt · c agent · M model · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
@@ -1239,15 +1252,15 @@ impl App {
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) if self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos) => {
-                    "←→↑↓ move · Enter open · n new task · i import from VivaOS · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · s settings · ? help · q quit"
+                    "←→↑↓ move · Enter open · n new task · i import from VivaOS · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · P projects · s settings · ? help · q quit"
                 }
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move · Enter open · n new task · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · s settings · ? help · q quit"
+                    "←→↑↓ move · Enter open · n new task · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · P projects · s settings · ? help · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
-                    "i set up this repo · s settings · a agent sessions · q quit"
+                    "i set up this repo · P open a project · s settings · a agent sessions · q quit"
                 }
-                _ => "s settings · a agent sessions · q quit",
+                _ => "P open a project · s settings · a agent sessions · q quit",
             },
         }
     }
@@ -1260,7 +1273,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
         ("Enter", "open the card"),
         ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
-        ("a", "agent sessions (every agent, live)"),
+        ("a", "agent sessions of this project, live (the others are a P away)"),
+        ("P", "projects: switch this window to another project; agents everywhere keep running"),
         ("s", "settings: this project, all projects, linked groups"),
         ("?", "this help"),
         ("q", "quit (agents keep running)"),
@@ -1282,12 +1296,12 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("◌ / ⚠ on a card", "starting: the agent runs but hasn't shown work yet; no activity: it didn't start or went quiet (c opens it)"),
         ("V", "run the project's checks in the worktree (they also run when the Worker finishes; a failure goes back to it)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
-        ("L  (card view)", "Commit & log: the project's log action (/commit-log) in the Worker"),
+        ("L  (card view)", "Commit & log: the project's log action (/commit-log <task id>) in its own session on sonnet; it also runs by itself after a Worker turn that passes the checks"),
         ("Ctrl+]", "leave an agent's terminal"),
     ]),
     ("Branch & dev server", &[
         ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment); a worktree whose folder is gone is made again"),
-        ("W", "quick start: a new branch with last time's source, prefix and environment, its worktree, and the Worker, at once"),
+        ("W", "quick start: a new branch with last time's source, prefix and environment, and its worktree, at once (c then starts the Worker)"),
         ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
         ("r / x", "run / stop the task's dev server"),
         ("o", "open the task's dev server in the browser"),
@@ -1361,6 +1375,7 @@ pub(crate) mod tests {
             provider: None,
             card: None,
             role: None,
+            project: Some("p".into()),
         }
     }
 

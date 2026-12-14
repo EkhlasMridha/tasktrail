@@ -18,6 +18,9 @@ pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Wor
 /// Bumped when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 4;
 
+/// A card's dev server session is titled this, then the card id.
+pub const DEV_TITLE: &str = "dev · ";
+
 /// Longest line accepted from the other side, so a broken peer can't make us
 /// buffer without limit.
 pub const MAX_LINE: usize = 8 * 1024 * 1024;
@@ -47,6 +50,9 @@ pub enum ClientMsg {
         title: String,
         cols: u16,
         rows: u16,
+        /// The project open in the asking window: the session is listed with it.
+        #[serde(default)]
+        project: Option<ProjectId>,
     },
     /// Start receiving a session's screen: a full grid first, then changed rows.
     Attach { session: SessionId },
@@ -68,6 +74,8 @@ pub enum ClientMsg {
     /// `tasktrail init`: register the repo `path` is in as a project.
     InitProject { path: String, profile: Option<String> },
     CloseProject { project: ProjectId },
+    /// Every registered project, to switch to another (answered with Projects).
+    ListProjects,
     CreateCard { project: ProjectId, title: String, story: String },
     UpdateCard { project: ProjectId, card: CardId, title: Option<String>, story: Option<String> },
     /// Move to `board` at `index` (None: the bottom).
@@ -200,6 +208,8 @@ pub enum DaemonMsg {
     // --- projects, boards, cards (build step 2) ---
     /// The whole project, once, when it is opened. Changes follow as the messages below.
     ProjectOpened { project: ProjectView },
+    /// The registered projects, with their agents running now.
+    Projects { list: Vec<ProjectEntry> },
     /// The path is not in a git repo, or the repo is not a TaskTrail project yet.
     NoProject { path: String, repo_root: Option<String>, reason: String },
     ProjectInitialized { project: ProjectMeta, created: bool },
@@ -264,6 +274,19 @@ pub struct ProfileInfo {
     pub description: String,
 }
 
+/// A registered project, as the project switcher lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectEntry {
+    pub id: ProjectId,
+    pub name: String,
+    pub repo_path: String,
+    /// Its repo folder is there.
+    pub exists: bool,
+    /// Its sessions running now, and how many of them wait for the user.
+    pub running: u32,
+    pub waiting: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectView {
     pub meta: ProjectMeta,
@@ -290,6 +313,9 @@ pub struct SessionInfo {
     /// The card's agent role; `None` for a dev server or a plain session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
+    /// The project it belongs to; the session list shows only the open project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectId>,
 }
 
 /// An agent CLI as found on this machine (PLAN.md, section 19).

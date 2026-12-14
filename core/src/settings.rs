@@ -164,11 +164,28 @@ pub struct CommitSettings {
     pub tag: String,
     /// "Commit & log": a command or a Claude skill (`/name`).
     pub log_action: Option<String>,
+    /// Run the log action by itself when the Worker finishes and the checks pass (or
+    /// there are none), if the worktree has changes. The Worker then leaves committing to it.
+    pub auto: bool,
+    /// The Claude model a skill action runs on, in its own session (empty: Claude's default).
+    pub model: String,
 }
 
 impl Default for CommitSettings {
     fn default() -> Self {
-        CommitSettings { tag: "#{id}: ".into(), log_action: None }
+        CommitSettings { tag: "#{id}: ".into(), log_action: None, auto: true, model: "sonnet".into() }
+    }
+}
+
+impl CommitSettings {
+    /// The log action, when one is set.
+    pub fn action(&self) -> Option<&str> {
+        self.log_action.as_deref().map(str::trim).filter(|a| !a.is_empty())
+    }
+
+    /// The Worker leaves committing to the log action, which runs when it finishes.
+    pub fn commits_for_worker(&self) -> bool {
+        self.auto && self.action().is_some()
     }
 }
 

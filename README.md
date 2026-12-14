@@ -133,7 +133,7 @@ On the board:
 1. Press **`n`** to create a task. Give it a title and a story.
 2. Press **`p`** to prepare its prompt, then **Ctrl+S**. The card shows **● ready**.
 3. Press **`c`** and **Enter** to run the **Planner**. It writes a plan for the task.
-4. Press **Shift+→** to move the card to **Work in Progress**. Choose the source branch, and TaskTrail creates the task's branch and worktree. The **Worker** starts on the plan.
+4. Press **Shift+→** to move the card to **Work in Progress**. Choose the source branch, and TaskTrail creates the task's branch and worktree. Press **`c`** to start the **Worker** on the plan.
 5. When the Worker finishes, the card moves to **Review**. Check the work, then move the card onto a destination branch column to merge it.
 
 Press **`?`** at any time for the full list of keys.
@@ -172,10 +172,10 @@ Planning ──► Work in Progress ◄──► Review ──► destination br
    - **New branch + worktree:** pick the branch to start from (your own checked-out branch is tagged *your checkout*), then the prefix and environment. The part after `@` is the task number, so TK-0084 becomes `feature/dev@tk-0084`. TaskTrail creates the branch and a worktree; your checkout is left as it is.
    - **Existing branch:** pick a branch that already exists.
 
-   The Planner stops and the **Worker** starts on the plan, inside the worktree. The card shows each step: creating the worktree, then *starting* until the Worker shows its first sign of work, then working.
+   The Planner stops. The **Worker** doesn't start by itself: press **`c`** when you want it to work on the plan, inside the worktree. The card shows each step: creating the worktree, then *starting* until the Worker shows its first sign of work, then working.
 
-   **`W`** (quick start) does all of this in one key, with the source, prefix and environment you used last time. It asks only when it can't: the first time in a project, or when that branch name is taken.
-3. **Review.** When the Worker finishes its turn, the card moves to **Review** by itself, and the project's checks run in the worktree (see [Checks](#checks)). If you answer the Worker, or start it again, the card goes back to **Work in Progress**. You can also move cards between these two columns yourself.
+   **`W`** (quick start) creates the branch and worktree in one key, with the source, prefix and environment you used last time. It asks only when it can't: the first time in a project, or when that branch name is taken.
+3. **Review.** When the Worker finishes its turn, the card moves to **Review** by itself, and the project's checks run in the worktree (see [Checks](#checks)). If they pass and the worktree has changes, **Commit & log** runs by itself (see [Committing](#committing)). If you answer the Worker, or start it again, the card goes back to **Work in Progress**. You can also move cards between these two columns yourself.
 4. **Merge.** Move the card onto a destination branch column to merge its branch there.
 
 > **Note:** Once a task has its branch, it can't return to Planning. Move it to Review instead. A task that never got a branch can move anywhere.
@@ -209,7 +209,8 @@ A card is **● ready** once its prompt has been saved with a template and the c
 
 - **`c`** opens the card's agent if it is running. Otherwise it opens the **Run agent** panel, where you choose the provider, model and prompt. **Enter** or **Ctrl+R** starts the agent.
 - Inside an agent's terminal, every key goes to the agent. Press **Ctrl+]** to go back.
-- **`a`** lists all agent sessions with their status. Sessions keep running when TaskTrail is closed.
+- **`a`** lists the open project's sessions with their status. Sessions keep running when TaskTrail is closed.
+- **`P`** switches this window to another project. The list shows each project's running and waiting sessions; **Enter** (or its number) opens it here. Agents in every project keep running, and their notifications still appear.
 - **`M`** changes the model of the card's agent. The choice also becomes that provider's default for the role.
 - Starting an agent that has run before **resumes its earlier conversation**, as long as the provider and model are the same.
 - When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
@@ -225,6 +226,14 @@ Set **Settings → This project → Check command** (`checks.command`) to what s
 - A failure goes back to the Worker as its next prompt, pointing at the output in the card's `checks.log`, up to `checks.retries` times in a row (default 2). After that, the card waits in Review with the failure on it.
 - Without a check command, the card still shows the size of the change.
 - **`V`** runs the checks again by hand. The card view (**Enter**) shows the last lines of a failure.
+
+#### Committing
+
+With **Commit & log action** set to a Claude skill such as `/commit-log` (`commit.log_action`), the Worker doesn't commit. Its prompt tells it to leave that to TaskTrail. When a Worker turn passes the checks and the worktree has changes:
+
+- TaskTrail runs `/commit-log <task id>` (for example `/commit-log TK-0084`) in its own Claude session in the worktree, on the **Commit & log model** (`commit.model`, default `sonnet`). The task id is passed in, so the commit is tagged `#TK-0084: …` even if the branch name doesn't say it.
+- **`L`** (card view) runs the same session by hand.
+- Turn **Commit & log after the Worker** (`commit.auto`) off to commit only by hand; the Worker then commits as it goes, as before.
 
 ### AI providers
 
@@ -285,7 +294,8 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `↑ ↓` / `k j` | Previous / next card (`g` / `G`: first / last) |
 | `Enter` | Open the card |
 | `/` | Filter by title or id. `in:<branch>` / `-in:<branch>` filter by branch. `Esc` clears. |
-| `a` | Agent sessions |
+| `a` | Agent sessions of the open project |
+| `P` | Projects: switch this window to another project |
 | `s` | Settings: this project, all projects, linked groups |
 | `?` | Help |
 | `q` | Quit (agents keep running) |
@@ -412,7 +422,9 @@ tasktrail config show
 | `dev.command` | — | The dev server command. `{port}` is replaced, e.g. `"yarn dev -p {port}"`. |
 | `install` | — | Run once in a new worktree, before the dev server. Example: `"yarn install"`. |
 | `commit.tag` | `#{id}: ` | Prefix added to commit messages in a task's branch. |
-| `commit.log_action` | — | What **`L`** runs in the Worker, e.g. a `/commit-log` skill. |
+| `commit.log_action` | — | What **`L`** runs, and what runs after a Worker turn that passes the checks, e.g. a `/commit-log` skill. |
+| `commit.auto` | `true` | Run the log action by itself after the Worker (the Worker then doesn't commit). |
+| `commit.model` | `sonnet` | The Claude model a skill action runs on, in its own session. |
 | `checks.command` | — | Runs in the worktree when the Worker finishes, e.g. `"npm run lint && npx tsc --noEmit"`. |
 | `checks.retries` | `2` | How many times in a row a failure goes back to the Worker (`0`: never). |
 | `adapter` | `none` | `none` for local tasks only, or `vivaos`. |

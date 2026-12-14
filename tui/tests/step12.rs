@@ -141,6 +141,7 @@ fn worker_status_checks_time_and_missing_worktrees() {
         // Checks that fail, sent back to the Worker once.
         let mut settings = view.meta.settings.clone();
         settings.checks.command = Some("echo lint: a.ts has an error && exit 1".into());
+        settings.commit.log_action = Some("/commit-log".into());
         settings.checks.retries = 1;
         c.link.send(ClientMsg::SetProjectSettings { project: p.clone(), settings: Box::new(settings) });
         next(&mut c, "settings saved", |m| matches!(m, DaemonMsg::ProjectChanged { project } if project.settings.checks.retries == 1)).await;
@@ -150,11 +151,14 @@ fn worker_status_checks_time_and_missing_worktrees() {
         let id = card.id;
         let card_dir = data.join("projects").join(&p).join("cards").join(&id);
 
-        // The worktree, then the Worker by itself: "starting" until its first hook.
+        // The worktree, then the Worker: "starting" until its first hook.
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/check-me".into(), prefix: "feature".into() };
         c.link.send(ClientMsg::StartWork { project: p.clone(), card: id.clone(), choice });
-        let DaemonMsg::SessionChanged { info: worker } = next(&mut c, "Worker", |m| {
-            matches!(m, DaemonMsg::SessionChanged { info } if info.role == Some(AgentRole::Worker))
+        // The worktree is made; the Worker waits for the user to start it.
+        next(&mut c, "WorkDone", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 100, rows: 30 });
+        let DaemonMsg::SessionStarted { info: worker } = next(&mut c, "Worker", |m| {
+            matches!(m, DaemonMsg::SessionStarted { info } if info.role == Some(AgentRole::Worker))
         })
         .await
         else {
@@ -162,6 +166,9 @@ fn worker_status_checks_time_and_missing_worktrees() {
         };
         assert_eq!(worker.status, AgentStatus::Starting, "no hook yet: not working");
         wait_calls(&log, 1).await;
+        // It leaves committing to Commit & log.
+        let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&worker.id).join("prompt.md")).unwrap();
+        assert!(prompt.contains("Don't commit") && prompt.contains("/commit-log"), "{prompt}");
         let mine = id.clone();
         let agent_is = move |status: AgentStatus| {
             let id = mine.clone();
@@ -197,6 +204,7 @@ fn worker_status_checks_time_and_missing_worktrees() {
         // By hand (V), with checks that pass.
         let mut settings = view.meta.settings.clone();
         settings.checks.command = Some("exit 0".into());
+        settings.commit.log_action = Some("/commit-log".into());
         c.link.send(ClientMsg::SetProjectSettings { project: p.clone(), settings: Box::new(settings) });
         next(&mut c, "settings saved", |m| matches!(m, DaemonMsg::ProjectChanged { project } if project.settings.checks.command.as_deref() == Some("exit 0"))).await;
         c.link.send(ClientMsg::RunChecks { project: p.clone(), card: id.clone() });
@@ -205,11 +213,33 @@ fn worker_status_checks_time_and_missing_worktrees() {
             matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.checks.as_ref().is_some_and(|k| k.state == CheckState::Passed))
         })
         .await;
+        assert!(!calls(&log).iter().any(|l| l.contains("/commit-log")), "checks run by hand don't commit");
+
+        // A turn that passes with changes: Commit & log runs on sonnet, given the task id.
+        let tree = std::path::PathBuf::from(card.workspace.as_ref().unwrap().worktree.clone());
+        std::fs::write(tree.join("feature.txt"), "done\n").unwrap();
+        hook(&worker.id, r#"{"hook_event_name":"UserPromptSubmit","prompt":"again"}"#);
+        hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let commit_call = loop {
+            if let Some(l) = calls(&log).into_iter().find(|l| l.contains("/commit-log")) {
+                break l;
+            }
+            assert!(Instant::now() < deadline, "no Commit & log: {:?}", calls(&log));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        assert!(commit_call.contains(&format!("/commit-log {id}")) && commit_call.contains("--model sonnet"), "{commit_call}");
+        assert!(timeline().contains("Commit & log (after the Worker)"), "{}", timeline());
 
         // The worktree folder goes away: the card says so, and w makes it again.
-        c.link.send(ClientMsg::KillSession { session: worker.id.clone() });
-        next(&mut c, "Worker gone", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.id == worker.id && !info.status.is_running())).await;
-        let tree = std::path::PathBuf::from(card.workspace.as_ref().unwrap().worktree.clone());
+        // Every session in the worktree stops first (Windows keeps a folder in use).
+        c.link.send(ClientMsg::ListSessions);
+        let DaemonMsg::Sessions { list } = next(&mut c, "Sessions", |m| matches!(m, DaemonMsg::Sessions { .. })).await else { unreachable!() };
+        for s in list.iter().filter(|s| s.card.as_deref() == Some(id.as_str()) && s.status.is_running()) {
+            c.link.send(ClientMsg::KillSession { session: s.id.clone() });
+            let sid = s.id.clone();
+            next(&mut c, "session gone", move |m| matches!(m, DaemonMsg::SessionChanged { info } if info.id == sid && !info.status.is_running())).await;
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
         while tree.exists() {
             let _ = std::fs::remove_dir_all(&tree);

@@ -96,6 +96,7 @@ async fn sessions_outlive_windows_hooks_update_status_and_the_daemon_exits() {
         title: "shell".into(),
         cols: 100,
         rows: 30,
+        project: None,
     });
     let DaemonMsg::SessionStarted { info } = next(&mut a, "session start", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await else {
         unreachable!()
@@ -185,6 +186,7 @@ async fn claude_runs_in_a_daemon_session() {
         title: "claude".into(),
         cols: 120,
         rows: 40,
+        project: None,
     });
     let DaemonMsg::SessionStarted { info } = next(&mut c, "session start", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await else {
         unreachable!()

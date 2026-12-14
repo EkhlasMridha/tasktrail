@@ -244,6 +244,7 @@ impl App {
             Some(Dialog::PickModel { index, .. } | Dialog::PickProfile { index, .. } | Dialog::AlsoOpen { index, .. }) => *index = i,
             Some(Dialog::MergeChoice { index, .. }) => *index = i.min(1),
             Some(Dialog::AddColumn(f)) => f.selected = i,
+            Some(Dialog::Projects { list, index }) => *index = i.min(list.as_ref().map_or(0, Vec::len).saturating_sub(1)),
             Some(Dialog::Work(f)) if f.tab == WorkTab::New => {
                 f.source = i.min(f.source_matches().len().saturating_sub(1));
                 f.field = NewField::Source;
@@ -258,7 +259,7 @@ impl App {
             Some(_) => {}
             None => match self.screen {
                 Screen::Settings => self.settings.row = i.min(self.settings_len().saturating_sub(1)),
-                Screen::Sessions => self.selected = i.min(self.sessions.len().saturating_sub(1)),
+                Screen::Sessions => self.selected = i.min(self.project_sessions().len().saturating_sub(1)),
                 _ => {}
             },
         }

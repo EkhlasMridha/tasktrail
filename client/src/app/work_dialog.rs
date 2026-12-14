@@ -156,7 +156,7 @@ impl App {
             KeyCode::Char('v') => ClientMsg::OpenWorkspace { project, card, target: OpenTarget::Editor },
             KeyCode::Char('V') => ClientMsg::RunChecks { project, card },
             KeyCode::Char('l') => {
-                return match self.sessions.iter().rev().find(|s| s.card.as_deref() == Some(&card)) {
+                return match self.sessions.iter().rev().find(|s| s.card.as_deref() == Some(&card) && s.title.starts_with(tasktrail_proto::DEV_TITLE)) {
                     Some(s) => {
                         let id = s.id.clone();
                         self.open_session(id)

@@ -381,9 +381,11 @@ fn draw_popup(frame: &mut Frame, v: &ResolverView, p: &ResPopup, area: Rect, hit
             let block = popup_block(&title, ACCENT);
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
-            let (row, col) = text.cursor();
+            let width = crate::ui::wrap_width(inner);
+            text.set_width(width);
+            let (rows, (row, col)) = text.layout(width);
             let skip = row.saturating_sub(inner.height.saturating_sub(1) as usize);
-            let shown: Vec<Line> = text.lines().into_iter().skip(skip).map(|l| Line::raw(format!(" {l}"))).collect();
+            let shown: Vec<Line> = rows.into_iter().skip(skip).map(|r| Line::raw(format!(" {}", r.text))).collect();
             frame.render_widget(Paragraph::new(Text::from(shown)).bg(Color::Indexed(235)), inner);
             let (x, y) = (1 + col as u16, (row - skip) as u16);
             if x < inner.width && y < inner.height {

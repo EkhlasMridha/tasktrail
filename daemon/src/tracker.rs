@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use tasktrail_core::model::{now, TaskKind, Tracker};
 use tasktrail_core::settings::Adapter;
-use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, StatusRule};
+use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, SessionId, StatusRule};
 use tasktrail_vivaos::{rules, tracker, Fetched, Hit, NewStory, Vivasync, ADAPTER};
 use tracing::{info, warn};
 
@@ -218,13 +218,25 @@ impl Daemon {
         Ok(())
     }
 
-    /// "Commit & log" (PLAN.md, Step 8): only when the user asks. A Claude skill (`/name`)
-    /// goes to the card's running Worker, or to a short session in the worktree; any other
-    /// action runs as a command there.
+    /// "Commit & log" (PLAN.md, Step 8) when the user asks (`L`): opens its session.
     fn commit_and_log(&mut self, client: ClientId, project: &str, card: &str, cols: u16, rows: u16) -> Result<()> {
+        let id = self.start_commit_log(project, card, cols, rows, "by hand")?;
+        let info = self.sessions[&id].info.clone();
+        self.send(client, &DaemonMsg::SessionStarted { info });
+        Ok(())
+    }
+
+    /// Runs the project's log action in the card's worktree: a Claude skill (`/name`) in
+    /// its own Claude session on the commit model, given the task id so the commit is
+    /// tagged with it; any other action as a command. A run already going is returned.
+    pub(crate) fn start_commit_log(&mut self, project: &str, card: &str, cols: u16, rows: u16, why: &str) -> Result<SessionId> {
+        let key = format!("{project}/{card}");
+        if let Some(id) = self.commit_runs.get(&key).filter(|id| self.sessions.get(*id).is_some_and(|s| s.pty.is_some())) {
+            return Ok(id.clone());
+        }
         let p = self.project_mut(project)?;
-        let action = p.state.meta.settings.commit.log_action.clone().filter(|a| !a.trim().is_empty());
-        let Some(action) = action else {
+        let commit = p.state.meta.settings.commit.clone();
+        let Some(action) = commit.action().map(str::to_string) else {
             bail!("no \"Commit & log\" action is set for this project (Settings → commit)");
         };
         let meta = p.state.cards.get(card).cloned().with_context(|| format!("no card {card}"))?;
@@ -232,50 +244,44 @@ impl Daemon {
             bail!("{card} has no worktree: move it to Work in Progress first");
         };
         let store = self.store.clone();
-        let action = action.trim().to_string();
-        let what = format!("Commit & log: {action}");
-        timeline(&store, project, card, now(), "commit-log", &what);
-        if action.starts_with('/') {
-            // A Claude skill: the Worker runs it when it is Claude; else a Claude session does.
-            let worker = self.agent_session(card, tasktrail_core::model::AgentRole::Worker);
-            let worker = worker.filter(|s| self.sessions.get(s).is_some_and(|s| s.info.provider == Some(tasktrail_proto::Provider::Claude)));
-            if let Some(session) = worker {
-                if let Some(pty) = self.sessions.get(&session).and_then(|s| s.pty.as_ref()) {
-                    let _ = pty.input.send(action.clone().into_bytes());
-                    let _ = pty.input.send(b"\r".to_vec());
-                }
-                info!(project, card, session, "commit & log sent to the Worker");
-                self.send(client, &DaemonMsg::OpenSession { session });
-                return Ok(());
+        let code = meta.code().to_string();
+        let id = if action.starts_with('/') {
+            let model = commit.model.trim().to_string();
+            if let Some(why) = tasktrail_core::settings::model_problem(&model) {
+                bail!("the Commit & log model: {why}");
             }
-            let role = tasktrail_core::model::AgentRole::Worker;
-            let global = self.store.global_settings();
-            let on_claude = meta.providers.get(&role).copied().unwrap_or(global.provider) == tasktrail_proto::Provider::Claude;
-            let model = meta.models.get(&role).cloned().filter(|_| on_claude).unwrap_or(global.models.worker);
+            // The task id as the skill's input: the commit gets it whatever the branch says.
+            let prompt = format!("{action} {code}");
             let extra = SessionExtra {
                 env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
+                project: Some(project.to_string()),
                 card: Some(card.to_string()),
                 role: None,
                 agent: Some(crate::providers::AgentLaunch {
                     provider: tasktrail_proto::Provider::Claude,
                     session_id: crate::providers::new_session_id(tasktrail_proto::Provider::Claude),
                     resume: false,
-                    model: Some(model),
+                    model: Some(model.clone()).filter(|m| !m.is_empty()),
                     add_dir: None,
-                    prompt: Some(action),
+                    prompt: Some(prompt.clone()),
                 }),
             };
-            let id = self.start_session(None, Some(ws.worktree.clone()), format!("{} Commit & log · {}", meta.code(), meta.title), cols, rows, extra)?;
-            let info = self.sessions[&id].info.clone();
-            self.send(client, &DaemonMsg::SessionStarted { info });
-            return Ok(());
-        }
-        let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action];
-        let extra = SessionExtra { env: vec![("TASKTRAIL_CARD".into(), meta.code().to_string())], card: Some(card.to_string()), role: None, agent: None };
-        let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{} Commit & log", meta.code()), cols, rows, extra)?;
+            let id = self.start_session(None, Some(ws.worktree.clone()), format!("{code} Commit & log · {}", meta.title), cols, rows, extra)?;
+            let on = if model.is_empty() { "Claude's default model".to_string() } else { model };
+            timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {prompt} on {on}"));
+            id
+        } else {
+            let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action.clone()];
+            let extra = SessionExtra { env: vec![("TASKTRAIL_CARD".into(), code.clone())], project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
+            let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{code} Commit & log"), cols, rows, extra)?;
+            timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {action}"));
+            id
+        };
+        info!(project, card, session = id, why, "commit & log started");
+        self.commit_runs.insert(key, id.clone());
         let info = self.sessions[&id].info.clone();
-        self.send(client, &DaemonMsg::SessionStarted { info });
-        Ok(())
+        self.broadcast_ui(&DaemonMsg::SessionChanged { info });
+        Ok(id)
     }
 
     fn rules_path(&self) -> Result<PathBuf> {

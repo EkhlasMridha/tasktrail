@@ -36,7 +36,7 @@ async fn bench(lines: u32) -> Result<()> {
     } else {
         vec![shell.to_string()]
     };
-    c.link.send(ClientMsg::StartSession { cmd: Some(cmd), cwd: None, title: "bench".into(), cols: COLS, rows: ROWS });
+    c.link.send(ClientMsg::StartSession { cmd: Some(cmd), cwd: None, title: "bench".into(), cols: COLS, rows: ROWS, project: None });
     let session = match wait_for(&mut c, Duration::from_secs(10), |m| {
         matches!(m, DaemonMsg::SessionStarted { .. } | DaemonMsg::Error { .. })
     })
