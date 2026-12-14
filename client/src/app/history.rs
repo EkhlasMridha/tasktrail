@@ -1,0 +1,154 @@
+//! A card's agent sessions (PLAN.md, 23.5): `H` in the card view lists every run of its
+//! agents; Enter shows one's output, `c` goes back to it.
+
+use tasktrail_proto::{CardId, ClientMsg};
+
+use super::{App, Dialog, Effect};
+use crate::keys::{Key, KeyCode};
+
+impl App {
+    /// The card's sessions, newest first.
+    pub fn card_sessions(&self, card: &str) -> Vec<tasktrail_core::model::SessionRecord> {
+        let mut list = self.model().and_then(|m| m.cards.get(card)).map(|c| c.sessions.clone()).unwrap_or_default();
+        list.reverse();
+        list
+    }
+
+    /// `H` in the card view.
+    pub(super) fn open_sessions(&mut self, card: CardId) -> Vec<Effect> {
+        if self.card_sessions(&card).is_empty() {
+            self.message = Some(format!("No agent has run on {card} yet."));
+            return vec![];
+        }
+        self.dialog = Some(Dialog::Sessions { card, index: 0 });
+        vec![]
+    }
+
+    pub(super) fn on_key_card_history(&mut self, key: Key) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        match self.dialog.clone() {
+            Some(Dialog::Sessions { card, index }) => {
+                let list = self.card_sessions(&card);
+                let last = list.len().saturating_sub(1);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => self.dialog = Some(Dialog::Sessions { card, index: index.saturating_sub(1) }),
+                    KeyCode::Down | KeyCode::Char('j') => self.dialog = Some(Dialog::Sessions { card, index: (index + 1).min(last) }),
+                    KeyCode::Enter => {
+                        let Some(s) = list.get(index) else { return vec![] };
+                        let n = s.n;
+                        let title = format!("{card} · {} session {n}", s.role.name());
+                        self.dialog = Some(Dialog::SessionLog { card: card.clone(), n, title, text: None, scroll: 0 });
+                        return vec![Effect::Send(ClientMsg::GetSessionLog { project, card, n })];
+                    }
+                    KeyCode::Char('c') => {
+                        let Some(s) = list.get(index) else { return vec![] };
+                        if s.session_id.is_empty() {
+                            self.message = Some(format!("Session {} can't be resumed: its CLI never told its session id.", s.n));
+                            return vec![];
+                        }
+                        let n = s.n;
+                        self.dialog = None;
+                        let (cols, rows) = self.term_area;
+                        self.message = Some(format!("Going back to session {n}…"));
+                        return vec![Effect::Send(ClientMsg::ResumeSession { project, card, n, cols, rows })];
+                    }
+                    _ => self.dialog = None,
+                }
+            }
+            Some(Dialog::SessionLog { card, n, title, text, scroll }) => {
+                let lines = match &text {
+                    Some(Ok(t)) => t.lines().count() as u16,
+                    _ => 0,
+                };
+                let scroll = match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => scroll.saturating_add(1).min(lines),
+                    KeyCode::PageUp => scroll.saturating_sub(20),
+                    KeyCode::PageDown | KeyCode::Char(' ') => scroll.saturating_add(20).min(lines),
+                    KeyCode::Home | KeyCode::Char('g') => 0,
+                    KeyCode::End | KeyCode::Char('G') => lines.saturating_sub(10),
+                    KeyCode::Char('r') => {
+                        self.dialog = Some(Dialog::SessionLog { card: card.clone(), n, title, text: None, scroll });
+                        return vec![Effect::Send(ClientMsg::GetSessionLog { project, card, n })];
+                    }
+                    _ => {
+                        // Back to the list, on this session.
+                        let index = self.card_sessions(&card).iter().position(|s| s.n == n).unwrap_or(0);
+                        self.dialog = Some(Dialog::Sessions { card, index });
+                        return vec![];
+                    }
+                };
+                self.dialog = Some(Dialog::SessionLog { card, n, title, text, scroll });
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// A session's output arrived: shown from its end, where the agent finished.
+    pub(super) fn on_session_log(&mut self, card: CardId, n: u32, text: Result<String, String>) {
+        if let Some(Dialog::SessionLog { card: c, n: m, text: shown, scroll, .. }) = &mut self.dialog {
+            if *c == card && *m == n {
+                let lines = text.as_ref().map(|t| t.lines().count() as u16).unwrap_or(0);
+                *scroll = if shown.is_none() { lines.saturating_sub(30) } else { (*scroll).min(lines) };
+                *shown = Some(text);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::open_app;
+    use super::*;
+    use tasktrail_core::model::{AgentRole, AgentStatus, CardMeta, Provider, SessionRecord};
+    use tasktrail_proto::DaemonMsg;
+
+    fn sent(effects: &[Effect]) -> Vec<&ClientMsg> {
+        effects.iter().filter_map(|e| if let Effect::Send(m) = e { Some(m) } else { None }).collect()
+    }
+
+    fn app_with_card(f: impl FnOnce(&mut CardMeta)) -> (App, CardId) {
+        let (mut app, p) = open_app(&["a"]);
+        let mut card = p.cards.values().next().unwrap().clone();
+        f(&mut card);
+        let id = card.id.clone();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card });
+        (app, id)
+    }
+
+    fn run(n: u32, role: AgentRole) -> SessionRecord {
+        SessionRecord {
+            n,
+            role,
+            provider: Provider::Claude,
+            model: "opus".into(),
+            session_id: format!("id{n}"),
+            started_at: 1,
+            ended_at: Some(2),
+            outcome: Some(AgentStatus::Done),
+            last: None,
+            resumed: false,
+            blocked: 0,
+            moves: vec![],
+            transcript: None,
+        }
+    }
+
+    #[test]
+    fn lists_sessions_newest_first_and_opens_or_resumes_one() {
+        let (mut app, card) = app_with_card(|c| c.sessions = vec![run(1, AgentRole::Planner), run(2, AgentRole::Worker)]);
+        app.open_sessions(card.clone());
+        assert!(matches!(&app.dialog, Some(Dialog::Sessions { index: 0, .. })));
+        assert_eq!(app.card_sessions(&card)[0].n, 2);
+        let effects = app.on_key_card_history(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetSessionLog { n: 2, .. }]), "{effects:?}");
+        app.on_session_log(card.clone(), 2, Ok("a\nb\n".into()));
+        assert!(matches!(&app.dialog, Some(Dialog::SessionLog { text: Some(Ok(_)), .. })));
+        app.on_key_card_history(Key::plain(KeyCode::Esc));
+        app.on_key_card_history(Key::plain(KeyCode::Down));
+        let effects = app.on_key_card_history(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::ResumeSession { n: 1, .. }]), "{effects:?}");
+        assert!(app.dialog.is_none());
+    }
+}

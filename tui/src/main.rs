@@ -53,6 +53,15 @@ enum Command {
     },
     /// Open Codex once with TaskTrail's hooks, to trust them with /hooks.
     CodexHooks,
+    /// The agent directory for a card: each agent's board, job and rules, and what it
+    /// did on the card (sessions, plan, commits). Agents run it when they need it.
+    Team {
+        /// The card (default: the agent's own card, from TASKTRAIL_CARD).
+        card: Option<String>,
+        /// The project id (default: the agent's, else the current folder's).
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Show the version and build (the same as --version).
     Version,
     /// Open TaskTrail on a link (what notification clicks run).
@@ -225,6 +234,7 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Show }) => tools::rules_show(),
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
+        Some(Command::Team { card, project }) => tools::team(card, project),
         Some(Command::Daemon { action: DaemonAction::Status }) => tools::daemon_status(),
         Some(Command::Daemon { action: DaemonAction::Stop }) => tools::daemon_stop(),
         Some(Command::Hook { args }) => match args.split_first() {

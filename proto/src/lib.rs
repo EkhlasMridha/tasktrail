@@ -17,7 +17,7 @@ pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -128,6 +128,11 @@ pub enum ClientMsg {
     /// (answered with SessionStarted, which opens it). A Worker over the "agents at once"
     /// limit waits in the queue instead (answered with AgentQueued; PLAN.md, section 22).
     StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
+    /// Go back to one of the card's earlier agent sessions (`n`, PLAN.md 23.5): the card
+    /// takes that session's CLI and model for its role, then it starts as StartAgent does.
+    ResumeSession { project: ProjectId, card: CardId, n: u32, cols: u16, rows: u16 },
+    /// The text of an agent session's output (answered with SessionLog).
+    GetSessionLog { project: ProjectId, card: CardId, n: u32 },
     /// The card's prompt (PLAN.md, section 20): the user's instruction (optional) and the
     /// template (`None`: the default for the card's kind), used from its agent's next
     /// start. Saving it with a template on a card with a story makes the card ready.
@@ -253,6 +258,8 @@ pub enum DaemonMsg {
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+    /// One agent session's output as text, or why it can't be read.
+    SessionLog { project: ProjectId, card: CardId, n: u32, text: Result<String, String> },
     /// What cleaning up the card would do, and what stops it.
     CleanupPlan { project: ProjectId, card: CardId, steps: Vec<String>, blocked: Vec<String> },
     /// A VivaOS card could not be loaded: its tile goes from the board.

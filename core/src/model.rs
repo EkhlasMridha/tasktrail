@@ -222,6 +222,151 @@ pub struct CardMeta {
     /// higher first, then first come, first served (PLAN.md, section 22).
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     pub priority: Priority,
+    /// Every run of an agent on the card, oldest first (PLAN.md, 23.5): `agents` keeps
+    /// only the latest per role, for its status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionRecord>,
+    /// The card's own commits, oldest first, whichever branch it works on (PLAN.md, 23.5).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commits: Vec<CommitRecord>,
+}
+
+/// One run of an agent CLI on a card: started (or resumed) until its process ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionRecord {
+    /// 1, 2, 3… on the card; its output is in `sessions/<n>.log` in the card's folder.
+    pub n: u32,
+    pub role: AgentRole,
+    #[serde(default)]
+    pub provider: Provider,
+    #[serde(default)]
+    pub model: String,
+    /// The CLI's own session id (empty until Codex tells it).
+    #[serde(default)]
+    pub session_id: String,
+    pub started_at: u64,
+    /// `None` while it runs (or until a restart finds it gone).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// How it ended: done, failed or interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<AgentStatus>,
+    /// The last thing it said or did, when it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<String>,
+    /// It went on with an earlier session of the same CLI.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resumed: bool,
+    /// Steps the user's rules stopped.
+    #[serde(default, skip_serializing_if = "is_zero32")]
+    pub blocked: u32,
+    /// Boards it moved the card to.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moves: Vec<String>,
+    /// The CLI's own transcript file, when its hooks tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+}
+
+impl SessionRecord {
+    pub fn running(&self) -> bool {
+        self.ended_at.is_none()
+    }
+
+    /// The file of its output, in the card's `sessions` folder.
+    pub fn log_name(&self) -> String {
+        format!("{}.log", self.n)
+    }
+
+    /// The raw terminal output it is read from.
+    pub fn raw_name(&self) -> String {
+        format!("{}.raw", self.n)
+    }
+
+    /// "Done", "Failed", "running".
+    pub fn outcome_text(&self) -> &'static str {
+        match (&self.outcome, self.running()) {
+            (_, true) => "running",
+            (Some(AgentStatus::Done), _) => "done",
+            (Some(AgentStatus::Failed), _) => "failed",
+            (Some(AgentStatus::Interrupted), _) => "interrupted",
+            _ => "ended",
+        }
+    }
+}
+
+/// A commit of the card's, as TaskTrail last saw it on the card's branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRecord {
+    pub hash: String,
+    pub subject: String,
+    /// Its commit time.
+    #[serde(default)]
+    pub at: u64,
+    /// No longer on the branch (amended, rebased away or reset): kept for the record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+impl CardMeta {
+    /// The number the next session gets.
+    pub fn next_session(&self) -> u32 {
+        self.sessions.iter().map(|s| s.n).max().unwrap_or(0) + 1
+    }
+
+    pub fn session(&self, n: u32) -> Option<&SessionRecord> {
+        self.sessions.iter().find(|s| s.n == n)
+    }
+
+    pub fn session_mut(&mut self, n: u32) -> Option<&mut SessionRecord> {
+        self.sessions.iter_mut().find(|s| s.n == n)
+    }
+
+    /// The commits still on its branch.
+    pub fn live_commits(&self) -> impl Iterator<Item = &CommitRecord> {
+        self.commits.iter().filter(|c| !c.gone)
+    }
+
+    /// Takes in the commits found on the branch now (oldest first): new ones are added,
+    /// ones no longer found are marked gone, never dropped. True when anything changed.
+    pub fn take_commits(&mut self, found: &[CommitRecord]) -> bool {
+        let mut changed = false;
+        for c in &mut self.commits {
+            let gone = !found.iter().any(|f| f.hash == c.hash);
+            if c.gone != gone {
+                c.gone = gone;
+                changed = true;
+            }
+        }
+        for f in found {
+            if !self.commits.iter().any(|c| c.hash == f.hash) {
+                self.commits.push(CommitRecord { gone: false, ..f.clone() });
+                changed = true;
+            }
+        }
+        changed
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` (UTC) from Unix seconds.
+pub fn utc_time(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let (h, m) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
+    // Civil date from days since 1970 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
+}
+
+fn is_zero32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// A card's priority in the Worker queue (PLAN.md, section 22). Cards start at Normal.
@@ -714,6 +859,21 @@ pub fn new_task_id() -> CardId {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_cards_commits_are_kept_and_gone_ones_marked() {
+        let c = |h: &str| CommitRecord { hash: h.into(), subject: format!("#TT-1: {h}"), at: 1, gone: false };
+        let mut card: CardMeta = serde_json::from_str(r#"{"id":"TT-1","title":"t","stage":"planning","home_board":"planning","created_at":0,"updated_at":0}"#).unwrap();
+        assert!(card.take_commits(&[c("a"), c("b")]));
+        assert!(!card.take_commits(&[c("a"), c("b")]), "nothing new");
+        // "b" was amended into "b2": the old hash stays, marked gone.
+        assert!(card.take_commits(&[c("a"), c("b2")]));
+        let kept: Vec<(&str, bool)> = card.commits.iter().map(|x| (x.hash.as_str(), x.gone)).collect();
+        assert_eq!(kept, [("a", false), ("b", true), ("b2", false)]);
+        assert_eq!(card.live_commits().count(), 2);
+        let json = serde_json::to_string(&card).unwrap();
+        assert!(!json.contains("sessions"), "an empty history isn't written: {json}");
+    }
+
     use super::*;
 
     #[test]

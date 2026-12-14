@@ -714,6 +714,34 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(hint, Style::default().fg(DIM)),
         ]));
     }
+    if !card.sessions.is_empty() {
+        // Every run of its agents is kept (PLAN.md, 23.5): the latest few, H lists them all.
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", "Sessions"), Style::default().fg(DIM)),
+            Span::raw(format!("{} kept", card.sessions.len())),
+            Span::styled("  H lists them: their output, or go back to one", Style::default().fg(DIM)),
+        ]));
+        for s in card.sessions.iter().rev().take(3) {
+            lines.push(Line::styled(format!("              {}", clip(&session_summary(s), 100)), Style::default().fg(DIM)));
+        }
+    }
+    if !card.commits.is_empty() {
+        let live: Vec<_> = card.live_commits().collect();
+        let gone = card.commits.len() - live.len();
+        lines.push(Line::raw(""));
+        let count = if gone > 0 { format!("  {} on the branch · {gone} no longer on it", live.len()) } else { format!("  {}", live.len()) };
+        lines.push(Line::from(vec![Span::styled(" Commits", heading), Span::styled(count, Style::default().fg(DIM))]));
+        for c in card.commits.iter().rev().take(12) {
+            let style = if c.gone { Style::default().fg(DIM).add_modifier(Modifier::CROSSED_OUT) } else { Style::default() };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {} ", &c.hash[..c.hash.len().min(10)]), Style::default().fg(Color::Yellow)),
+                Span::styled(clip(&c.subject, 90), style),
+            ]));
+        }
+        if card.commits.len() > 12 {
+            lines.push(Line::styled(format!("   … {} older", card.commits.len() - 12), Style::default().fg(DIM)));
+        }
+    }
     if let Some(plan) = &view.plan {
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Plan", heading));
@@ -737,21 +765,22 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(p, area);
 }
 
+/// One session in a line: "#3 Worker · Claude opus · 2026-12-14 12:30 · done".
+fn session_summary(s: &tasktrail_core::model::SessionRecord) -> String {
+    let model = if s.model.is_empty() { String::new() } else { format!(" {}", s.model) };
+    let mut t = format!("#{} {} · {}{model} · {} · {}", s.n, s.role.name(), s.provider.name(), when(s.started_at), s.outcome_text());
+    if s.resumed {
+        t.push_str(" · resumed");
+    }
+    if s.blocked > 0 {
+        t.push_str(&format!(" · {} stopped by rules", s.blocked));
+    }
+    t
+}
+
 /// `YYYY-MM-DD HH:MM` (UTC) from Unix seconds.
 fn when(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let (h, m) = ((secs % 86_400) / 3600, (secs % 3600) / 60);
-    // Civil date from days since 1970 (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(mo <= 2);
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{m:02}")
+    tasktrail_core::model::utc_time(secs)
 }
 
 // --- dialogs ---------------------------------------------------------------------------
@@ -775,6 +804,37 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
         Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits),
         Dialog::ConfirmDelete { card, title } => {
             confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too."), hits)
+        }
+        Dialog::Sessions { card, index } => {
+            let list = app.card_sessions(card);
+            let mut lines = vec![];
+            for (i, s) in list.iter().enumerate() {
+                let mark = if *index == i { "▌" } else { " " };
+                let style = if *index == i { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                lines.push(Line::styled(format!("{mark}{}", session_summary(s)), style));
+                if let Some(last) = s.last.as_deref().filter(|l| !l.is_empty()) {
+                    lines.push(Line::styled(format!("    {}", clip(last, 90)), Style::default().fg(DIM)));
+                }
+            }
+            let height = (lines.len() as u16 + 2).min(area.height.saturating_sub(2));
+            let rect = centered(area, area.width.saturating_sub(6).clamp(40, 110), height);
+            hits.add(rect, Target::Dialog);
+            // Keep the chosen one in view.
+            let row = lines.iter().position(|l| l.spans.first().is_some_and(|s| s.content.starts_with('▌'))).unwrap_or(0) as u16;
+            let scroll = row.saturating_sub(height.saturating_sub(4));
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).block(dialog_block(&format!("{card}: agent sessions"))), rect);
+        }
+        Dialog::SessionLog { title, text, scroll, .. } => {
+            let rect = area.inner(Margin { horizontal: 2, vertical: 1 });
+            hits.add(rect, Target::Dialog);
+            frame.render_widget(Clear, rect);
+            let body = match text {
+                None => Paragraph::new(Line::styled(" reading…", Style::default().fg(DIM))),
+                Some(Err(e)) => Paragraph::new(Line::styled(format!(" {e}"), Style::default().fg(Color::Red))),
+                Some(Ok(t)) => Paragraph::new(t.lines().map(|l| Line::raw(l.to_string())).collect::<Vec<_>>()).scroll((*scroll, 0)),
+            };
+            frame.render_widget(body.block(dialog_block(title)), rect);
         }
         Dialog::LeaveQueue { card, position } => {
             let place = tasktrail_core::model::ordinal(*position);

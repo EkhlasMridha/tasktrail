@@ -48,6 +48,10 @@ pub enum Event {
     Linked(crate::linked::LinkedEvent),
     /// The agent CLIs were checked (PLAN.md, section 19).
     Providers(Vec<tasktrail_proto::ProviderInfo>),
+    /// A card's commits, read off the event loop (PLAN.md, 23.5).
+    CardCommits { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, found: Result<Vec<tasktrail_core::model::CommitRecord>, String> },
+    /// An answer made off the event loop, for one window.
+    Send { client: ClientId, msg: Box<DaemonMsg> },
 }
 
 pub struct Config {
@@ -95,6 +99,15 @@ pub(crate) struct Session {
     subscribers: HashSet<ClientId>,
     /// For an agent under the user's rules: whether the rule check is running.
     pub(crate) guard: crate::guard::GuardWatch,
+    /// For a card agent: its output, kept on the card (PLAN.md, 23.5).
+    pub(crate) raw: Option<crate::history::RawLog>,
+}
+
+impl Session {
+    /// The terminal's width.
+    pub(crate) fn cols(&self) -> u16 {
+        self.parser.screen().size().1
+    }
 }
 
 pub struct Daemon {
@@ -198,6 +211,9 @@ impl Daemon {
             Event::Disconnected { client } => self.drop_client(client),
             Event::PtyOutput { session, bytes } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
+                    if let Some(raw) = &mut s.raw {
+                        raw.write(&bytes);
+                    }
                     process_output(s, &bytes);
                     if !s.flush_pending {
                         s.flush_pending = true;
@@ -239,6 +255,8 @@ impl Daemon {
                     self.agent_time(&session, &old);
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
                     self.on_agent_status(&session);
+                    self.end_run(&session);
+                    self.refresh_commits_of(&session);
                     if code != 0 && self.agent_links.contains_key(&session) && !self.stopped_agents.contains(&session) {
                         self.toast(crate::watch::Toast::Problem, &session, &format!("The agent stopped with an error (exit code {code})"));
                     }
@@ -257,6 +275,8 @@ impl Daemon {
             Event::Tracker(event) => self.on_tracker_event(event),
             Event::Linked(event) => self.on_linked_event(event),
             Event::Providers(list) => self.on_providers(list),
+            Event::CardCommits { project, card, found } => self.on_card_commits(project, card, found),
+            Event::Send { client, msg } => self.send(client, &msg),
             Event::Watchdog => self.on_watchdog(),
             Event::Checked(done) => self.on_checked(done),
             Event::IdleCheck { generation } => {
@@ -455,6 +475,7 @@ impl Daemon {
                 last_flush: Instant::now() - FLUSH_DELAY,
                 subscribers: HashSet::new(),
                 guard: crate::guard::GuardWatch::new(guarded),
+                raw: None,
             },
         );
         self.order.push(id.clone());
@@ -539,6 +560,7 @@ impl Daemon {
     }
 
     fn kill_all(&mut self) {
+        self.flush_raw_logs();
         for s in self.sessions.values_mut() {
             if let Some(pty) = s.pty.as_mut() {
                 let _ = pty.killer.kill();
@@ -603,6 +625,12 @@ impl Daemon {
         }
         if event == "SessionStart" {
             self.learn_agent_session_id(session);
+            if let Some(id) = payload["session_id"].as_str().filter(|i| !i.is_empty()) {
+                self.note_run_session_id(session, id);
+            }
+        }
+        if let Some(path) = payload["transcript_path"].as_str().filter(|p| !p.is_empty()) {
+            self.note_transcript(session, path);
         }
         self.agent_time(session, &old);
         let Some(s) = self.sessions.get(session) else { return };
@@ -610,7 +638,10 @@ impl Daemon {
         self.broadcast_ui(&DaemonMsg::SessionChanged { info: info.clone() });
         self.on_agent_status(session);
         match event {
-            "Stop" => self.on_worker_turn(session, crate::agents::Turn::Finished),
+            "Stop" => {
+                self.on_worker_turn(session, crate::agents::Turn::Finished);
+                self.refresh_commits_of(session);
+            }
             "UserPromptSubmit" => self.on_worker_turn(session, crate::agents::Turn::Started),
             _ => {}
         }

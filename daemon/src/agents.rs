@@ -17,6 +17,8 @@ pub struct AgentLink {
     pub project: ProjectId,
     pub card: CardId,
     pub role: AgentRole,
+    /// Its run among the card's sessions (`SessionRecord::n`).
+    pub run: u32,
 }
 
 /// What asking for an agent did: started it (or it was running), or queued it.
@@ -55,6 +57,13 @@ impl Daemon {
                     }
                 })
             }
+            ClientMsg::ResumeSession { project, card, n, cols, rows } => match self.resume_run(&project, &card, n) {
+                Ok(role) => {
+                    return self.on_agent_message(client, ClientMsg::StartAgent { project, card, role, cols, rows });
+                }
+                Err(e) => Err(e),
+            },
+            ClientMsg::GetSessionLog { project, card, n } => self.send_session_log(client, &project, &card, n),
             ClientMsg::SetCardPriority { project, card, priority } => self.set_card_priority(&project, &card, priority).map(|()| self.pump_queue()),
             ClientMsg::LeaveQueue { project, card } => self.leave_queue(&project, &card),
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
@@ -131,7 +140,9 @@ impl Daemon {
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
         let (rules, guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
-        let prompt = format!("{prompt}\n\n{}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
+        // The agent directory is there when it asks (PLAN.md, 23.5): one line, nothing more.
+        let team = tasktrail_core::team::prompt_line(&guard.places.tasktrail.replace('\\', "/"));
+        let prompt = format!("{prompt}\n\n{}\n{team}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
         // [instruction][template][story and the role's job] (PLAN.md, section 20).
         let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
             global.default_template(meta.kind()).and_then(|n| global.template(n))
@@ -170,7 +181,7 @@ impl Daemon {
         }
         let title = format!("{card} {} · {}", role.name(), meta.title);
         let extra = SessionExtra {
-            env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
+            env: vec![("TASKTRAIL_CARD".into(), card.to_string()), ("TASKTRAIL_PROJECT".into(), project.to_string())],
             project: Some(project.to_string()),
             card: Some(card.to_string()),
             role: Some(role),
@@ -185,12 +196,14 @@ impl Daemon {
             }),
         };
         let id = self.start_session(None, Some(cwd), title, cols, rows, extra)?;
-        self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role });
         info!(project, card, role = role.name(), session = id, resume, "agent started");
 
         // As the session says: starting (a prompt was given) or idle (resumed, waiting).
         let status = self.sessions.get(&id).map(|s| s.info.status.clone()).unwrap_or(AgentStatus::Starting);
         let record = AgentRecord { role, provider, model, session_id, status, started_at: now() };
+        // Every run is kept on the card, with its output (PLAN.md, 23.5).
+        let run = self.begin_run(project, card, &id, &record, resume);
+        self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run });
         let what = if resume { "resumed" } else { "started" };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
@@ -474,6 +487,7 @@ impl Daemon {
     /// Agents that were running (or queued) when the daemon last stopped show as
     /// Interrupted: the queue lives in memory only.
     pub(crate) fn mark_interrupted(&mut self, project: &str) {
+        self.close_interrupted_runs(project);
         let store = self.store.clone();
         let live: Vec<(CardId, AgentRole)> = self
             .agent_links

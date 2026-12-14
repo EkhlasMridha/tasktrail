@@ -78,6 +78,11 @@ impl Store {
         self.project_dir(project).join("cards").join(card)
     }
 
+    /// Where a card's agent sessions keep their output (PLAN.md, 23.5).
+    pub fn sessions_dir(&self, project: &str, card: &str) -> PathBuf {
+        self.card_dir(project, card).join("sessions")
+    }
+
     pub fn exists(&self, id: &str) -> bool {
         self.project_dir(id).join("project.json").is_file()
     }

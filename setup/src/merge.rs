@@ -319,6 +319,39 @@ pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Optio
     Ok(out)
 }
 
+/// The card's own commits on `branch` (oldest first), to keep on the card (PLAN.md, 23.5):
+/// tagged with one of `tags` (`#<CARD>:`), and, when the branch is the card's alone
+/// (`untagged`), untagged ones made after `fork` too. Merge commits are never the card's.
+pub fn card_commits(dir: &Path, branch: &str, tags: &[String], fork: Option<&str>, untagged: bool) -> Result<Vec<tasktrail_core::model::CommitRecord>> {
+    let range = match fork {
+        Some(f) => format!("{f}..{branch}"),
+        None => branch.to_string(),
+    };
+    // Without a fork point the whole history is read: the newest few thousand are enough.
+    let log = git(dir, &["log", "--reverse", "--max-count=5000", "--format=%H%x1f%P%x1f%ct%x1f%s", &range])?;
+    let mut out = Vec::new();
+    for line in log.lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.splitn(4, '\u{1f}');
+        let (hash, parents, at, subject) =
+            (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        if parents.split_whitespace().count() > 1 {
+            continue;
+        }
+        let upper = subject.to_uppercase();
+        let tagged = tags.iter().any(|t| upper.starts_with(&format!("#{}:", t.to_uppercase())));
+        let own = tagged || (untagged && fork.is_some() && !crate::commit_hook::looks_tagged(subject));
+        if own {
+            out.push(tasktrail_core::model::CommitRecord {
+                hash: hash.to_string(),
+                subject: subject.to_string(),
+                at: at.trim().parse().unwrap_or(0),
+                gone: false,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// The helper branch the task's own commits are picked onto for `into`.
 pub fn picked_branch(task: &str, into: &str) -> String {
     format!("{task}-only-{}", into.replace('/', "-"))
@@ -412,6 +445,15 @@ mod tests {
         let into_dev = incoming(&dir, "feature/x", "dev", &tags, Some(&fork)).unwrap();
         assert!(into_dev.other.is_empty() && into_dev.own.len() == 2, "{into_dev:?}");
 
+        // The card keeps its own commits: tagged ones always, untagged ones only on its
+        // own branch.
+        let kept = card_commits(&dir, "feature/x", &tags, Some(&fork), true).unwrap();
+        assert_eq!(kept.iter().map(|c| c.subject.as_str()).collect::<Vec<_>>(), ["#TT-1: task work", "untagged follow-up"]);
+        assert!(kept.iter().all(|c| c.hash.len() == 40 && c.at > 0));
+        let shared = card_commits(&dir, "feature/x", &tags, Some(&fork), false).unwrap();
+        assert_eq!(shared.len(), 1);
+        let other = card_commits(&dir, "feature/x", &["TT-OTHER".to_string()], None, false).unwrap();
+        assert_eq!(other.len(), 1, "a tagged commit is found without a fork point too");
         let hashes: Vec<String> = into_main.own.iter().map(|c| c.hash.clone()).collect();
         let branch = pick_own(&ctx, "feature/x", "main", &hashes, &mut |_| {}).unwrap();
         assert_eq!(branch, "feature/x-only-main");

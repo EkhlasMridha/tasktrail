@@ -81,6 +81,8 @@ impl Daemon {
                 Ok(())
             }
             msg @ (ClientMsg::StartAgent { .. }
+            | ClientMsg::ResumeSession { .. }
+            | ClientMsg::GetSessionLog { .. }
             | ClientMsg::SetCardModel { .. }
             | ClientMsg::SetCardProvider { .. }
             | ClientMsg::ListProviders { .. }
@@ -487,6 +489,8 @@ impl Daemon {
             card: meta,
         };
         self.send(client, &msg);
+        // Commits made by hand show too, the next moment.
+        self.refresh_commits(project, card);
         Ok(())
     }
 

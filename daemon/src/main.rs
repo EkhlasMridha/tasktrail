@@ -5,6 +5,7 @@
 
 mod grid;
 mod guard;
+mod history;
 mod hooks;
 mod mem;
 mod notify;

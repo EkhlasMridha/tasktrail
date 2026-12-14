@@ -186,6 +186,8 @@ mod tests {
             worked_secs: 0,
             logged_secs: 0,
             priority: Default::default(),
+            sessions: Vec::new(),
+            commits: Vec::new(),
         }
     }
 

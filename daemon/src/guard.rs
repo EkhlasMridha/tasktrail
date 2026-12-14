@@ -107,6 +107,7 @@ impl Daemon {
     /// an agent that keeps running into its rules.
     pub(crate) fn on_blocked(&mut self, session: &SessionId, what: &str) {
         let Some(link) = self.agent_links.get(session).cloned() else { return };
+        self.count_block(session);
         timeline(&self.store, &link.project, &link.card, now(), "rule", &format!("{} stopped: {what}", link.role.name()));
         let blocks = self.sessions.get(session).map(|s| s.guard.blocks).unwrap_or(0);
         if blocks == BLOCKS_TO_TELL {

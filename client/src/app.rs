@@ -22,6 +22,7 @@ pub use agents::MODELS;
 pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
+mod history;
 mod projects;
 mod mouse;
 
@@ -137,6 +138,10 @@ pub enum Dialog {
     Help { scroll: u16 },
     /// `c` on a card whose Worker waits for a slot: take it out of the queue?
     LeaveQueue { card: CardId, position: u32 },
+    /// The card's agent sessions, newest first (`H` in the card view).
+    Sessions { card: CardId, index: usize },
+    /// One session's output; `None` until it arrives.
+    SessionLog { card: CardId, n: u32, title: String, text: Option<Result<String, String>>, scroll: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,6 +372,7 @@ impl App {
                 }
                 self.fix_selection();
             }
+            DaemonMsg::SessionLog { card, n, text, .. } => self.on_session_log(card, n, text),
             DaemonMsg::CardDetail { card, story, plan, timeline, .. } => {
                 if let Some(view) = self.card.as_mut().filter(|v| v.id == card.id) {
                     view.story = Some(story.clone());
@@ -828,6 +834,12 @@ impl App {
             }
             // The dev server's output: `l` is "next column" on the board, so only here.
             KeyCode::Char('l') => return self.on_key_workspace(key),
+            KeyCode::Char('H') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_sessions(id);
+                }
+            }
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Char('L') => {
                 if let Some(view) = &self.card {
@@ -933,6 +945,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::MergeChoice { .. })) {
             return self.on_key_merge_choice(key);
         }
+        if matches!(self.dialog, Some(Dialog::Sessions { .. } | Dialog::SessionLog { .. })) {
+            return self.on_key_card_history(key);
+        }
         if matches!(self.dialog, Some(Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. })) {
             return self.on_key_linked_dialog(key);
         }
@@ -941,7 +956,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1246,6 +1261,8 @@ impl App {
                 return "y yes · any other key no"
             }
             Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
+            Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
+            Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. }) => return "y yes · any other key no",
@@ -1285,7 +1302,7 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · P projects · Esc board · q quit",
-            Screen::Card => "p prompt · c agent · M model · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · ? all keys · Esc back",
+            Screen::Card => "p prompt · c agent · M model · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · H sessions · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1341,6 +1358,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("V", "run the project's checks in the worktree (they also run when the Worker finishes; a failure goes back to it)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
         ("L  (card view)", "Commit & log: the project's log action (/commit-log <task id>) in its own session on sonnet; it also runs by itself after a Worker turn that passes the checks"),
+        ("H  (card view)", "the card's agent sessions, every run kept: Enter shows one's output, c goes back to it (that CLI, model and session)"),
+        ("tasktrail team", "what agents run to see the others on their card: boards, jobs, rules, sessions, plan and commits (not sent with prompts)"),
         ("Ctrl+]", "leave an agent's terminal"),
     ]),
     ("Branch & dev server", &[

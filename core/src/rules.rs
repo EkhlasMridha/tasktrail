@@ -333,6 +333,9 @@ pub struct Places {
     pub card: String,
     pub temp: String,
     pub home: String,
+    /// TaskTrail's own program, so `<its path> team` reads as `tasktrail team`.
+    #[serde(default)]
+    pub tasktrail: String,
 }
 
 const PLACEHOLDERS: [&str; 5] = ["worktree", "repo", "card", "temp", "home"];
@@ -356,6 +359,7 @@ impl Places {
     pub fn with_machine(mut self) -> Places {
         self.temp = std::env::temp_dir().display().to_string();
         self.home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        self.tasktrail = crate::paths::sibling_exe("tasktrail").display().to_string();
         self
     }
 
@@ -515,6 +519,10 @@ pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -
                     if let Some(git) = git_subcommand(&words) {
                         subjects.push((RuleKind::Git, git));
                     }
+                    // TaskTrail's own agent directory reads only: it always runs.
+                    if is_team(&words, &places.tasktrail) {
+                        continue;
+                    }
                     if !part.text.trim().is_empty() {
                         subjects.push((RuleKind::Shell, collapse(&part.text)));
                     }
@@ -586,6 +594,11 @@ pub fn opencode_permissions(rules: &[Rule], places: &Places) -> Vec<Value> {
             }
             RuleKind::Read | RuleKind::Write => {}
         }
+    }
+    // TaskTrail's agent directory always runs (the last match wins in opencode).
+    out.push(rule("shell", "tasktrail team*".into(), "allow"));
+    if !places.tasktrail.is_empty() {
+        out.push(rule("shell", format!("{} team*", slashes(&places.tasktrail)), "allow"));
     }
     out
 }
@@ -864,6 +877,22 @@ pub fn git_subcommand(words: &[String]) -> Option<String> {
         return None;
     }
     Some(rest.join(" "))
+}
+
+/// `tasktrail team …`, by name or by TaskTrail's own path (with no redirection: that is
+/// checked as a write on its own).
+fn is_team(words: &[String], own_exe: &str) -> bool {
+    let [program, sub, ..] = words else { return false };
+    if sub != "team" {
+        return false;
+    }
+    let p = slashes(program);
+    let plain = p.strip_suffix(".exe").or_else(|| p.strip_suffix(".EXE")).unwrap_or(&p);
+    if plain.eq_ignore_ascii_case("tasktrail") {
+        return true;
+    }
+    let own = slashes(own_exe);
+    !own.is_empty() && (p.eq_ignore_ascii_case(&own) || own.strip_suffix(".exe").is_some_and(|o| plain.eq_ignore_ascii_case(o)))
 }
 
 fn collapse(text: &str) -> String {
@@ -1153,7 +1182,7 @@ mod tests {
     use super::*;
 
     fn places() -> Places {
-        Places { worktree: "/w/task".into(), repo: "/w/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into() }
+        Places { worktree: "/w/task".into(), repo: "/w/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new() }
     }
 
     fn bash(c: &str) -> Value {
@@ -1202,6 +1231,13 @@ mod tests {
         assert!(check(&r, &p, "", &bash("find . -name '*.tmp' -delete")).is_some());
         assert!(check(&r, &p, "", &bash("ls $(rm -rf x)")).is_some(), "a command inside $( ) is checked");
         assert!(check(&r, &p, "", &bash("bash -c 'npm install'")).is_some(), "a shell started with a command is looked into");
+        // TaskTrail's agent directory always runs, by name or by its own path.
+        let mut own = p.clone();
+        own.tasktrail = "C:\\Tools\\TaskTrail\\tasktrail.exe".into();
+        assert!(check(&r, &own, "", &bash("tasktrail team")).is_none());
+        assert!(check(&r, &own, "", &bash("\"C:/Tools/TaskTrail/tasktrail.exe\" team TT-1")).is_none());
+        assert!(check(&r, &own, "", &bash("tasktrail team && cargo build")).is_some(), "only the directory part is let through");
+        assert!(check(&r, &own, "", &bash("tasktrail hook")).is_some());
     }
 
     #[test]

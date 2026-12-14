@@ -18,6 +18,7 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
   - [Preparing a card's prompt](#preparing-a-cards-prompt)
   - [Running agents](#running-agents)
   - [Agent rules](#agent-rules)
+  - [Agent sessions, commits and the team](#agent-sessions-commits-and-the-team)
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
   - [Merging](#merging)
@@ -253,6 +254,15 @@ Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules
 - **No pushing.** TaskTrail also adds a `pre-push` git hook that refuses any push made from an agent's session. Your own pushes are not affected.
 - The rules are kept in `data\rules.toml` (all projects) and `data\projects\<id>\rules.toml`. You can also edit them by hand; the file explains the format. `tasktrail rules show` checks them.
 
+### Agent sessions, commits and the team
+
+Everything an agent did stays on its card.
+
+- **Every session is kept.** Each time an agent starts or resumes, the card records it: the agent, provider and model, when it started and ended, how it ended, how many steps the rules stopped, and the CLI's own transcript file. Its terminal output is saved too.
+- **`H`** (card view) lists the card's sessions, newest first. **Enter** shows a session's output (**`r`** reloads a running one). **`c`** goes back to that session: the card's agent for that role takes the session's provider and model, and the session resumes.
+- **The card's commits.** After each agent turn, and whenever you open the card, TaskTrail reads the card's own commits on its branch and keeps their hashes on the card: commits tagged `#<card id>:`, and untagged ones made after the task started when no other card shares the branch. A commit that is later amended or rebased away stays listed, marked as no longer on the branch. The card view shows them.
+- **`tasktrail team`** is the agent directory. For an agent's card it prints each agent's board, job and rules, and what each did there: the plan, the sessions with their logs, and the commits. Agents are told in one line that it exists, and run it when they need it. Nothing of it goes into prompts. The rules always let it run.
+
 ### AI providers
 
 TaskTrail runs agents through the CLI of your choice:
@@ -341,6 +351,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `V` | Run the project's checks in the worktree |
 | `U` | Log time on the VivaOS task (the agents' unlogged time is suggested) |
 | `L` (card view) | Commit & log: the project's log action, run in the Worker |
+| `H` (card view) | The card's agent sessions: **Enter** shows one's output, **`c`** goes back to it |
 | `Ctrl+]` | Leave an agent's terminal |
 
 #### Branch and dev server
@@ -412,6 +423,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `tasktrail rules show` | Check the agent rules files and show each agent's rules. |
 | `tasktrail rules path` | Show where the agent rules files are. |
 | `tasktrail rules test [--role planner\|worker] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
+| `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
 | `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, to trust them with `/hooks`. |
 | `tasktrail daemon status` | Show the daemon, its sessions and memory use. |
 | `tasktrail daemon stop` | Stop the daemon and every session it runs. |
@@ -498,7 +510,7 @@ All of TaskTrail's data is kept next to the programs, in `%LOCALAPPDATA%\Program
 | `config.json` | Global settings, prompt templates and the list of projects. |
 | `rules.toml` | The agents' jobs and rules for all projects (each project can have its own in `projects\<id>\`). |
 | `projects\<id>\` | Each project's columns, settings and cards. |
-| `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md` and timeline. |
+| `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md` and timeline. `sessions\` holds each agent session's output (`<n>.log`, read from the raw `<n>.raw`). |
 | `daemon\` | The daemon's process id, session files and logs. |
 
 Updating TaskTrail keeps this folder. Uninstalling asks before deleting it. In your repositories, TaskTrail creates only the branches and worktrees for tasks, plus a `prepare-commit-msg` git hook that adds the task id to commit messages (see `commit.tag`) and a `pre-push` hook that stops agents from pushing. It doesn't add tracked files.

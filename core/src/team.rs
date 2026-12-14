@@ -1,0 +1,199 @@
+//! `tasktrail team`: the agent directory (PLAN.md, 23.5). An agent asks for it when it
+//! wants to know who else works on its card and what they did; none of this goes into
+//! prompts.
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::model::{utc_time, AgentRole, BoardKind, CardMeta, SessionRecord};
+use crate::project::ProjectState;
+use crate::rules::{self, RulesFile, RulesRole};
+use crate::store::Store;
+
+/// Commits listed before "and N more".
+const COMMITS_SHOWN: usize = 15;
+
+/// The one line an agent is told at the start of its session.
+pub fn prompt_line(exe: &str) -> String {
+    format!("To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`.")
+}
+
+/// The directory for one card, from what the store holds.
+pub fn directory(store: &Store, project: &str, card: &str) -> Result<String> {
+    let state = store.load(project).with_context(|| format!("reading project {project}"))?;
+    let meta = state.cards.get(card).with_context(|| format!("no card {card} in project {project}"))?;
+    let data = store.data_dir();
+    let global = rules::read_global(data)?;
+    let own = rules::read(&rules::project_path(data, project))?;
+    Ok(render(store, &state, meta, &global, own.as_ref()))
+}
+
+/// The directory as text.
+pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &RulesFile, own: Option<&RulesFile>) -> String {
+    let mut out = String::new();
+    let here = state.board(&card.home_board).map(|b| b.name.as_str()).unwrap_or(&card.home_board);
+    let _ = writeln!(out, "TaskTrail team for {} \"{}\" (now on {here})", card.code(), card.title);
+    let dir = store.card_dir(&state.meta.id, &card.id);
+    for role in RulesRole::ALL {
+        let merged = rules::merge(global, own, role);
+        let board = board_of(state, role).unwrap_or("(no such board)");
+        let _ = writeln!(out, "\n{} · board {board}", role.name());
+        let job = merged.job.trim();
+        if job.is_empty() {
+            let _ = writeln!(out, "  Job: (none written)");
+        } else {
+            let mut lines = job.lines();
+            let _ = writeln!(out, "  Job: {}", lines.next().unwrap_or(""));
+            for l in lines {
+                let _ = writeln!(out, "       {l}");
+            }
+        }
+        let _ = writeln!(out, "  Moves: the user moves the card between boards for now.");
+        let rules: Vec<String> = merged.rules.iter().map(|r| r.label()).collect();
+        if !rules.is_empty() {
+            let _ = writeln!(out, "  Rules: {}", rules.join(", "));
+        }
+        // What it did on this card.
+        let agent = match role {
+            RulesRole::Planner => Some(AgentRole::Planner),
+            RulesRole::Worker => Some(AgentRole::Worker),
+            RulesRole::Reviewer => None,
+        };
+        if role == RulesRole::Planner {
+            let plan = dir.join("plan.md");
+            if plan.is_file() {
+                let _ = writeln!(out, "  Plan: {}", plan.display());
+            }
+        }
+        if role == RulesRole::Worker {
+            let brief = dir.join("brief.md");
+            if brief.is_file() {
+                let _ = writeln!(out, "  Brief: {}", brief.display());
+            }
+        }
+        let runs: Vec<&SessionRecord> = card.sessions.iter().filter(|s| Some(s.role) == agent).collect();
+        if runs.is_empty() {
+            let _ = writeln!(out, "  Sessions: none on this card yet.");
+        } else {
+            let _ = writeln!(out, "  Sessions:");
+            for s in runs {
+                let _ = writeln!(out, "    {}", session_line(s, &dir));
+            }
+        }
+        if role == RulesRole::Worker {
+            commits_part(&mut out, card);
+        }
+    }
+    out
+}
+
+/// The board an agent works on: the first of its kind.
+fn board_of(state: &ProjectState, role: RulesRole) -> Option<&str> {
+    let kind = match role {
+        RulesRole::Planner => BoardKind::Planning,
+        RulesRole::Worker => BoardKind::WorkInProgress,
+        RulesRole::Reviewer => BoardKind::Review,
+    };
+    state.boards.iter().find(|b| b.kind == kind).map(|b| b.name.as_str())
+}
+
+/// "#3 2026-12-14 12:30–12:52 · Claude opus · done · 2 steps stopped · log …".
+pub fn session_line(s: &SessionRecord, card_dir: &Path) -> String {
+    let end = match s.ended_at {
+        Some(e) => format!("–{}", &utc_time(e)[11..]),
+        None => String::new(),
+    };
+    let model = if s.model.is_empty() { String::new() } else { format!(" {}", s.model) };
+    let mut parts = vec![format!("#{} {}{end} UTC", s.n, utc_time(s.started_at)), format!("{}{model}", s.provider.name()), s.outcome_text().to_string()];
+    if s.resumed {
+        parts.push("resumed".into());
+    }
+    if s.blocked > 0 {
+        parts.push(format!("{} step(s) stopped by rules", s.blocked));
+    }
+    if !s.moves.is_empty() {
+        parts.push(format!("moved to {}", s.moves.join(", ")));
+    }
+    let log = card_dir.join("sessions").join(s.log_name());
+    if log.is_file() {
+        parts.push(format!("log {}", log.display()));
+    }
+    parts.join(" · ")
+}
+
+fn commits_part(out: &mut String, card: &CardMeta) {
+    let live: Vec<_> = card.live_commits().collect();
+    let gone = card.commits.len() - live.len();
+    if live.is_empty() && gone == 0 {
+        let _ = writeln!(out, "  Commits: none yet.");
+        return;
+    }
+    let branch = card.workspace.as_ref().map(|w| format!(" on {}", w.branch)).unwrap_or_default();
+    let _ = writeln!(out, "  Commits{branch} ({}):", live.len());
+    let skip = live.len().saturating_sub(COMMITS_SHOWN);
+    if skip > 0 {
+        let _ = writeln!(out, "    … {skip} older");
+    }
+    for c in live.iter().skip(skip) {
+        let _ = writeln!(out, "    {} {}", &c.hash[..c.hash.len().min(10)], c.subject);
+    }
+    if gone > 0 {
+        let _ = writeln!(out, "    ({gone} earlier commit(s) are no longer on the branch)");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{now, AgentStatus, CommitRecord, Provider};
+
+    #[test]
+    fn lists_each_agent_with_its_board_job_and_work() {
+        let root = std::env::temp_dir().join(format!("tt-team-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::new(&root);
+        let mut state = ProjectState::new(crate::model::ProjectMeta {
+            id: "p".into(),
+            name: "p".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut card = state.create_card_with_id("TT-1", "the task", 1, None).unwrap();
+        card.sessions.push(SessionRecord {
+            n: 1,
+            role: AgentRole::Planner,
+            provider: Provider::Claude,
+            model: "opus".into(),
+            session_id: "abc".into(),
+            started_at: 1_765_700_000,
+            ended_at: Some(1_765_701_200),
+            outcome: Some(AgentStatus::Done),
+            last: None,
+            resumed: false,
+            blocked: 2,
+            moves: vec![],
+            transcript: None,
+        });
+        card.commits.push(CommitRecord { hash: "0123456789abcdef".into(), subject: "#TT-1: first".into(), at: now(), gone: false });
+        card.commits.push(CommitRecord { hash: "fedcba9876543210".into(), subject: "#TT-1: amended away".into(), at: now(), gone: true });
+        state.cards.insert(card.id.clone(), card.clone());
+        let text = render(&store, &state, &card, &RulesFile::defaults(), None);
+        assert!(text.contains("Planner · board Planning"), "{text}");
+        assert!(text.contains("Worker · board Work in Progress"), "{text}");
+        assert!(text.contains("Reviewer · board"), "{text}");
+        assert!(text.contains("#1 2025-12-14"), "{text}");
+        assert!(text.contains("Claude opus · done · 2 step(s) stopped by rules"), "{text}");
+        assert!(text.contains("0123456789 #TT-1: first"), "{text}");
+        assert!(text.contains("1 earlier commit(s) are no longer on the branch"), "{text}");
+        assert!(text.contains("plan only"), "the Planner's rules are named: {text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

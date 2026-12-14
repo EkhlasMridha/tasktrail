@@ -96,6 +96,8 @@ impl ProjectState {
             worked_secs: 0,
             logged_secs: 0,
             priority: Default::default(),
+            sessions: Vec::new(),
+            commits: Vec::new(),
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());

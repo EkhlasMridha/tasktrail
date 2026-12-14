@@ -135,6 +135,24 @@ fn rules_files() -> Result<(std::path::PathBuf, Option<(String, std::path::PathB
     Ok((rules::global_path(&data), project))
 }
 
+/// `tasktrail team`: the agent directory for a card (PLAN.md, 23.5).
+pub fn team(card: Option<String>, project: Option<String>) -> Result<()> {
+    let store = tasktrail_core::store::Store::open_default();
+    let from_env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    let project = match project.or_else(|| from_env("TASKTRAIL_PROJECT")) {
+        Some(p) => p,
+        None => std::env::current_dir()
+            .ok()
+            .and_then(|here| tasktrail_core::repo::discover(&here).ok())
+            .filter(|r| store.exists(&r.id))
+            .map(|r| r.id)
+            .context("no project: run it in a TaskTrail project's folder, or give --project")?,
+    };
+    let card = card.or_else(|| from_env("TASKTRAIL_CARD")).context("which card? give its id, as in `tasktrail team TT-0001`")?;
+    print!("{}", tasktrail_core::team::directory(&store, &project, &card)?);
+    Ok(())
+}
+
 pub fn rules_path() -> Result<()> {
     let (global, project) = rules_files()?;
     println!("All projects: {}", global.display());
