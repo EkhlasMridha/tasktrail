@@ -157,6 +157,8 @@ pub enum InputPurpose {
     RuleEdit(Option<usize>),
     /// A call to check against the shown agent's rules.
     RuleTest,
+    /// The shown agent's moves, as one line.
+    RuleMoves,
 }
 
 /// Where the settings screen is.
@@ -443,8 +445,15 @@ impl App {
             DaemonMsg::WorkDone { card, notes, .. } => {
                 self.setting_up = None;
                 let ws = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.clone());
+                // Work in Progress may have started its Worker by itself (PLAN.md, 23.1).
+                let worker = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.agent(tasktrail_proto::AgentRole::Worker)).map(|a| a.status.clone());
+                let next = match worker {
+                    Some(tasktrail_proto::AgentStatus::Queued) => "its Worker waits for a slot",
+                    Some(tasktrail_proto::AgentStatus::Starting | tasktrail_proto::AgentStatus::Working | tasktrail_proto::AgentStatus::Idle) => "its Worker started",
+                    _ => "c starts its Worker",
+                };
                 let mut text = match ws {
-                    Some(w) => format!("{card} works on {}{} · c starts its Worker", w.branch, w.port.map(|p| format!(" · port {p}")).unwrap_or_default()),
+                    Some(w) => format!("{card} works on {}{} · {next}", w.branch, w.port.map(|p| format!(" · port {p}")).unwrap_or_default()),
                     None => format!("{card}'s workspace is ready"),
                 };
                 if !notes.is_empty() {
@@ -491,7 +500,7 @@ impl App {
                     self.settings_came();
                 }
             }
-            DaemonMsg::Pong { .. } | DaemonMsg::Status(_) => return (effects, false),
+            DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } => return (effects, false),
         }
         (effects, true)
     }

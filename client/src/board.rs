@@ -92,6 +92,8 @@ pub struct CardRow {
     pub priority: tasktrail_proto::Priority,
     /// Its Worker waits for a free slot, at this place in the queue (filled in by the app).
     pub queued: Option<u32>,
+    /// Why it waits for the user where it is (an agent asked, or may not move it on).
+    pub waits: Option<String>,
 }
 
 impl ColumnKind {
@@ -162,6 +164,7 @@ impl ProjectModel {
                         missing: c.workspace.as_ref().is_some_and(|w| w.missing),
                         priority: c.priority,
                         queued: None,
+                        waits: c.waits.clone(),
                     })
                     .collect();
                 Column {

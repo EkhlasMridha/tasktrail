@@ -15,9 +15,15 @@ use crate::store::Store;
 /// Commits listed before "and N more".
 const COMMITS_SHOWN: usize = 15;
 
-/// The one line an agent is told at the start of its session.
+/// The lines an agent is told at the start of its session: how it says it is done or
+/// needs the user (PLAN.md, 23.4), and the directory. Where the card may go is not said:
+/// TaskTrail answers that when the agent asks to move it.
 pub fn prompt_line(exe: &str) -> String {
-    format!("To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`.")
+    format!(
+        "When your work on this card is finished, run `{exe} agent done`, then end your turn. \
+         If you need the user instead (a question, or something blocks you), run `{exe} agent stay --reason \"<why>\"`, then end your turn.\n\
+         To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`."
+    )
 }
 
 /// The directory for one card, from what the store holds.
@@ -50,7 +56,19 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
                 let _ = writeln!(out, "       {l}");
             }
         }
-        let _ = writeln!(out, "  Moves: the user moves the card between boards for now.");
+        let moves = merged.moves(role);
+        let back: Vec<String> = moves.back.iter().map(|b| state.board(b).map(|x| x.name.clone()).unwrap_or_else(|| b.clone())).collect();
+        let next = next_board_of(state, role).unwrap_or("the next board");
+        let _ = writeln!(
+            out,
+            "  Moves: {} · {} · {}",
+            if moves.next { format!("moves the card on to {next} when done") } else { "may not move the card on: it waits for the user".into() },
+            if back.is_empty() { "sends it back nowhere".to_string() } else { format!("may send it back to {}", back.join(", ")) },
+            match moves.on_arrival {
+                rules::Arrival::Start => "starts by itself when a card arrives",
+                rules::Arrival::Wait => "the user starts it",
+            }
+        );
         let rules: Vec<String> = merged.rules.iter().map(|r| r.label()).collect();
         if !rules.is_empty() {
             let _ = writeln!(out, "  Rules: {}", rules.join(", "));
@@ -95,6 +113,16 @@ fn board_of(state: &ProjectState, role: RulesRole) -> Option<&str> {
         RulesRole::Planner => BoardKind::Planning,
         RulesRole::Worker => BoardKind::WorkInProgress,
         RulesRole::Reviewer => BoardKind::Review,
+    };
+    state.boards.iter().find(|b| b.kind == kind).map(|b| b.name.as_str())
+}
+
+/// The board after an agent's own (where `done` sends the card).
+fn next_board_of(state: &ProjectState, role: RulesRole) -> Option<&str> {
+    let kind = match role {
+        RulesRole::Planner => BoardKind::WorkInProgress,
+        RulesRole::Worker => BoardKind::Review,
+        RulesRole::Reviewer => return Some("Ready to merge"),
     };
     state.boards.iter().find(|b| b.kind == kind).map(|b| b.name.as_str())
 }
@@ -194,6 +222,9 @@ mod tests {
         assert!(text.contains("0123456789 #TT-1: first"), "{text}");
         assert!(text.contains("1 earlier commit(s) are no longer on the branch"), "{text}");
         assert!(text.contains("plan only"), "the Planner's rules are named: {text}");
+        assert!(text.contains("moves the card on to Work in Progress when done"), "{text}");
+        assert!(text.contains("the user starts it"), "{text}");
+        assert!(text.contains("moves the card on to Review when done · sends it back nowhere · starts by itself"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

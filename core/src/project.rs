@@ -98,6 +98,7 @@ impl ProjectState {
             priority: Default::default(),
             sessions: Vec::new(),
             commits: Vec::new(),
+            waits: None,
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());
@@ -153,6 +154,9 @@ impl ProjectState {
         list.insert(index, id.to_string());
         let stage = CardStage::of(&self.boards[to_i].kind);
         let card = self.card_mut(id)?;
+        if card.home_board != to {
+            card.waits = None;
+        }
         card.home_board = to.to_string();
         if let Some(stage) = stage {
             card.stage = stage;

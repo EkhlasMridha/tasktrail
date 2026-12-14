@@ -62,6 +62,12 @@ enum Command {
         #[arg(long)]
         project: Option<String>,
     },
+    /// For agents TaskTrail started: say the card's work is done, that it needs the user,
+    /// or send the card back (PLAN.md, 23.4). The user's rules decide what moves.
+    Agent {
+        #[command(subcommand)]
+        action: AgentCmd,
+    },
     /// Show the version and build (the same as --version).
     Version,
     /// Open TaskTrail on a link (what notification clicks run).
@@ -117,6 +123,27 @@ enum ProfileAction {
     List,
     /// Take a profile's settings for this project and add its destination boards.
     Apply { name: String },
+}
+
+#[derive(Subcommand)]
+enum AgentCmd {
+    /// Your work on the card is finished: it moves on to the next board when your turn ends.
+    Done,
+    /// You need the user: the card stays where it is and waits for them.
+    Stay {
+        /// Why: the question, or what blocks you.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Send the card back to an earlier board (only where the user's rules allow it).
+    SendBack {
+        /// The board, by name or id (e.g. "Work in Progress" or wip).
+        #[arg(long)]
+        to: String,
+        /// A file with what needs doing there.
+        #[arg(long)]
+        findings: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -235,6 +262,20 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
+        Some(Command::Agent { action }) => (|| {
+            let action = match action {
+                AgentCmd::Done => tasktrail_proto::AgentAction::Done,
+                AgentCmd::Stay { reason } => tasktrail_proto::AgentAction::Stay { reason },
+                AgentCmd::SendBack { to, findings } => {
+                    let findings = match findings {
+                        Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?),
+                        None => None,
+                    };
+                    tasktrail_proto::AgentAction::SendBack { to, findings }
+                }
+            };
+            tools::agent(action)
+        })(),
         Some(Command::Daemon { action: DaemonAction::Status }) => tools::daemon_status(),
         Some(Command::Daemon { action: DaemonAction::Stop }) => tools::daemon_stop(),
         Some(Command::Hook { args }) => match args.split_first() {

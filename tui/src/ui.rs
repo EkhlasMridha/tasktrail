@@ -658,6 +658,12 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Story"), Style::default().fg(DIM)), Span::raw(story)]));
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Agents", heading));
+    if let Some(why) = &card.waits {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", "Waits"), Style::default().fg(DIM)),
+            Span::styled(why.clone(), Style::default().fg(Color::Yellow)),
+        ]));
+    }
     // Which waiting Worker starts first (PLAN.md, section 22).
     let (prio, prio_style) = match card.priority {
         tasktrail_proto::Priority::High => ("▲ high", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
@@ -1738,6 +1744,13 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                     Span::styled(clip(&shown, value_w), if job.trim().is_empty() { Style::default().fg(DIM) } else { Style::default() }),
                 ]))
             }
+            RulesRow::Moves { moves, own } => {
+                let from = if *own { "" } else if app.rules_here() { " (as for all projects)" } else { " (the default)" };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {:<label_w$}", "Moves"), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(clip(&format!("{}{from}", moves.line()), value_w)),
+                ]))
+            }
             RulesRow::Rule(rule) => {
                 let mut what = vec![];
                 if rule.off {
@@ -1770,6 +1783,10 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
         match rows.get(app.settings.row) {
             Some(RulesRow::Rule(rule)) if !rule.message.trim().is_empty() => (format!(" Tells the agent: {}", rule.message.trim()), Style::default().fg(DIM)),
             Some(RulesRow::Rule(rule)) => (format!(" {}", rule.kind.about()), Style::default().fg(DIM)),
+            Some(RulesRow::Moves { .. }) => (
+                " done moves the card on when next = yes; send-back goes only to the boards in back; on arrival = start starts the agent by itself".to_string(),
+                Style::default().fg(DIM),
+            ),
             _ => (format!(" Checked at every step, never sent in a prompt · {path}"), Style::default().fg(DIM)),
         }
     };

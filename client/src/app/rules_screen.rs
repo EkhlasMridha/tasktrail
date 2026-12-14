@@ -1,7 +1,7 @@
 //! The settings screen's Agent rules tab (PLAN.md, 23.2): each agent's job and the rules
 //! TaskTrail enforces on it, for all projects or for this one, and a box to test a call.
 
-use tasktrail_core::rules::{self, Places, Rule, RuleKind, RulesFile, RulesRole};
+use tasktrail_core::rules::{self, Arrival, Moves, Places, Rule, RuleKind, RulesFile, RulesRole};
 use tasktrail_proto::{ClientMsg, RulesView};
 
 use super::{App, Dialog, Effect, InputPurpose};
@@ -12,8 +12,14 @@ use crate::text::TextInput;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulesRow {
     Job(String),
+    /// Where the agent may move its card and whether a card arriving starts it; `own`:
+    /// set in the shown file (else what applies: the file for all projects, or the defaults).
+    Moves { moves: Moves, own: bool },
     Rule(Rule),
 }
+
+/// Rows before the first rule: the job and the moves.
+const FIRST_RULE: usize = 2;
 
 impl App {
     pub(super) fn on_rules(&mut self, view: RulesView) {
@@ -45,8 +51,14 @@ impl App {
     /// The shown agent's job and rules, as the tab lists them.
     pub fn rules_rows(&self) -> Vec<RulesRow> {
         let Some(file) = self.rules_file() else { return vec![] };
-        let role = file.role(self.settings.rules_role);
-        let mut rows = vec![RulesRow::Job(role.job.clone())];
+        let who = self.settings.rules_role;
+        let role = file.role(who);
+        let moves = match (&role.moves, self.rules_here()) {
+            (Some(m), _) => RulesRow::Moves { moves: m.clone(), own: true },
+            (None, true) => RulesRow::Moves { moves: self.rules.as_ref().map(|v| v.global.role(who).moves(who)).unwrap_or_else(|| Moves::default_for(who)), own: false },
+            (None, false) => RulesRow::Moves { moves: Moves::default_for(who), own: false },
+        };
+        let mut rows = vec![RulesRow::Job(role.job.clone()), moves];
         rows.extend(role.rules.iter().cloned().map(RulesRow::Rule));
         rows
     }
@@ -93,9 +105,16 @@ impl App {
                         input: TextInput::new(job),
                     });
                 }
+                Some(RulesRow::Moves { moves, .. }) => {
+                    self.dialog = Some(Dialog::Input {
+                        purpose: InputPurpose::RuleMoves,
+                        title: format!("The {}'s moves (back: planning, wip, review; on arrival: start or wait; empty: the default)", self.settings.rules_role.name()),
+                        input: TextInput::new(&moves_line(moves)),
+                    });
+                }
                 Some(RulesRow::Rule(rule)) => {
                     self.dialog = Some(Dialog::Input {
-                        purpose: InputPurpose::RuleEdit(Some(self.settings.row - 1)),
+                        purpose: InputPurpose::RuleEdit(Some(self.settings.row - FIRST_RULE)),
                         title: format!("Rule \"{}\"", rule.label()),
                         input: TextInput::new(&rule_line(rule)),
                     });
@@ -111,7 +130,7 @@ impl App {
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(RulesRow::Rule(rule)) = self.rules_rows().get(self.settings.row) {
-                    self.dialog = Some(Dialog::ConfirmRuleRemove { index: self.settings.row - 1, name: rule.label() });
+                    self.dialog = Some(Dialog::ConfirmRuleRemove { index: self.settings.row - FIRST_RULE, name: rule.label() });
                 }
             }
             _ => {}
@@ -131,6 +150,23 @@ impl App {
                 file.role_mut(role).job = text.trim().to_string();
                 Ok(())
             }),
+            InputPurpose::RuleMoves => {
+                let moves = if text.trim().is_empty() {
+                    None
+                } else {
+                    match parse_moves_line(text) {
+                        Ok(m) => Some(m),
+                        Err(e) => {
+                            self.message = Some(format!("Not saved: {e}"));
+                            return vec![];
+                        }
+                    }
+                };
+                self.change_rules(|file| {
+                    file.role_mut(role).moves = moves;
+                    Ok(())
+                })
+            }
             InputPurpose::RuleEdit(at) => {
                 let rule = match parse_rule_line(text) {
                     Ok(r) => r,
@@ -229,6 +265,44 @@ pub fn rule_line(rule: &Rule) -> String {
     parts.join(" | ")
 }
 
+/// The moves as one line, for their edit box: `next = yes | back = wip | on arrival = start`.
+pub fn moves_line(m: &Moves) -> String {
+    format!("next = {} | back = {} | on arrival = {}", if m.next { "yes" } else { "no" }, m.back.join(", "), m.on_arrival.key())
+}
+
+/// Reads the moves' edit line back.
+pub fn parse_moves_line(text: &str) -> Result<Moves, String> {
+    let mut m = Moves { next: false, back: vec![], on_arrival: Arrival::Wait };
+    let mut seen_next = false;
+    for part in text.split('|').map(str::trim).filter(|p| !p.is_empty()) {
+        let (key, value) = part.split_once('=').ok_or_else(|| format!("\"{part}\" needs a key = value"))?;
+        let value = value.trim().to_lowercase();
+        match key.trim().to_lowercase().as_str() {
+            "next" => {
+                seen_next = true;
+                m.next = match value.as_str() {
+                    "yes" | "true" | "on" | "1" => true,
+                    "no" | "false" | "off" | "0" => false,
+                    _ => return Err("next is yes or no".into()),
+                }
+            }
+            "back" => m.back = value.split(',').map(str::trim).filter(|b| !b.is_empty()).map(str::to_string).collect(),
+            "on arrival" | "on_arrival" | "arrival" => {
+                m.on_arrival = match value.as_str() {
+                    "start" => Arrival::Start,
+                    "wait" => Arrival::Wait,
+                    _ => return Err("on arrival is start or wait".into()),
+                }
+            }
+            other => return Err(format!("no \"{other}\": use next, back, on arrival")),
+        }
+    }
+    if !seen_next {
+        return Err("say next = yes or no".into());
+    }
+    Ok(m)
+}
+
 /// Reads a rule's edit line back.
 pub fn parse_rule_line(text: &str) -> Result<Rule, String> {
     let (head, message) = match text.find("message =").or_else(|| text.find("message=")) {
@@ -303,8 +377,8 @@ mod tests {
         })));
         app.settings.tab = Tab::Rules;
         app.settings.row = 0;
-        // The Planner first: its job, then its three rules.
-        assert_eq!(app.rules_rows().len(), 4);
+        // The Planner first: its job, its moves, then its three rules.
+        assert_eq!(app.rules_rows().len(), 5);
         press(&mut app, KeyCode::Char('r'));
         assert_eq!(app.settings.rules_role, RulesRole::Worker);
 
@@ -328,7 +402,7 @@ mod tests {
         // This project's own: the Worker's job.
         press(&mut app, KeyCode::Char('g'));
         assert!(app.rules_here());
-        assert_eq!(app.rules_rows().len(), 1);
+        assert_eq!(app.rules_rows().len(), 2);
         press(&mut app, KeyCode::Enter);
         for c in "Run the tests.".chars() {
             press(&mut app, KeyCode::Char(c));
@@ -340,11 +414,36 @@ mod tests {
 
         // Removing asks first.
         press(&mut app, KeyCode::Char('g'));
-        app.settings.row = 1;
+        app.settings.row = 2;
         press(&mut app, KeyCode::Char('d'));
         assert!(matches!(app.dialog, Some(Dialog::ConfirmRuleRemove { index: 0, .. })));
         let effects = press(&mut app, KeyCode::Char('y'));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
         assert_eq!(rules.worker.rules[0].name, "no pushing or merging");
+
+        // This project's Worker moves: shown as for all projects until set here.
+        press(&mut app, KeyCode::Char('g'));
+        app.settings.row = 1;
+        assert!(matches!(&app.rules_rows()[1], RulesRow::Moves { own: false, moves } if moves.on_arrival == Arrival::Start));
+        press(&mut app, KeyCode::Enter);
+        if let Some(Dialog::Input { input, .. }) = &mut app.dialog {
+            assert_eq!(input.text(), "next = yes | back =  | on arrival = start");
+            *input = TextInput::new("next = no | back = planning | on arrival = wait");
+        }
+        let effects = press(&mut app, KeyCode::Enter);
+        let [ClientMsg::SetRules { project: Some(_), rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert_eq!(rules.worker.moves, Some(Moves { next: false, back: vec!["planning".into()], on_arrival: Arrival::Wait }));
+        assert!(matches!(&app.rules_rows()[1], RulesRow::Moves { own: true, .. }));
+    }
+
+    #[test]
+    fn moves_lines_read_back() {
+        for role in RulesRole::ALL {
+            let m = Moves::default_for(role);
+            assert_eq!(parse_moves_line(&moves_line(&m)).unwrap(), m);
+        }
+        assert!(parse_moves_line("next = maybe").is_err());
+        assert!(parse_moves_line("back = wip").is_err(), "next must be said");
+        assert!(parse_moves_line("next = yes | on arrival = later").is_err());
     }
 }

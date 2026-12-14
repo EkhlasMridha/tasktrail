@@ -113,6 +113,80 @@ pub struct RoleRules {
     pub job: String,
     #[serde(rename = "rule", skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
+    /// Where the agent may move its card (PLAN.md, 23.4); `None`: the defaults (or, in a
+    /// project's file, the global setting).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moves: Option<Moves>,
+}
+
+impl RoleRules {
+    /// The agent's moves: its own setting, else the defaults for its role.
+    pub fn moves(&self, role: RulesRole) -> Moves {
+        self.moves.clone().unwrap_or_else(|| Moves::default_for(role))
+    }
+}
+
+/// What a board's agent does with cards (PLAN.md, 23.1 and 23.4): whether it may move the
+/// card on to the next board, the earlier boards it may send it back to, and whether a card
+/// arriving on the board starts the agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Moves {
+    /// `tasktrail agent done` moves the card on (Planning → Work in Progress, Work in
+    /// Progress → Review). Off: the card stays and waits for the user.
+    #[serde(default)]
+    pub next: bool,
+    /// Earlier boards (`planning`, `wip`, `review`) `tasktrail agent send-back` may use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub back: Vec<String>,
+    #[serde(default)]
+    pub on_arrival: Arrival,
+}
+
+/// What a board does when a card arrives on it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Arrival {
+    /// Starts its agent by itself.
+    Start,
+    /// Waits for the user to start it (`c`).
+    #[default]
+    Wait,
+}
+
+impl Arrival {
+    pub fn key(self) -> &'static str {
+        match self {
+            Arrival::Start => "start",
+            Arrival::Wait => "wait",
+        }
+    }
+}
+
+impl Moves {
+    /// The defaults: every agent moves its card on; nobody sends cards back yet (the
+    /// Reviewer will, PLAN.md 23.7 phase 4); Planning waits for the user, the other boards
+    /// start their agent.
+    pub fn default_for(role: RulesRole) -> Moves {
+        match role {
+            RulesRole::Planner => Moves { next: true, back: vec![], on_arrival: Arrival::Wait },
+            RulesRole::Worker => Moves { next: true, back: vec![], on_arrival: Arrival::Start },
+            RulesRole::Reviewer => Moves { next: true, back: vec!["wip".into()], on_arrival: Arrival::Start },
+        }
+    }
+
+    /// One line for the board and `tasktrail team`: `on: yes · back: wip · on arrival: start`.
+    pub fn line(&self) -> String {
+        let back = if self.back.is_empty() { "none".to_string() } else { self.back.join(", ") };
+        format!(
+            "moves on: {} · sends back to: {back} · on arrival: {}",
+            if self.next { "yes" } else { "no" },
+            match self.on_arrival {
+                Arrival::Start => "starts by itself",
+                Arrival::Wait => "waits for the user",
+            }
+        )
+    }
 }
 
 /// Which agent a section of `rules.toml` is for. The Reviewer's section is read already;
@@ -217,6 +291,11 @@ impl RulesFile {
                     out.push(format!("{at}: unknown placeholder {{{bad}}} in its message"));
                 }
             }
+            if let Some(m) = &self.role(role).moves {
+                if m.back.iter().any(|b| b.trim().is_empty()) {
+                    out.push(format!("{} moves: an empty board in back", role.key()));
+                }
+            }
         }
         out
     }
@@ -288,6 +367,9 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
     let own = project.role(role);
     if !own.job.trim().is_empty() {
         out.job = own.job.clone();
+    }
+    if own.moves.is_some() {
+        out.moves = own.moves.clone();
     }
     for rule in &own.rules {
         let name = rule.name.trim();
@@ -519,8 +601,9 @@ pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -
                     if let Some(git) = git_subcommand(&words) {
                         subjects.push((RuleKind::Git, git));
                     }
-                    // TaskTrail's own agent directory reads only: it always runs.
-                    if is_team(&words, &places.tasktrail) {
+                    // TaskTrail's own agent directory and card events always run: the
+                    // card's moves are checked by TaskTrail itself (PLAN.md, 23.4).
+                    if is_own_command(&words, &places.tasktrail) {
                         continue;
                     }
                     if !part.text.trim().is_empty() {
@@ -595,10 +678,13 @@ pub fn opencode_permissions(rules: &[Rule], places: &Places) -> Vec<Value> {
             RuleKind::Read | RuleKind::Write => {}
         }
     }
-    // TaskTrail's agent directory always runs (the last match wins in opencode).
-    out.push(rule("shell", "tasktrail team*".into(), "allow"));
-    if !places.tasktrail.is_empty() {
-        out.push(rule("shell", format!("{} team*", slashes(&places.tasktrail)), "allow"));
+    // TaskTrail's agent directory and card events always run (the last match wins in
+    // opencode).
+    for sub in ["team", "agent"] {
+        out.push(rule("shell", format!("tasktrail {sub}*"), "allow"));
+        if !places.tasktrail.is_empty() {
+            out.push(rule("shell", format!("{} {sub}*", slashes(&places.tasktrail)), "allow"));
+        }
     }
     out
 }
@@ -879,11 +965,11 @@ pub fn git_subcommand(words: &[String]) -> Option<String> {
     Some(rest.join(" "))
 }
 
-/// `tasktrail team …`, by name or by TaskTrail's own path (with no redirection: that is
-/// checked as a write on its own).
-fn is_team(words: &[String], own_exe: &str) -> bool {
+/// `tasktrail team …` or `tasktrail agent …`, by name or by TaskTrail's own path (with no
+/// redirection: that is checked as a write on its own).
+fn is_own_command(words: &[String], own_exe: &str) -> bool {
     let [program, sub, ..] = words else { return false };
-    if sub != "team" {
+    if sub != "team" && sub != "agent" {
         return false;
     }
     let p = slashes(program);
@@ -1089,6 +1175,12 @@ const HEADER: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
 # checkout for the Planner), {repo} the project's checkout, {card} the card's folder
 # (plan.md, story.md), {temp} the temp folder, {home} your home folder.
 #
+# Moves (optional, one section per agent, e.g. [worker.moves]): what the agent does with its
+# card. next = true lets `tasktrail agent done` move it on to the next board; back lists the
+# earlier boards ("planning", "wip", "review") `tasktrail agent send-back` may use;
+# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c.
+# Without a section: next = true, no back, Planning waits and the other boards start.
+#
 # This file is for all projects; a project can have its own rules.toml (Settings → Rules →
 # This project). Saving rules from the board rewrites the file without other comments.
 "#;
@@ -1116,6 +1208,12 @@ const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
 # Placeholders: {worktree} the agent's working folder (the task's worktree; the project's
 # checkout for the Planner), {repo} the project's checkout, {card} the card's folder
 # (plan.md, story.md), {temp} the temp folder, {home} your home folder.
+#
+# Moves (optional, one section per agent, e.g. [worker.moves]): what the agent does with its
+# card. next = true lets `tasktrail agent done` move it on to the next board; back lists the
+# earlier boards ("planning", "wip", "review") `tasktrail agent send-back` may use;
+# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c.
+# Without a section: next = true, no back, Planning waits and the other boards start.
 #
 # This file is for all projects; a project can have its own rules.toml (Settings → Rules →
 # This project). Saving rules from the board rewrites the file without other comments.
@@ -1154,6 +1252,10 @@ only = [
 ]
 message = "You are the Planner: git only reads here (status, log, diff, show, blame, ...). No commits, branches or other changes."
 
+[planner.moves]
+next = true
+on_arrival = "wait"
+
 [worker]
 job = ""
 
@@ -1171,6 +1273,10 @@ deny = [
   "branch -d *", "branch -D *", "branch -m *", "branch -M *", "worktree *", "clean *",
 ]
 message = "You are the Worker: stay on your task branch. TaskTrail does the merging and the user pushes, so don't push, merge, rebase, reset --hard, clean or switch branches."
+
+[worker.moves]
+next = true
+on_arrival = "start"
 
 # The Reviewer's rules: read when the Review agent comes (PLAN.md, 23.7 phase 4).
 [reviewer]
@@ -1238,6 +1344,31 @@ mod tests {
         assert!(check(&r, &own, "", &bash("\"C:/Tools/TaskTrail/tasktrail.exe\" team TT-1")).is_none());
         assert!(check(&r, &own, "", &bash("tasktrail team && cargo build")).is_some(), "only the directory part is let through");
         assert!(check(&r, &own, "", &bash("tasktrail hook")).is_some());
+        // Its card events too: TaskTrail checks the move itself.
+        assert!(check(&r, &own, "", &bash("tasktrail agent done")).is_none());
+        assert!(check(&r, &own, "", &bash("\"C:/Tools/TaskTrail/tasktrail.exe\" agent stay --reason \"which API?\"")).is_none());
+    }
+
+    #[test]
+    fn moves_come_from_the_project_then_the_global_file_then_the_defaults() {
+        let global = RulesFile::defaults();
+        assert_eq!(global.planner.moves(RulesRole::Planner), Moves { next: true, back: vec![], on_arrival: Arrival::Wait });
+        assert_eq!(global.worker.moves(RulesRole::Worker).on_arrival, Arrival::Start);
+        // An older file with no moves: the defaults.
+        let old = parse("[worker]\njob = \"x\"\n").unwrap();
+        assert_eq!(merge(&old, None, RulesRole::Worker).moves(RulesRole::Worker), Moves::default_for(RulesRole::Worker));
+        assert_eq!(merge(&old, None, RulesRole::Reviewer).moves(RulesRole::Reviewer).back, ["wip"]);
+        // A project's section replaces the global one.
+        let own = parse("[worker.moves]\nnext = false\non_arrival = \"wait\"\n").unwrap();
+        let m = merge(&global, Some(&own), RulesRole::Worker).moves(RulesRole::Worker);
+        assert_eq!((m.next, m.on_arrival), (false, Arrival::Wait));
+        assert_eq!(merge(&global, Some(&own), RulesRole::Planner).moves(RulesRole::Planner), global.planner.moves(RulesRole::Planner));
+        // The file round-trips with its moves.
+        assert_eq!(parse(&global.to_toml().unwrap()).unwrap(), global);
+        assert!(parse("[planner.moves]\nnxt = true\n").is_err(), "a misspelled key is an error, not ignored");
+        let mut bad = global.clone();
+        bad.worker.moves = Some(Moves { next: true, back: vec![" ".into()], on_arrival: Arrival::Start });
+        assert!(!bad.problems().is_empty());
     }
 
     #[test]

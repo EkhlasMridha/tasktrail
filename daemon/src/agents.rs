@@ -19,6 +19,8 @@ pub struct AgentLink {
     pub role: AgentRole,
     /// Its run among the card's sessions (`SessionRecord::n`).
     pub run: u32,
+    /// What it asked for with `tasktrail agent …`, done when its turn ends (PLAN.md, 23.4).
+    pub pending: Option<tasktrail_proto::AgentAction>,
 }
 
 /// What asking for an agent did: started it (or it was running), or queued it.
@@ -203,7 +205,7 @@ impl Daemon {
         let record = AgentRecord { role, provider, model, session_id, status, started_at: now() };
         // Every run is kept on the card, with its output (PLAN.md, 23.5).
         let run = self.begin_run(project, card, &id, &record, resume);
-        self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run });
+        self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run, pending: None });
         let what = if resume { "resumed" } else { "started" };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
@@ -459,6 +461,20 @@ impl Daemon {
     /// prompts the Worker again. Cards the user put anywhere else stay where they are.
     pub(crate) fn on_worker_turn(&mut self, session: &SessionId, turn: Turn) {
         let Some(link) = self.agent_links.get(session).cloned() else { return };
+        // What the agent asked for with `tasktrail agent …` comes first (PLAN.md, 23.4).
+        if turn == Turn::Finished && self.carry_out_event(session) {
+            return;
+        }
+        // The user answered it: what it waited for is settled, and so is an old request.
+        if turn == Turn::Started {
+            if let Some(l) = self.agent_links.get_mut(session) {
+                l.pending = None;
+            }
+            let waits = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.waits.is_some());
+            if waits && self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.home_board == link.role.board()) {
+                self.set_waits(&link.project, &link.card, None);
+            }
+        }
         if link.role != AgentRole::Worker {
             return;
         }
@@ -470,10 +486,20 @@ impl Daemon {
         if home.as_deref() != Some(from) {
             return;
         }
+        // The user's rules may keep the card where it is: it waits for them there.
+        if turn == Turn::Finished && !self.moves_of(&link.project, AgentRole::Worker).next {
+            info!(card = link.card, "the Worker finished; its moves keep the card in {from}");
+            self.set_waits(&link.project, &link.card, Some("the Worker finished; the rules keep the card here for you".into()));
+            self.toast(crate::watch::Toast::Finished, session, "The Worker finished: the card stays in Work in Progress for you");
+            return;
+        }
         info!(card = link.card, ?turn, "the Worker's turn moves the card to {to}");
         if let Err(e) = self.move_card(&link.project, &link.card, to, None) {
             warn!(card = link.card, "not moved to {to}: {e:#}");
             return;
+        }
+        if turn == Turn::Finished {
+            self.note_run_move(&link, to);
         }
         // The checks run, then tell the user (or send a failure back to the Worker).
         if turn == Turn::Finished {
@@ -635,7 +661,8 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
          Rewrite it into a clear plan of what will actually be done: scope, steps, files likely touched, open questions. \
          Read the code to make the plan concrete. \
          Write the plan as Markdown to {plan}, replacing the whole file each time. \
-         Then wait: the user will tell you what to add, drop, split or change, and you update {plan} again.{tracker}",
+         If the story leaves a question only the user can answer, ask it before you finish. \
+         If the user later tells you what to add, drop, split or change, update {plan} again.{tracker}",
         id = card.id,
         title = card.title.replace('"', "'"),
         story = story.display(),

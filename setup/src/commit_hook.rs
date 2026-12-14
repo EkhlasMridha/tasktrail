@@ -188,6 +188,7 @@ mod tests {
             priority: Default::default(),
             sessions: Vec::new(),
             commits: Vec::new(),
+            waits: None,
         }
     }
 

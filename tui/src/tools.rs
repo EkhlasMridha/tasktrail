@@ -250,6 +250,37 @@ pub fn codex_hooks() -> Result<()> {
     Ok(())
 }
 
+/// `tasktrail agent …` from an agent's session: TaskTrail answers what it will do with the
+/// card, or why it won't. A refusal exits with 1 so the agent's tool shows it as one.
+pub fn agent(action: tasktrail_proto::AgentAction) -> Result<()> {
+    let session = std::env::var("TASKTRAIL_SESSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .context("only an agent TaskTrail started can run this (TASKTRAIL_SESSION isn't set)")?;
+    let rt = crate::runtime()?;
+    let (ok, text) = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut c = conn::connect(ClientKind::Tool, "agent", false).await?;
+            c.link.send(ClientMsg::AgentEvent { session, action });
+            while let Some(msg) = c.inbox.recv().await {
+                match msg {
+                    DaemonMsg::AgentAnswer { ok, text } => return Ok((ok, text)),
+                    DaemonMsg::Error { message } => return Ok((false, message)),
+                    _ => {}
+                }
+            }
+            anyhow::bail!("the daemon closed the connection")
+        })
+        .await
+        .context("TaskTrail did not answer; tell the user")?
+    })?;
+    println!("{text}");
+    if !ok {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 pub fn daemon_status() -> Result<()> {
     let rt = crate::runtime()?;
     rt.block_on(async {

@@ -16,6 +16,7 @@ mod resolve;
 mod server;
 mod agents;
 mod merges;
+mod moves;
 mod state;
 mod linked;
 mod tracker;

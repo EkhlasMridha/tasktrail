@@ -285,7 +285,7 @@ impl App {
                 let name = text.trim().to_string();
                 self.change_groups(|g, defaults| g.add_project(&group, &name, repo, defaults))
             }
-            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest) => self.finish_rules_input(purpose, text),
+            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::RuleMoves) => self.finish_rules_input(purpose, text),
         }
     }
 }

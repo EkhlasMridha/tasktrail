@@ -229,6 +229,10 @@ pub struct CardMeta {
     /// The card's own commits, oldest first, whichever branch it works on (PLAN.md, 23.5).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commits: Vec<CommitRecord>,
+    /// Why the card waits for the user where it is: an agent asked for them, or wasn't
+    /// allowed to move it on (PLAN.md, 23.4). Cleared when the card moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<String>,
 }
 
 /// One run of an agent CLI on a card: started (or resumed) until its process ended.
@@ -652,6 +656,31 @@ impl AgentRole {
         match self {
             AgentRole::Planner => "Planner",
             AgentRole::Worker => "Worker",
+        }
+    }
+
+    /// The board the agent works on.
+    pub fn board(self) -> &'static str {
+        match self {
+            AgentRole::Planner => PLANNING,
+            AgentRole::Worker => WIP,
+        }
+    }
+
+    /// Where `tasktrail agent done` moves its card.
+    pub fn next_board(self) -> &'static str {
+        match self {
+            AgentRole::Planner => WIP,
+            AgentRole::Worker => REVIEW,
+        }
+    }
+
+    /// The agent that works on a board.
+    pub fn of_board(board: &str) -> Option<AgentRole> {
+        match board {
+            PLANNING => Some(AgentRole::Planner),
+            WIP => Some(AgentRole::Worker),
+            _ => None,
         }
     }
 }

@@ -35,6 +35,10 @@ pub struct ProjectSettings {
     pub adapter: Adapter,
     /// Run in the worktree when the Worker finishes its turn.
     pub checks: CheckSettings,
+    /// The branch a task branch is made from when the Planner finishes and the card moves
+    /// to Work in Progress by itself (PLAN.md, 23.1). None: the card waits for the user to
+    /// make its branch.
+    pub default_source: Option<String>,
 }
 
 /// Checks run when the Worker finishes its turn: lint, type check, tests.
@@ -216,6 +220,7 @@ impl Default for ProjectSettings {
             commit: CommitSettings::default(),
             adapter: Adapter::None,
             checks: CheckSettings::default(),
+            default_source: None,
         }
     }
 }

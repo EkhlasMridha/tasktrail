@@ -1,0 +1,409 @@
+//! Agents move their cards (PLAN.md, 23.4): `tasktrail agent done | stay | send-back`.
+//!
+//! TaskTrail checks an event against the board's moves (the agent's `moves` in the rules)
+//! when it arrives and answers the agent at once; the move itself happens when the agent's
+//! turn ends, so an agent is never stopped in the middle of its turn. A board's
+//! `on_arrival` setting starts its agent when a card arrives there by TaskTrail's doing:
+//! its branch was made, or an agent moved it.
+
+use anyhow::{bail, Context, Result};
+use tasktrail_core::model::{now, AgentRole, BoardKind, CardStage, PLANNING, WIP};
+use tasktrail_core::naming::{self, BranchParts};
+use tasktrail_core::rules::{self, Arrival, Moves, RulesRole};
+use tasktrail_proto::{AgentAction, DaemonMsg, SessionId};
+use tasktrail_setup::Choice;
+use tracing::{info, warn};
+
+use crate::agents::{AgentLink, Started};
+use crate::projects::timeline;
+use crate::state::{ClientId, Daemon, Event};
+use crate::work::WorkEvent;
+
+/// The terminal size of an agent started by TaskTrail; a window that opens it resizes it.
+const AUTO_COLS: u16 = 120;
+const AUTO_ROWS: u16 = 30;
+
+impl Daemon {
+    /// An agent's `tasktrail agent …`: checked now, answered with what will happen.
+    pub(crate) fn on_agent_event(&mut self, client: ClientId, session: &SessionId, action: AgentAction) {
+        let (ok, text) = match self.accept_agent_event(session, action) {
+            Ok(text) => (true, text),
+            Err(e) => (false, format!("{e:#}")),
+        };
+        self.send(client, &DaemonMsg::AgentAnswer { ok, text });
+    }
+
+    /// The moves the user allows a board's agent, from the rules files.
+    pub(crate) fn moves_of(&self, project: &str, role: AgentRole) -> Moves {
+        let role: RulesRole = role.into();
+        let data = self.store.data_dir();
+        let global = rules::read_global(data).unwrap_or_else(|e| {
+            warn!("the agent rules don't read: {e:#}");
+            rules::RulesFile::defaults()
+        });
+        let own = rules::read(&rules::project_path(data, project)).ok().flatten();
+        rules::merge(&global, own.as_ref(), role).moves(role)
+    }
+
+    fn accept_agent_event(&mut self, session: &SessionId, action: AgentAction) -> Result<String> {
+        let link = self
+            .agent_links
+            .get(session)
+            .cloned()
+            .context("TaskTrail doesn't know this session as a card's agent, so it can't move a card from here")?;
+        let store = self.store.clone();
+        let meta = self
+            .projects
+            .get(&link.project)
+            .and_then(|p| p.state.cards.get(&link.card))
+            .cloned()
+            .with_context(|| format!("the card {} is gone", link.card))?;
+        let boards: Vec<(String, String)> =
+            self.projects.get(&link.project).map(|p| p.state.boards.iter().map(|b| (b.id.clone(), b.name.clone())).collect()).unwrap_or_default();
+        let name = |id: &str| boards.iter().find(|(b, _)| b == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.to_string());
+        let role = link.role;
+        let code = meta.code().to_string();
+        let own_board = role.board();
+        if meta.home_board != own_board {
+            bail!(
+                "{code} is on {} now, not on {}: only the user moves it from there. End your turn and tell them.",
+                name(&meta.home_board),
+                name(own_board)
+            );
+        }
+        let moves = self.moves_of(&link.project, role);
+        let at = now();
+        let who = role.name();
+        let team = "(`tasktrail team` shows what each agent may do.)";
+        let answer = match &action {
+            AgentAction::Done => {
+                if !moves.next {
+                    let why = format!("{who} is done; the rules keep the card here for you");
+                    timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} said it is done; its moves don't let it move the card on"));
+                    self.set_waits(&link.project, &link.card, Some(why));
+                    self.set_pending(session, Some(AgentAction::Stay { reason: String::new() }));
+                    bail!(
+                        "Not moved: the user's rules don't let the {who} move cards on from {}. The card stays there for the user; \
+                         end your turn and tell them your work is finished. {team}",
+                        name(own_board)
+                    );
+                }
+                if role == AgentRole::Planner {
+                    let plan = store.card_dir(&link.project, &link.card).join("plan.md");
+                    if store.read_plan(&link.project, &link.card).is_none_or(|p| p.trim().is_empty()) {
+                        bail!("There is no plan yet: write it to {} first, then run done again.", plan.display().to_string().replace('\\', "/"));
+                    }
+                }
+                timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} is done: the card moves on when its turn ends"));
+                format!("Noted: when your turn ends, TaskTrail moves {code} on to {}. End your turn now.", name(role.next_board()))
+            }
+            AgentAction::Stay { reason } => {
+                let reason = reason.trim();
+                if reason.is_empty() {
+                    bail!("Say why the user is needed: `tasktrail agent stay --reason \"…\"`.");
+                }
+                timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} asks for you: {reason}"));
+                self.set_waits(&link.project, &link.card, Some(format!("{who}: {reason}")));
+                format!("Noted: {code} stays on {} and waits for the user. End your turn now and ask them.", name(own_board))
+            }
+            AgentAction::SendBack { to, findings } => {
+                let target = self.board_id(&link.project, to).with_context(|| format!("There is no board \"{to}\" in this project. {team}"))?;
+                let allowed = moves.back.iter().any(|b| self.board_id(&link.project, b).as_deref() == Some(target.as_str()));
+                if !allowed {
+                    timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} tried to send the card back to {}; its moves don't allow it", name(&target)));
+                    bail!(
+                        "Not moved: the user's rules don't let the {who} send cards back to {}. The card stays where it is; \
+                         end your turn and tell the user what needs doing. {team}",
+                        name(&target)
+                    );
+                }
+                let to_planning = self.projects.get(&link.project).and_then(|p| p.state.board(&target)).is_some_and(|b| b.kind == BoardKind::Planning);
+                if to_planning && meta.workspace.is_some() {
+                    bail!("Not moved: {code} has its branch already, so it can't go back to Planning. End your turn and tell the user.");
+                }
+                if findings.as_ref().is_some_and(|f| f.trim().is_empty()) {
+                    bail!("The findings are empty: say what needs fixing.");
+                }
+                timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} sends the card back to {} when its turn ends", name(&target)));
+                format!("Noted: when your turn ends, TaskTrail sends {code} back to {}. End your turn now.", name(&target))
+            }
+        };
+        info!(card = link.card, role = who, ?action, "agent event accepted");
+        self.set_pending(session, Some(action));
+        Ok(answer)
+    }
+
+    fn set_pending(&mut self, session: &SessionId, action: Option<AgentAction>) {
+        if let Some(l) = self.agent_links.get_mut(session) {
+            l.pending = action;
+        }
+    }
+
+    /// The card waits for the user, and why (`None`: it no longer does).
+    pub(crate) fn set_waits(&mut self, project: &str, card: &str, why: Option<String>) {
+        self.edit_card(project, card, |c| {
+            if c.waits == why {
+                return false;
+            }
+            c.waits = why;
+            c.updated_at = now();
+            true
+        });
+    }
+
+    /// A board's id from what an agent or the rules call it: its id, its name, or the kind
+    /// of board (`work in progress`).
+    pub(crate) fn board_id(&self, project: &str, what: &str) -> Option<String> {
+        let p = self.projects.get(project)?;
+        let w = what.trim();
+        let plain = |s: &str| s.to_lowercase().replace(['-', '_'], " ");
+        p.state
+            .boards
+            .iter()
+            .find(|b| b.id.eq_ignore_ascii_case(w) || plain(&b.name) == plain(w))
+            .map(|b| b.id.clone())
+    }
+
+    pub(crate) fn board_name(&self, project: &str, id: &str) -> String {
+        self.projects.get(project).and_then(|p| p.state.board(id)).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string())
+    }
+
+    /// The agent's turn ended (or it exited cleanly): what it asked for happens now.
+    /// Returns whether the event decided where the card goes (`false`: the usual moves).
+    pub(crate) fn carry_out_event(&mut self, session: &SessionId) -> bool {
+        let Some(link) = self.agent_links.get(session).cloned() else { return false };
+        let Some(action) = self.agent_links.get_mut(session).and_then(|l| l.pending.take()) else { return false };
+        let home = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).map(|c| c.home_board.clone());
+        if home.as_deref() != Some(link.role.board()) {
+            // The user moved it meanwhile: their move stands.
+            return true;
+        }
+        match action {
+            AgentAction::Stay { .. } => true,
+            AgentAction::Done if link.role == AgentRole::Planner => {
+                self.planner_done(&link);
+                true
+            }
+            // The Worker's turn ending moves its card to Review and runs the checks.
+            AgentAction::Done => false,
+            AgentAction::SendBack { to, findings } => {
+                self.send_back(&link, &to, findings);
+                true
+            }
+        }
+    }
+
+    /// The Planner is done: the card goes to Work in Progress, with a branch made from the
+    /// project's default source; without one it waits on Planning for the user to make it.
+    fn planner_done(&mut self, link: &AgentLink) {
+        let store = self.store.clone();
+        let Some(p) = self.projects.get(&link.project) else { return };
+        let Some(meta) = p.state.cards.get(&link.card).cloned() else { return };
+        let source = p.state.meta.settings.default_source.clone().filter(|s| !s.trim().is_empty());
+        if meta.workspace.is_some() {
+            if let Err(e) = self.move_card(&link.project, &link.card, WIP, None) {
+                warn!(card = link.card, "not moved: {e:#}");
+            }
+            self.note_run_move(link, WIP);
+            self.arrived(&link.project, &link.card, WIP);
+            return;
+        }
+        match source {
+            Some(source) => {
+                timeline(&store, &link.project, &link.card, now(), "agent", &format!("the plan is ready: making its branch from {source}"));
+                self.note_run_move(link, WIP);
+                if let Err(e) = self.auto_workspace(&link.project, &link.card, &source) {
+                    self.workspace_failed(&link.project, &link.card, &format!("{e:#}"));
+                }
+            }
+            None => {
+                timeline(&store, &link.project, &link.card, now(), "agent", "the plan is ready; no default source branch is set, so the card waits for you to make its branch");
+                self.set_waits(&link.project, &link.card, Some("plan ready: make its branch (W) and it goes on to Work in Progress".into()));
+                self.toast(crate::watch::Toast::Finished, &self.agent_session_of(link).unwrap_or_default(), "The plan is ready: make its branch (W) to start the work");
+            }
+        }
+    }
+
+    fn agent_session_of(&self, link: &AgentLink) -> Option<SessionId> {
+        self.agent_links.iter().find(|(_, l)| l.card == link.card && l.run == link.run).map(|(id, _)| id.clone())
+    }
+
+    /// The run that made a move keeps it (`SessionRecord::moves`).
+    pub(crate) fn note_run_move(&mut self, link: &AgentLink, board: &str) {
+        let name = self.board_name(&link.project, board);
+        self.edit_card(&link.project, &link.card, |c| match c.session_mut(link.run) {
+            Some(r) => {
+                r.moves.push(name);
+                true
+            }
+            None => false,
+        });
+    }
+
+    fn send_back(&mut self, link: &AgentLink, to: &str, findings: Option<String>) {
+        let store = self.store.clone();
+        let Some(target) = self.board_id(&link.project, to) else { return };
+        let name = self.board_name(&link.project, &target);
+        if let Some(text) = findings.as_deref().filter(|f| !f.trim().is_empty()) {
+            let path = store.card_dir(&link.project, &link.card).join("findings.md");
+            if let Err(e) = tasktrail_core::store::write_atomic(&path, text.as_bytes()) {
+                warn!(card = link.card, "findings not saved: {e:#}");
+            }
+        }
+        if let Err(e) = self.move_card(&link.project, &link.card, &target, None) {
+            warn!(card = link.card, "not sent back: {e:#}");
+            timeline(&store, &link.project, &link.card, now(), "agent", &format!("couldn't send it back to {name}: {e:#}"));
+            return;
+        }
+        let with = if findings.is_some() { " with its findings (findings.md)" } else { "" };
+        timeline(&store, &link.project, &link.card, now(), "agent", &format!("the {} sent it back to {name}{with}", link.role.name()));
+        self.note_run_move(link, &target);
+        self.arrived(&link.project, &link.card, &target);
+    }
+
+    /// A card arrived on a board by TaskTrail's doing: its agent starts if the board's
+    /// `on_arrival` says so (through the Worker queue, like `c`).
+    pub(crate) fn arrived(&mut self, project: &str, card: &str, board: &str) {
+        let Some(role) = AgentRole::of_board(board) else { return };
+        if self.moves_of(project, role).on_arrival != Arrival::Start {
+            return;
+        }
+        info!(project, card, role = role.name(), "a card arrived: its agent starts by itself");
+        match self.start_agent(project, card, role, AUTO_COLS, AUTO_ROWS, false) {
+            Ok(Started::Session(id)) => {
+                if let Some(info) = self.sessions.get(&id).map(|s| s.info.clone()) {
+                    self.broadcast_ui(&DaemonMsg::SessionChanged { info });
+                }
+            }
+            Ok(Started::Queued(_)) => {}
+            Err(e) => {
+                warn!(card, "the {} didn't start by itself: {e:#}", role.name());
+                timeline(&self.store.clone(), project, card, now(), "agent", &format!("the {} didn't start by itself: {e:#}", role.name()));
+                self.set_waits(project, card, Some(format!("the {} didn't start: {e:#}", role.name())));
+            }
+        }
+    }
+
+    /// A new card on Planning: the Planner starts if Planning's `on_arrival` says so and
+    /// the card has a story to plan from.
+    pub(crate) fn created(&mut self, project: &str, card: &str) {
+        let has_story = !self.store.read_story(project, card).trim().is_empty();
+        if has_story {
+            self.arrived(project, card, PLANNING);
+        }
+    }
+
+    /// Makes a card's branch and worktree with the defaults, as quick start (`W`) does, from
+    /// `source`: last time's prefix and environment, the card's code as the feature part.
+    fn auto_workspace(&mut self, project: &str, card: &str, source: &str) -> Result<()> {
+        let key = format!("{project}/{card}");
+        if !self.busy.insert(key.clone()) {
+            bail!("its workspace is already being made");
+        }
+        let made = self.work_ctx(project);
+        let (ctx, destinations, mut linked) = match made {
+            Ok(m) => m,
+            Err(e) => {
+                self.busy.remove(&key);
+                return Err(e);
+            }
+        };
+        linked.retain(|_, c| c != card);
+        let p = self.project_mut(project)?;
+        let meta = &p.state.meta;
+        let code = p.state.cards.get(card).map(|c| c.code().to_string()).unwrap_or_else(|| card.to_string());
+        let (prefix, env, pattern) = (meta.last_prefix.clone().unwrap_or_else(|| "feature".into()), meta.last_env.clone(), meta.settings.branch_pattern.clone());
+        let source = source.to_string();
+        let events = self.events.clone();
+        let exe = tasktrail_core::paths::sibling_exe("tasktrail");
+        let worktree_card = self.worktree_card_job(project, card);
+        let (project, card) = (project.to_string(), card.to_string());
+        tokio::task::spawn_blocking(move || {
+            let result = (|| -> Result<_> {
+                let list = tasktrail_setup::branch_list(&ctx, &linked, &destinations)?;
+                let branch = default_branch(&list, &source, &prefix, env.as_deref(), &code, &pattern)?;
+                let choice = Choice::New { source: source.clone(), branch };
+                crate::work::make_workspace(&ctx, &choice, &destinations, &exe, worktree_card.as_ref(), &mut |_| {})
+            })()
+            .map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Work(WorkEvent::AutoStarted { project, card, prefix, source, result }));
+        });
+        Ok(())
+    }
+
+    /// The default branch was made (or not): the card goes to Work in Progress.
+    pub(crate) fn on_auto_workspace(&mut self, project: String, card: String, prefix: String, source: String, result: Result<(tasktrail_core::model::Workspace, Vec<String>), String>) {
+        self.busy.remove(&format!("{project}/{card}"));
+        let still_planning = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).is_some_and(|c| c.stage == CardStage::Planning && c.workspace.is_none());
+        match result {
+            Ok((ws, notes)) if still_planning => {
+                let branch = ws.branch.clone();
+                if let Err(e) = self.adopt_workspace(&project, &card, ws, Some(prefix), Some(source), None) {
+                    self.workspace_failed(&project, &card, &format!("{e:#}"));
+                    return;
+                }
+                let more = if notes.is_empty() { String::new() } else { format!(" · {}", notes.join(" · ")) };
+                self.broadcast_ui(&DaemonMsg::Notice { text: format!("{card}: the plan is ready; working on {branch}{more}") });
+            }
+            // The user made its branch meanwhile, or moved it: theirs stands.
+            Ok((ws, _)) => warn!(card, branch = ws.branch, "a default branch was made but the card has moved on; left as it is"),
+            Err(e) => self.workspace_failed(&project, &card, &e),
+        }
+    }
+
+    fn workspace_failed(&mut self, project: &str, card: &str, why: &str) {
+        warn!(card, "the default branch wasn't made: {why}");
+        timeline(&self.store.clone(), project, card, now(), "workspace", &format!("the branch wasn't made by itself: {why}"));
+        self.set_waits(project, card, Some(format!("plan ready, but its branch wasn't made ({why}): make it with W")));
+        self.broadcast_ui(&DaemonMsg::Notice { text: format!("{card}: the plan is ready, but its branch wasn't made: {why}") });
+    }
+}
+
+/// The branch TaskTrail makes by itself, as quick start would name it.
+pub(crate) fn default_branch(list: &tasktrail_core::model::BranchList, source: &str, prefix: &str, env: Option<&str>, code: &str, pattern: &str) -> Result<String> {
+    if !list.sources.iter().any(|s| s == source) {
+        bail!("the default source branch {source} isn't a branch here (Settings → Default source branch)");
+    }
+    // Last time's environment if it is still there, else the first, as the dialog picks.
+    let env = env.filter(|e| list.environments.iter().any(|x| x == e)).map(str::to_string).or_else(|| list.environments.first().cloned());
+    let name = naming::build(pattern, &BranchParts { prefix: prefix.to_string(), env, feature: naming::feature_from(code) });
+    if let Some(p) = naming::branch_problem(&name) {
+        bail!("{name}: {p}");
+    }
+    if list.branches.iter().any(|b| b.name == name) {
+        bail!("{name} exists already");
+    }
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tasktrail_core::model::{BranchEntry, BranchList};
+
+    fn branch(name: &str) -> BranchEntry {
+        BranchEntry { name: name.into(), remote_only: false, worktree: None, in_primary: false, card: None }
+    }
+
+    fn list() -> BranchList {
+        BranchList {
+            branches: vec![branch("main"), branch("feature/dev@tt-2")],
+            environments: vec!["dev".into(), "stylent".into()],
+            sources: vec!["develop".into(), "main".into()],
+            primary_branch: Some("main".into()),
+            destinations: vec!["develop".into()],
+        }
+    }
+
+    #[test]
+    fn the_default_branch_is_named_as_quick_start_would() {
+        let p = "{prefix}/{env}@{feature}";
+        assert_eq!(default_branch(&list(), "develop", "feature", None, "TT-1", p).unwrap(), "feature/dev@tt-1");
+        assert_eq!(default_branch(&list(), "main", "fix", Some("stylent"), "TK-0084", p).unwrap(), "fix/stylent@tk-0084");
+        assert_eq!(default_branch(&list(), "main", "fix", Some("gone"), "TT-3", p).unwrap(), "fix/dev@tt-3", "an env no longer there: the first");
+        assert!(default_branch(&list(), "release", "feature", None, "TT-1", p).unwrap_err().to_string().contains("isn't a branch here"));
+        assert!(default_branch(&list(), "main", "feature", None, "TT-2", p).unwrap_err().to_string().contains("exists already"));
+        let none = BranchList { environments: vec![], ..list() };
+        assert_eq!(default_branch(&none, "main", "feature", None, "TT-1", p).unwrap(), "feature/tt-1");
+    }
+}

@@ -36,6 +36,7 @@ const fn f(label: &'static str, path: &'static str, kind: Kind, help: &'static s
 
 pub const PROJECT_FIELDS: &[FieldDef] = &[
     f("Branch pattern", "/branch_pattern", Kind::Text, "{prefix} ends in /, {env} picks the env file, {feature} is the name"),
+    f("Default source branch", "/default_source", Kind::OptText, "when the Planner is done, its card's branch is made from this and it goes on to Work in Progress; empty: the card waits for you to make it (W)"),
     f("Env file per environment", "/env/file", Kind::Text, "{env} is replaced"),
     f("Env file fallback", "/env/fallback", Kind::Text, "used for branches without an environment"),
     f("Env files copied", "/env/copy", Kind::List, "copied from the primary checkout; * matches any text"),

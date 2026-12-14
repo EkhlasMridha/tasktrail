@@ -18,6 +18,7 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
   - [Preparing a card's prompt](#preparing-a-cards-prompt)
   - [Running agents](#running-agents)
   - [Agent rules](#agent-rules)
+  - [Agent moves](#agent-moves)
   - [Agent sessions, commits and the team](#agent-sessions-commits-and-the-team)
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
@@ -254,6 +255,18 @@ Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules
 - **No pushing.** TaskTrail also adds a `pre-push` git hook that refuses any push made from an agent's session. Your own pushes are not affected.
 - The rules are kept in `data\rules.toml` (all projects) and `data\projects\<id>\rules.toml`. You can also edit them by hand; the file explains the format. `tasktrail rules show` checks them.
 
+### Agent moves
+
+Agents move cards between boards themselves, through TaskTrail, and your rules decide which moves are allowed.
+
+- **The commands.** An agent runs `tasktrail agent done` when its work is finished, `tasktrail agent stay --reason "<why>"` when it needs you, or `tasktrail agent send-back --to <board> --findings <file>` to send the card back. Each agent is told about them in one line. TaskTrail checks the move against the rules at once, answers the agent, and carries the move out when the agent's turn ends.
+- **Allowed moves.** Each agent has a **Moves** setting: `next` (may it move the card on to the next board), `back` (the boards it may send a card back to) and `on_arrival` (`start`: the agent starts by itself when a card arrives on its board; `wait`: you start it). A refused move tells the agent why, and the card stays.
+- **Defaults.** The Planner moves its card on to Work in Progress and waits for you to start it. The Worker moves its card on to Review and starts by itself. The Reviewer may also send a card back to Work in Progress.
+- **From the plan to the work.** When the Planner is done, its plan must exist. If the card has no branch yet and the project has a **Default source branch** (**`s`** → project settings), TaskTrail makes the branch from it, moves the card to Work in Progress and starts the Worker. Without one, the card waits on Planning for you to make its branch (**`W`**).
+- **Waiting cards.** A card that waits for you shows **⏸** and the reason on the board and in the card view. It clears when the agent runs again or the card moves.
+- **Setting them.** In **Agent rules**, the **Moves** row (second row) takes one line, for example `next = yes | back = wip | on arrival = start`. An empty line goes back to the default. In the rules files it is a `[worker.moves]` section with `next`, `back` and `on_arrival`. A project's section replaces the one for all projects.
+- Moves you make yourself are never limited, and an agent doesn't start when you drag a card.
+
 ### Agent sessions, commits and the team
 
 Everything an agent did stays on its card.
@@ -423,7 +436,10 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `tasktrail rules show` | Check the agent rules files and show each agent's rules. |
 | `tasktrail rules path` | Show where the agent rules files are. |
 | `tasktrail rules test [--role planner\|worker] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
-| `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
+| `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, its allowed moves, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
+| `tasktrail agent done` | In an agent's session: the work is finished, move the card on when the turn ends (if the rules allow it). |
+| `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
+| `tasktrail agent send-back --to <board> [--findings <file>]` | In an agent's session: send the card back to a board the rules allow, with findings. |
 | `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, to trust them with `/hooks`. |
 | `tasktrail daemon status` | Show the daemon, its sessions and memory use. |
 | `tasktrail daemon stop` | Stop the daemon and every session it runs. |
@@ -462,6 +478,7 @@ tasktrail config show
 | `commit.model` | `sonnet` | The Claude model a skill action runs on, in its own session. |
 | `checks.command` | — | Runs in the worktree when the Worker finishes, e.g. `"npm run lint && npx tsc --noEmit"`. |
 | `checks.retries` | `2` | How many times in a row a failure goes back to the Worker (`0`: never). |
+| `default_source` | — | The branch a card's branch is made from when the Planner finishes, so the Worker can start without you. |
 | `adapter` | `none` | `none` for local tasks only, or `vivaos`. |
 
 ### Common global settings

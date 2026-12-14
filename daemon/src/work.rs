@@ -37,6 +37,8 @@ pub enum WorkEvent {
         result: Result<(Workspace, Vec<String>), String>,
     },
     DevReady { client: ClientId, project: ProjectId, card: CardId, result: Result<DevPlan, String> },
+    /// The branch TaskTrail made by itself when the Planner finished (PLAN.md, 23.1).
+    AutoStarted { project: ProjectId, card: CardId, prefix: String, source: String, result: Result<(Workspace, Vec<String>), String> },
     Notice { client: ClientId, text: String },
 }
 
@@ -188,29 +190,7 @@ impl Daemon {
                     text: text.to_string(),
                 }));
             };
-            let result = tasktrail_setup::start(&ctx, &choice, &destinations, &mut progress).map(|(ws, mut notes)| {
-                // Without vivasync, TaskTrail tags commits itself (PLAN.md, Step 11).
-                if !ctx.global.integrations.vivasync {
-                    match commit_hook::install(&ctx.primary, &tasktrail_exe) {
-                        Ok(note) => notes.extend(note),
-                        Err(e) => notes.push(format!("commit tagging not set up: {e:#}")),
-                    }
-                }
-                // Agents under rules never push (PLAN.md, 23.3).
-                match commit_hook::install_pre_push(&ctx.primary) {
-                    Ok(note) => notes.extend(note),
-                    Err(e) => notes.push(format!("the agents' push stop not set up: {e:#}")),
-                }
-                // vivasync tags commits from the branch name, else from the worktree's card.
-                if let Some((viva, code)) = &worktree_card {
-                    if !ws.branch.to_uppercase().contains(code.as_str()) {
-                        if let Err(e) = viva.set_worktree_card(std::path::Path::new(&ws.worktree), code) {
-                            notes.push(format!("commits here may not be tagged with {code}: {e:#}"));
-                        }
-                    }
-                }
-                (ws, notes)
-            });
+            let result = make_workspace(&ctx, &choice, &destinations, &tasktrail_exe, worktree_card.as_ref(), &mut progress);
             let result = result.map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, source, remade: None, result }));
         });
@@ -371,6 +351,7 @@ impl Daemon {
                     Err(e) => self.send(client, &DaemonMsg::Error { message: format!("{e:#}") }),
                 }
             }
+            WorkEvent::AutoStarted { project, card, prefix, source, result } => self.on_auto_workspace(project, card, prefix, source, result),
             WorkEvent::DevReady { client, project, card, result } => {
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|plan| self.start_dev(client, &project, &card, plan));
                 if let Err(e) = outcome {
@@ -381,7 +362,7 @@ impl Daemon {
     }
 
     /// Saves a new workspace on the card; a card in Planning moves to Work in Progress.
-    fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>, source: Option<String>, remade: Option<Remade>) -> Result<()> {
+    pub(crate) fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>, source: Option<String>, remade: Option<Remade>) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
@@ -432,6 +413,8 @@ impl Daemon {
         self.notify(project, &msgs);
         if moved.is_some() {
             self.hand_to_worker(project, card);
+            // Work in Progress may start its Worker by itself (PLAN.md, 23.1).
+            self.arrived(project, card, WIP);
         }
         Ok(())
     }
@@ -503,4 +486,38 @@ impl Daemon {
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         Ok(())
     }
+}
+
+/// Makes a card's workspace (off the event loop): the worktree, then commit tagging, the
+/// agents' push stop and vivasync's card for it.
+pub(crate) fn make_workspace(
+    ctx: &Ctx,
+    choice: &Choice,
+    destinations: &[String],
+    tasktrail_exe: &std::path::Path,
+    worktree_card: Option<&(tasktrail_vivaos::Vivasync, String)>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(Workspace, Vec<String>)> {
+    let (ws, mut notes) = tasktrail_setup::start(ctx, choice, destinations, progress)?;
+    // Without vivasync, TaskTrail tags commits itself (PLAN.md, Step 11).
+    if !ctx.global.integrations.vivasync {
+        match commit_hook::install(&ctx.primary, tasktrail_exe) {
+            Ok(note) => notes.extend(note),
+            Err(e) => notes.push(format!("commit tagging not set up: {e:#}")),
+        }
+    }
+    // Agents under rules never push (PLAN.md, 23.3).
+    match commit_hook::install_pre_push(&ctx.primary) {
+        Ok(note) => notes.extend(note),
+        Err(e) => notes.push(format!("the agents' push stop not set up: {e:#}")),
+    }
+    // vivasync tags commits from the branch name, else from the worktree's card.
+    if let Some((viva, code)) = worktree_card {
+        if !ws.branch.to_uppercase().contains(code.as_str()) {
+            if let Err(e) = viva.set_worktree_card(std::path::Path::new(&ws.worktree), code) {
+                notes.push(format!("commits here may not be tagged with {code}: {e:#}"));
+            }
+        }
+    }
+    Ok((ws, notes))
 }

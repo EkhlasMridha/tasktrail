@@ -365,6 +365,7 @@ impl Daemon {
             ClientMsg::HookEvent { session, event, payload } => {
                 self.on_hook(&session, &event, &payload)
             }
+            ClientMsg::AgentEvent { session, action } => self.on_agent_event(client, &session, action),
             ClientMsg::Ping { id } => self.send(client, &DaemonMsg::Pong { id }),
             ClientMsg::Status => {
                 let status = self.status();

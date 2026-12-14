@@ -17,7 +17,7 @@ pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -65,6 +65,9 @@ pub enum ClientMsg {
     Focus { session: Option<SessionId> },
     /// From `tasktrail hook`: a Claude Code hook fired in one of our sessions.
     HookEvent { session: SessionId, event: String, payload: serde_json::Value },
+    /// From `tasktrail agent …` in an agent's session: it is done, needs the user, or sends
+    /// its card back (PLAN.md, 23.4). Answered with AgentAnswer.
+    AgentEvent { session: SessionId, action: AgentAction },
     Ping { id: u64 },
     Status,
     Shutdown,
@@ -203,6 +206,18 @@ pub enum ClientMsg {
     StopResolveClaude { project: ProjectId, card: CardId, branch: String },
 }
 
+/// What an agent asks TaskTrail to do with its card (`tasktrail agent …`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentAction {
+    /// Its work is finished: the card moves on to the next board when its turn ends.
+    Done,
+    /// It needs the user: the card stays and waits, with the reason.
+    Stay { reason: String },
+    /// The card goes back to an earlier board, with what to fix there.
+    SendBack { to: String, findings: Option<String> },
+}
+
 /// Daemon → client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
@@ -258,6 +273,8 @@ pub enum DaemonMsg {
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+    /// What TaskTrail did with an agent's event, as the agent is told it.
+    AgentAnswer { ok: bool, text: String },
     /// One agent session's output as text, or why it can't be read.
     SessionLog { project: ProjectId, card: CardId, n: u32, text: Result<String, String> },
     /// What cleaning up the card would do, and what stops it.

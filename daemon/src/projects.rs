@@ -331,10 +331,13 @@ impl Daemon {
         store.save_boards(&p.state)?;
         timeline(&store, project, &card.id, at, "created", "local task");
         let boards = p.state.boards.clone();
+        let id = card.id.clone();
         self.notify(project, &[
             DaemonMsg::CardChanged { project: project.into(), card },
             DaemonMsg::BoardsChanged { project: project.into(), boards },
         ]);
+        // Planning may start its Planner by itself (PLAN.md, 23.1).
+        self.created(project, &id);
         Ok(())
     }
 

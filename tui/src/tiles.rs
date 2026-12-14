@@ -150,6 +150,10 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         }
         _ => {}
     }
+    // An agent asked for the user, or may not move the card on (PLAN.md, 23.4).
+    if let Some(why) = &card.waits {
+        return Some(vec![Span::styled(format!("⏸ {why}"), bg.fg(Color::Yellow))]);
+    }
     if card.missing {
         let warn = bg.fg(Color::Yellow);
         return Some(vec![Span::styled("⚠ worktree folder gone · ", warn), Span::styled("w", warn.add_modifier(Modifier::BOLD)), Span::styled(" makes it again", warn)]);
