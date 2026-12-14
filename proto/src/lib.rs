@@ -81,6 +81,8 @@ pub enum ClientMsg {
     /// The repo's branches, to pick one for a new branch column (answered with RepoBranches).
     ListBranches { project: ProjectId },
     RemoveBoard { project: ProjectId, board: BoardId },
+    /// Show a column as a thin strip (or full width again); kept with the boards.
+    MinimizeBoard { project: ProjectId, board: BoardId, minimized: bool },
     /// Change the project's shown name (its id stays).
     RenameProject { project: ProjectId, name: String },
 

@@ -99,6 +99,9 @@ pub struct Board {
     pub kind: BoardKind,
     /// Cards whose home is this board, top to bottom.
     pub card_ids: Vec<CardId>,
+    /// Shown as a thin strip with its name written down it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minimized: bool,
 }
 
 impl Board {
@@ -516,6 +519,7 @@ mod tests {
             name: "financfy-dev".into(),
             kind: BoardKind::Destination { branch: "financfy-dev".into(), stage: Stage::Dev },
             card_ids: vec![],
+            minimized: false,
         };
         let json = serde_json::to_string(&b).unwrap();
         assert!(json.contains(r#""kind":"destination""#) && json.contains(r#""stage":"dev""#));

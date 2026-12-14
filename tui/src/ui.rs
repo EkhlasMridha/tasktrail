@@ -19,6 +19,8 @@ use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 const MIN_COLUMN: u16 = 24;
 /// Width of the "add a column" slot after the last column, when there is room for it.
 const GHOST_COLUMN: u16 = 20;
+/// A minimized column: its borders and one letter per row.
+const MINIMIZED_COLUMN: u16 = 3;
 
 const DIM: Color = Color::Indexed(245);
 const ACCENT: Color = Color::Indexed(75);
@@ -198,25 +200,89 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
     if columns.is_empty() || area.width < 4 {
         return;
     }
-    let n = columns.len();
+    let widths: Vec<u16> = columns.iter().map(|c| if c.minimized { MINIMIZED_COLUMN } else { MIN_COLUMN }).collect();
+    let focus = app.moving.as_ref().map(|m| m.target).unwrap_or(app.col).min(columns.len() - 1);
+    let shown = visible_columns(&widths, focus, area.width);
     // When every column fits with room to spare, an "add a column" slot follows the last one.
-    let ghost = (n as u16) * MIN_COLUMN + GHOST_COLUMN <= area.width;
-    // As many columns as fit at the minimum width; scroll to keep the selected one visible.
-    let fit = ((area.width / MIN_COLUMN) as usize).clamp(1, n);
-    let focus = app.moving.as_ref().map(|m| m.target).unwrap_or(app.col);
-    let first = focus.saturating_sub(fit - 1).min(n - fit);
-    let mut constraints = vec![Constraint::Fill(1); fit];
+    let ghost = shown.len() == columns.len() && widths.iter().sum::<u16>() + GHOST_COLUMN <= area.width;
+    let mut constraints: Vec<Constraint> = shown
+        .clone()
+        .map(|c| if columns[c].minimized { Constraint::Length(MINIMIZED_COLUMN) } else { Constraint::Fill(1) })
+        .collect();
     if ghost {
         constraints.push(Constraint::Length(GHOST_COLUMN));
     }
     let areas = Layout::horizontal(constraints).split(area);
-    for i in 0..fit {
-        let c = first + i;
-        draw_column(frame, app, &columns[c], c, areas[i]);
+    for (i, c) in shown.clone().enumerate() {
+        if columns[c].minimized {
+            draw_minimized_column(frame, app, &columns[c], c, areas[i]);
+        } else {
+            draw_column(frame, app, &columns[c], c, areas[i]);
+        }
     }
     if ghost {
-        draw_add_column(frame, areas[fit]);
+        draw_add_column(frame, areas[shown.len()]);
     }
+}
+
+/// The columns that fit in `width` at their narrowest, always with `focus` among them:
+/// the board scrolls just far enough to show it, then fills the room left on either side.
+fn visible_columns(widths: &[u16], focus: usize, width: u16) -> std::ops::Range<usize> {
+    let mut first = focus;
+    let mut end = focus + 1;
+    let mut used = widths[focus];
+    // Keep the columns before the focused one in view first, as scrolling did before.
+    while first > 0 && used + widths[first - 1] <= width {
+        first -= 1;
+        used += widths[first];
+    }
+    while end < widths.len() && used + widths[end] <= width {
+        used += widths[end];
+        end += 1;
+    }
+    first..end
+}
+
+/// A minimized column: a thin strip with its number and name written top to bottom.
+fn draw_minimized_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: Rect) {
+    let selected = index == app.col && app.moving.is_none();
+    let target = app.moving.as_ref().is_some_and(|m| m.target == index);
+    let color = column_color(col);
+    let border = if target {
+        Style::default().fg(Color::Yellow)
+    } else if selected {
+        Style::default().fg(color)
+    } else {
+        Style::default().fg(FAINT)
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(if selected || target { BorderType::Thick } else { BorderType::Rounded })
+        .border_style(border);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let name_style = if selected || target {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(Color::Indexed(250)).add_modifier(Modifier::BOLD)
+    };
+    let mut lines = vec![Line::styled("●", Style::default().fg(color))];
+    lines.extend(vertical_label(&format!("{}", index + 1), Style::default().fg(DIM)));
+    lines.push(Line::raw(""));
+    lines.extend(vertical_label(&col.name, name_style));
+    lines.push(Line::raw(""));
+    lines.extend(vertical_label(&col.total.to_string(), Style::default().fg(Color::Indexed(250)).bg(Color::Indexed(237))));
+    let height = inner.height as usize;
+    if lines.len() > height && height > 0 {
+        lines.truncate(height - 1);
+        lines.push(Line::styled("…", Style::default().fg(DIM)));
+    }
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+/// One line per character of `text`; a space stays an empty line.
+fn vertical_label(text: &str, style: Style) -> Vec<Line<'static>> {
+    text.chars().map(|c| if c.is_whitespace() { Line::raw("") } else { Line::styled(c.to_string(), style) }).collect()
 }
 
 /// The empty slot after the last column that says how to add one.
@@ -1391,6 +1457,35 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "As a user I log in.".into(), plan: None, timeline: vec![] });
         let s = screen(&app, 100, 12);
         assert!(s.contains("As a user I log in.") && s.contains("on Planning"), "{s}");
+    }
+
+    #[test]
+    fn a_minimized_column_is_a_thin_strip_with_its_name_down_it() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        p.add_destination("develop", Stage::Dev).unwrap();
+        p.create_card("Login page", 0).unwrap();
+        p.set_minimized("wip", true).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        // Three columns at full width don't fit in 60; with one minimized they do.
+        let s = screen(&app, 60, 26);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{s}");
+        }
+        assert!(s.contains("Login page") && s.contains("develop") && !s.contains("Work in Progress"), "{s}");
+        let down: String = s.lines().skip(2).filter_map(|l| l.chars().nth(30)).collect();
+        assert!(down.contains("Work") && down.contains("Progress"), "the name reads down the strip: {down:?}\n{s}");
     }
 
     #[test]

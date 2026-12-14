@@ -34,6 +34,8 @@ pub struct Column {
     pub cards: Vec<CardRow>,
     /// Cards on the board before filtering.
     pub total: usize,
+    /// Drawn as a thin strip; its cards can't be selected until it opens again.
+    pub minimized: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,7 @@ impl ProjectModel {
                     },
                     cards,
                     total,
+                    minimized: b.minimized,
                 }
             })
             .collect()

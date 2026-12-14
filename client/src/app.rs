@@ -248,7 +248,8 @@ impl App {
 
     pub fn selected_card(&self) -> Option<CardId> {
         let cols = self.columns();
-        cols.get(self.col)?.cards.get(self.row(self.col)).map(|c| c.id.clone())
+        let col = cols.get(self.col).filter(|c| !c.minimized)?;
+        col.cards.get(self.row(self.col)).map(|c| c.id.clone())
     }
 
     pub fn selected_session(&self) -> Option<&SessionInfo> {
@@ -556,6 +557,8 @@ impl App {
                     loading: false,
                 }))
             }
+            KeyCode::Enter | KeyCode::Char('z') if cols[self.col].minimized => return self.toggle_minimized(),
+            KeyCode::Char('z') => return self.toggle_minimized(),
             KeyCode::Enter => return self.open_card(),
             KeyCode::Char('e') => return self.edit_card(),
             KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
@@ -604,6 +607,13 @@ impl App {
             _ => {}
         }
         vec![]
+    }
+
+    /// Minimizes the selected column to a thin strip, or opens it again.
+    fn toggle_minimized(&mut self) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        let Some(col) = self.columns().into_iter().nth(self.col) else { return vec![] };
+        vec![Effect::Send(ClientMsg::MinimizeBoard { project, board: col.board_id, minimized: !col.minimized })]
     }
 
     /// Opens the "add a column" dialog and asks for the repo's branches.
@@ -1169,7 +1179,7 @@ impl App {
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move · Enter open · n new task · e edit · m move card · b add column · / filter · c agent · s settings · ? help · q quit"
+                    "←→↑↓ move · Enter open · n new task · e edit · m move card · b add column · z minimize · / filter · c agent · s settings · ? help · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
                     "i set up this repo · s settings · a agent sessions · q quit"
@@ -1205,6 +1215,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Columns", &[
         ("b / +", "add a column: a branch of the repo (moving a card there merges it) or a regular one"),
         ("B", "remove the selected column (only ones you added, and only when empty)"),
+        ("z", "minimize the selected column to a thin strip, or open it again (Enter opens it too)"),
         ("R", "rename the project"),
         ("F5", "reload the project"),
     ]),
@@ -1404,6 +1415,19 @@ pub(crate) mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(sent(&effects)[..], [ClientMsg::AddColumn { name, .. }] if name == "Code review"), "{effects:?}");
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn minimizing_a_column() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let effects = app.on_key(key('z'));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::MinimizeBoard { board, minimized: true, .. }] if board == "planning"), "{effects:?}");
+        p.set_minimized("planning", true).unwrap();
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        assert!(app.columns()[0].minimized);
+        assert_eq!(app.selected_card(), None, "a minimized column's cards are hidden");
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::MinimizeBoard { minimized: false, .. }]), "Enter opens it again: {effects:?}");
     }
 
     #[test]

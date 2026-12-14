@@ -30,12 +30,13 @@ impl ProjectState {
     /// A new project with the Planning and Work in Progress boards (`tasktrail init`).
     pub fn new(meta: ProjectMeta) -> Self {
         let boards = vec![
-            Board { id: PLANNING.into(), name: "Planning".into(), kind: BoardKind::Planning, card_ids: vec![] },
+            Board { id: PLANNING.into(), name: "Planning".into(), kind: BoardKind::Planning, card_ids: vec![], minimized: false },
             Board {
                 id: WIP.into(),
                 name: "Work in Progress".into(),
                 kind: BoardKind::WorkInProgress,
                 card_ids: vec![],
+                minimized: false,
             },
         ];
         ProjectState { meta, boards, cards: HashMap::new() }
@@ -201,6 +202,7 @@ impl ProjectState {
             name: branch.to_string(),
             kind: BoardKind::Destination { branch: branch.to_string(), stage },
             card_ids: vec![],
+            minimized: false,
         });
         self.sort_boards();
         Ok(id)
@@ -223,9 +225,16 @@ impl ProjectState {
         if id == "col:" || self.board(&id).is_some() {
             bail!("pick another name: '{name}' clashes with a column there is");
         }
-        self.boards.push(Board { id: id.clone(), name: name.to_string(), kind: BoardKind::Regular, card_ids: vec![] });
+        self.boards.push(Board { id: id.clone(), name: name.to_string(), kind: BoardKind::Regular, card_ids: vec![], minimized: false });
         self.sort_boards();
         Ok(id)
+    }
+
+    /// Shows a board as a thin strip, or full width again.
+    pub fn set_minimized(&mut self, id: &str, minimized: bool) -> Result<()> {
+        let i = self.board_index(id)?;
+        self.boards[i].minimized = minimized;
+        Ok(())
     }
 
     /// Removes a destination board or a regular column. Refused while cards live on it.

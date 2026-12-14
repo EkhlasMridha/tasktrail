@@ -124,6 +124,9 @@ impl Daemon {
             ClientMsg::RemoveBoard { project, board } => {
                 self.change_boards(&project, |p| p.remove_board(&board).map(|_| ()))
             }
+            ClientMsg::MinimizeBoard { project, board, minimized } => {
+                self.change_boards(&project, |p| p.set_minimized(&board, minimized))
+            }
             other => {
                 warn!(?other, "message not handled");
                 Ok(())
