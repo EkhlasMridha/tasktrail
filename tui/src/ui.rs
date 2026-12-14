@@ -500,7 +500,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     match &view.story {
         None => lines.push(Line::styled(" loading…", Style::default().fg(DIM))),
         Some(s) if s.trim().is_empty() => lines.push(Line::styled(" (none: press e to write one)", Style::default().fg(DIM))),
-        Some(s) => lines.extend(s.lines().map(|l| Line::raw(format!(" {l}")))),
+        Some(s) => lines.extend(crate::markdown::render(s, " ")),
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Workspace", heading));
@@ -673,7 +673,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(plan) = &view.plan {
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Plan", heading));
-        lines.extend(plan.lines().map(|l| Line::raw(format!(" {l}"))));
+        lines.extend(crate::markdown::render(plan, " "));
     }
     if !view.timeline.is_empty() {
         lines.push(Line::raw(""));
@@ -975,7 +975,10 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(label(Field::Story, " Story (what to build and why; Enter adds a line)"), sl);
             let (row, col) = form.story.cursor();
             let skip = row.saturating_sub(sa.height.saturating_sub(1) as usize);
-            let story: Vec<Line> = form.story.lines().into_iter().skip(skip).map(|l| Line::raw(format!(" {l}"))).collect();
+            // Shown as typed, coloured by its Markdown, so the cursor lines up with the text.
+            let source = form.story.lines();
+            let code = crate::markdown::code_lines(&source);
+            let story: Vec<Line> = source.iter().zip(code).skip(skip).map(|(l, c)| crate::markdown::source_line(l, c)).collect();
             frame.render_widget(Paragraph::new(Text::from(story)).bg(Color::Indexed(235)), sa);
             match form.focus {
                 Field::Title => set_cursor(frame, ti, 1 + (form.title.cursor() - tskip) as u16, 0),

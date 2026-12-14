@@ -4,6 +4,7 @@ mod bench;
 mod config;
 mod hits;
 mod input;
+mod markdown;
 mod project;
 mod resolve_ui;
 mod tools;

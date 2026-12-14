@@ -46,11 +46,11 @@ pub struct NewStory {
     pub story: String,
 }
 
-const FETCH_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"story":{"type":"string"},"kind":{"type":"string","enum":["task","issue"]},"project":{"type":"string"},"status":{"type":"string"}},"required":["code","title","story","kind","project","status"]}"#;
-const SEARCH_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"project":{"type":"string"},"status":{"type":"string"}},"required":["code","title","project","status"]}}},"required":["items"]}"#;
+const FETCH_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"story":{"type":"string"},"kind":{"type":"string","enum":["task","issue"]},"project":{"type":"string"},"status":{"type":"string"},"error":{"type":"string"}},"required":["code","title","story","kind","project","status"]}"#;
+const SEARCH_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"project":{"type":"string"},"status":{"type":"string"}},"required":["code","title","project","status"]}},"error":{"type":"string"}},"required":["items"]}"#;
 /// Most search results shown.
 pub const SEARCH_LIMIT: usize = 20;
-const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#;
+const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"error":{"type":"string"}},"required":["code"]}"#;
 
 /// Reads a card from VivaOS.
 pub fn fetch(claude: Command, dir: &Path, code: &str, project: Option<&str>, model: &str) -> Result<Fetched> {
@@ -123,8 +123,13 @@ pub fn create(claude: Command, dir: &Path, story: &NewStory, model: &str) -> Res
     Ok(code)
 }
 
+/// Added to every prompt, so a failing VivaOS tool reaches the user instead of an empty or prose answer.
+const ON_ERROR: &str = "\n\nIf a VivaOS tool fails (for example the extension is not connected or you are signed out), do not \
+     retry or guess: answer with error set to the tool's message, and leave the other fields empty.";
+
 /// One `claude -p` run with only `tools` allowed; the structured answer.
 fn headless(mut c: Command, dir: &Path, prompt: &str, schema: &str, tools: &[&str], model: &str) -> Result<Value> {
+    let prompt = format!("{prompt}{ON_ERROR}");
     c.current_dir(dir).args(["-p", "--output-format", "json", "--permission-mode", "dontAsk", "--json-schema", schema]).arg("--allowedTools").args(tools);
     if !model.trim().is_empty() {
         c.args(["--model", model.trim()]);
@@ -163,7 +168,11 @@ fn headless(mut c: Command, dir: &Path, prompt: &str, schema: &str, tools: &[&st
         let why = err.lines().filter(|l| !l.trim().is_empty()).take(5).collect::<Vec<_>>().join("; ");
         bail!("claude exited ({status}) with no answer{}", if why.is_empty() { String::new() } else { format!(": {why}") });
     }
-    answer(&out)
+    let data = answer(&out)?;
+    match data.get("error").and_then(|e| e.as_str()).map(str::trim).filter(|e| !e.is_empty()) {
+        Some(e) => bail!("VivaOS: {e}"),
+        None => Ok(data),
+    }
 }
 
 /// The structured answer in claude's JSON output.
@@ -178,7 +187,7 @@ fn answer(out: &str) -> Result<Value> {
         Some(s) => Ok(s.clone()),
         None => serde_json::from_str::<Value>(&result).ok().filter(|d| d.is_object()).ok_or_else(|| {
             let text: String = result.chars().take(300).collect();
-            anyhow!("Claude did not answer in the expected shape: {text}")
+            anyhow!("Claude did not answer as a card list or card: {text}")
         }),
     }
 }
@@ -214,6 +223,8 @@ mod tests {
         assert_eq!(create(fake(&dir, made), &dir, &story, "").unwrap(), "ST-0099");
         let failed = r#"{"is_error":true,"result":"VivaOS is signed out"}"#;
         assert!(create(fake(&dir, failed), &dir, &story, "").unwrap_err().to_string().contains("signed out"));
+        let off = r#"{"is_error":false,"result":"","structured_output":{"items":[],"error":"The VivaOS extension is not connected."}}"#;
+        assert!(search(fake(&dir, off), &dir, "TK-0084", "").unwrap_err().to_string().starts_with("VivaOS: The VivaOS extension is not connected"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
