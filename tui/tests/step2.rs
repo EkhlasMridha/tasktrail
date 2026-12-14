@@ -117,7 +117,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         assert!(out.contains("Renamed my-app to Billing app"), "{out}");
         let list = tasktrail(&repo, &["board", "list"]);
         assert!(list.starts_with("Billing app (github.com-someone-my-app)"), "{list}");
-        let order: Vec<&str> = ["Planning", "Work in Progress", "develop", "main"].to_vec();
+        let order: Vec<&str> = ["Planning", "Work in Progress", "Review", "develop", "main"].to_vec();
         let pos: Vec<usize> = order.iter().map(|b| list.find(b).unwrap_or_else(|| panic!("{b} missing: {list}"))).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{list}");
 
@@ -196,16 +196,16 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         let names: Vec<&str> = list.branches.iter().map(|b| b.name.as_str()).collect();
         assert!(names.contains(&"qa-env") && !names.contains(&"develop"), "{names:?}");
 
-        // A regular column goes after Work in Progress; a card moved there keeps its stage.
-        c.link.send(ClientMsg::AddColumn { project: p.clone(), name: "Review".into() });
-        let DaemonMsg::BoardsChanged { boards, .. } = next(&mut c, "Review column", |m| matches!(m, DaemonMsg::BoardsChanged { boards, .. } if boards.iter().any(|b| b.id == "col:review"))).await
+        // A regular column goes after Work in Progress and Review; a card moved there keeps its stage.
+        c.link.send(ClientMsg::AddColumn { project: p.clone(), name: "QA".into() });
+        let DaemonMsg::BoardsChanged { boards, .. } = next(&mut c, "QA column", |m| matches!(m, DaemonMsg::BoardsChanged { boards, .. } if boards.iter().any(|b| b.id == "col:qa"))).await
         else {
             unreachable!()
         };
         let ids: Vec<&str> = boards.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["planning", "wip", "col:review", "dest:develop", "dest:main"]);
-        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: card_id.clone(), board: "col:review".into(), index: None });
-        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "moved to Review", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.home_board == "col:review")).await
+        assert_eq!(ids, ["planning", "wip", "review", "col:qa", "dest:develop", "dest:main"]);
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: card_id.clone(), board: "col:qa".into(), index: None });
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "moved to QA", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.home_board == "col:qa")).await
         else {
             unreachable!()
         };

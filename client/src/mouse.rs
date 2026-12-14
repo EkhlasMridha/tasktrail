@@ -56,6 +56,8 @@ pub enum Target {
     Column(usize),
     /// A card on the board: its column and row.
     Card { col: usize, row: usize },
+    /// A button on a card's tile: selects the card, then presses the key.
+    CardKey { col: usize, row: usize, key: Key },
     /// A column's minimize button, or a minimized column (which it opens).
     Minimize(usize),
     /// A row of the list the screen or the dialog shows.

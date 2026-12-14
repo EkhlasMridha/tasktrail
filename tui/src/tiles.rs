@@ -11,6 +11,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use tasktrail_client::app::App;
 use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingTile};
+use tasktrail_client::keys::{Key, KeyCode};
 use tasktrail_client::mouse::Target;
 use tasktrail_proto::{AgentRole, AgentStatus, Placement, PlacementState};
 
@@ -43,6 +44,9 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
     let width = inner.width as usize;
     let selected = ctx.app.row(ctx.index).min(ctx.col.cards.len().saturating_sub(1));
     let mut tiles: Vec<Vec<Line>> = ctx.col.cards.iter().enumerate().map(|(i, c)| card_tile(ctx, c, width, ctx.focused && i == selected)).collect();
+    // On Work in Progress and Review, the ⎇ line of a card with a worktree opens it in the
+    // editor; it is the tile's last line.
+    let opens = |i: usize| ctx.col.kind.is_work() && context_shows_branch(&ctx.col.cards[i]);
     let cards = tiles.len();
     tiles.extend(ctx.col.pending.iter().map(|p| pending_tile(p, width)));
     // Each tile, then a blank line between tiles.
@@ -63,6 +67,10 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
         frame.render_widget(Paragraph::new(lines[..shown].to_vec()), rect);
         if i < cards {
             hits.add(rect, Target::Card { col: ctx.index, row: i });
+            if opens(i) && shown == lines.len() {
+                let editor = KeyCode::Char('v');
+                hits.add(Rect { y: rect.bottom() - 1, height: 1, ..rect }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(editor) });
+            }
         }
         y += height(i);
         last = i + 1;
@@ -132,7 +140,11 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         parts.push(s);
     };
     if let Some(b) = &card.branch {
-        push(Span::styled(format!("⎇ {b}"), dim));
+        if ctx.col.kind.is_work() && context_shows_branch(card) {
+            push(Span::styled(format!("⎇ {b}"), dim.add_modifier(Modifier::UNDERLINED)));
+        } else {
+            push(Span::styled(format!("⎇ {b}"), dim));
+        }
     }
     if card.running {
         push(Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green)));
@@ -146,6 +158,15 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         return Some(vec![Span::styled("c", key), Span::styled(" run Planner · ", bg.fg(FAINT)), Span::styled("p", key), Span::styled(" brief", bg.fg(FAINT))]);
     }
     (!parts.is_empty()).then_some(parts)
+}
+
+/// The tile's last line is the workspace line (it starts with the branch), not work in
+/// flight: mirrors [`context_line`].
+fn context_shows_branch(card: &CardRow) -> bool {
+    let busy_line = card.busy.is_some()
+        || matches!(&card.agent, Some((_, AgentStatus::WaitingForInput)))
+        || (matches!(&card.agent, Some((_, AgentStatus::Working))) && card.activity.is_some());
+    card.branch.is_some() && !busy_line
 }
 
 /// The status at the right of the first line: a merge, else work in flight, else the agent.

@@ -3,12 +3,12 @@
 //! card so it shows on the board and can be resumed after the daemon restarts.
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CardStage};
+use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CardStage, REVIEW, WIP};
 use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, SessionId};
 use tracing::{info, warn};
 
 use crate::projects::timeline;
-use crate::state::{ClaudeLaunch, ClientId, Daemon, SessionExtra};
+use crate::state::{ClaudeLaunch, ClientId, Daemon, Event, SessionExtra};
 
 /// Which card agent a session is.
 #[derive(Debug, Clone)]
@@ -16,6 +16,16 @@ pub struct AgentLink {
     pub project: ProjectId,
     pub card: CardId,
     pub role: AgentRole,
+}
+
+/// A Worker's turn, as its hooks tell it: what moves its card between Work in Progress
+/// and Review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// The user sent it a prompt: it works again.
+    Started,
+    /// It stopped and waits for the user (the `Stop` hook, or a clean exit).
+    Finished,
 }
 
 impl Daemon {
@@ -247,6 +257,37 @@ impl Daemon {
                 warn!(card, "the Worker didn't start: {e:#}");
                 self.notify(project, &[DaemonMsg::Notice { text: format!("{card}: the Worker didn't start: {e:#}") }]);
             }
+        }
+    }
+
+    /// The Review board follows the Worker (as Vibe Kanban's "In Review"): a card in Work
+    /// in Progress whose Worker finished its turn moves to Review, and back when the user
+    /// prompts the Worker again. Cards the user put anywhere else stay where they are.
+    pub(crate) fn on_worker_turn(&mut self, session: &SessionId, turn: Turn) {
+        let Some(link) = self.agent_links.get(session).cloned() else { return };
+        if link.role != AgentRole::Worker {
+            return;
+        }
+        let home = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).map(|c| c.home_board.clone());
+        let (from, to) = match turn {
+            Turn::Finished => (WIP, REVIEW),
+            Turn::Started => (REVIEW, WIP),
+        };
+        if home.as_deref() != Some(from) {
+            return;
+        }
+        info!(card = link.card, ?turn, "the Worker's turn moves the card to {to}");
+        if let Err(e) = self.move_card(&link.project, &link.card, to, None) {
+            warn!(card = link.card, "not moved to {to}: {e:#}");
+            return;
+        }
+        if turn == Turn::Finished && !self.is_watched(session) {
+            let title = self.sessions.get(session).map(|s| s.info.title.clone()).unwrap_or_else(|| link.card.clone());
+            let events = self.events.clone();
+            let id = session.clone();
+            crate::notify::show(&title, "The Worker finished: ready for review", move || {
+                let _ = events.blocking_send(Event::NotificationClicked { session: id.clone() });
+            });
         }
     }
 

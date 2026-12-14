@@ -208,6 +208,7 @@ fn column_color(col: &Column) -> Color {
     match (col.kind, col.stage) {
         (ColumnKind::Planning, _) => Color::Indexed(75),
         (ColumnKind::WorkInProgress, _) => Color::Indexed(214),
+        (ColumnKind::Review, _) => Color::Indexed(80),
         (ColumnKind::Regular, _) => Color::Indexed(176),
         (_, Some("dev")) => Color::Indexed(114),
         (_, Some("staging")) => Color::Indexed(221),
@@ -398,6 +399,13 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                     Line::raw(""),
                     Line::styled("Move a card here with", faint),
                     Line::from(vec![key_chip("m"), Span::styled(" or ", faint), key_chip("Shift+→")]),
+                ],
+                ColumnKind::Review => vec![
+                    Line::raw(""),
+                    Line::styled("Nothing to review.", dim),
+                    Line::raw(""),
+                    Line::styled("Cards land here when", faint),
+                    Line::styled("their Worker finishes.", faint),
                 ],
                 ColumnKind::Destination => vec![
                     Line::raw(""),
@@ -1604,15 +1612,16 @@ mod tests {
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        let s = screen(&app, 100, 12);
-        assert!(s.contains("1. Planning") && s.contains("2. Work in Progress") && s.contains("3. financfy-dev dev"));
+        let s = screen(&app, 130, 12);
+        assert!(s.contains("1. Planning") && s.contains("2. Work in Progress") && s.contains("3. Review") && s.contains("4. financfy-dev dev"), "{s}");
         // A tile: the id on its first line, the title under it.
         let (x, y) = find(&s, &c.id);
         assert_eq!(find(&s, "Login page"), (x, y + 1), "{s}");
 
         // Narrow window: the board scrolls to keep the selected column on screen.
-        app.on_key(Key::plain(KeyCode::Right));
-        app.on_key(Key::plain(KeyCode::Right));
+        for _ in 0..3 {
+            app.on_key(Key::plain(KeyCode::Right));
+        }
         let s = screen(&app, 30, 12);
         assert!(s.contains("financfy-dev") && !s.contains("Planning"));
 
@@ -1626,8 +1635,9 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Esc));
 
         app.on_key(Key::plain(KeyCode::Home));
-        app.on_key(Key::plain(KeyCode::Left));
-        app.on_key(Key::plain(KeyCode::Left));
+        for _ in 0..3 {
+            app.on_key(Key::plain(KeyCode::Left));
+        }
         app.on_key(Key::plain(KeyCode::Enter));
         let card = p.cards[&c.id].clone();
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "As a user I log in.".into(), plan: None, timeline: vec![] });
@@ -1650,18 +1660,22 @@ mod tests {
         p.add_destination("develop", Stage::Dev).unwrap();
         p.create_card("Login page", 0).unwrap();
         p.set_minimized("wip", true).unwrap();
+        p.set_minimized("review", true).unwrap();
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        // Three columns at full width don't fit in 60; with one minimized they do.
+        // Four columns at full width don't fit in 60; with two minimized they do.
         let s = screen(&app, 60, 26);
         if std::env::var("SHOW_SCREEN").is_ok() {
             println!("{s}");
         }
         assert!(s.contains("Login page") && s.contains("develop") && !s.contains("Work in Progress"), "{s}");
-        let down: String = s.lines().skip(2).filter_map(|l| l.chars().nth(30)).collect();
-        assert!(down.contains("Work") && down.contains("Progress"), "the name reads down the strip: {down:?}\n{s}");
+        // The strips' middles, left to right.
+        let strip = s.lines().nth(1).and_then(|l| l.find("╭─╮")).map(|b| s.lines().nth(1).unwrap()[..b].chars().count() + 1).unwrap();
+        let down = |x: usize| -> String { s.lines().skip(2).filter_map(|l| l.chars().nth(x)).collect() };
+        assert!(down(strip).contains("Work") && down(strip).contains("Progress"), "the name reads down the strip: {:?}\n{s}", down(strip));
+        assert!(down(strip + 3).contains("Review"), "{s}");
     }
 
     #[test]
@@ -1808,7 +1822,7 @@ mod tests {
         });
         assert!(screen(&app, 100, 40).contains("waiting for you · May I?"));
         app.on_key(Key::plain(KeyCode::Esc));
-        let s = screen(&app, 100, 12);
+        let s = screen(&app, 130, 12);
         assert!(s.contains("◆ Planner needs you") && s.contains("needs your answer · c opens it"), "on the tile itself:\n{s}");
     }
 
@@ -1843,7 +1857,7 @@ mod tests {
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        let s = screen(&app, 140, 12);
+        let s = screen(&app, 170, 12);
         assert!(s.contains("⇡ pushed") && s.contains("⇄2 conflicts"), "{s}");
         app.on_key(Key::plain(KeyCode::Enter));
         let card = p.cards[&c.id].clone();
@@ -1897,12 +1911,12 @@ mod tests {
             },
         });
         assert!(app.animating());
-        let s = screen(&app, 110, 14);
+        let s = screen(&app, 140, 14);
         assert!(s.contains("↳ Read src/login.rs") && s.contains(" Planner") && !s.contains("starting the"), "{s}");
 
         // A VivaOS card being loaded is a tile of its own.
         app.fetching.push(tasktrail_client::board::PendingTile { code: "ST-0050".into(), title: "GRN filter".into() });
-        let s = screen(&app, 110, 16);
+        let s = screen(&app, 140, 16);
         assert!(s.contains("ST-0050") && s.contains("loading") && s.contains("reading the story from VivaOS"), "{s}");
     }
 
@@ -1930,7 +1944,7 @@ mod tests {
         let s = screen(&app, 120, 20);
         assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
 
-        app.col = 2;
+        app.col = 3;
         app.on_key(Key::plain(KeyCode::Char('v')));
         let mut rules = StatusRules { repo_key: Some("app".into()), projects: vec!["Financfy".into()], ..Default::default() };
         rules.workflow.insert("Financfy".into(), Workflow { task: vec!["Test ready-Dev".into()], issue: vec!["Closed".into()] });

@@ -10,7 +10,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use tasktrail_client::conn::{self, Connected};
-use tasktrail_proto::{BoardKind, ClientKind, ClientMsg, DaemonMsg, ProjectView, WorkChoice};
+use tasktrail_proto::{ClientKind, ClientMsg, DaemonMsg, ProjectView, WorkChoice};
 
 struct Daemon {
     child: Child,
@@ -155,8 +155,10 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
         assert_eq!(ws.branch, branch);
         assert_eq!(ws.port, Some(port));
         assert_eq!(project.meta.last_prefix.as_deref(), Some("feature"));
-        let wip = project.boards.iter().find(|b| b.kind == BoardKind::WorkInProgress).unwrap();
-        assert!(wip.card_ids.contains(&id), "{:?}", project.boards);
+        // In Work in Progress, or already in Review: the fake Claude exits at once, which
+        // counts as the Worker finishing.
+        let home = project.boards.iter().find(|b| b.card_ids.contains(&id)).unwrap();
+        assert!(home.kind.is_work(), "{:?}", project.boards);
         let env = std::fs::read_to_string(Path::new(&ws.worktree).join(".env.local.dev")).unwrap();
         // PORT gets the task's port; URLs of other apps change only through a linked group.
         assert_eq!(env, format!("PORT={port}\nAPI_URL=http://localhost:4000\n"));

@@ -603,7 +603,10 @@ impl App {
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('f') => self.waiting_filter(),
             KeyCode::Char('i') => self.open_fetch(),
-            KeyCode::Char('v') => return self.open_status_rule(),
+            // On a destination: what VivaOS does when work lands there; elsewhere the
+            // card's worktree in the editor.
+            KeyCode::Char('v') if cols[self.col].kind == ColumnKind::Destination => return self.open_status_rule(),
+            KeyCode::Char('v') => return self.on_key_workspace(key),
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
@@ -615,7 +618,7 @@ impl App {
                 if matches!(col.kind, ColumnKind::Destination | ColumnKind::Regular) {
                     self.dialog = Some(Dialog::ConfirmRemoveBoard { board: col.board_id.clone(), name: col.name.clone() });
                 } else {
-                    self.message = Some("Planning and Work in Progress always stay: only columns you added can be removed.".into());
+                    self.message = Some("Planning, Work in Progress and Review always stay (z minimizes one): only columns you added can be removed.".into());
                 }
             }
             KeyCode::Char('R') => {
@@ -676,9 +679,10 @@ impl App {
 
     fn move_to(&mut self, card: CardId, board: BoardId, index: Option<u32>) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
-        // To Work in Progress without a workspace: choose the branch first (PLAN.md, Step 2).
+        // To Work in Progress (or Review) without a workspace: choose the branch and
+        // environment first (PLAN.md, Step 2); the card then starts in Work in Progress.
         let needs_workspace = self.model().is_some_and(|m| {
-            m.boards.iter().any(|b| b.id == board && b.kind == tasktrail_proto::BoardKind::WorkInProgress)
+            m.boards.iter().any(|b| b.id == board && b.kind.is_work())
                 && m.cards.get(&card).is_some_and(|c| c.workspace.is_none())
         });
         if needs_workspace {
@@ -1227,7 +1231,7 @@ impl App {
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move · Enter open · n new task · c agent · p brief · e edit · m move card · b add column · z minimize · / filter · s settings · ? help · q quit"
+                    "←→↑↓ move · Enter open · n new task · c agent · p brief · e edit · m move card · v editor · b add column · z minimize · / filter · s settings · ? help · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
                     "i set up this repo · s settings · a agent sessions · q quit"
@@ -1268,12 +1272,14 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("F5", "reload the project"),
     ]),
     ("Branches & agents", &[
-        ("w", "the card's branch and worktree (moving to Work in Progress asks too)"),
+        ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment)"),
+        ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting it again moves it back. Move cards there by hand too"),
         ("c", "the card's agent: opens it when it runs, else the Run agent panel (role, model, brief; Enter runs)"),
         ("p", "the card's agent brief: guidance the agent starts with, before the story; save it as a template (Ctrl+T), make one the default for every card (Ctrl+D)"),
         ("M  (card)", "the model of the card's agent; it becomes the role's default"),
         ("r / x  (card)", "run / stop the task's dev server"),
         ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
+        ("v  (board)", "open the selected card's worktree in the editor (click ⎇ on a Work in Progress or Review card too)"),
         ("A  (card)", "also open the branch in other projects of the linked group (same ports)"),
         ("L  (card)", "Commit & log: the project's log action (/commit-log) in the Worker"),
     ]),
@@ -1433,6 +1439,35 @@ pub(crate) mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(sent(&effects)[..], [ClientMsg::MoveCard { board, .. }] if board == "wip"));
         assert!(app.moving.is_none());
+    }
+
+    #[test]
+    fn review_cards_open_in_the_editor() {
+        let (mut app, mut p) = open_app(&["a", "b"]);
+        let a = app.selected_card().unwrap();
+        // Planning → Review without a workspace asks for the branch first.
+        app.on_key(key('m'));
+        app.on_key(Key::plain(KeyCode::Right));
+        app.on_key(Key::plain(KeyCode::Right));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetBranches { .. }]), "{effects:?}");
+        app.dialog = None;
+
+        with_workspace(&mut app, &mut p, &a);
+        let (meta, _) = p.move_card(&a, tasktrail_core::model::REVIEW, None, 1).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        assert_eq!(app.columns()[2].kind, ColumnKind::Review);
+        let opens = |effects: &[Effect]| {
+            matches!(sent(effects)[..], [ClientMsg::OpenWorkspace { card, target: tasktrail_proto::OpenTarget::Editor, .. }] if *card == a)
+        };
+        assert_eq!(app.col, 2, "the selection follows the card");
+        assert!(opens(&app.on_key(key('v'))));
+        // Clicking the ⎇ line of its tile does the same, from another column.
+        app.col = 0;
+        let click = crate::mouse::Target::CardKey { col: 2, row: 0, key: key('v') };
+        assert!(opens(&app.on_mouse(crate::mouse::Mouse::click(click))));
+        assert_eq!(app.col, 2);
     }
 
     #[test]

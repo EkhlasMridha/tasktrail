@@ -227,6 +227,9 @@ impl Daemon {
                     let info = s.info.clone();
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
                     self.on_agent_status(&session);
+                    if code == 0 && !self.stopped_agents.contains(&session) {
+                        self.on_worker_turn(&session, crate::agents::Turn::Finished);
+                    }
                 }
                 self.schedule_idle_check();
             }
@@ -534,10 +537,14 @@ impl Daemon {
         let info = s.info.clone();
         self.broadcast_ui(&DaemonMsg::SessionChanged { info: info.clone() });
         self.on_agent_status(session);
+        match event {
+            "Stop" => self.on_worker_turn(session, crate::agents::Turn::Finished),
+            "UserPromptSubmit" => self.on_worker_turn(session, crate::agents::Turn::Started),
+            _ => {}
+        }
 
         if let Some(text) = notify_text {
-            let watched = self.clients.values().any(|c| c.focus.as_deref() == Some(session.as_str()));
-            if watched {
+            if self.is_watched(session) {
                 info!(session, "notification skipped: the user is watching this session");
             } else {
                 let events = self.events.clone();
@@ -547,6 +554,11 @@ impl Daemon {
                 });
             }
         }
+    }
+
+    /// A window shows this session: no need for a notification about it.
+    pub(crate) fn is_watched(&self, session: &SessionId) -> bool {
+        self.clients.values().any(|c| c.focus.as_deref() == Some(session.as_str()))
     }
 
     /// A notification was clicked: show the session in the most recently used front end,

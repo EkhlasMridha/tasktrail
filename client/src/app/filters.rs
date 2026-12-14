@@ -119,12 +119,12 @@ mod tests {
 
         app.on_key(Key::plain(KeyCode::Char('f')));
         assert!(app.message.as_deref().unwrap().contains("destination board"));
-        app.col = 2; // dev
+        app.col = 3; // dev
         app.on_key(Key::plain(KeyCode::Char('f')));
         assert_eq!(app.filter.text(), "in:dev -in:main");
         let cols = app.columns();
         assert_eq!(cols[0].cards.len(), 1, "only the card in dev shows, on its own board too");
-        assert_eq!(cols[2].cards.len(), 1);
+        assert_eq!(cols[3].cards.len(), 1);
         app.on_key(Key::plain(KeyCode::Char('f')));
         assert!(app.filter.is_empty());
     }

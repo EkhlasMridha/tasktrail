@@ -47,7 +47,7 @@ impl App {
         let on_board = self.dialog.is_none() && self.screen == Screen::Board && matches!(self.project, ProjectStatus::Open(_));
         match target {
             // Over a column: that column's selection moves.
-            Target::Card { col, .. } | Target::Column(col) if on_board && !self.filtering => {
+            Target::Card { col, .. } | Target::CardKey { col, .. } | Target::Column(col) if on_board && !self.filtering => {
                 if self.moving.is_some() {
                     return vec![];
                 }
@@ -104,7 +104,12 @@ impl App {
                 self.col = col;
                 return self.toggle_minimized();
             }
-            Target::Card { col, row } => {
+            Target::CardKey { col, row, key } if self.moving.is_none() => {
+                self.col = col;
+                self.set_row(col, row);
+                return self.on_key(key);
+            }
+            Target::Card { col, row } | Target::CardKey { col, row, .. } => {
                 if self.moving.is_some() {
                     return self.click_column(col);
                 }
@@ -358,15 +363,15 @@ mod tests {
     #[test]
     fn dragging_a_card_moves_it() {
         let (mut app, mut p) = open_app(&["a", "b"]);
-        p.add_regular("Review").unwrap();
+        p.add_regular("QA").unwrap();
         app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
-        let review = app.columns().iter().position(|c| c.name == "Review").unwrap();
+        let review = app.columns().iter().position(|c| c.name == "QA").unwrap();
         app.on_mouse(Mouse::click(Target::Card { col: 0, row: 0 }));
         let card = app.selected_card().unwrap();
         app.on_mouse(Mouse::new(MouseKind::Drag, Target::Column(review)));
         assert_eq!(app.moving.as_ref().map(|m| m.target), Some(review), "shows where it goes");
         let effects = app.on_mouse(Mouse::new(MouseKind::Up, Target::Column(review)));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::MoveCard { card: c, board, .. }] if *c == card && board == "col:review"), "{effects:?}");
+        assert!(matches!(sent(&effects)[..], [ClientMsg::MoveCard { card: c, board, .. }] if *c == card && board == "col:qa"), "{effects:?}");
         assert!(app.moving.is_none());
 
         // Dropped on a card of its own column: it takes that card's place.

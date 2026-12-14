@@ -11,6 +11,7 @@ pub type CardId = String;
 
 pub const PLANNING: &str = "planning";
 pub const WIP: &str = "wip";
+pub const REVIEW: &str = "review";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectMeta {
@@ -36,6 +37,10 @@ pub struct ProjectMeta {
 pub enum BoardKind {
     Planning,
     WorkInProgress,
+    /// After Work in Progress: the Worker finished and the work waits for the user to look
+    /// at it. The card keeps its worktree, port and Worker; it is still being worked on, so
+    /// its stage stays Work in Progress.
+    Review,
     /// A column the user named, for their own workflow (Review, QA, ...). Moving a card
     /// here does nothing else: the card keeps its stage, worktree and agents.
     Regular,
@@ -104,6 +109,13 @@ pub struct Board {
     pub minimized: bool,
 }
 
+impl BoardKind {
+    /// Work in Progress or Review: the task works in its worktree there.
+    pub fn is_work(&self) -> bool {
+        matches!(self, BoardKind::WorkInProgress | BoardKind::Review)
+    }
+}
+
 impl Board {
     pub fn destination_id(branch: &str) -> BoardId {
         format!("dest:{branch}")
@@ -135,7 +147,7 @@ impl CardStage {
     pub fn of(kind: &BoardKind) -> Option<CardStage> {
         match kind {
             BoardKind::Planning => Some(CardStage::Planning),
-            BoardKind::WorkInProgress => Some(CardStage::WorkInProgress),
+            BoardKind::WorkInProgress | BoardKind::Review => Some(CardStage::WorkInProgress),
             BoardKind::Regular => None,
             BoardKind::Destination { .. } => Some(CardStage::Merged),
         }

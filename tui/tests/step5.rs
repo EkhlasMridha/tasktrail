@@ -197,6 +197,26 @@ fn planner_and_worker_run_as_card_agents() {
             unreachable!()
         };
         assert!(message.contains("locked"), "{message}");
+
+        // The Review board follows the Worker: its turn ends, the card goes to Review;
+        // the user prompts it again, the card is back in Work in Progress.
+        let on = |board: &'static str| {
+            let id = id.clone();
+            move |m: &DaemonMsg| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == id && card.home_board == board)
+        };
+        hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "card in Review", on("review")).await else { unreachable!() };
+        assert_eq!(card.stage, tasktrail_proto::CardStage::WorkInProgress, "Review keeps the work stage");
+        hook(&worker.id, r#"{"hook_event_name":"UserPromptSubmit","prompt":"also do Y"}"#);
+        next(&mut c, "card back in WiP", on("wip")).await;
+        // Tool use alone doesn't move a card the user put in Review by hand.
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "review".into(), index: None });
+        next(&mut c, "moved to Review", on("review")).await;
+        hook(&worker.id, r#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"a"}}"#);
+        hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
+        c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
+        let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
+        assert_eq!(card.home_board, "review");
         (p, id, worker.claude_session_id.unwrap())
     });
 

@@ -101,9 +101,9 @@ impl Daemon {
                     let home = p.state.cards.get(&card).map(|c| c.home_board.as_str());
                     p.state.board(&board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board.as_str())
                 });
-                // Reopen (Step 7): back to Work in Progress with the worktree gone.
+                // Reopen (Step 7): back to Work in Progress (or Review) with the worktree gone.
                 let reopen = self.projects.get(&project).is_some_and(|p| {
-                    p.state.board(&board).is_some_and(|b| b.kind == BoardKind::WorkInProgress)
+                    p.state.board(&board).is_some_and(|b| b.kind.is_work())
                         && p.state.cards.get(&card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
                 });
                 if to_destination {
@@ -302,7 +302,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn move_card(&mut self, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
+    pub(crate) fn move_card(&mut self, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
