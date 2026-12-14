@@ -1233,6 +1233,9 @@ impl App {
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
             },
             Screen::Board => match self.project {
+                ProjectStatus::Open(_) if self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos) => {
+                    "←→↑↓ move · Enter open · n new task · i import from VivaOS · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · s settings · ? help · q quit"
+                }
                 ProjectStatus::Open(_) => {
                     "←→↑↓ move · Enter open · n new task · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · s settings · ? help · q quit"
                 }
