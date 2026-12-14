@@ -175,7 +175,9 @@ pub fn rules_show() -> Result<()> {
     };
     let problems: Vec<String> = global.problems().into_iter().chain(own.iter().flat_map(|r| r.problems())).collect();
     println!("Rules: {}{}", global_path.display(), project.as_ref().map(|(_, p)| format!(" + {}", p.display())).unwrap_or_default());
-    for role in RulesRole::ALL {
+    let mut roles = RulesRole::BUILT_IN.to_vec();
+    roles.extend(rules::agents(&global, own.as_ref()).iter().map(|a| a.role()));
+    for role in roles {
         let merged = rules::merge(&global, own.as_ref(), role);
         println!("\n{}", role.name());
         if !merged.job.trim().is_empty() {

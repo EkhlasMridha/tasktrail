@@ -7,7 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::model::{utc_time, AgentRole, BoardKind, CardMeta, SessionRecord};
+use crate::model::{utc_time, AgentRole, CardMeta, SessionRecord};
 use crate::project::ProjectState;
 use crate::rules::{self, RulesFile, RulesRole};
 use crate::store::Store;
@@ -20,6 +20,10 @@ const COMMITS_SHOWN: usize = 15;
 /// TaskTrail answers that when the agent asks to move it.
 pub fn prompt_line(exe: &str, role: AgentRole) -> String {
     let finished = match role {
+        AgentRole::Custom(_) => format!(
+            "When your work on this card is finished: if it is right, run `{exe} agent done`; if the Worker has to change \
+             something, write your findings to a file and run `{exe} agent send-back --to wip --findings <that file>`. Then end your turn."
+        ),
         AgentRole::Reviewer => format!(
             "When your review is written: if the work is right, run `{exe} agent approve`; if it needs changes, run \
              `{exe} agent send-back --to wip --findings <your review file>`. Then end your turn."
@@ -49,7 +53,9 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
     let here = state.board(&card.home_board).map(|b| b.name.as_str()).unwrap_or(&card.home_board);
     let _ = writeln!(out, "TaskTrail team for {} \"{}\" (now on {here})", card.code(), card.title);
     let dir = store.card_dir(&state.meta.id, &card.id);
-    for role in RulesRole::ALL {
+    let mut roles = AgentRole::BUILT_IN.to_vec();
+    roles.extend(rules::agents(global, own).iter().map(|a| a.role()));
+    for role in roles {
         let merged = rules::merge(global, own, role);
         let board = board_of(state, role).unwrap_or("(no such board)");
         let _ = writeln!(out, "\n{} · board {board}", role.name());
@@ -81,11 +87,7 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
             let _ = writeln!(out, "  Rules: {}", rules.join(", "));
         }
         // What it did on this card.
-        let agent = match role {
-            RulesRole::Planner => Some(AgentRole::Planner),
-            RulesRole::Worker => Some(AgentRole::Worker),
-            RulesRole::Reviewer => Some(AgentRole::Reviewer),
-        };
+        let agent = Some(role);
         if role == RulesRole::Planner {
             let plan = dir.join("plan.md");
             if plan.is_file() {
@@ -127,22 +129,13 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
 
 /// The board an agent works on: the first of its kind.
 fn board_of(state: &ProjectState, role: RulesRole) -> Option<&str> {
-    let kind = match role {
-        RulesRole::Planner => BoardKind::Planning,
-        RulesRole::Worker => BoardKind::WorkInProgress,
-        RulesRole::Reviewer => BoardKind::Review,
-    };
-    state.boards.iter().find(|b| b.kind == kind).map(|b| b.name.as_str())
+    state.board(role.board()).map(|b| b.name.as_str())
 }
 
 /// The board after an agent's own (where `done` sends the card).
 fn next_board_of(state: &ProjectState, role: RulesRole) -> Option<&str> {
-    let kind = match role {
-        RulesRole::Planner => BoardKind::WorkInProgress,
-        RulesRole::Worker => BoardKind::Review,
-        RulesRole::Reviewer => BoardKind::ReadyToMerge,
-    };
-    state.boards.iter().find(|b| b.kind == kind).map(|b| b.name.as_str())
+    let next = state.next_in_flow(role.board())?;
+    state.board(&next).map(|b| b.name.as_str())
 }
 
 /// "#3 2026-12-14 12:30–12:52 · Claude opus · done · 2 steps stopped · log …".

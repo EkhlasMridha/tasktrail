@@ -257,6 +257,11 @@ impl App {
                     return self.remove_rule(index);
                 }
             }
+            Dialog::ConfirmAgentRemove { .. } => {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
+                    return self.remove_agent();
+                }
+            }
             other => self.dialog = Some(other),
         }
         vec![]
@@ -285,7 +290,9 @@ impl App {
                 let name = text.trim().to_string();
                 self.change_groups(|g, defaults| g.add_project(&group, &name, repo, defaults))
             }
-            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::RuleMoves) => self.finish_rules_input(purpose, text),
+            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::RuleMoves | InputPurpose::NewAgent | InputPurpose::AgentBoard) => {
+                self.finish_rules_input(purpose, text)
+            }
         }
     }
 }

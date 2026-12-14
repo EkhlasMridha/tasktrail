@@ -54,6 +54,10 @@ pub enum BoardKind {
     /// A column the user named, for their own workflow (Review, QA, ...). Moving a card
     /// here does nothing else: the card keeps its stage, worktree and agents.
     Regular,
+    /// A board the user added for an agent of their own (PLAN.md, 23.7 phase 6), named in
+    /// the rules (`[[agent]]`). It sits after Work in Progress or after Review (`after`),
+    /// and the card keeps its worktree there, as on Review.
+    Agent { role: String, after: String },
     Destination { branch: String, stage: Stage },
 }
 
@@ -120,9 +124,10 @@ pub struct Board {
 }
 
 impl BoardKind {
-    /// Work in Progress, Review or Ready to merge: the task works in its worktree there.
+    /// Work in Progress, Review, an agent board or Ready to merge: the task works in its
+    /// worktree there.
     pub fn is_work(&self) -> bool {
-        matches!(self, BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge)
+        matches!(self, BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge | BoardKind::Agent { .. })
     }
 }
 
@@ -141,6 +146,17 @@ impl Board {
             .collect();
         format!("col:{}", slug.trim_matches('-'))
     }
+
+    /// `agent:<the agent's name in lowercase, dashes for spaces>`.
+    pub fn agent_id(name: &str) -> BoardId {
+        let slug: String = name
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { '-' })
+            .collect();
+        format!("agent:{}", slug.trim_matches('-'))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,7 +173,7 @@ impl CardStage {
     pub fn of(kind: &BoardKind) -> Option<CardStage> {
         match kind {
             BoardKind::Planning => Some(CardStage::Planning),
-            BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge => Some(CardStage::WorkInProgress),
+            BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge | BoardKind::Agent { .. } => Some(CardStage::WorkInProgress),
             BoardKind::Regular => None,
             BoardKind::Destination { .. } => Some(CardStage::Merged),
         }
@@ -659,33 +675,97 @@ impl CardMeta {
     pub fn agent(&self, role: AgentRole) -> Option<&AgentRecord> {
         self.agents.iter().find(|a| a.role == role)
     }
+
+    /// The built-in roles, then the user's agents this card has had (PLAN.md 23.7, item 6).
+    pub fn agent_roles(&self) -> Vec<AgentRole> {
+        let mut out = AgentRole::BUILT_IN.to_vec();
+        for a in &self.agents {
+            if !out.contains(&a.role) {
+                out.push(a.role);
+            }
+        }
+        out
+    }
 }
 
-/// An agent's job on a card (PLAN.md, Step 3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// An agent's job on a card (PLAN.md, Step 3). The Planner, Worker and Reviewer are
+/// TaskTrail's own; `Custom` is an agent the user added in the rules, with a board of its
+/// own (PLAN.md, 23.7 phase 6), by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum AgentRole {
     /// Rewrites the story into a plan; changes no code.
+    #[default]
     Planner,
     /// Does the work in the task's worktree.
     Worker,
     /// Reviews the Worker's commits against the plan and the story, runs the tests, and
     /// approves the card or sends it back (PLAN.md, 23.1).
     Reviewer,
+    /// An agent of the user's, on its own board; the name as written in the rules.
+    Custom(&'static str),
+}
+
+/// Names are kept for the life of the program, so a role stays a plain `Copy` value. There
+/// are only as many as the user's agents.
+fn intern(text: &str) -> &'static str {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut names = NAMES.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.get(text) {
+        return n;
+    }
+    let n: &'static str = Box::leak(text.to_string().into_boxed_str());
+    names.insert(n);
+    n
 }
 
 impl AgentRole {
+    /// TaskTrail's own agents.
+    pub const BUILT_IN: [AgentRole; 3] = [AgentRole::Planner, AgentRole::Worker, AgentRole::Reviewer];
+
+    /// An agent of the user's, by its name (a built-in name gives the built-in agent).
+    pub fn custom(name: &str) -> AgentRole {
+        let name = name.trim();
+        AgentRole::from_key(name).unwrap_or_else(|| AgentRole::Custom(intern(name)))
+    }
+
+    /// A built-in agent by its key (`planner`, `worker`, `reviewer`), any case.
+    pub fn from_key(key: &str) -> Option<AgentRole> {
+        AgentRole::BUILT_IN.into_iter().find(|r| r.key().eq_ignore_ascii_case(key.trim()))
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             AgentRole::Planner => "Planner",
             AgentRole::Worker => "Worker",
             AgentRole::Reviewer => "Reviewer",
+            AgentRole::Custom(name) => name,
         }
+    }
+
+    /// As the rules and files spell it: `planner`, `worker`, `reviewer`, or the name.
+    pub fn key(self) -> &'static str {
+        match self {
+            AgentRole::Planner => "planner",
+            AgentRole::Worker => "worker",
+            AgentRole::Reviewer => "reviewer",
+            AgentRole::Custom(name) => name,
+        }
+    }
+
+    pub fn is_custom(self) -> bool {
+        matches!(self, AgentRole::Custom(_))
+    }
+
+    /// One letter for a tile.
+    pub fn letter(self) -> String {
+        self.name().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
     }
 
     /// Runs in the task's worktree and takes one of the agent slots (PLAN.md, 23.1).
     pub fn uses_slot(self) -> bool {
-        matches!(self, AgentRole::Worker | AgentRole::Reviewer)
+        !matches!(self, AgentRole::Planner)
     }
 
     /// The board the agent works on.
@@ -694,26 +774,35 @@ impl AgentRole {
             AgentRole::Planner => PLANNING,
             AgentRole::Worker => WIP,
             AgentRole::Reviewer => REVIEW,
+            AgentRole::Custom(name) => intern(&Board::agent_id(name)),
         }
     }
 
-    /// Where `tasktrail agent done` (the Reviewer: `approve`) moves its card.
-    pub fn next_board(self) -> &'static str {
-        match self {
-            AgentRole::Planner => WIP,
-            AgentRole::Worker => REVIEW,
-            AgentRole::Reviewer => READY,
-        }
-    }
-
-    /// The agent that works on a board.
-    pub fn of_board(board: &str) -> Option<AgentRole> {
-        match board {
-            PLANNING => Some(AgentRole::Planner),
-            WIP => Some(AgentRole::Worker),
-            REVIEW => Some(AgentRole::Reviewer),
+    /// The agent that works on a board of this kind.
+    pub fn of_kind(kind: &BoardKind) -> Option<AgentRole> {
+        match kind {
+            BoardKind::Planning => Some(AgentRole::Planner),
+            BoardKind::WorkInProgress => Some(AgentRole::Worker),
+            BoardKind::Review => Some(AgentRole::Reviewer),
+            BoardKind::Agent { role, .. } => Some(AgentRole::custom(role)),
             _ => None,
         }
+    }
+}
+
+impl Serialize for AgentRole {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.key())
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentRole {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<AgentRole, D::Error> {
+        let text = String::deserialize(d)?;
+        if text.trim().is_empty() {
+            return Err(serde::de::Error::custom("an agent needs a name"));
+        }
+        Ok(AgentRole::custom(&text))
     }
 }
 

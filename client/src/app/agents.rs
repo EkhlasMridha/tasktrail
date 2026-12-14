@@ -103,15 +103,20 @@ impl App {
         self.sessions.iter().filter(|s| s.card.as_deref() == Some(card) && s.role.is_some() && s.status.is_running()).collect()
     }
 
-    /// The role a card's agent has now: Planner while planning, Reviewer in Review,
-    /// Worker otherwise.
+    /// The role a card's agent has now: Planner while planning, Reviewer in Review, the
+    /// user's agent on its board, Worker otherwise.
     pub fn agent_role(&self, card: &str) -> AgentRole {
-        let meta = self.model().and_then(|m| m.cards.get(card));
+        let model = self.model();
+        let meta = model.and_then(|m| m.cards.get(card));
         match meta {
             None => AgentRole::Planner,
             Some(c) if c.stage == CardStage::Planning => AgentRole::Planner,
             Some(c) if c.home_board == tasktrail_core::model::REVIEW => AgentRole::Reviewer,
-            Some(_) => AgentRole::Worker,
+            Some(c) => model
+                .and_then(|m| m.boards.iter().find(|b| b.id == c.home_board))
+                .and_then(|b| AgentRole::of_kind(&b.kind))
+                .filter(|r| r.is_custom())
+                .unwrap_or(AgentRole::Worker),
         }
     }
 
@@ -224,7 +229,7 @@ impl App {
         let provider = self.card_provider(&meta, role);
         let model = meta.models.get(&role).cloned().unwrap_or_default();
         let blocked = match role {
-            AgentRole::Worker | AgentRole::Reviewer if meta.workspace.is_none() => Some("no workspace yet: w picks its branch first".to_string()),
+            AgentRole::Worker | AgentRole::Reviewer | AgentRole::Custom(_) if meta.workspace.is_none() => Some("no workspace yet: w picks its branch first".to_string()),
             _ => None,
         };
         // The card's template, else the default one for its kind (saving confirms it).

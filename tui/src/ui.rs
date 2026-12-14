@@ -213,6 +213,7 @@ fn column_color(col: &Column) -> Color {
         (ColumnKind::WorkInProgress, _) => Color::Indexed(214),
         (ColumnKind::Review, _) => Color::Indexed(80),
         (ColumnKind::ReadyToMerge, _) => Color::Indexed(156),
+        (ColumnKind::Agent, _) => Color::Indexed(147),
         (ColumnKind::Regular, _) => Color::Indexed(176),
         (_, Some("dev")) => Color::Indexed(114),
         (_, Some("staging")) => Color::Indexed(221),
@@ -410,6 +411,13 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                     Line::raw(""),
                     Line::styled("Cards land here when", faint),
                     Line::styled("their Worker finishes.", faint),
+                ],
+                ColumnKind::Agent => vec![
+                    Line::raw(""),
+                    Line::styled("Nothing here yet.", dim),
+                    Line::raw(""),
+                    Line::styled("Your agent for this board", faint),
+                    Line::styled("works on the cards that land here.", faint),
                 ],
                 ColumnKind::ReadyToMerge => vec![
                     Line::raw(""),
@@ -685,7 +693,11 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     ]));
     let queued = app.queue_position(&card.id);
     let now_role = app.agent_role(&card.id);
-    for role in [AgentRole::Planner, AgentRole::Worker, AgentRole::Reviewer] {
+    let mut roles = card.agent_roles();
+    if now_role.is_custom() && !roles.contains(&now_role) {
+        roles.push(now_role);
+    }
+    for role in roles {
         let live = app.agent_sessions(&card.id).into_iter().find(|s| s.role == Some(role)).cloned();
         let record = card.agent(role);
         // What its next start uses: the card's provider and model, else the defaults.
@@ -871,6 +883,10 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
         }
         Dialog::ConfirmRuleRemove { name, .. } => {
             confirm(frame, area, "Agent rules", &format!("Remove the rule \"{name}\"? The agent may then do what it stopped."), hits)
+        }
+        Dialog::ConfirmAgentRemove { name } => {
+            let scope = if app.rules_here() { " from this project" } else { "" };
+            confirm(frame, area, "Agent rules", &format!("Remove the {name}{scope}? Its board becomes a plain column, and the cards on it stay there."), hits)
         }
         Dialog::Input { title, input, .. } => {
             let rect = centered(area, area.width.saturating_sub(8).clamp(30, 90), 4);
@@ -1816,6 +1832,14 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
     let items: Vec<ListItem> = rows
         .iter()
         .map(|r| match r {
+            RulesRow::Board { column, after, own } => {
+                let place = if after == "wip" { "Work in Progress" } else { "Review" };
+                let from = if *own { "" } else { " (as for all projects)" };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {:<label_w$}", "Board"), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::raw(clip(&format!("{column} · after {place}{from}"), value_w)),
+                ]))
+            }
             RulesRow::Job(job) => {
                 let shown = if job.trim().is_empty() { "— (none: the built-in prompt only)".to_string() } else { job.replace('\n', " ") };
                 ListItem::new(Line::from(vec![
@@ -1862,6 +1886,10 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
         match rows.get(app.settings.row) {
             Some(RulesRow::Rule(rule)) if !rule.message.trim().is_empty() => (format!(" Tells the agent: {}", rule.message.trim()), Style::default().fg(DIM)),
             Some(RulesRow::Rule(rule)) => (format!(" {}", rule.kind.about()), Style::default().fg(DIM)),
+            Some(RulesRow::Board { .. }) => (
+                " Enter edits the board's name and place (after wip or review) · a adds an agent · x removes this one".to_string(),
+                Style::default().fg(DIM),
+            ),
             Some(RulesRow::Moves { .. }) => (
                 " done moves the card on when next = yes; send-back goes only to the boards in back; on arrival = start starts the agent by itself".to_string(),
                 Style::default().fg(DIM),

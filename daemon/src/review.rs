@@ -9,7 +9,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use tasktrail_core::model::{now, AgentRole, AgentStatus, CardMeta, CheckState, Workspace, REVIEW};
+use tasktrail_core::model::{now, AgentRole, AgentStatus, CardMeta, CheckState, Workspace};
 use tasktrail_proto::SessionId;
 use tracing::{info, warn};
 
@@ -62,6 +62,34 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
     )
 }
 
+/// What one of the user's own agents is told at the start of its session (PLAN.md, 23.7
+/// phase 6): where the work is; its job (from the rules, added after this) says what to do.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String]) -> String {
+    let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
+    let changes = if shared.is_empty() {
+        format!(" The task's changes: `git log --oneline {base}..HEAD` and `git diff {base}...HEAD`.")
+    } else if commits.is_empty() {
+        format!(" {} share this branch, and this task has no commits of its own yet.", shared.join(", "))
+    } else {
+        format!(" {} share this branch: look only at this task's own commits, {} (`git show <hash>` for each).", shared.join(", "), commits.join(", "))
+    };
+    format!(
+        "You are the {who} for task {id} \"{title}\", on the {board} board. The Worker's work is in this worktree (branch \
+         {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes} Do your job below on this task.",
+        id = card.code(),
+        title = card.title.replace('"', "'"),
+        branch = ws.branch,
+        plan = slashes(&dir.join("plan.md")),
+        story = slashes(&dir.join("story.md")),
+    )
+}
+
+/// One of the user's agents gets the card again after the Worker changed it (one line).
+pub(crate) fn again_prompt(round: u32) -> String {
+    format!("The Worker has changed the work since your last look (round {round}). Look at its new commits and do your job again.")
+}
+
 /// The Reviewer's next round, typed into its session (one line).
 pub(crate) fn next_round_prompt(dir: &Path, round: u32) -> String {
     format!(
@@ -72,7 +100,14 @@ pub(crate) fn next_round_prompt(dir: &Path, round: u32) -> String {
 }
 
 /// The Worker's next prompt when the Reviewer sends the card back (one line).
-pub(crate) fn findings_prompt(code: &str, dir: &Path, round: u32, max: u32, exe: &str) -> String {
+pub(crate) fn findings_prompt(who: &str, code: &str, dir: &Path, round: u32, max: u32, exe: &str) -> String {
+    if who != "Reviewer" {
+        return format!(
+            "The {who} sent {code} back to you (round {round} of {max}). Its findings are in {}. Fix them in this worktree, \
+             commit, and run `{exe} agent done` when you are finished.",
+            slashes(&dir.join("findings.md")),
+        );
+    }
     format!(
         "The Reviewer sent {code} back to you (review round {round} of {max}). Its findings are in {} (the whole review is \
          in {}). Fix them in this worktree, commit, and run `{exe} agent done` when you are finished.",
@@ -84,16 +119,21 @@ pub(crate) fn findings_prompt(code: &str, dir: &Path, round: u32, max: u32, exe:
 impl Daemon {
     /// The Worker's turn ended and the checks passed (and Commit & log, if it ran, is
     /// done): the card's Reviewer reviews it, if the card is still in Review.
+    /// The same for one of the user's agents whose board comes before Review: it starts on
+    /// the checked work (PLAN.md, 23.7 phase 6).
     pub(crate) fn start_review(&mut self, project: &str, card: &str) {
         let Some(meta) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned() else { return };
-        if meta.home_board != REVIEW {
+        let Some(role) = self.role_of_board(project, &meta.home_board) else { return };
+        if !(role == AgentRole::Reviewer || role.is_custom()) {
             return;
         }
-        // A Reviewer that ran before on this card gets the next round; a new one, its prompt.
-        let followup = (meta.review_rounds > 0 || meta.agent(AgentRole::Reviewer).is_some())
-            .then(|| next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1));
-        info!(project, card, round = meta.review_rounds + 1, "the work is checked: the Reviewer reviews it");
-        self.arrived_with(project, card, REVIEW, followup);
+        // An agent that ran before on this card gets the next round; a new one, its prompt.
+        let followup = (meta.review_rounds > 0 || meta.agent(role).is_some()).then(|| match role {
+            AgentRole::Reviewer => next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1),
+            _ => again_prompt(meta.review_rounds + 1),
+        });
+        info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
+        self.arrived_with(project, card, &meta.home_board.clone(), followup);
     }
 
     /// A Commit & log run ended: a Reviewer waiting for it starts.
@@ -157,7 +197,7 @@ mod tests {
     #[test]
     fn the_prompts_name_the_files_and_stay_one_line() {
         let dir = Path::new("C:\\data\\cards\\TT-1");
-        let w = findings_prompt("TT-1", dir, 2, 3, "tasktrail");
+        let w = findings_prompt("Reviewer", "TT-1", dir, 2, 3, "tasktrail");
         assert!(!w.contains('\n') && w.contains("C:/data/cards/TT-1/findings.md") && w.contains("round 2 of 3") && w.contains("tasktrail agent done"), "{w}");
         let r = next_round_prompt(dir, 2);
         assert!(!r.contains('\n') && r.contains("C:/data/cards/TT-1/review.md") && r.contains("round 2"), "{r}");

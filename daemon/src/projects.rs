@@ -286,6 +286,8 @@ impl Daemon {
         if !self.projects.contains_key(&id) {
             self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new() });
             self.mark_interrupted(&id);
+            // The user's agents have their boards (PLAN.md, 23.7 phase 6).
+            self.sync_agent_boards(&id);
         }
         &self.projects[&id]
     }

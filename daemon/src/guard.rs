@@ -98,8 +98,16 @@ impl Daemon {
             None => rules::global_path(&data),
         };
         rules::write(&path, file)?;
-        let view = self.rules_view(project);
+        let view = self.rules_view(project.clone());
         self.broadcast_ui(&DaemonMsg::Rules(Box::new(view)));
+        // The user's agents may have come or gone: their boards follow.
+        let ids: Vec<String> = match project {
+            Some(p) => vec![p],
+            None => self.projects.keys().cloned().collect(),
+        };
+        for id in ids {
+            self.sync_agent_boards(&id);
+        }
         Ok(())
     }
 

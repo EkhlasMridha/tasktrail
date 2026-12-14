@@ -116,7 +116,7 @@ impl Daemon {
             sharers.clone()
         };
         for s in &carry {
-            for role in [AgentRole::Worker, AgentRole::Reviewer] {
+            for role in s.agent_roles().into_iter().filter(|r| r.uses_slot()) {
                 if s.agent(role).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(&s.id, role).is_some() {
                     bail!("{}'s {} is still working on the shared branch: wait for it, or stop it, then move the card again", s.code(), role.name());
                 }

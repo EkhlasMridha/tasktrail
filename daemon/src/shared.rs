@@ -7,7 +7,7 @@
 
 use std::path::Path;
 
-use tasktrail_core::model::{AgentRole, AgentStatus, CardMeta, CardStage};
+use tasktrail_core::model::{AgentStatus, CardMeta, CardStage};
 
 use crate::state::Daemon;
 
@@ -91,7 +91,7 @@ impl Daemon {
             return None;
         }
         for other in &sharers {
-            for role in [AgentRole::Worker, AgentRole::Reviewer] {
+            for role in other.agent_roles().into_iter().filter(|r| r.uses_slot()) {
                 if let Some(id) = self.agent_session(&other.id, role).filter(|id| !self.stopped_agents.contains(id)) {
                     return Some(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: Some(id) });
                 }
@@ -158,7 +158,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tasktrail_core::model::{AgentRecord, Workspace, WorkspaceOrigin};
+    use tasktrail_core::model::{AgentRecord, AgentRole, Workspace, WorkspaceOrigin};
     use tasktrail_core::settings::SetupProvider;
 
     fn card(id: &str, tree: Option<&str>, stage: CardStage) -> CardMeta {

@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::model::AgentRole;
+use crate::model::{AgentRole, Board};
 
 /// What a rule looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -170,7 +170,7 @@ impl Moves {
         match role {
             RulesRole::Planner => Moves { next: true, back: vec![], on_arrival: Arrival::Wait },
             RulesRole::Worker => Moves { next: true, back: vec![], on_arrival: Arrival::Start },
-            RulesRole::Reviewer => Moves { next: true, back: vec!["wip".into()], on_arrival: Arrival::Start },
+            RulesRole::Reviewer | RulesRole::Custom(_) => Moves { next: true, back: vec!["wip".into()], on_arrival: Arrival::Start },
         }
     }
 
@@ -188,46 +188,105 @@ impl Moves {
     }
 }
 
-/// Which agent a section of `rules.toml` is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RulesRole {
-    #[default]
-    Planner,
-    Worker,
-    Reviewer,
+/// Which agent a section of `rules.toml` is for: TaskTrail's own three, or one of the
+/// user's (`[[agent]]`).
+pub type RulesRole = AgentRole;
+
+/// An agent the user added, with a board of its own (PLAN.md, 23.7 phase 6).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AgentEntry", into = "AgentEntry")]
+pub struct CustomAgent {
+    /// What it is called; also its board's id (`agent:<name>`), so keep it once cards use it.
+    pub name: String,
+    /// The board's name; empty: the agent's name.
+    pub column: String,
+    /// `wip`: its board comes after Work in Progress (it checks the Worker's turn before
+    /// the Reviewer); `review` (the default): after Review, before Ready to merge.
+    pub after: String,
+    /// In a project's file: this project goes without the agent from the file for all projects.
+    pub off: bool,
+    pub rules: RoleRules,
 }
 
-impl RulesRole {
-    pub const ALL: [RulesRole; 3] = [RulesRole::Planner, RulesRole::Worker, RulesRole::Reviewer];
+/// `[[agent]]` as written in the file (unknown keys are refused, as elsewhere).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentEntry {
+    name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    column: String,
+    #[serde(default = "after_review", skip_serializing_if = "is_after_review")]
+    after: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    off: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    job: String,
+    #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
+    rules: Vec<Rule>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moves: Option<Moves>,
+}
 
-    pub fn name(self) -> &'static str {
-        match self {
-            RulesRole::Planner => "Planner",
-            RulesRole::Worker => "Worker",
-            RulesRole::Reviewer => "Reviewer",
+impl From<AgentEntry> for CustomAgent {
+    fn from(e: AgentEntry) -> CustomAgent {
+        CustomAgent { name: e.name, column: e.column, after: e.after, off: e.off, rules: RoleRules { job: e.job, rules: e.rules, moves: e.moves } }
+    }
+}
+
+impl From<CustomAgent> for AgentEntry {
+    fn from(a: CustomAgent) -> AgentEntry {
+        AgentEntry { name: a.name, column: a.column, after: a.after, off: a.off, job: a.rules.job, rules: a.rules.rules, moves: a.rules.moves }
+    }
+}
+
+fn after_review() -> String {
+    "review".into()
+}
+
+fn is_after_review(after: &String) -> bool {
+    after == "review"
+}
+
+impl CustomAgent {
+    /// A new agent with rules to start from: it reads, runs read and test commands, uses git
+    /// to read, and writes only to the temp folder (its findings go back with send-back).
+    pub fn new(name: &str, after: &str) -> CustomAgent {
+        let mut rules = RulesFile::defaults().reviewer.rules;
+        rules.retain(|r| r.kind != RuleKind::Write);
+        let who = name.trim();
+        for r in &mut rules {
+            r.message = r
+                .message
+                .replace("You are the Reviewer", &format!("You are the {who}"))
+                .replace("say so in your review; the user can allow it in the Reviewer's rules", &format!("say so in your findings; the user can allow it in the {who}'s rules"))
+                .replace("say so in your review", "say so in your findings");
+        }
+        rules.insert(0, Rule {
+            name: "no changes".into(),
+            kind: RuleKind::Write,
+            only: vec!["{temp}/**".into()],
+            message: format!("You are the {who} and don't change code: write your findings to a file in {{temp}} and send the card back with them."),
+            ..Rule::new(RuleKind::Write)
+        });
+        CustomAgent {
+            name: who.to_string(),
+            column: String::new(),
+            after: if after.trim() == "wip" { "wip".into() } else { "review".into() },
+            off: false,
+            rules: RoleRules { job: String::new(), rules, moves: None },
         }
     }
 
-    pub fn key(self) -> &'static str {
-        match self {
-            RulesRole::Planner => "planner",
-            RulesRole::Worker => "worker",
-            RulesRole::Reviewer => "reviewer",
-        }
+    pub fn role(&self) -> AgentRole {
+        AgentRole::custom(&self.name)
     }
 
-    pub fn from_key(key: &str) -> Option<RulesRole> {
-        RulesRole::ALL.into_iter().find(|r| r.key().eq_ignore_ascii_case(key))
-    }
-}
-
-impl From<AgentRole> for RulesRole {
-    fn from(role: AgentRole) -> RulesRole {
-        match role {
-            AgentRole::Planner => RulesRole::Planner,
-            AgentRole::Worker => RulesRole::Worker,
-            AgentRole::Reviewer => RulesRole::Reviewer,
+    /// The board's name.
+    pub fn column(&self) -> &str {
+        if self.column.trim().is_empty() {
+            self.name.trim()
+        } else {
+            self.column.trim()
         }
     }
 }
@@ -239,7 +298,12 @@ pub struct RulesFile {
     pub planner: RoleRules,
     pub worker: RoleRules,
     pub reviewer: RoleRules,
+    /// The user's own agents, each with its board (PLAN.md, 23.7 phase 6).
+    #[serde(rename = "agent", skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<CustomAgent>,
 }
+
+static NO_RULES: RoleRules = RoleRules { job: String::new(), rules: Vec::new(), moves: None };
 
 impl RulesFile {
     pub fn role(&self, role: RulesRole) -> &RoleRules {
@@ -247,15 +311,43 @@ impl RulesFile {
             RulesRole::Planner => &self.planner,
             RulesRole::Worker => &self.worker,
             RulesRole::Reviewer => &self.reviewer,
+            RulesRole::Custom(_) => self.agent(role).map(|a| &a.rules).unwrap_or(&NO_RULES),
         }
     }
 
+    /// The part for an agent; one of the user's agents is added to the file if it isn't there.
     pub fn role_mut(&mut self, role: RulesRole) -> &mut RoleRules {
         match role {
             RulesRole::Planner => &mut self.planner,
             RulesRole::Worker => &mut self.worker,
             RulesRole::Reviewer => &mut self.reviewer,
+            RulesRole::Custom(name) => {
+                let at = match self.agents.iter().position(|a| a.role() == role) {
+                    Some(at) => at,
+                    None => {
+                        self.agents.push(CustomAgent { name: name.to_string(), after: after_review(), ..Default::default() });
+                        self.agents.len() - 1
+                    }
+                };
+                &mut self.agents[at].rules
+            }
         }
+    }
+
+    /// One of the user's agents in this file.
+    pub fn agent(&self, role: RulesRole) -> Option<&CustomAgent> {
+        self.agents.iter().find(|a| a.role() == role)
+    }
+
+    /// The agents this file has rules for: TaskTrail's three, then the user's.
+    pub fn roles(&self) -> Vec<RulesRole> {
+        let mut out = AgentRole::BUILT_IN.to_vec();
+        for a in &self.agents {
+            if !out.contains(&a.role()) {
+                out.push(a.role());
+            }
+        }
+        out
     }
 
     /// The rules TaskTrail starts with.
@@ -266,7 +358,28 @@ impl RulesFile {
     /// What is wrong with the rules, one line each.
     pub fn problems(&self) -> Vec<String> {
         let mut out = vec![];
-        for role in RulesRole::ALL {
+        let mut names: Vec<String> = vec![];
+        for a in &self.agents {
+            let name = a.name.trim();
+            if name.is_empty() {
+                out.push("an agent without a name: give it name = \"...\"".into());
+                continue;
+            }
+            if AgentRole::from_key(name).is_some() {
+                out.push(format!("agent \"{name}\": that name is TaskTrail's own agent; pick another"));
+            }
+            if Board::agent_id(name) == "agent:" {
+                out.push(format!("agent \"{name}\": its name needs a letter or a digit"));
+            }
+            if names.iter().any(|n| Board::agent_id(n) == Board::agent_id(name)) {
+                out.push(format!("agent \"{name}\" is there twice"));
+            }
+            names.push(name.to_string());
+            if !["wip", "review"].contains(&a.after.trim()) {
+                out.push(format!("agent \"{name}\": after is \"wip\" or \"review\", not \"{}\"", a.after));
+            }
+        }
+        for role in self.roles() {
             for rule in &self.role(role).rules {
                 let at = format!("{} rule \"{}\"", role.key(), rule.label());
                 if rule.off {
@@ -358,7 +471,8 @@ pub fn write(path: &Path, rules: &RulesFile) -> Result<()> {
 
 /// The rules an agent works under: the global ones, then the project's.
 pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -> RoleRules {
-    let mut out = global.role(role).clone();
+    // A project that turned one of the global agents off has no rules for it.
+    let mut out = if global.agent(role).is_some_and(|a| a.off) { RoleRules::default() } else { global.role(role).clone() };
     let Some(project) = project else {
         out.rules.retain(|r| !r.off);
         return out;
@@ -381,6 +495,33 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
         out.rules.push(rule.clone());
     }
     out.rules.retain(|r| !r.off);
+    out
+}
+
+/// The user's agents for a project, in order: those for all projects (unless the project
+/// turns one off), then the project's own. A project's entry may change a global agent's
+/// board name or place.
+pub fn agents(global: &RulesFile, project: Option<&RulesFile>) -> Vec<CustomAgent> {
+    let mut out: Vec<CustomAgent> = global.agents.iter().filter(|a| !a.off && !a.name.trim().is_empty()).cloned().collect();
+    for own in project.map(|p| p.agents.as_slice()).unwrap_or_default() {
+        match out.iter().position(|a| a.role() == own.role()) {
+            Some(at) if own.off => {
+                out.remove(at);
+            }
+            Some(at) => {
+                if !own.column.trim().is_empty() {
+                    out[at].column = own.column.clone();
+                }
+                out[at].after = own.after.clone();
+            }
+            None if !own.off && !own.name.trim().is_empty() => out.push(own.clone()),
+            None => {}
+        }
+    }
+    for a in &mut out {
+        let role = a.role();
+        a.rules = merge(global, project, role);
+    }
     out
 }
 
@@ -1181,6 +1322,19 @@ const HEADER: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
 # "wait" waits for c. Without a section: next = true, no back (the Reviewer: "wip"),
 # Planning waits and the other boards start.
 #
+# Your own agents: each [[agent]] gets a board of its own, after Work in Progress
+# (after = "wip") or after Review (after = "review", the default), and runs there like
+# the Reviewer: in the card's worktree, starting when a card arrives. `tasktrail agent done`
+# moves the card on; send-back gives the Worker its findings. Its job, rules and moves are
+# written as for the agents above ([[agent.rule]], [agent.moves]), e.g.
+#   [[agent]]
+#   name = "Security"
+#   column = "Security check"
+#   after = "review"
+#   job = "Look for injection, secrets and unsafe input handling in the card's commits."
+# An agent without rules may do anything: give it some (Settings → Agent rules → a adds an
+# agent with rules to start from). In a project's file, off = true leaves a global agent out.
+#
 # This file is for all projects; a project can have its own rules.toml (Settings → Rules →
 # This project). Saving rules from the board rewrites the file without other comments.
 "#;
@@ -1545,5 +1699,74 @@ mod tests {
         assert!(perms.contains(&json!({"action": "shell", "resource": "git push *", "effect": "deny"})));
         let planner = opencode_permissions(&rules(RulesRole::Planner), &places());
         assert_eq!(planner[0], json!({"action": "shell", "resource": "*", "effect": "deny"}));
+    }
+
+    #[test]
+    fn users_agents_have_boards_rules_and_moves() {
+        let text = r#"
+[[agent]]
+name = "Security"
+column = "Security check"
+job = "Look for secrets."
+
+[[agent.rule]]
+name = "no changes"
+kind = "write"
+only = ["{temp}/**"]
+
+[agent.moves]
+next = true
+back = ["wip", "review"]
+on_arrival = "start"
+
+[[agent]]
+name = "Docs"
+after = "wip"
+"#;
+        let global = parse(text).unwrap();
+        assert!(global.problems().is_empty(), "{:?}", global.problems());
+        let sec = AgentRole::custom("Security");
+        assert_eq!(sec, AgentRole::Custom("Security"));
+        assert_eq!(global.roles(), [RulesRole::Planner, RulesRole::Worker, RulesRole::Reviewer, sec, AgentRole::custom("Docs")]);
+        assert_eq!(global.role(sec).job, "Look for secrets.");
+        assert_eq!(global.role(sec).moves(sec).back, ["wip", "review"]);
+        assert_eq!(global.role(AgentRole::custom("Docs")).moves(AgentRole::custom("Docs")), Moves::default_for(AgentRole::custom("Docs")));
+        assert_eq!(global.agents[1].after, "wip");
+        // It reads back the same.
+        assert_eq!(parse(&global.to_toml().unwrap()).unwrap(), global);
+        // A project leaves one out, moves the other and adds a rule.
+        let project = parse(
+            r#"
+[[agent]]
+name = "Docs"
+off = true
+
+[[agent]]
+name = "Security"
+after = "wip"
+
+[[agent.rule]]
+kind = "shell"
+deny = ["curl *"]
+"#,
+        )
+        .unwrap();
+        let agents = agents(&global, Some(&project));
+        assert_eq!(agents.len(), 1);
+        assert_eq!((agents[0].column(), agents[0].after.as_str(), agents[0].rules.rules.len()), ("Security check", "wip", 2));
+        assert!(merge(&global, Some(&project), AgentRole::custom("Docs")).rules.is_empty(), "turned off here");
+        // Names TaskTrail uses, empty names and odd places are refused.
+        let bad = parse("[[agent]]\nname = \"reviewer\"\n[[agent]]\nname = \"x\"\nafter = \"planning\"\n").unwrap();
+        let problems = bad.problems().join("; ");
+        assert!(problems.contains("TaskTrail's own agent") && problems.contains("after is"), "{problems}");
+        assert!(parse("[[agent]]\nname = \"x\"\ncolour = \"red\"\n").is_err(), "unknown keys are refused");
+        // A new agent starts with rules that change nothing.
+        let fresh = CustomAgent::new("Security", "review");
+        assert!(fresh.rules.rules.iter().any(|r| r.kind == RuleKind::Write && r.only == ["{temp}/**"]));
+        assert!(fresh.rules.rules.iter().all(|r| !r.message.contains("Reviewer")));
+        // Roles read and write as their names.
+        assert_eq!(serde_json::to_string(&sec).unwrap(), "\"Security\"");
+        assert_eq!(serde_json::from_str::<AgentRole>("\"worker\"").unwrap(), AgentRole::Worker);
+        assert_eq!(sec.board(), "agent:security");
     }
 }

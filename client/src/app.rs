@@ -104,6 +104,8 @@ pub enum Dialog {
     ConfirmGroupRemove { group: String, project: Option<String> },
     /// Removing an agent rule (the shown rule's place in its list).
     ConfirmRuleRemove { index: usize, name: String },
+    /// Remove one of the user's agents (its board becomes a regular column).
+    ConfirmAgentRemove { name: String },
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
     /// Choosing the model of a card's agent.
@@ -163,6 +165,10 @@ pub enum InputPurpose {
     RuleTest,
     /// The shown agent's moves, as one line.
     RuleMoves,
+    /// The name of a new agent with a board of its own.
+    NewAgent,
+    /// The shown agent's board, as one line (`column = .. | after = review`).
+    AgentBoard,
 }
 
 /// Where the settings screen is.
@@ -941,7 +947,7 @@ impl App {
         let project = self.project_id();
         if matches!(
             self.dialog,
-            Some(Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. })
+            Some(Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. })
         ) {
             return self.on_key_settings_dialog(key);
         }
@@ -974,7 +980,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1283,7 +1289,7 @@ impl App {
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
-            Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. }) => return "y yes · any other key no",
+            Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
@@ -1328,7 +1334,7 @@ impl App {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
-                Tab::Rules => "←→ tab · ↑↓ select · r agent · g this project/all · Enter change · n new rule · d remove · t test a call · Esc back",
+                Tab::Rules => "←→ tab · ↑↓ select · r agent · g this project/all · Enter change · n new rule · d remove · t test a call · a add an agent board · x remove it · Esc back",
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) if self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos) => {

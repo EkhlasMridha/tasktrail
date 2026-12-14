@@ -35,7 +35,7 @@ impl Daemon {
 
     /// The moves the user allows a board's agent, from the rules files.
     pub(crate) fn moves_of(&self, project: &str, role: AgentRole) -> Moves {
-        let role: RulesRole = role.into();
+        let role: RulesRole = role;
         let data = self.store.data_dir();
         let global = rules::read_global(data).unwrap_or_else(|e| {
             warn!("the agent rules don't read: {e:#}");
@@ -43,6 +43,55 @@ impl Daemon {
         });
         let own = rules::read(&rules::project_path(data, project)).ok().flatten();
         rules::merge(&global, own.as_ref(), role).moves(role)
+    }
+
+    /// The agent that works on a board of the project.
+    pub(crate) fn role_of_board(&self, project: &str, board: &str) -> Option<AgentRole> {
+        self.projects.get(project).and_then(|p| p.state.board(board)).and_then(|b| AgentRole::of_kind(&b.kind))
+    }
+
+    /// Where `done` (the Reviewer: `approve`) moves the agent's card: the next board of
+    /// the project's flow, the user's agent boards included.
+    pub(crate) fn next_board(&self, project: &str, role: AgentRole) -> String {
+        self.projects.get(project).and_then(|p| p.state.next_in_flow(role.board())).unwrap_or_else(|| READY.to_string())
+    }
+
+    /// The user's agents for a project (PLAN.md, 23.7 phase 6), from the rules files.
+    pub(crate) fn custom_agents(&self, project: &str) -> Vec<rules::CustomAgent> {
+        let data = self.store.data_dir();
+        let global = rules::read_global(data).unwrap_or_else(|e| {
+            warn!("the agent rules don't read: {e:#}");
+            rules::RulesFile::defaults()
+        });
+        let own = rules::read(&rules::project_path(data, project)).ok().flatten();
+        rules::agents(&global, own.as_ref())
+    }
+
+    /// Gives each of the user's agents its board in the project, and turns the boards of
+    /// agents that are gone into regular columns. Windows hear of a change.
+    pub(crate) fn sync_agent_boards(&mut self, project: &str) {
+        let agents: Vec<(String, String, String)> =
+            self.custom_agents(project).iter().map(|a| (a.name.trim().to_string(), a.column().to_string(), a.after.trim().to_string())).collect();
+        let store = self.store.clone();
+        let Some(p) = self.projects.get_mut(project) else { return };
+        if !p.state.sync_agent_boards(&agents) {
+            return;
+        }
+        info!(project, agents = agents.len(), "the agent boards follow the rules");
+        if let Err(e) = store.save_boards(&p.state) {
+            warn!(project, "the agent boards not saved: {e:#}");
+        }
+        let mut msgs = vec![DaemonMsg::BoardsChanged { project: project.into(), boards: p.state.boards.clone() }];
+        let on_agent_boards: Vec<String> = p.state.boards.iter().filter(|b| b.id.starts_with("agent:")).flat_map(|b| b.card_ids.clone()).collect();
+        for id in on_agent_boards {
+            if let Some(card) = p.state.cards.get(&id) {
+                if let Err(e) = store.save_card(project, card) {
+                    warn!(card = id, "not saved: {e:#}");
+                }
+                msgs.push(DaemonMsg::CardChanged { project: project.into(), card: card.clone() });
+            }
+        }
+        self.notify(project, &msgs);
     }
 
     fn accept_agent_event(&mut self, session: &SessionId, action: AgentAction) -> Result<String> {
@@ -72,6 +121,7 @@ impl Daemon {
             );
         }
         let moves = self.moves_of(&link.project, role);
+        let next_board = self.next_board(&link.project, role);
         let at = now();
         let who = role.name();
         let team = "(`tasktrail team` shows what each agent may do.)";
@@ -103,7 +153,7 @@ impl Daemon {
                     bail!("There is no review yet: write it to {review_path} first, then run approve again.");
                 }
                 timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} approves it: the card moves on when its turn ends"));
-                format!("Noted: when your turn ends, TaskTrail moves {code} on to {}. End your turn now.", name(role.next_board()))
+                format!("Noted: when your turn ends, TaskTrail moves {code} on to {}. End your turn now.", name(&next_board))
             }
             AgentAction::Done => {
                 if !moves.next {
@@ -124,7 +174,7 @@ impl Daemon {
                     }
                 }
                 timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} is done: the card moves on when its turn ends"));
-                format!("Noted: when your turn ends, TaskTrail moves {code} on to {}. End your turn now.", name(role.next_board()))
+                format!("Noted: when your turn ends, TaskTrail moves {code} on to {}. End your turn now.", name(&next_board))
             }
             AgentAction::Stay { reason } => {
                 let reason = reason.trim();
@@ -153,7 +203,10 @@ impl Daemon {
                 if findings.as_ref().is_some_and(|f| f.trim().is_empty()) {
                     bail!("The findings are empty: say what needs fixing.");
                 }
-                if role == AgentRole::Reviewer {
+                if role.is_custom() && findings.is_none() {
+                    bail!("Say what needs fixing: write it to a file and run `tasktrail agent send-back --to {to} --findings <that file>`.");
+                }
+                if role == AgentRole::Reviewer || role.is_custom() {
                     if findings.is_none() && std::fs::read_to_string(&review_file).map_or(true, |t| t.trim().is_empty()) {
                         bail!("Say what needs fixing: write it to {review_path} and run `tasktrail agent send-back --to wip --findings {review_path}`.");
                     }
@@ -163,7 +216,7 @@ impl Daemon {
                         if let Some(text) = findings.as_deref() {
                             let _ = tasktrail_core::store::write_atomic(&store.card_dir(&link.project, &link.card).join("findings.md"), text.as_bytes());
                         }
-                        let why = format!("the Reviewer still finds problems after {max} round(s): it needs you");
+                        let why = format!("the {who} still finds problems after {max} round(s): it needs you");
                         timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} would send it back again; {max} review round(s) are used up, so it waits for you"));
                         self.set_waits(&link.project, &link.card, Some(why));
                         self.set_pending(session, Some(AgentAction::Stay { reason: String::new() }));
@@ -236,6 +289,10 @@ impl Daemon {
             }
             AgentAction::Done if link.role == AgentRole::Planner => {
                 self.planner_done(&link);
+                true
+            }
+            AgentAction::Done if link.role.is_custom() => {
+                self.move_on(&link);
                 true
             }
             // The Worker's turn ending moves its card to Review and runs the checks.
@@ -314,9 +371,9 @@ impl Daemon {
         self.note_run_move(link, &target);
         // The Reviewer's findings are the Worker's next prompt (PLAN.md, 23.1).
         let mut followup = None;
-        if link.role == AgentRole::Reviewer && target == WIP {
+        if link.role != AgentRole::Worker && link.role != AgentRole::Planner && target == WIP {
             let dir = store.card_dir(&link.project, &link.card);
-            if findings.is_none() {
+            if findings.is_none() && link.role == AgentRole::Reviewer {
                 let _ = std::fs::copy(dir.join("review.md"), dir.join("findings.md"));
             }
             let max = self.projects.get(&link.project).map(|p| p.state.meta.settings.review_rounds).unwrap_or(3);
@@ -329,32 +386,64 @@ impl Daemon {
                 true
             });
             let exe = tasktrail_core::paths::sibling_exe("tasktrail").display().to_string().replace('\\', "/");
-            followup = Some(crate::review::findings_prompt(&code, &dir, round, max, &exe));
+            followup = Some(crate::review::findings_prompt(link.role.name(), &code, &dir, round, max, &exe));
+        }
+        // Back to an agent that looked before (the Reviewer): its next round.
+        if target != WIP && self.role_of_board(&link.project, &target).is_some_and(|r| r == AgentRole::Reviewer || r.is_custom()) {
+            self.start_review(&link.project, &link.card);
+            return;
         }
         self.arrived_with(&link.project, &link.card, &target, followup);
     }
 
-    /// The Reviewer approved the card: on to Ready to merge, where it waits for the user
-    /// to merge it. The rounds start again.
+    /// The Reviewer approved the card: on to the next board (Ready to merge, unless one of
+    /// the user's agents comes first).
     fn approved(&mut self, link: &AgentLink) {
+        self.move_on(link);
+    }
+
+    /// The agent is done with the card (the Reviewer: approved it): it moves on to the
+    /// next board, whose agent starts if that board says so; at Ready to merge it waits for
+    /// the user. Returns whether it moved.
+    fn move_on(&mut self, link: &AgentLink) -> bool {
         let store = self.store.clone();
-        // The rounds start again for the next review; reset first, so the card arrives settled.
+        let next = self.next_board(&link.project, link.role);
+        let name = self.board_name(&link.project, &next);
+        let who = link.role.name();
+        let what = if link.role == AgentRole::Reviewer { "approved" } else { "is done" };
+        // At Ready to merge the rounds start again (reset first, so the card arrives settled).
+        // Not before: the user's agents after Review count against the same cap, so the
+        // Worker and an agent can't send a card back and forth for ever.
         let rounds = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).map_or(0, |c| c.review_rounds);
-        self.edit_card(&link.project, &link.card, |c| std::mem::take(&mut c.review_rounds) != 0);
-        if let Err(e) = self.move_card(&link.project, &link.card, READY, None) {
-            warn!(card = link.card, "not moved to Ready to merge: {e:#}");
-            timeline(&store, &link.project, &link.card, now(), "agent", &format!("approved, but it couldn't move to Ready to merge: {e:#}"));
-            self.edit_card(&link.project, &link.card, |c| {
-                c.review_rounds = rounds;
-                rounds != 0
-            });
-            return;
+        if next == READY {
+            self.edit_card(&link.project, &link.card, |c| std::mem::take(&mut c.review_rounds) != 0);
         }
-        timeline(&store, &link.project, &link.card, now(), "agent", "the Reviewer approved it: ready to merge");
-        self.note_run_move(link, READY);
-        if let Some(id) = self.agent_session_of(link) {
-            self.toast(crate::watch::Toast::Finished, &id, "The Reviewer approved it: ready to merge");
+        if let Err(e) = self.move_card(&link.project, &link.card, &next, None) {
+            if next == READY {
+                self.edit_card(&link.project, &link.card, |c| {
+                    c.review_rounds = rounds;
+                    rounds != 0
+                });
+            }
+            warn!(card = link.card, "not moved to {name}: {e:#}");
+            timeline(&store, &link.project, &link.card, now(), "agent", &format!("the {who} {what}, but it couldn't move to {name}: {e:#}"));
+            return false;
         }
+        self.note_run_move(link, &next);
+        if next == READY {
+            let text = if link.role == AgentRole::Reviewer { "the Reviewer approved it: ready to merge".to_string() } else { format!("the {who} is done: ready to merge") };
+            timeline(&store, &link.project, &link.card, now(), "agent", &text);
+            if let Some(id) = self.agent_session_of(link) {
+                let mut toast = text.clone();
+                toast[..1].make_ascii_uppercase();
+                self.toast(crate::watch::Toast::Finished, &id, &toast);
+            }
+            return true;
+        }
+        timeline(&store, &link.project, &link.card, now(), "agent", &format!("the {who} {what}: on to {name}"));
+        // The next agent looks at it, with the next round if it looked before.
+        self.start_review(&link.project, &link.card);
+        true
     }
 
     /// A card arrived on a board by TaskTrail's doing: its agent starts if the board's
@@ -366,7 +455,7 @@ impl Daemon {
     /// As `arrived`, with something to tell the board's agent (the Reviewer's findings, a
     /// new review round): typed into it if it runs, else kept for its next start.
     pub(crate) fn arrived_with(&mut self, project: &str, card: &str, board: &str, followup: Option<String>) {
-        let Some(role) = AgentRole::of_board(board) else { return };
+        let Some(role) = self.role_of_board(project, board) else { return };
         if let Some(id) = self.agent_session(card, role) {
             if let Some(text) = followup {
                 self.queue_input(&id, text);

@@ -1,7 +1,7 @@
 //! The settings screen's Agent rules tab (PLAN.md, 23.2): each agent's job and the rules
 //! TaskTrail enforces on it, for all projects or for this one, and a box to test a call.
 
-use tasktrail_core::rules::{self, Arrival, Moves, Places, Rule, RuleKind, RulesFile, RulesRole};
+use tasktrail_core::rules::{self, Arrival, CustomAgent, Moves, Places, Rule, RuleKind, RulesFile, RulesRole};
 use tasktrail_proto::{ClientMsg, RulesView};
 
 use super::{App, Dialog, Effect, InputPurpose};
@@ -11,6 +11,8 @@ use crate::text::TextInput;
 /// One line of the Rules tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulesRow {
+    /// One of the user's agents: its board's name and place; `own`: set in the shown file.
+    Board { column: String, after: String, own: bool },
     Job(String),
     /// Where the agent may move its card and whether a card arriving starts it; `own`:
     /// set in the shown file (else what applies: the file for all projects, or the defaults).
@@ -18,8 +20,6 @@ pub enum RulesRow {
     Rule(Rule),
 }
 
-/// Rows before the first rule: the job and the moves.
-const FIRST_RULE: usize = 2;
 
 impl App {
     pub(super) fn on_rules(&mut self, view: RulesView) {
@@ -48,17 +48,46 @@ impl App {
         Some(if self.rules_here() { &view.project_rules } else { &view.global })
     }
 
+    /// The agents the tab shows: TaskTrail's three, then the user's (for this project, those
+    /// it has with the ones for all projects).
+    pub fn rules_roles(&self) -> Vec<RulesRole> {
+        let Some(view) = &self.rules else { return RulesRole::BUILT_IN.to_vec() };
+        let mut out = RulesRole::BUILT_IN.to_vec();
+        let here = self.rules_here().then_some(&view.project_rules);
+        out.extend(rules::agents(&view.global, here).iter().map(|a| a.role()));
+        out
+    }
+
+    /// Rows before the first rule: the board (the user's agents), the job and the moves.
+    fn first_rule(&self) -> usize {
+        if self.settings.rules_role.is_custom() {
+            3
+        } else {
+            2
+        }
+    }
+
     /// The shown agent's job and rules, as the tab lists them.
     pub fn rules_rows(&self) -> Vec<RulesRow> {
         let Some(file) = self.rules_file() else { return vec![] };
         let who = self.settings.rules_role;
         let role = file.role(who);
+        let mut rows = vec![];
+        if who.is_custom() {
+            let view = self.rules.as_ref();
+            let here = self.rules_here().then(|| view.map(|v| &v.project_rules)).flatten();
+            let merged = view.and_then(|v| rules::agents(&v.global, here).into_iter().find(|a| a.role() == who));
+            let own = file.agent(who).is_some_and(|a| !a.column.trim().is_empty() || here.is_none() || a.after != "review");
+            let (column, after) = merged.map(|a| (a.column().to_string(), a.after.clone())).unwrap_or_else(|| (who.name().to_string(), "review".into()));
+            rows.push(RulesRow::Board { column, after, own });
+        }
         let moves = match (&role.moves, self.rules_here()) {
             (Some(m), _) => RulesRow::Moves { moves: m.clone(), own: true },
             (None, true) => RulesRow::Moves { moves: self.rules.as_ref().map(|v| v.global.role(who).moves(who)).unwrap_or_else(|| Moves::default_for(who)), own: false },
             (None, false) => RulesRow::Moves { moves: Moves::default_for(who), own: false },
         };
-        let mut rows = vec![RulesRow::Job(role.job.clone()), moves];
+        rows.push(RulesRow::Job(role.job.clone()));
+        rows.push(moves);
         rows.extend(role.rules.iter().cloned().map(RulesRow::Rule));
         rows
     }
@@ -69,8 +98,9 @@ impl App {
         let path = if self.rules_here() { view.project_path.clone().unwrap_or_default() } else { view.global_path.clone() };
         match key.code {
             KeyCode::Char('r') => {
-                let at = RulesRole::ALL.iter().position(|r| *r == self.settings.rules_role).unwrap_or(0);
-                self.settings.rules_role = RulesRole::ALL[(at + 1) % RulesRole::ALL.len()];
+                let roles = self.rules_roles();
+                let at = roles.iter().position(|r| *r == self.settings.rules_role).unwrap_or(0);
+                self.settings.rules_role = roles[(at + 1) % roles.len()];
                 self.settings.row = 0;
             }
             KeyCode::Char('g') => {
@@ -89,11 +119,33 @@ impl App {
                 })
             }
             _ if !editable => {
-                if matches!(key.code, KeyCode::Enter | KeyCode::Char('n' | 'd')) {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('n' | 'd' | 'a' | 'x')) {
                     self.message = Some(format!("The rules file doesn't read; fix it by hand first: {path}"));
                 }
             }
+            KeyCode::Char('a') => {
+                self.dialog = Some(Dialog::Input {
+                    purpose: InputPurpose::NewAgent,
+                    title: "A new agent with a board of its own: its name (e.g. Security)".into(),
+                    input: TextInput::default(),
+                });
+            }
+            KeyCode::Char('x') => {
+                let who = self.settings.rules_role;
+                if who.is_custom() {
+                    self.dialog = Some(Dialog::ConfirmAgentRemove { name: who.name().to_string() });
+                } else {
+                    self.message = Some(format!("The {} is TaskTrail's own: only agents you added can be removed.", who.name()));
+                }
+            }
             KeyCode::Enter | KeyCode::Char(' ') => match self.rules_rows().get(self.settings.row) {
+                Some(RulesRow::Board { column, after, .. }) => {
+                    self.dialog = Some(Dialog::Input {
+                        purpose: InputPurpose::AgentBoard,
+                        title: format!("The {}'s board (after: wip or review)", self.settings.rules_role.name()),
+                        input: TextInput::new(&format!("column = {column} | after = {after}")),
+                    });
+                }
                 Some(RulesRow::Job(job)) => {
                     if job.contains('\n') {
                         self.message = Some(format!("This job has several lines: change it in {path}"));
@@ -114,7 +166,7 @@ impl App {
                 }
                 Some(RulesRow::Rule(rule)) => {
                     self.dialog = Some(Dialog::Input {
-                        purpose: InputPurpose::RuleEdit(Some(self.settings.row - FIRST_RULE)),
+                        purpose: InputPurpose::RuleEdit(Some(self.settings.row - self.first_rule())),
                         title: format!("Rule \"{}\"", rule.label()),
                         input: TextInput::new(&rule_line(rule)),
                     });
@@ -130,7 +182,7 @@ impl App {
             }
             KeyCode::Char('d') | KeyCode::Delete => {
                 if let Some(RulesRow::Rule(rule)) = self.rules_rows().get(self.settings.row) {
-                    self.dialog = Some(Dialog::ConfirmRuleRemove { index: self.settings.row - FIRST_RULE, name: rule.label() });
+                    self.dialog = Some(Dialog::ConfirmRuleRemove { index: self.settings.row - self.first_rule(), name: rule.label() });
                 }
             }
             _ => {}
@@ -145,6 +197,61 @@ impl App {
             InputPurpose::RuleTest => {
                 self.message = Some(self.test_call(text));
                 vec![]
+            }
+            InputPurpose::NewAgent => {
+                let name = text.trim().to_string();
+                if name.is_empty() {
+                    return vec![];
+                }
+                let role = tasktrail_core::model::AgentRole::custom(&name);
+                if self.rules_roles().contains(&role) {
+                    self.message = Some(format!("There is already an agent called {}.", role.name()));
+                    return vec![];
+                }
+                let effects = self.change_rules(|file| {
+                    file.agents.push(CustomAgent::new(&name, "review"));
+                    Ok(())
+                });
+                if !effects.is_empty() {
+                    self.settings.rules_role = role;
+                    self.settings.row = 0;
+                    self.message = Some(format!("Added the {name}, with a board after Review. Write its job, and look over its rules and moves."));
+                }
+                effects
+            }
+            InputPurpose::AgentBoard => {
+                let (mut column, mut after) = (String::new(), "review".to_string());
+                for part in text.split('|').map(str::trim).filter(|p| !p.is_empty()) {
+                    let Some((key, value)) = part.split_once('=') else {
+                        self.message = Some(format!("Not saved: \"{part}\" needs a key = value"));
+                        return vec![];
+                    };
+                    match key.trim().to_lowercase().as_str() {
+                        "column" | "board" | "name" => column = value.trim().to_string(),
+                        "after" => after = value.trim().to_lowercase(),
+                        other => {
+                            self.message = Some(format!("Not saved: no \"{other}\": use column, after"));
+                            return vec![];
+                        }
+                    }
+                }
+                let after = match after.as_str() {
+                    "wip" | "work in progress" => "wip",
+                    "review" => "review",
+                    _ => {
+                        self.message = Some("Not saved: after is wip or review".into());
+                        return vec![];
+                    }
+                };
+                let name = role.name().to_string();
+                let column = if column == name { String::new() } else { column };
+                self.change_rules(|file| {
+                    file.role_mut(role);
+                    let a = file.agents.iter_mut().find(|a| a.role() == role).ok_or_else(|| "no such agent".to_string())?;
+                    a.column = column;
+                    a.after = after.to_string();
+                    Ok(())
+                })
             }
             InputPurpose::RuleJob => self.change_rules(|file| {
                 file.role_mut(role).job = text.trim().to_string();
@@ -202,6 +309,31 @@ impl App {
             Ok(())
         });
         self.settings.row = self.settings.row.saturating_sub(1);
+        effects
+    }
+
+    /// Removes the shown agent (one of the user's): from the shown file, or, for an agent
+    /// all projects have, it is turned off for this project. Its board becomes a regular
+    /// column with the cards it holds.
+    pub(super) fn remove_agent(&mut self) -> Vec<Effect> {
+        let role = self.settings.rules_role;
+        let global_has = self.rules.as_ref().is_some_and(|v| v.global.agent(role).is_some());
+        let here = self.rules_here();
+        let effects = self.change_rules(|file| {
+            if here && global_has {
+                file.role_mut(role);
+                if let Some(a) = file.agents.iter_mut().find(|a| a.role() == role) {
+                    *a = CustomAgent { name: a.name.clone(), off: true, after: "review".into(), ..Default::default() };
+                }
+            } else {
+                file.agents.retain(|a| a.role() != role);
+            }
+            Ok(())
+        });
+        if !effects.is_empty() {
+            self.settings.rules_role = RulesRole::Planner;
+            self.settings.row = 0;
+        }
         effects
     }
 
@@ -437,8 +569,80 @@ mod tests {
     }
 
     #[test]
+    fn rules_tab_adds_moves_and_removes_an_agent() {
+        let (mut app, _) = open_app(&[]);
+        press(&mut app, KeyCode::Char('s'));
+        let project = app.project_id();
+        app.on_daemon(DaemonMsg::Rules(Box::new(RulesView {
+            global: RulesFile::defaults(),
+            global_path: "/d/rules.toml".into(),
+            project: project.clone(),
+            project_path: Some("/d/projects/p/rules.toml".into()),
+            ..Default::default()
+        })));
+        app.settings.tab = Tab::Rules;
+
+        // TaskTrail's own agents can't be removed.
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.dialog.is_none());
+
+        // A new agent for all projects: a board after Review, no changes allowed.
+        press(&mut app, KeyCode::Char('a'));
+        for c in "Security".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let effects = press(&mut app, KeyCode::Enter);
+        let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert_eq!(rules.agents.len(), 1);
+        assert_eq!(rules.agents[0].name, "Security");
+        let role = app.settings.rules_role;
+        assert!(role.is_custom());
+        assert_eq!(role.name(), "Security");
+        assert!(matches!(&app.rules_rows()[0], RulesRow::Board { column, after, .. } if column == "Security" && after == "review"));
+        assert!(app.rules_roles().contains(&role));
+
+        // The same name again is refused.
+        press(&mut app, KeyCode::Char('a'));
+        for c in "security".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        assert!(sent(&press(&mut app, KeyCode::Enter)).is_empty());
+
+        // Its board: renamed and moved after Work in Progress.
+        app.settings.row = 0;
+        press(&mut app, KeyCode::Enter);
+        if let Some(Dialog::Input { input, .. }) = &mut app.dialog {
+            assert_eq!(input.text(), "column = Security | after = review");
+            *input = TextInput::new("column = Security check | after = wip");
+        }
+        let effects = press(&mut app, KeyCode::Enter);
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert_eq!((rules.agents[0].column.as_str(), rules.agents[0].after.as_str()), ("Security check", "wip"));
+
+        // In this project, removing an agent for all projects turns it off here.
+        press(&mut app, KeyCode::Char('g'));
+        assert!(app.rules_roles().contains(&role));
+        app.settings.rules_role = role;
+        press(&mut app, KeyCode::Char('x'));
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmAgentRemove { name }) if name == "Security"));
+        let effects = press(&mut app, KeyCode::Char('y'));
+        let [ClientMsg::SetRules { project: Some(_), rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert!(rules.agents[0].off);
+        assert!(!app.rules_roles().contains(&role));
+        assert_eq!(app.settings.rules_role, RulesRole::Planner);
+
+        // For all projects, it goes from the file.
+        press(&mut app, KeyCode::Char('g'));
+        app.settings.rules_role = role;
+        press(&mut app, KeyCode::Char('x'));
+        let effects = press(&mut app, KeyCode::Char('y'));
+        let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert!(rules.agents.is_empty());
+    }
+
+    #[test]
     fn moves_lines_read_back() {
-        for role in RulesRole::ALL {
+        for role in RulesRole::BUILT_IN {
             let m = Moves::default_for(role);
             assert_eq!(parse_moves_line(&moves_line(&m)).unwrap(), m);
         }

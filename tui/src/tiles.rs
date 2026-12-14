@@ -246,15 +246,8 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
         }
         return (String::new(), Style::default());
     };
-    let who = if short {
-        match role {
-            AgentRole::Planner => "P",
-            AgentRole::Worker => "W",
-            AgentRole::Reviewer => "R",
-        }
-    } else {
-        role.name()
-    };
+    let letter = role.letter();
+    let who = if short { letter.as_str() } else { role.name() };
     let (symbol, what, style) = match status {
         AgentStatus::Working => (spinner(), "", Style::default().fg(Color::Green)),
         AgentStatus::WaitingForInput => ("◆", "needs you", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),

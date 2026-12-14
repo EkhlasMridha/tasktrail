@@ -492,13 +492,13 @@ impl GlobalSettings {
         let m = match (provider, role) {
             (Provider::Claude, AgentRole::Planner) => &self.models.planner,
             (Provider::Claude, AgentRole::Worker) => &self.models.worker,
-            (Provider::Claude, AgentRole::Reviewer) => &self.models.reviewer,
+            (Provider::Claude, AgentRole::Reviewer | AgentRole::Custom(_)) => &self.models.reviewer,
             (Provider::Opencode, AgentRole::Planner) => &self.opencode.planner,
             (Provider::Opencode, AgentRole::Worker) => &self.opencode.worker,
-            (Provider::Opencode, AgentRole::Reviewer) => &self.opencode.reviewer,
+            (Provider::Opencode, AgentRole::Reviewer | AgentRole::Custom(_)) => &self.opencode.reviewer,
             (Provider::Codex, AgentRole::Planner) => &self.codex.planner,
             (Provider::Codex, AgentRole::Worker) => &self.codex.worker,
-            (Provider::Codex, AgentRole::Reviewer) => &self.codex.reviewer,
+            (Provider::Codex, AgentRole::Reviewer | AgentRole::Custom(_)) => &self.codex.reviewer,
         };
         Some(m.trim().to_string()).filter(|m| !m.is_empty())
     }
@@ -508,13 +508,13 @@ impl GlobalSettings {
         match (provider, role) {
             (Provider::Claude, AgentRole::Planner) => &mut self.models.planner,
             (Provider::Claude, AgentRole::Worker) => &mut self.models.worker,
-            (Provider::Claude, AgentRole::Reviewer) => &mut self.models.reviewer,
+            (Provider::Claude, AgentRole::Reviewer | AgentRole::Custom(_)) => &mut self.models.reviewer,
             (Provider::Opencode, AgentRole::Planner) => &mut self.opencode.planner,
             (Provider::Opencode, AgentRole::Worker) => &mut self.opencode.worker,
-            (Provider::Opencode, AgentRole::Reviewer) => &mut self.opencode.reviewer,
+            (Provider::Opencode, AgentRole::Reviewer | AgentRole::Custom(_)) => &mut self.opencode.reviewer,
             (Provider::Codex, AgentRole::Planner) => &mut self.codex.planner,
             (Provider::Codex, AgentRole::Worker) => &mut self.codex.worker,
-            (Provider::Codex, AgentRole::Reviewer) => &mut self.codex.reviewer,
+            (Provider::Codex, AgentRole::Reviewer | AgentRole::Custom(_)) => &mut self.codex.reviewer,
         }
     }
 

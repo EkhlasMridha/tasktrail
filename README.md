@@ -19,6 +19,8 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
   - [Running agents](#running-agents)
   - [Agent rules](#agent-rules)
   - [Agent moves](#agent-moves)
+  - [The Reviewer](#the-reviewer)
+  - [Your own agent boards](#your-own-agent-boards)
   - [Agent sessions, commits and the team](#agent-sessions-commits-and-the-team)
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
@@ -42,6 +44,7 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
 - **Your choice of AI provider.** Claude Code, opencode or Codex, set as a default and changeable for each card and role. Different tasks can use different providers at the same time.
 - **Structured prompts.** Each card's prompt is built as `[your instruction][template][story]`, from reusable templates for stories and issues. Cards whose prompt is prepared show **● ready**.
 - **Automatic Review.** When a Worker finishes its turn, its card moves to Review and the Reviewer reviews it. It sends the card back with its findings, or approves it to Ready to merge.
+- **Your own agent boards.** Add an agent of your own, such as a security check, with a board between the built-in ones and its own job, rules and moves.
 - **Merging on the board.** Moving a card onto a branch column merges its branch there, locally. A built-in resolver handles conflicts, with optional help from Claude.
 - **Sessions that outlive the window.** The `tasktraild` daemon owns every agent and dev server. Close the board, open it again, and everything is still running.
 - **Optional VivaOS integration.** Load VivaOS cards onto the board, create stories from local tasks, and keep card status in step with merges.
@@ -158,6 +161,7 @@ Press **`?`** at any time for the full list of keys.
 - **Work in Progress:** tasks that have a branch and worktree, with their Worker active.
 - **Review:** tasks whose Worker has finished a turn, with their Reviewer active.
 - **Ready to merge:** tasks the Reviewer approved, waiting for you to merge them.
+- **Your agents' boards:** one for each agent you added, after Work in Progress or after Review (see [Your own agent boards](#your-own-agent-boards)).
 - **Destination columns:** one for each branch that tasks are merged into (`b` adds one). They are ordered by stage (dev, staging, production).
 - **Regular columns:** your own columns, such as *QA* (`b`, then choose *regular*).
 
@@ -253,7 +257,7 @@ Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules
 - **Defaults.** The Planner may write only its plan, and may run only commands that read (`ls`, `rg`, `git log`, …). The Worker may write only inside its worktree (and the temp folder), and may not push, merge, rebase, reset `--hard`, clean or switch branches. The Reviewer may write only its `review.md` (and the temp folder), may run only commands that read or run tests and checks (`cargo test`, `npm test`, `pytest`, `go test`, …), and may use only read-only git.
 - **Kinds of rule.** `write` and `read` (file paths, `**` for any folders), `shell` (commands, `*` for any text), `git` (the git command after git's own options, so `git -C x push -f` is `push -f`) and `tool` (tool names such as `WebFetch` or `mcp__*`). A rule has `deny` patterns, which are always stopped, and/or `only` patterns, outside which everything is stopped. Command lines are split at `&&`, `||`, `;` and `|`, and each part is checked. `> file` counts as a write.
 - **For all projects, or one.** **`g`** switches between the rules for all projects and this project's own. A project's rules add to the others. A project rule with the same name replaces the global rule, and `off = yes` turns it off.
-- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`t`** test a call, for example `git push` or `write src/main.rs`.
+- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`t`** test a call, for example `git push` or `write src/main.rs` · **`a`** add an agent with a board of its own · **`x`** remove that agent.
 - **Live.** Changed rules apply at a running agent's next step.
 - **Safe when broken.** If the rules files don't read, agents don't start, and a running agent's calls are stopped until they are fixed. An agent whose calls run without the check (for example, Codex before you trust its hooks) is stopped.
 - **No pushing.** TaskTrail also adds a `pre-push` git hook that refuses any push made from an agent's session. Your own pushes are not affected.
@@ -268,7 +272,7 @@ Agents move cards between boards themselves, through TaskTrail, and your rules d
 - **Defaults.** The Planner moves its card on to Work in Progress and waits for you to start it. The Worker moves its card on to Review and starts by itself. The Reviewer starts by itself, moves an approved card on to Ready to merge, and may send a card back to Work in Progress.
 - **From the plan to the work.** When the Planner is done, its plan must exist. If the card has no branch yet and the project has a **Default source branch** (**`s`** → project settings), TaskTrail makes the branch from it, moves the card to Work in Progress and starts the Worker. Without one, the card waits on Planning for you to make its branch (**`W`**).
 - **Waiting cards.** A card that waits for you shows **⏸** and the reason on the board and in the card view. It clears when the agent runs again or the card moves.
-- **Setting them.** In **Agent rules**, the **Moves** row (second row) takes one line, for example `next = yes | back = wip | on arrival = start`. An empty line goes back to the default. In the rules files it is a `[worker.moves]` section with `next`, `back` and `on_arrival`. A project's section replaces the one for all projects.
+- **Setting them.** In **Agent rules**, the **Moves** row (second row; third for your own agents) takes one line, for example `next = yes | back = wip | on arrival = start`. An empty line goes back to the default. In the rules files it is a `[worker.moves]` section with `next`, `back` and `on_arrival`. A project's section replaces the one for all projects.
 - Moves you make yourself are never limited, and an agent doesn't start when you drag a card.
 
 ### The Reviewer
@@ -277,9 +281,22 @@ Agents move cards between boards themselves, through TaskTrail, and your rules d
 - **What it reads.** The plan, the story, its changes (`git log` and `git diff` from where the branch started), the card's own commits and the check results. Its job (**Agent rules**) can add your own review steps.
 - **Its verdict.** It writes `review.md` in the card's folder, starting with `Verdict: approve` or `Verdict: changes needed`, then runs `tasktrail agent approve` (the card moves to **Ready to merge**) or `tasktrail agent send-back --to wip --findings <its review>`. Approving needs a written review. `done` is refused for the Reviewer.
 - **Findings go back to the Worker.** The card returns to Work in Progress, the findings are kept in `findings.md`, and the Worker gets them as its next prompt (typed into its session if it is still open). When it is done, the card goes to Review again and the Reviewer does the next round.
-- **Review rounds.** A card goes back at most 3 times (**Settings → This project → Review rounds**, `review_rounds`). After that, the Reviewer's send-back is refused, its findings are kept, and the card waits in Review for you (**⏸**). The count starts again when the card is approved.
+- **Review rounds.** A card goes back at most 3 times (**Settings → This project → Review rounds**, `review_rounds`). After that, the Reviewer's send-back is refused, its findings are kept, and the card waits in Review for you (**⏸**). Send-backs from your own agents count too. The count starts again when the card reaches Ready to merge.
 - **No verdict.** If the Reviewer ends its turn without approving or sending the card back, the card waits in Review for you.
 - The card view shows the Reviewer's state and how many times the card was sent back. `tasktrail team` lists the review and the findings.
+
+### Your own agent boards
+
+Besides the Planner, Worker and Reviewer, you can add agents of your own, each with a board. For example, a *Security* agent that looks at every approved card before it is ready to merge. The four built-in boards stay as they are.
+
+- **Adding one:** **`s`** → **Agent rules**, then **`a`**, and type its name. It gets a board named after it, after Review, and rules to start from: it may change nothing but the temp folder, run only commands that read or test, and use only read-only git. Write its **Job** (what it should check or do), and look over its rules and moves.
+- **Where its board goes:** the **Board** row (first row) takes one line, for example `column = Security check | after = review`. `after = review` puts the board between Review and Ready to merge. `after = wip` puts it between Work in Progress and Review, so it looks at the Worker's turn before the Reviewer. Several agents in the same place come in the order they are listed.
+- **How it runs:** like the Reviewer, in the card's worktree. It starts by itself when a card arrives on its board, and its prompt says where the work is and gives its job. When it is finished it runs `tasktrail agent done`, and the card moves on to the next board. If the Worker has to change something, it writes its findings to a file and runs `tasktrail agent send-back --to wip --findings <file>`. The Worker gets the findings, and when the Worker is done the card goes through the boards again. Its send-backs count against the review rounds.
+- **Its moves** work as for the other agents: by default `next = yes | back = wip | on arrival = start`.
+- **For all projects, or one.** An agent in the rules for all projects has a board in every project. In a project's own rules (**`g`**), you can change its board's name and place, add rules, or remove it for that project only (**`x`** there turns it off with `off = true`).
+- **Removing one:** **`x`**. Its board stays as a regular column, with its cards on it. An agent's board can't be removed with **`B`** while the agent exists.
+- **In files:** each agent is an `[[agent]]` entry in `rules.toml`, with `name`, `column`, `after`, `job`, `[[agent.rule]]` and `[agent.moves]`. The file explains the format. An agent without rules may do anything, so give it some.
+- `tasktrail team` lists your agents with the others, and the card view shows their state.
 
 ### Agent sessions, commits and the team
 
@@ -325,7 +342,7 @@ Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script
 Several cards can work on one branch in one worktree, for example a feature split into smaller tasks.
 
 - **Sharing:** in the branch dialog (**`w`**), the **Share a card's worktree** tab lists the cards that already have a worktree. Pick one, and the new card uses its branch and folder. **Tab** moves between the dialog's tabs.
-- **One agent at a time:** only one Worker or Reviewer works in a shared worktree at a time, across all boards. The others wait in the same queue as the Worker limit, by priority and then first come, first served. The waiting card's tile shows why, for example **⏸ waits for TT-12's Worker**.
+- **One agent at a time:** only one Worker, Reviewer or agent of your own works in a shared worktree at a time, across all boards. The others wait in the same queue as the Worker limit, by priority and then first come, first served. The waiting card's tile shows why, for example **⏸ waits for TT-12's Worker**.
 - **Making room:** an agent that has been idle for a minute, with nobody looking at it, is closed so the next one can start. **`c`** resumes it later.
 - **Hand-over:** after another card's agent, the next one starts only once the worktree has no uncommitted changes. The tile says **waits on TT-12's uncommitted changes** until then.
 - **Own commits:** every commit is tagged with the card whose agent made it, so each card keeps its own commit list. Agents are told which cards share the branch and to work only on their own task. The Reviewer reviews only the card's own commits, not the whole branch.
@@ -423,7 +440,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | Key | Action |
 |---|---|
 | `b` / `+` | Add a column: a branch (moving cards there merges them) or a regular one |
-| `B` | Remove the selected column (only columns you added, and only when empty) |
+| `B` | Remove the selected column (only columns you added, and only when empty; an agent's board goes when you remove the agent) |
 | `z` | Minimize or restore the selected column |
 | `N` | Rename the project |
 | `F5` | Reload the project |

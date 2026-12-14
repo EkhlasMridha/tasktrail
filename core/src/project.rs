@@ -264,6 +264,9 @@ impl ProjectState {
     pub fn remove_board(&mut self, id: &str) -> Result<Board> {
         let i = self.board_index(id)?;
         if !matches!(self.boards[i].kind, BoardKind::Destination { .. } | BoardKind::Regular) {
+            if matches!(self.boards[i].kind, BoardKind::Agent { .. }) {
+                bail!("{} belongs to an agent: remove the agent in Settings → Agent rules", self.boards[i].name);
+            }
             bail!("Planning, Work in Progress, Review and Ready to merge can't be removed (z minimizes a column)");
         }
         if !self.boards[i].card_ids.is_empty() {
@@ -278,16 +281,89 @@ impl ProjectState {
         self.boards.sort_by_key(|b| match &b.kind {
             BoardKind::Planning => 0,
             BoardKind::WorkInProgress => 1,
-            BoardKind::Review => 2,
-            BoardKind::ReadyToMerge => 3,
-            BoardKind::Regular => 4,
+            BoardKind::Agent { after, .. } if after == WIP => 2,
+            BoardKind::Review => 3,
+            BoardKind::Agent { .. } => 4,
+            BoardKind::ReadyToMerge => 5,
+            BoardKind::Regular => 6,
             BoardKind::Destination { stage, .. } => match stage {
-                Stage::Dev => 5,
-                Stage::Staging => 6,
-                Stage::Production => 7,
-                Stage::Other => 8,
+                Stage::Dev => 7,
+                Stage::Staging => 8,
+                Stage::Production => 9,
+                Stage::Other => 10,
             },
         });
+    }
+
+    /// Makes the agent boards match the user's agents (PLAN.md, 23.7 phase 6): each agent
+    /// `(name, column, after)` gets its board, in the order given; a board whose agent is
+    /// gone becomes a regular column, cards and all. Returns whether anything changed.
+    pub fn sync_agent_boards(&mut self, agents: &[(String, String, String)]) -> bool {
+        let before = self.boards.clone();
+        let wanted: Vec<BoardId> = agents.iter().map(|(name, ..)| Board::agent_id(name)).collect();
+        for b in &mut self.boards {
+            if matches!(b.kind, BoardKind::Agent { .. }) && !wanted.contains(&b.id) {
+                b.kind = BoardKind::Regular;
+            }
+        }
+        for (name, column, after) in agents {
+            let id = Board::agent_id(name);
+            let after = if after == WIP { WIP } else { REVIEW };
+            let kind = BoardKind::Agent { role: name.clone(), after: after.to_string() };
+            let column = if column.trim().is_empty() { name.trim() } else { column.trim() };
+            match self.boards.iter_mut().find(|b| b.id == id) {
+                Some(b) => {
+                    b.kind = kind;
+                    b.name = column.to_string();
+                }
+                None => self.boards.push(Board { id, name: column.to_string(), kind, card_ids: vec![], minimized: false }),
+            }
+        }
+        // In the order the agents are given, within each place.
+        let order = |b: &Board| wanted.iter().position(|w| *w == b.id).unwrap_or(usize::MAX);
+        self.boards.sort_by_key(|b| if matches!(b.kind, BoardKind::Agent { .. }) { order(b) } else { 0 });
+        self.sort_boards();
+        let changed = self.boards != before;
+        if changed {
+            let homes: Vec<(BoardId, Vec<CardId>, Option<CardStage>)> =
+                self.boards.iter().map(|b| (b.id.clone(), b.card_ids.clone(), CardStage::of(&b.kind))).collect();
+            for (id, cards, stage) in homes {
+                for c in cards {
+                    if let Some(c) = self.cards.get_mut(&c) {
+                        c.home_board = id.clone();
+                        if let Some(stage) = stage {
+                            c.stage = stage;
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// The boards a card goes through with its agents, in order: Planning, Work in
+    /// Progress, the agent boards after it, Review, the agent boards after it, Ready to merge.
+    pub fn flow(&self) -> Vec<BoardId> {
+        let agents = |after_wip: bool| -> Vec<BoardId> {
+            self.boards
+                .iter()
+                .filter(|b| matches!(&b.kind, BoardKind::Agent { after, .. } if (after == WIP) == after_wip))
+                .map(|b| b.id.clone())
+                .collect()
+        };
+        let mut out: Vec<BoardId> = vec![PLANNING.into(), WIP.into()];
+        out.extend(agents(true));
+        out.push(REVIEW.into());
+        out.extend(agents(false));
+        out.push(READY.into());
+        out
+    }
+
+    /// Where a card goes on from `board` when its agent is done.
+    pub fn next_in_flow(&self, board: &str) -> Option<BoardId> {
+        let flow = self.flow();
+        let at = flow.iter().position(|b| b == board)?;
+        flow.get(at + 1).cloned()
     }
 
     /// Makes boards and cards agree after loading from disk: every card on exactly one
@@ -564,5 +640,30 @@ mod tests {
         p.boards[0].card_ids = vec!["TT-GHOST".into(), a.id.clone(), a.id.clone()];
         p.reconcile();
         assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![a.id, b.id]);
+    }
+
+    #[test]
+    fn agent_boards_follow_the_users_agents() {
+        let mut p = project();
+        let agents = vec![("Security".to_string(), "Security check".to_string(), "review".to_string()), ("Docs".to_string(), String::new(), "wip".to_string())];
+        assert!(p.sync_agent_boards(&agents));
+        assert!(!p.sync_agent_boards(&agents), "nothing changes the second time");
+        let ids: Vec<&str> = p.boards.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["planning", "wip", "agent:docs", "review", "agent:security", "ready"]);
+        assert_eq!(p.board("agent:security").unwrap().name, "Security check");
+        assert_eq!(p.flow(), ["planning", "wip", "agent:docs", "review", "agent:security", "ready"]);
+        assert_eq!(p.next_in_flow(WIP).as_deref(), Some("agent:docs"));
+        assert_eq!(p.next_in_flow("agent:security").as_deref(), Some(READY));
+        assert_eq!(p.next_in_flow(READY), None);
+        // A card on an agent board keeps working there.
+        let c = p.create_card("t", 1).unwrap();
+        p.move_card(&c.id, "agent:security", None, 2).unwrap();
+        assert_eq!(p.cards[&c.id].stage, CardStage::WorkInProgress);
+        // The agent goes: its board stays as a regular column, with its cards.
+        assert!(p.sync_agent_boards(&agents[1..]));
+        assert_eq!(p.board("agent:security").unwrap().kind, BoardKind::Regular);
+        assert_eq!(p.board("agent:security").unwrap().card_ids, vec![c.id.clone()]);
+        assert_eq!(p.flow(), ["planning", "wip", "agent:docs", "review", "ready"]);
+        assert!(p.remove_board("agent:docs").unwrap_err().to_string().contains("belongs to an agent"));
     }
 }

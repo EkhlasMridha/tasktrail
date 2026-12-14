@@ -21,6 +21,8 @@ pub enum ColumnKind {
     Review,
     /// The Reviewer approved it; it waits for the user to merge it.
     ReadyToMerge,
+    /// One of the user's own agents works on it (PLAN.md, 23.7 phase 6).
+    Agent,
     /// Named by the user; only holds cards.
     Regular,
     /// A branch cards merge into.
@@ -101,7 +103,7 @@ pub struct CardRow {
 impl ColumnKind {
     /// Work in Progress, Review or Ready to merge: its cards work in their worktrees.
     pub fn is_work(self) -> bool {
-        matches!(self, ColumnKind::WorkInProgress | ColumnKind::Review | ColumnKind::ReadyToMerge)
+        matches!(self, ColumnKind::WorkInProgress | ColumnKind::Review | ColumnKind::ReadyToMerge | ColumnKind::Agent)
     }
 }
 
@@ -178,6 +180,7 @@ impl ProjectModel {
                         BoardKind::Review => ColumnKind::Review,
                         BoardKind::ReadyToMerge => ColumnKind::ReadyToMerge,
                         BoardKind::Regular => ColumnKind::Regular,
+                        BoardKind::Agent { .. } => ColumnKind::Agent,
                         BoardKind::Destination { .. } => ColumnKind::Destination,
                     },
                     stage: match &b.kind {

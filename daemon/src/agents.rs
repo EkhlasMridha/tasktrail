@@ -3,7 +3,7 @@
 //! card so it shows on the board and can be resumed after the daemon restarts.
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CardStage, Provider, REVIEW, WIP};
+use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CardStage, Provider, WIP};
 use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, ProviderInfo, SessionId};
 use tracing::{info, warn};
 
@@ -152,6 +152,22 @@ impl Daemon {
                 let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta), &shared);
                 (ws.worktree.clone(), prompt)
             }
+            AgentRole::Custom(name) => {
+                if !self.custom_agents(project).iter().any(|a| a.role() == role) {
+                    bail!("there is no agent called {name} in the rules any more (Settings → Agent rules)");
+                }
+                let Some(ws) = meta.workspace.clone() else {
+                    bail!("{card} has no workspace: w picks its branch first");
+                };
+                if !std::path::Path::new(&ws.worktree).exists() {
+                    bail!("{card}'s worktree folder {} is gone: w makes it again from {}", ws.worktree, ws.branch);
+                }
+                let base = crate::checks::base_of(&ws);
+                let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
+                let board = self.board_name(project, role.board());
+                let prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta), &shared);
+                (ws.worktree.clone(), prompt)
+            }
         };
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
@@ -260,9 +276,11 @@ impl Daemon {
         let what = if resume { "resumed" } else { "started" };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
-        // Work starts again on a card in Review: back to Work in Progress (PLAN.md, section 21).
-        if role == AgentRole::Worker && meta.home_board == REVIEW {
-            info!(card, "the Worker started on a card in Review: back to {WIP}");
+        // Work starts again on a card in Review (or on an agent board of the user's):
+        // back to Work in Progress (PLAN.md, section 21).
+        let checked_on = self.role_of_board(project, &meta.home_board).is_some_and(|r| r == AgentRole::Reviewer || r.is_custom());
+        if role == AgentRole::Worker && checked_on {
+            info!(card, "the Worker started on a card past Work in Progress: back to {WIP}");
             if let Err(e) = self.move_card(project, card, WIP, None) {
                 warn!(card, "not moved to {WIP}: {e:#}");
             }
@@ -529,22 +547,31 @@ impl Daemon {
                 self.set_waits(&link.project, &link.card, None);
             }
         }
-        // A Reviewer that ended its turn with no verdict leaves the card for the user.
-        if link.role == AgentRole::Reviewer && turn == Turn::Finished {
+        // A Reviewer that ended its turn with no verdict leaves the card for the user; so
+        // does one of the user's agents that didn't say it is done.
+        if (link.role == AgentRole::Reviewer || link.role.is_custom()) && turn == Turn::Finished {
             let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card));
-            if card.is_some_and(|c| c.home_board == REVIEW && c.waits.is_none()) {
-                info!(card = link.card, "the Reviewer stopped without a verdict");
-                self.set_waits(&link.project, &link.card, Some("the Reviewer stopped without approving or sending it back".into()));
-                self.toast(crate::watch::Toast::NeedsYou, session, "The Reviewer stopped without a verdict: it needs you");
+            if card.is_some_and(|c| c.home_board == link.role.board() && c.waits.is_none()) {
+                let who = link.role.name();
+                info!(card = link.card, role = who, "the agent stopped without a verdict");
+                let (why, toast) = if link.role == AgentRole::Reviewer {
+                    ("the Reviewer stopped without approving or sending it back".to_string(), "The Reviewer stopped without a verdict: it needs you".to_string())
+                } else {
+                    (format!("the {who} stopped without saying it is done or sending it back"), format!("The {who} stopped without saying it is done: it needs you"))
+                };
+                self.set_waits(&link.project, &link.card, Some(why));
+                self.toast(crate::watch::Toast::NeedsYou, session, &toast);
             }
         }
         if link.role != AgentRole::Worker {
             return;
         }
         let home = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).map(|c| c.home_board.clone());
+        // The board after Work in Progress: Review, or one of the user's agent boards.
+        let after = self.next_board(&link.project, AgentRole::Worker);
         let (from, to) = match turn {
-            Turn::Finished => (WIP, REVIEW),
-            Turn::Started => (REVIEW, WIP),
+            Turn::Finished => (WIP, after.as_str()),
+            Turn::Started => (after.as_str(), WIP),
         };
         if home.as_deref() != Some(from) {
             return;
@@ -696,7 +723,7 @@ fn agent_rules(
     if !problems.is_empty() {
         bail!("the agent rules need fixing first (Settings → Rules): {}", problems.join("; "));
     }
-    let merged = rules::merge(&global, own.as_ref(), role.into());
+    let merged = rules::merge(&global, own.as_ref(), role);
     let places = rules::Places {
         worktree: cwd.to_string(),
         repo: repo.to_string(),
@@ -705,7 +732,7 @@ fn agent_rules(
     }
     .with_machine();
     let guard = rules::GuardSession {
-        role: role.into(),
+        role,
         project: project.to_string(),
         card: card.to_string(),
         places,
