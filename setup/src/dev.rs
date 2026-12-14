@@ -143,18 +143,46 @@ pub fn open_url(url: &str) -> Result<()> {
 }
 
 /// Opens a folder with the editor command (`code -n {path}`).
+/// Blocking: waits for the command (a launcher such as `code` exits at once) so a failure,
+/// such as the editor not being on PATH, can be told instead of nothing happening.
 pub fn open_editor(template: &str, path: &str) -> Result<()> {
     if std::env::var_os("TASKTRAIL_NO_OPEN").is_some() {
         return Ok(());
     }
-    let line = template.replace("{path}", &format!("\"{path}\""));
-    proc::shell(&line).spawn()?;
+    let line = editor_line(template, path);
+    // No pipes: the editor may inherit them and keep them open for as long as it runs.
+    let mut child = proc::shell(&line).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(20) {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                let program = template.split_whitespace().next().unwrap_or(template);
+                anyhow::bail!("`{line}` failed ({status}): is `{program}` installed and on PATH? The editor command is in Settings");
+            }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Still running: an editor that stays in the foreground, which is fine.
     Ok(())
+}
+
+fn editor_line(template: &str, path: &str) -> String {
+    template.replace("{path}", &format!("\"{path}\""))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_editor_is_an_error() {
+        assert_eq!(editor_line("code -n {path}", "D:/a b"), "code -n \"D:/a b\"");
+        if std::env::var_os("TASKTRAIL_NO_OPEN").is_none() {
+            let e = open_editor("tasktrail-no-such-editor {path}", "C:/").unwrap_err().to_string();
+            assert!(e.contains("is `tasktrail-no-such-editor` installed"), "{e}");
+        }
+    }
 
     #[test]
     fn netstat_listeners() {

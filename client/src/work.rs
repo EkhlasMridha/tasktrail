@@ -1,5 +1,9 @@
 //! The workspace dialog (PLAN.md, Step 2, "Choosing the branch"): a new branch from a
 //! source branch (option B), or an existing branch (option A).
+//!
+//! The new-branch side reads top to bottom: pick what to start from in a list (your own
+//! checkout among them, tagged), then the prefix and environment; the part after them is
+//! the task number, so the branch names the task. Enter steps on until the last field.
 
 use tasktrail_core::naming::{self, BranchParts};
 use tasktrail_proto::{BranchEntry, BranchList, CardId, WorkChoice};
@@ -21,7 +25,8 @@ pub enum NewField {
     Feature,
 }
 
-const FIELDS: [NewField; 4] = [NewField::Source, NewField::Prefix, NewField::Env, NewField::Feature];
+/// The fields the user sets, in order; the feature is the task number, not typed.
+const FIELDS: [NewField; 3] = [NewField::Source, NewField::Prefix, NewField::Env];
 
 #[derive(Debug, Clone)]
 pub struct WorkForm {
@@ -52,18 +57,19 @@ pub enum FormResult {
 }
 
 impl WorkForm {
-    pub fn new(card: CardId, title: &str, last_prefix: Option<&str>, pattern: &str) -> Self {
+    /// `code` is the task number: the branch's feature part, lower case like the rest.
+    pub fn new(card: CardId, code: &str, last_prefix: Option<&str>, pattern: &str) -> Self {
         WorkForm {
             card,
             tab: WorkTab::New,
             list: None,
             pattern: pattern.to_string(),
-            field: NewField::Feature,
+            field: NewField::Source,
             source_filter: TextInput::default(),
             source: 0,
             prefix: TextInput::new(last_prefix.unwrap_or("feature")),
             env: 0,
-            feature: TextInput::new(&naming::feature_from(title)),
+            feature: TextInput::new(&naming::feature_from(code)),
             filter: TextInput::default(),
             selected: 0,
             confirm_primary: false,
@@ -74,6 +80,20 @@ impl WorkForm {
     pub fn source_matches(&self) -> Vec<&String> {
         let f = self.source_filter.text().to_lowercase();
         self.list.iter().flat_map(|l| &l.sources).filter(|s| s.to_lowercase().contains(&f)).collect()
+    }
+
+    /// What a source branch is, for its tag in the list.
+    pub fn source_tag(&self, name: &str) -> Option<&'static str> {
+        let list = self.list.as_ref()?;
+        if list.primary_branch.as_deref() == Some(name) {
+            Some("your checkout")
+        } else if list.destinations.iter().any(|d| d == name) {
+            Some("destination")
+        } else if list.branches.iter().any(|b| b.name == name && b.remote_only) {
+            Some("origin only")
+        } else {
+            None
+        }
     }
 
     pub fn chosen_source(&self) -> Option<String> {
@@ -105,15 +125,15 @@ impl WorkForm {
         if self.chosen_source().is_none() {
             return Some("pick a source branch".into());
         }
-        if self.feature.text().trim().is_empty() {
-            return Some("type a feature name".into());
+        if self.prefix.text().trim().is_empty() {
+            return Some("type a prefix, such as feature or fix".into());
         }
         let name = self.branch_name();
         if let Some(p) = naming::branch_problem(&name) {
             return Some(p);
         }
         if list.branches.iter().any(|b| b.name == name) {
-            return Some(format!("{name} already exists: pick it under Existing branch"));
+            return Some(format!("{name} already exists: Tab, then pick it under Existing branch"));
         }
         None
     }
@@ -140,9 +160,21 @@ impl WorkForm {
 
     fn on_key_new(&mut self, key: &Key) -> FormResult {
         let at = FIELDS.iter().position(|f| *f == self.field).unwrap_or(0);
+        let sources = self.source_matches().len();
         match key.code {
+            // In the list ↑↓ move the pick; past its end ↓ goes on to the name.
+            KeyCode::Up if self.field == NewField::Source => self.source = self.source.saturating_sub(1),
+            KeyCode::Down if self.field == NewField::Source && self.source + 1 < sources => self.source += 1,
             KeyCode::Up => self.field = FIELDS[at.saturating_sub(1)],
             KeyCode::Down => self.field = FIELDS[(at + 1).min(FIELDS.len() - 1)],
+            KeyCode::Enter if self.field == NewField::Source && sources == 0 => {
+                self.problem = Some("no branch matches: Backspace widens the filter".into());
+            }
+            // Enter steps on to the next field; on the last one (Env, or Prefix with no env
+            // files to choose from) it creates the branch.
+            KeyCode::Enter if self.field == NewField::Source || (self.field == NewField::Prefix && !self.environments().is_empty()) => {
+                self.field = FIELDS[at + 1];
+            }
             KeyCode::Enter => {
                 if let Some(p) = self.new_problem() {
                     self.problem = Some(p);
@@ -154,14 +186,10 @@ impl WorkForm {
                     prefix: self.prefix.text().trim().trim_end_matches('/').to_string(),
                 });
             }
-            KeyCode::Left | KeyCode::Right if matches!(self.field, NewField::Source | NewField::Env) => {
-                let count = match self.field {
-                    NewField::Source => self.source_matches().len(),
-                    _ => self.environments().len(),
-                };
-                let index = if self.field == NewField::Source { &mut self.source } else { &mut self.env };
+            KeyCode::Left | KeyCode::Right if self.field == NewField::Env => {
+                let count = self.environments().len();
                 if count > 0 {
-                    *index = if key.code == KeyCode::Left { (*index + count - 1) % count } else { (*index + 1) % count };
+                    self.env = if key.code == KeyCode::Left { (self.env + count - 1) % count } else { (self.env + 1) % count };
                 }
             }
             _ => match self.field {
@@ -173,10 +201,7 @@ impl WorkForm {
                 NewField::Prefix => {
                     self.prefix.on_key(key);
                 }
-                NewField::Feature => {
-                    self.feature.on_key(key);
-                }
-                NewField::Env => {}
+                NewField::Env | NewField::Feature => {}
             },
         }
         FormResult::Stay
@@ -226,6 +251,7 @@ mod tests {
             environments: vec!["dev".into(), "stylent".into()],
             sources: vec!["develop".into(), "main".into(), "feature/dev@old".into()],
             primary_branch: Some("main".into()),
+            destinations: vec!["develop".into()],
         }
     }
 
@@ -235,19 +261,24 @@ mod tests {
 
     #[test]
     fn new_branch_from_a_source() {
-        let mut f = WorkForm::new("TT-1".into(), "Login page", Some("fix"), "{prefix}/{env}@{feature}");
+        let mut f = WorkForm::new("TT-1".into(), "TK-0084", Some("fix"), "{prefix}/{env}@{feature}");
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay), "nothing before the list arrives");
         f.list = Some(list());
-        assert_eq!(f.branch_name(), "fix/dev@login-page");
-        // Env → stylent; source narrowed to "main".
-        f.field = NewField::Env;
+        assert_eq!(f.branch_name(), "fix/dev@tk-0084", "the feature part is the task number");
+        assert_eq!(f.field, NewField::Source, "the source is the first choice");
+        assert_eq!((f.source_tag("develop"), f.source_tag("main")), (Some("destination"), Some("your checkout")));
+        // ↓ picks the next source, the user's own checkout.
+        press(&mut f, KeyCode::Down);
+        assert_eq!(f.chosen_source().as_deref(), Some("main"));
+        // Enter steps Source → Prefix → Env; it doesn't create before the last field.
+        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
+        assert_eq!(f.field, NewField::Prefix);
+        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
+        assert_eq!(f.field, NewField::Env);
+        // Env → stylent.
         press(&mut f, KeyCode::Right);
-        f.field = NewField::Source;
-        for c in "mai".chars() {
-            press(&mut f, KeyCode::Char(c));
-        }
         let FormResult::Submit(WorkChoice::New { source, branch, prefix }) = press(&mut f, KeyCode::Enter) else { panic!() };
-        assert_eq!((source.as_str(), branch.as_str(), prefix.as_str()), ("main", "fix/stylent@login-page", "fix"));
+        assert_eq!((source.as_str(), branch.as_str(), prefix.as_str()), ("main", "fix/stylent@tk-0084", "fix"));
     }
 
     #[test]
@@ -274,6 +305,7 @@ mod tests {
     fn taken_names_are_refused() {
         let mut f = WorkForm::new("TT-1".into(), "old", Some("feature"), "{prefix}/{env}@{feature}");
         f.list = Some(list());
+        f.field = NewField::Env;
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
         assert!(f.problem.as_deref().unwrap().contains("already exists"));
     }

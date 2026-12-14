@@ -1211,7 +1211,9 @@ impl App {
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
-                    crate::work::WorkTab::New => "Tab existing branch · ↑↓ field · ←→ choose · Enter create · Esc cancel",
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter next · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New => "←→ env · Enter create the worktree and start the Worker · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::Existing => "Tab new branch · type to filter · ↑↓ select · Enter use it · Esc cancel",
                 }
             }
@@ -1569,6 +1571,7 @@ pub(crate) mod tests {
             environments: vec![],
             sources: vec![],
             primary_branch: None,
+            destinations: vec![],
         };
         app.on_daemon(DaemonMsg::RepoBranches { project: "p".into(), list });
         app.on_key(Key::plain(KeyCode::Down));

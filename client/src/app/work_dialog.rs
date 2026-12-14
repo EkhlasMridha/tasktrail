@@ -14,14 +14,10 @@ impl App {
             self.message = Some(format!("{card}'s workspace is being made"));
             return vec![];
         }
-        // With the VivaOS adapter the suggested feature name starts with the card's code,
-        // so vivasync tags commits from the branch name (PLAN.md, Step 8).
-        let title = match m.cards.get(&card) {
-            Some(c) if m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos => format!("{} {}", c.code(), c.title),
-            Some(c) => c.title.clone(),
-            None => String::new(),
-        };
-        let form = WorkForm::new(card.clone(), &title, m.meta.last_prefix.as_deref(), &m.meta.settings.branch_pattern);
+        // The branch's feature part is the task number (the tracker's code, else the local
+        // id), so the branch names its task and commits on it get tagged (PLAN.md, Step 8).
+        let code = m.cards.get(&card).map(|c| c.code().to_string()).unwrap_or_else(|| card.clone());
+        let form = WorkForm::new(card.clone(), &code, m.meta.last_prefix.as_deref(), &m.meta.settings.branch_pattern);
         self.dialog = Some(Dialog::Work(Box::new(form)));
         vec![Effect::Send(ClientMsg::GetBranches { project, card })]
     }
@@ -101,21 +97,25 @@ mod tests {
         assert!(matches!(sent(&effects)[..], [ClientMsg::GetBranches { .. }]), "{effects:?}");
         let Some(Dialog::Work(form)) = &app.dialog else { panic!() };
         let card = form.card.clone();
-        assert_eq!(form.feature.text(), "login-page");
+        assert_eq!(form.feature.text(), card.to_lowercase(), "the task number");
 
         let list = BranchList {
             branches: vec![BranchEntry { name: "main".into(), remote_only: false, worktree: None, in_primary: true, card: None }],
             environments: vec![],
             sources: vec!["main".into()],
             primary_branch: Some("main".into()),
+            destinations: vec![],
         };
         app.on_daemon(DaemonMsg::Branches { project: "p".into(), card: card.clone(), list });
+        // Enter picks the source and goes to the prefix; with no env files to choose,
+        // Enter there creates it.
+        assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty());
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         let [ClientMsg::StartWork { choice: WorkChoice::New { branch, source, .. }, .. }] = sent(&effects)[..] else {
             panic!("{effects:?} {:?}", app.dialog)
         };
         // No env files: the branch leaves the environment out.
-        assert_eq!((branch.as_str(), source.as_str()), ("feature/login-page", "main"));
+        assert_eq!((branch.as_str(), source.as_str()), (format!("feature/{}", card.to_lowercase()).as_str(), "main"));
         assert_eq!(app.setting_up.as_ref(), Some(&card));
         assert!(app.dialog.is_none());
     }

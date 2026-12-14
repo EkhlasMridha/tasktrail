@@ -40,7 +40,7 @@ impl App {
         if let Some(b) = self.busy.get(card) {
             return Some(b.text.clone());
         }
-        (self.setting_up.as_deref() == Some(card)).then(|| "setting up the workspace…".to_string())
+        (self.setting_up.as_deref() == Some(card)).then(|| "creating the worktree…".to_string())
     }
 
     /// Something on the board moves: spinners need frames.

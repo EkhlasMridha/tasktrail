@@ -538,6 +538,9 @@ pub struct BranchList {
     pub sources: Vec<String>,
     /// What the primary checkout has checked out.
     pub primary_branch: Option<String>,
+    /// The project's destination branches (its branch columns), to tag them as sources.
+    #[serde(default)]
+    pub destinations: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

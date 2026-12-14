@@ -244,6 +244,10 @@ impl App {
             Some(Dialog::PickModel { index, .. } | Dialog::PickProfile { index, .. } | Dialog::AlsoOpen { index, .. }) => *index = i,
             Some(Dialog::MergeChoice { index, .. }) => *index = i.min(1),
             Some(Dialog::AddColumn(f)) => f.selected = i,
+            Some(Dialog::Work(f)) if f.tab == WorkTab::New => {
+                f.source = i.min(f.source_matches().len().saturating_sub(1));
+                f.field = NewField::Source;
+            }
             Some(Dialog::Work(f)) => f.selected = i,
             Some(Dialog::Fetch(f)) => {
                 if f.hits.as_ref().is_some_and(|h| i < h.len()) {
@@ -290,7 +294,7 @@ impl App {
         match &mut self.dialog {
             Some(Dialog::Task(f)) => f.focus = if i == 0 { Field::Title } else { Field::Story },
             Some(Dialog::Work(f)) => {
-                f.field = [NewField::Source, NewField::Prefix, NewField::Env, NewField::Feature][i.min(3)];
+                f.field = [NewField::Source, NewField::Prefix, NewField::Env][i.min(2)];
             }
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
             Some(Dialog::MakeTask(f)) => f.field = i.min(1),

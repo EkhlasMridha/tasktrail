@@ -60,14 +60,15 @@ pub fn branch_list(ctx: &Ctx, linked: &HashMap<String, CardId>, destinations: &[
     let mut branches: Vec<BranchEntry> = local.iter().map(|b| entry(b, false)).collect();
     branches.extend(remote.iter().map(|b| entry(b, true)));
 
+    // Destinations first, then what the user has checked out, then the rest.
     let mut sources: Vec<String> =
         destinations.iter().filter(|d| local.contains(d) || remote.contains(d)).cloned().collect();
-    for b in local.iter().chain(remote.iter()) {
+    for b in primary_branch.iter().chain(local.iter()).chain(remote.iter()) {
         if !sources.contains(b) {
             sources.push(b.clone());
         }
     }
-    Ok(BranchList { branches, environments: environments(ctx), sources, primary_branch })
+    Ok(BranchList { branches, environments: environments(ctx), sources, primary_branch, destinations: destinations.to_vec() })
 }
 
 /// The environments the primary checkout has env files for.

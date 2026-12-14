@@ -163,7 +163,8 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
                 a.extend(["--add-dir".into(), d.into()]);
             }
             if let Some(p) = prompt {
-                a.push(p.into());
+                // `--add-dir` takes many values: without `--` it swallows the prompt.
+                a.extend(["--".into(), p.into()]);
             }
         }
         Provider::Opencode => {
@@ -343,6 +344,14 @@ mod tests {
         let a = strings(args(&launch(Provider::Opencode, true), "s1").unwrap());
         assert_eq!(a, ["--standalone", "--session", "ID"], "resuming continues the same session, no new prompt");
         assert!(new_session_id(Provider::Opencode).starts_with("ses_"));
+    }
+
+    #[test]
+    fn claude_prompt_is_not_read_as_an_add_dir() {
+        let a = strings(args(&launch(Provider::Claude, false), "s1").unwrap());
+        assert_eq!(&a[a.len() - 4..], ["--add-dir", "C:/cards/TT-1", "--", "do it & more"]);
+        let a = strings(args(&launch(Provider::Claude, true), "s1").unwrap());
+        assert!(!a.contains(&"--".to_string()), "resuming sends no prompt");
     }
 
     #[test]

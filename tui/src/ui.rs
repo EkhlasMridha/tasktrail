@@ -1249,7 +1249,7 @@ fn status_style(status: &AgentStatus) -> Style {
 }
 
 fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
-    let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), area.height.saturating_sub(4).clamp(12, 26));
+    let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), area.height.saturating_sub(4).clamp(12, 30));
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let title = format!("Where {} works", form.card);
@@ -1271,7 +1271,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
             Span::styled(format!(" {label} "), Style::default().fg(DIM))
         }
     };
-    let (new_tab, existing_tab) = (tab(WorkTab::New, "New branch"), tab(WorkTab::Existing, "Existing branch"));
+    let (new_tab, existing_tab) = (tab(WorkTab::New, "New branch + worktree"), tab(WorkTab::Existing, "Existing branch"));
     hits.spans(tabs, [(1, None), (new_tab.width() as u16, Some(Target::Tab(0))), (1, None), (existing_tab.width() as u16, Some(Target::Tab(1)))]);
     frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), new_tab, Span::raw(" "), existing_tab])), tabs);
     let Some(list) = &form.list else {
@@ -1280,21 +1280,66 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     };
     match form.tab {
         WorkTab::New => {
+            let [head, rows, _, name_head, fields, _, summary] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(3),
+                Constraint::Length(1),
+                Constraint::Length(2),
+            ])
+            .areas(body);
+            let heading = |n: &str, text: &str, on: bool| {
+                let style = if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().add_modifier(Modifier::BOLD) };
+                Span::styled(format!(" {n} {text}"), style)
+            };
+
+            // 1. Where the branch starts: every branch, the user's checkout tagged.
+            let on_source = form.field == NewField::Source;
+            let filter = form.source_filter.text();
+            let filter_hint = match (filter.is_empty(), on_source) {
+                (true, true) => "  type to filter".to_string(),
+                (true, false) => String::new(),
+                (false, _) => format!("  filter: {filter}▏"),
+            };
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![heading("1", "Start from", on_source), Span::styled(filter_hint, Style::default().fg(DIM))])),
+                head,
+            );
+            hits.line(head, 0, Target::Field { index: 0, step: 0 });
+            let matches = form.source_matches();
+            let items: Vec<ListItem> = matches
+                .iter()
+                .map(|name| {
+                    let mut spans = vec![Span::raw(format!(" {name}"))];
+                    if let Some(tag) = form.source_tag(name) {
+                        let color = if tag == "your checkout" { Color::Yellow } else { DIM };
+                        spans.push(Span::styled(format!("  {tag}"), Style::default().fg(color)));
+                    }
+                    ListItem::new(Line::from(spans))
+                })
+                .collect();
+            let len = items.len();
+            if len == 0 {
+                frame.render_widget(Paragraph::new("   no branch matches").fg(DIM), rows);
+            } else {
+                let highlight = if on_source { Style::default().bg(SELECTED_BG) } else { Style::default().add_modifier(Modifier::BOLD) };
+                let l = List::new(items).highlight_style(highlight).highlight_symbol("  ▌");
+                let mut state = ListState::default().with_selected(Some(form.source));
+                frame.render_stateful_widget(l, rows, &mut state);
+                hits.rows(rows, state.offset(), len, Target::Row);
+            }
+
+            // 2. Its name.
+            frame.render_widget(Paragraph::new(Line::from(heading("2", "Name the branch", !on_source))), name_head);
             let field = |f: NewField, label: &str, value: String, hint: &str| {
                 let on = form.field == f;
                 Line::from(vec![
-                    Span::styled(format!(" {label:<10}"), if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() }),
+                    Span::styled(format!("   {label:<9}"), if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() }),
                     Span::styled(format!(" {value} "), if on { Style::default().bg(SELECTED_BG) } else { Style::default() }),
                     Span::styled(format!("  {hint}"), Style::default().fg(DIM)),
                 ])
-            };
-            let matches = form.source_matches();
-            let source = form.chosen_source().unwrap_or_else(|| "(no match)".into());
-            let filter = form.source_filter.text();
-            let source_hint = if filter.is_empty() {
-                format!("←→ {} of {}", form.source + 1, matches.len())
-            } else {
-                format!("\"{filter}\" · ←→ {} of {}", form.source + 1, matches.len())
             };
             let env = form.chosen_env().unwrap_or_else(|| "none".into());
             let env_hint = if list.environments.is_empty() {
@@ -1302,22 +1347,46 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
             } else {
                 format!("←→ {}", list.environments.join(" "))
             };
-            let lines = vec![
-                field(NewField::Source, "From", source, &source_hint),
-                field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
-                field(NewField::Env, "Env", env, &env_hint),
-                field(NewField::Feature, "Feature", form.feature.text(), ""),
-                Line::raw(""),
-                Line::from(vec![Span::styled(" Branch     ", Style::default().fg(DIM)), Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD))]),
-                Line::styled(" The most stable branch the task will reach keeps later merges clean.", Style::default().fg(DIM)),
-            ];
-            for i in 0..4 {
-                hits.line(body, i, Target::Field { index: i, step: 0 });
+            frame.render_widget(
+                Paragraph::new(vec![
+                    field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
+                    field(NewField::Env, "Env", env, &env_hint),
+                    field(NewField::Feature, "Feature", form.feature.text(), "the task number"),
+                ]),
+                fields,
+            );
+            for i in 0..2 {
+                hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
             }
-            frame.render_widget(Paragraph::new(lines), body);
+
+            // What Enter does, in one sentence.
+            let source = form.chosen_source();
+            let from = match source.as_deref() {
+                Some(s) => match form.source_tag(s) {
+                    Some(tag) => format!("{s} ({tag})"),
+                    None => s.to_string(),
+                },
+                None => "(pick a branch above)".into(),
+            };
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(vec![
+                        Span::styled(" Creates ", Style::default().fg(DIM)),
+                        Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(" from ", Style::default().fg(DIM)),
+                        Span::styled(from, Style::default().add_modifier(Modifier::BOLD)),
+                    ]),
+                    Line::styled(" in a worktree of its own (your checkout is left as it is), then starts the Worker there.", Style::default().fg(DIM)),
+                ]),
+                summary,
+            );
         }
         WorkTab::Existing => {
-            let [filter_line, rows] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(body);
+            let [about, filter_line, rows] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
+            frame.render_widget(
+                Paragraph::new(" Work on a branch that exists: it gets its own worktree, unless it's your checkout.").fg(DIM),
+                about,
+            );
             frame.render_widget(Paragraph::new(format!(" Filter: {}▏", form.filter.text())), filter_line);
             let items: Vec<ListItem> = form
                 .existing_matches()
@@ -1757,6 +1826,7 @@ mod tests {
             environments: vec![],
             sources: vec![],
             primary_branch: None,
+            destinations: vec![],
         };
         app.on_daemon(DaemonMsg::RepoBranches { project: "p".into(), list });
         let s = screen(&app, 140, 24);
@@ -1820,10 +1890,13 @@ mod tests {
             environments: vec!["dev".into()],
             sources: vec!["develop".into(), "main".into()],
             primary_branch: Some("main".into()),
+            destinations: vec![],
         };
         app.on_daemon(DaemonMsg::Branches { project: "p".into(), card: c.id.clone(), list });
         let s = screen(&app, 100, 24);
-        assert!(s.contains("New branch") && s.contains("develop") && s.contains("fix/dev@login-page"), "{s}");
+        let branch = format!("fix/dev@{}", c.code().to_lowercase());
+        assert!(s.contains("New branch") && s.contains("develop") && s.contains(&format!("Creates {branch} from develop")), "{s}");
+        assert!(s.contains("main  your checkout") && s.contains("the task number") && s.contains("starts the Worker"), "{s}");
         app.on_key(Key::plain(KeyCode::Tab));
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 100, 24);

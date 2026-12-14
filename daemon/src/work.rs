@@ -287,7 +287,15 @@ impl Daemon {
             }
             OpenTarget::Editor => {
                 let editor = self.store.global_settings().editor;
-                dev::open_editor(&editor, &ws.worktree)?;
+                self.send(client, &DaemonMsg::Notice { text: format!("Opening {} in the editor…", ws.worktree) });
+                // Off the event loop: it waits to see whether the command failed.
+                let events = self.events.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = dev::open_editor(&editor, &ws.worktree) {
+                        let text = format!("Couldn't open the editor: {e:#}");
+                        let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
+                    }
+                });
             }
         }
         Ok(())
