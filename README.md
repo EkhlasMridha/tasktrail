@@ -1,0 +1,485 @@
+# TaskTrail
+
+A terminal Kanban board for git repositories, with AI coding agents built in.
+
+TaskTrail keeps each task as a card that moves from **Planning** through **Work in Progress** and **Review** to the branches it is merged into. Every task gets its own branch, worktree, ports and dev server. AI agents (Claude Code, opencode or Codex) plan and carry out the work in a live terminal inside the board. A background daemon keeps those agents running after you close the board.
+
+---
+
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Usage guide](#usage-guide)
+  - [The board](#the-board)
+  - [The task workflow](#the-task-workflow)
+  - [Preparing a card's prompt](#preparing-a-cards-prompt)
+  - [Running agents](#running-agents)
+  - [AI providers](#ai-providers)
+  - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
+  - [Merging](#merging)
+  - [VivaOS integration](#vivaos-integration)
+- [Keyboard reference](#keyboard-reference)
+- [Command-line reference](#command-line-reference)
+- [Configuration](#configuration)
+- [Files and data](#files-and-data)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+
+---
+
+## Features
+
+- **A Kanban board for each repository.** Columns for Planning, Work in Progress, Review, and one column for each destination branch (for example `dev`, `staging`, `production`).
+- **One workspace per task.** A branch and a git worktree for each task, with its own env file, port block and dev server. Tasks never get in each other's way.
+- **AI agents on the cards.** A *Planner* turns a story into a plan without changing code. A *Worker* then does the work in the task's worktree. Agents run in a real terminal you can watch and type into.
+- **Your choice of AI provider.** Claude Code, opencode or Codex, set as a default and changeable for each card and role. Different tasks can use different providers at the same time.
+- **Structured prompts.** Each card's prompt is built as `[your instruction][template][story]`, from reusable templates for stories and issues. Cards whose prompt is prepared show **● ready**.
+- **Automatic Review.** When a Worker finishes its turn, its card moves to Review. When work starts again, the card returns to Work in Progress.
+- **Merging on the board.** Moving a card onto a branch column merges its branch there, locally. A built-in resolver handles conflicts, with optional help from Claude.
+- **Sessions that outlive the window.** The `tasktraild` daemon owns every agent and dev server. Close the board, open it again, and everything is still running.
+- **Optional VivaOS integration.** Load VivaOS cards onto the board, create stories from local tasks, and keep card status in step with merges.
+
+## Requirements
+
+| Requirement | Notes |
+|---|---|
+| Windows 10 or 11 | TaskTrail uses ConPTY and named pipes. |
+| [Git](https://git-scm.com/) | Must be on `PATH` (`winget install Git.Git`). |
+| A modern terminal | [Windows Terminal](https://aka.ms/terminal) is recommended. |
+| At least one AI CLI | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`npm i -g @anthropic-ai/claude-code`), [opencode](https://opencode.ai) or [Codex](https://github.com/openai/codex) (`npm i -g @openai/codex`). Each must be signed in. |
+| [Rust](https://rustup.rs/) | Only to build from source (`winget install Rustlang.Rustup`). The installer sets up the toolchain it needs. |
+
+## Installation
+
+### Install from source (recommended)
+
+```powershell
+git clone https://github.com/EkhlasMridha/tasktrail.git
+cd tasktrail
+.\install.cmd
+```
+
+`install.cmd` runs `install.ps1` with the right execution policy. You can also double-click it in Explorer. The installer:
+
+1. Builds TaskTrail in release mode with the stable Rust toolchain. The first build takes a few minutes.
+2. Sets the version number (`0.1.<commits>`, so it goes up with every install of newer code) and stamps the build with its git commit and build time.
+3. Stops a running TaskTrail daemon, then copies `tasktrail.exe` and `tasktraild.exe` to `%LOCALAPPDATA%\Programs\tasktrail`.
+4. Adds that folder to your user `PATH` and registers `tasktrail://` links, which notifications use.
+
+When it finishes, **open a new terminal** so the updated `PATH` takes effect, then check the installation:
+
+```powershell
+tasktrail --version
+# tasktrail 0.1.21 (build 352a313, 2026-12-14 16:02)
+```
+
+The version is also shown in the TUI's header (`◆ TaskTrail v0.1.21`). `-v`, `-V` and `tasktrail version` print it too.
+
+When the build is stamped `+ local changes`, it was built with uncommitted edits.
+
+### Install prebuilt programs
+
+If you have `tasktrail.exe` and `tasktraild.exe` (for example from a shared zip), put them next to `install.ps1` and run `.\install.cmd`. You can also point the installer at a folder that contains them:
+
+```powershell
+.\install.cmd -From C:\Downloads\tasktrail
+```
+
+### Installer options
+
+| Option | Effect |
+|---|---|
+| `-InstallDir <path>` | Install somewhere other than `%LOCALAPPDATA%\Programs\tasktrail`. |
+| `-From <folder>` | Install the programs found in that folder. |
+| `-FromSource` | Build from source even when prebuilt programs are present. |
+| `-NoPath` | Leave your user `PATH` unchanged. |
+| `-NoProtocol` | Don't register `tasktrail://` links. |
+| `-Uninstall` | Remove TaskTrail (see below). |
+| `-DeleteData` | With `-Uninstall`, also delete your projects, cards and settings without asking. |
+| `-Yes` | Never ask. Data is kept unless `-DeleteData` is given. |
+
+### Updating
+
+Pull the latest changes and run the installer again:
+
+```powershell
+git pull
+.\install.cmd
+```
+
+Your data is kept. The running daemon is stopped before the files are replaced, and a fresh one starts the next time you open TaskTrail. Agents that were running at that point show as *interrupted*. Starting one again resumes its earlier conversation.
+
+### Uninstalling
+
+```powershell
+.\install.cmd -Uninstall
+```
+
+This removes the programs, the `PATH` entry and the `tasktrail://` registration. It asks before deleting the `data\` folder.
+
+## Quick start
+
+```powershell
+cd C:\code\my-app          # any git repository
+tasktrail init             # make it a TaskTrail project (once)
+tasktrail                  # open the board
+```
+
+On the board:
+
+1. Press **`n`** to create a task. Give it a title and a story.
+2. Press **`p`** to prepare its prompt, then **Ctrl+S**. The card shows **● ready**.
+3. Press **`c`** and **Enter** to run the **Planner**. It writes a plan for the task.
+4. Press **Shift+→** to move the card to **Work in Progress**. Choose the source branch, and TaskTrail creates the task's branch and worktree. The **Worker** starts on the plan.
+5. When the Worker finishes, the card moves to **Review**. Check the work, then move the card onto a destination branch column to merge it.
+
+Press **`?`** at any time for the full list of keys.
+
+## Usage guide
+
+### The board
+
+```
+┏ 1. Planning ━━━━━━━┓╭ 2. Work in Progress ─╮╭ 3. Review ───────────╮╭ develop ──────╮
+┃▌ TT-0DE1F5 ● ready ┃│ TT-7A21C4  ⟳ Worker  ││ TT-3B9F02 ○ Worker   ││ TT-118AD0     │
+┃▌ Login page        ┃│ Profile settings     ││ Password reset       ││ Sign-up form  │
+┃                    ┃│ ⎇ feature/profile    ││ ⎇ feature/reset      ││               │
+┃                    ┃│   ← develop          ││   ← develop          ││               │
+```
+
+- **Planning:** new tasks and tasks being planned.
+- **Work in Progress:** tasks that have a branch and worktree, with their Worker active.
+- **Review:** tasks whose Worker has finished a turn and that are waiting for you.
+- **Destination columns:** one for each branch that tasks are merged into (`b` adds one). They are ordered by stage (dev, staging, production).
+- **Regular columns:** your own columns, such as *QA* (`b`, then choose *regular*).
+
+Each tile shows the task id, its title, the agent's status (`⟳ working`, `? waiting for you`, `○ idle`, `✓ done`), and, once it has a branch, the branch and the branch it was made from.
+
+### The task workflow
+
+```
+Planning ──► Work in Progress ◄──► Review ──► destination branches
+   │               ▲                  │
+   └─ prompt,      └── work starts ───┘
+      Planner          again (automatic)
+```
+
+1. **Plan.** In Planning, prepare the card's prompt and run the **Planner**. The Planner reads the code and writes a plan without changing anything. Talk to it to refine the plan.
+2. **Start the work.** Moving the card to Work in Progress the first time asks where the task works:
+   - **New branch:** pick a source branch (the most stable branch the task will reach is suggested), an environment and a name. TaskTrail creates the branch and a worktree.
+   - **Existing branch:** pick a branch that already exists.
+
+   The Planner stops and the **Worker** starts on the plan, inside the worktree.
+3. **Review.** When the Worker finishes its turn, the card moves to **Review** by itself. If you answer the Worker, or start it again, the card goes back to **Work in Progress**. You can also move cards between these two columns yourself.
+4. **Merge.** Move the card onto a destination branch column to merge its branch there.
+
+> **Note:** Once a task has its branch, it can't return to Planning. Move it to Review instead. A task that never got a branch can move anywhere.
+
+### Preparing a card's prompt
+
+Every agent prompt is assembled in this order, with parts separated by `---`:
+
+| Part | What it is |
+|---|---|
+| **1. Instruction** | Optional. Your own words for this card, read first. Example: *"Keep the public API. Ask before adding a dependency."* |
+| **2. Template** | A reusable template, written for stories, for issues, or for both. |
+| **3. Story** | The card's story, either written in TaskTrail or loaded from VivaOS. Long stories are passed as a file reference. |
+
+TaskTrail's own instructions for the role come after these parts, for example where the Planner should write its plan.
+
+Press **`p`** on a card to open the prompt panel:
+
+- Type the **instruction**, then **Tab** to the **template** and choose one with **← →**. Only templates that fit the card's kind (story or issue) are offered, and the default for that kind is selected for you.
+- **Ctrl+T** writes a new template, **Ctrl+E** edits the chosen one, **Ctrl+D** makes it the default for stories or issues, and **Delete** pressed twice removes it.
+- **Ctrl+S** saves the prompt. **Ctrl+R** saves it and runs the agent.
+
+A card is **● ready** once its prompt has been saved with a template and the card has a story. Clearing the story, or deleting the card's template, makes it not ready again. The card view (**Enter**) shows the prompt's instruction, template, story length and ready state.
+
+### Running agents
+
+| Role | Runs in | What it does |
+|---|---|---|
+| **Planner** | Planning | Turns the story into a plan (`plan.md`). Changes no code. |
+| **Worker** | Work in Progress | Does the work in the task's worktree and commits it. |
+
+- **`c`** opens the card's agent if it is running. Otherwise it opens the **Run agent** panel, where you choose the provider, model and prompt. **Enter** or **Ctrl+R** starts the agent.
+- Inside an agent's terminal, every key goes to the agent. Press **Ctrl+]** to go back.
+- **`a`** lists all agent sessions with their status. Sessions keep running when TaskTrail is closed.
+- **`M`** changes the model of the card's agent. The choice also becomes that provider's default for the role.
+- Starting an agent that has run before **resumes its earlier conversation**, as long as the provider and model are the same.
+- When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
+
+### AI providers
+
+TaskTrail runs agents through the CLI of your choice:
+
+| Provider | Install | Model setting |
+|---|---|---|
+| **Claude Code** | `npm i -g @anthropic-ai/claude-code` | `opus`, `sonnet`, `haiku` or a full model id |
+| **opencode** | [opencode.ai](https://opencode.ai) | `provider/model`, for example `openai/gpt-5`; empty uses opencode's own default |
+| **Codex** | `npm i -g @openai/codex` | a model name; empty uses Codex's own default |
+
+- **The default provider** is set in **Settings → All projects → Agent provider** (`s`), along with each provider's Planner and Worker models.
+- **A card's provider** is set in the Run agent panel's **Provider** row (**← →**). Each card and role can use a different provider, so one task can run on Claude while another runs on opencode. Changing a card's provider starts a new session; the earlier one stays in the card's timeline.
+- **Installation status** is shown in the panel as ✓ or ✗ for each CLI. A provider that isn't installed can't be started, and the panel says how to install it.
+- **Codex** asks you once to trust the hooks TaskTrail adds (`/hooks` in Codex). TaskTrail doesn't skip that step.
+- **Fetcher and resolver:** Fetching VivaOS cards and resolving merge conflicts always use Claude.
+
+### Branches, worktrees and dev servers
+
+TaskTrail's built-in setup prepares each task's worktree:
+
+- **Branch names** follow the project's `branch_pattern` (default `{prefix}/{env}@{feature}`, for example `feature/dev@login-page`).
+- **Env files** are copied from your main checkout. The task's environment file (`.env.local.{env}`) is used, falling back to `.env.local`.
+- **Ports:** each task gets its own port block, and localhost URLs in its env files are rewritten to use it. Two tasks can run their dev servers side by side.
+- **Dev server:** **`r`** starts it and **`x`** stops it. **`l`** shows its output and **`o`** opens it in the browser.
+- **Editor:** **`v`** opens the task's worktree in your editor.
+- **Linked groups:** apps that call each other in local development, such as a frontend and its API, can be grouped so their tasks point at each other's ports. **`A`** opens the same branch in the other projects of the group.
+
+Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script, or a plain `git worktree` (see `setup.provider` under [Configuration](#configuration)).
+
+### Merging
+
+- **Moving a card onto a destination column** merges the task's branch into that branch locally. TaskTrail never pushes.
+- **Conflicts:** **`R`** opens the built-in resolver. Keys **1-4** keep a side, **v** chooses individual lines, **e** edits, **c** asks Claude, and **s** commits. Alternatively, **E** opens the merge in your editor, **C** commits it and **X** cancels it.
+- **Reopening:** moving a merged card back to Work in Progress recreates its worktree from the task branch.
+- **Checking where a task is:** **`F`** fetches, then checks which branches contain each task. In a destination column, **`f`** shows what that branch has that the next stage doesn't yet.
+- **Cleaning up:** **`D`** on a finished card removes its worktrees, local branches and port block.
+
+### VivaOS integration
+
+Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos` in the project settings, or start from the matching profile (see [Profiles](#profiles)). Fetching and creating cards uses a Claude session with the VivaOS MCP tools, so Claude Code must be set up with access to VivaOS.
+
+- **`i`** searches VivaOS by code or title, then loads the chosen card onto Planning.
+- **`T`** turns a local task into a VivaOS story.
+- **`S`** on a destination column sets the status cards move to when work lands on that branch.
+
+## Keyboard reference
+
+Press **`?`** in TaskTrail for this list. Card keys act on the selected card, and work the same way on the board and in the card view (**Enter**). Your mouse works too: click to select, double-click to open, drag cards between columns, and use the wheel to scroll.
+
+#### Getting around
+
+| Key | Action |
+|---|---|
+| `← →` / `h l` | Previous / next column |
+| `↑ ↓` / `k j` | Previous / next card (`g` / `G`: first / last) |
+| `Enter` | Open the card |
+| `/` | Filter by title or id. `in:<branch>` / `-in:<branch>` filter by branch. `Esc` clears. |
+| `a` | Agent sessions |
+| `s` | Settings: this project, all projects, linked groups |
+| `?` | Help |
+| `q` | Quit (agents keep running) |
+
+#### Tasks
+
+| Key | Action |
+|---|---|
+| `n` | New task |
+| `e` | Edit the card's title and story |
+| `m`, then `← →` and `Enter` | Move the card to another column (or `m` then `1`-`9`) |
+| `Shift+← →` / `H L` | Move the card to the previous / next column |
+| `Shift+↑ ↓` / `K J` | Reorder the card within its column |
+| `d` | Delete the card |
+| `D` | Clean up a finished task: worktrees, local branches, port block |
+
+#### Agents
+
+| Key | Action |
+|---|---|
+| `p` | Prepare the card's prompt |
+| `c` | Open the card's agent, or the Run agent panel |
+| `M` | Change the model of the card's agent |
+| `L` (card view) | Commit & log: the project's log action, run in the Worker |
+| `Ctrl+]` | Leave an agent's terminal |
+
+#### Branch and dev server
+
+| Key | Action |
+|---|---|
+| `w` | The card's branch and worktree |
+| `v` | Open the card's worktree in the editor |
+| `r` / `x` | Run / stop the task's dev server |
+| `o` | Open the task's dev server in the browser |
+| `l` (card view) | Show the dev server's output |
+| `A` | Also open the branch in the linked group's other projects |
+
+#### Merging
+
+| Key | Action |
+|---|---|
+| `R` | Resolve an open merge's conflicts |
+| `E` / `C` / `X` | Open the merge in the editor / commit it / cancel it |
+| `F` | Fetch, then check which branches each task is in |
+| `f` (destination column) | What this branch has that the next stage doesn't yet |
+
+#### Columns and project
+
+| Key | Action |
+|---|---|
+| `b` / `+` | Add a column: a branch (moving cards there merges them) or a regular one |
+| `B` | Remove the selected column (only columns you added, and only when empty) |
+| `z` | Minimize or restore the selected column |
+| `N` | Rename the project |
+| `F5` | Reload the project |
+
+#### VivaOS
+
+| Key | Action |
+|---|---|
+| `i` | Import: search VivaOS and load a card onto Planning |
+| `T` | Make the local task a VivaOS story |
+| `S` (destination column) | The status cards move to when work lands on this branch |
+
+#### Run agent panel
+
+| Key | Action |
+|---|---|
+| `Tab` / `↑ ↓` | Next / previous field |
+| `← →` | Choose the provider, model or template |
+| `Ctrl+S` | Save the prompt |
+| `Ctrl+R` / `Enter` | Save and run the agent |
+| `Ctrl+T` / `Ctrl+E` | New template / edit the chosen template |
+| `Ctrl+D` | Make the chosen template the default for the card's kind |
+| `Esc` | Cancel |
+
+## Command-line reference
+
+| Command | Description |
+|---|---|
+| `tasktrail` | Open the board for the current repository. |
+| `tasktrail init [--profile <name>]` | Make the current repository a TaskTrail project. |
+| `tasktrail rename <name>` | Rename the project. Only its displayed name changes. |
+| `tasktrail board list` | List the board's columns. |
+| `tasktrail board add <branch> [--stage dev\|staging\|production\|other]` | Add a destination branch column. The stage is guessed from the name when left out. |
+| `tasktrail board remove <branch>` | Remove an empty destination column. |
+| `tasktrail config show` | Print the project's and the global settings. |
+| `tasktrail config set <key> <value> [--global]` | Change a setting (see [Configuration](#configuration)). |
+| `tasktrail config profile list` | List profiles. |
+| `tasktrail config profile apply <name>` | Apply a profile's settings and destination columns. |
+| `tasktrail config group …` | Manage linked groups (`list`, `add`, `add-project`, `link`, `ports`, `import`, …). |
+| `tasktrail daemon status` | Show the daemon, its sessions and memory use. |
+| `tasktrail daemon stop` | Stop the daemon and every session it runs. |
+| `tasktrail --version` | Show the version and build (also `-v`, `-V` or `tasktrail version`). |
+
+Run `tasktrail <command> --help` for each command's options.
+
+## Configuration
+
+Settings can be changed in the app (**`s`**) or from the command line. There are two levels:
+
+- **Project settings** apply to one repository.
+- **Global settings** (`--global`) apply to all projects.
+
+Print the current settings with:
+
+```powershell
+tasktrail config show
+```
+
+### Common project settings
+
+| Key | Default | Description |
+|---|---|---|
+| `branch_pattern` | `{prefix}/{env}@{feature}` | How task branches are named. |
+| `env.file` | `.env.local.{env}` | The env file for an environment. |
+| `env.fallback` | `.env.local` | Used when a branch has no environment, or its file is missing. |
+| `env.copy` | `[".env*"]` | Files copied from your main checkout into each worktree. |
+| `setup.provider` | `builtin` | Worktree setup: `builtin`, `worktrunk`, `script` or `none`. |
+| `setup.worktree_path` | `{primary}/../{repo}.{branch}` | Where worktrees are created. |
+| `dev.command` | — | The dev server command. `{port}` is replaced, e.g. `"yarn dev -p {port}"`. |
+| `install` | — | Run once in a new worktree, before the dev server. Example: `"yarn install"`. |
+| `commit.tag` | `#{id}: ` | Prefix added to commit messages in a task's branch. |
+| `commit.log_action` | — | What **`L`** runs in the Worker, e.g. a `/commit-log` skill. |
+| `adapter` | `none` | `none` for local tasks only, or `vivaos`. |
+
+### Common global settings
+
+| Key | Default | Description |
+|---|---|---|
+| `provider` | `claude` | The default agent provider: `claude`, `opencode` or `codex`. |
+| `models.planner` / `models.worker` | `opus` / `sonnet` | Claude's models for each role. |
+| `opencode.planner` / `opencode.worker` | empty | opencode's models (`provider/model`). Empty uses its default. |
+| `codex.planner` / `codex.worker` | empty | Codex's models. Empty uses its default. |
+| `editor` | `code -n {path}` | The command that opens a worktree. |
+| `terminal` | `wt.exe -w new --` | The command that opens a new terminal window. |
+| `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
+
+Examples:
+
+```powershell
+tasktrail config set dev.command "yarn dev -p {port}"
+tasktrail config set install "yarn install"
+tasktrail config set provider opencode --global
+tasktrail config set opencode.worker openai/gpt-5 --global
+```
+
+Values are text, or JSON for other types (`true`, `["a","b"]`, `null` to clear).
+
+### Profiles
+
+A profile is a starting point for a project's settings and destination columns:
+
+```powershell
+tasktrail config profile list
+tasktrail init --profile <name>
+```
+
+Profiles are JSON files. TaskTrail's own profiles are in the repository's `profiles/` folder.
+
+## Files and data
+
+All of TaskTrail's data is kept next to the programs, in `%LOCALAPPDATA%\Programs\tasktrail\data\`:
+
+| Path | Contents |
+|---|---|
+| `config.json` | Global settings, prompt templates and the list of projects. |
+| `projects\<id>\` | Each project's columns, settings and cards. |
+| `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md` and timeline. |
+| `daemon\` | The daemon's process id, session files and logs. |
+
+Updating TaskTrail keeps this folder. Uninstalling asks before deleting it. In your repositories, TaskTrail creates only the branches and worktrees for tasks, plus a `prepare-commit-msg` git hook that adds the task id to commit messages (see `commit.tag`). It doesn't add tracked files.
+
+## Troubleshooting
+
+| Problem | Solution |
+|---|---|
+| `tasktrail` is not recognized | Open a new terminal after installing, so the updated `PATH` takes effect. |
+| *"protocol N not supported … restart the daemon"* | A daemon from an older version is still running. Run `tasktrail daemon stop`, then open TaskTrail again. |
+| A provider shows ✗ in the Run agent panel | Its CLI isn't installed or didn't answer `--version`. Install it, check that it runs in a terminal, then open the panel again. |
+| An agent fails to sign in | Sign in to that CLI once in a normal terminal (for example run `claude` or `opencode`). TaskTrail uses the same account. |
+| Codex doesn't report its status | Trust TaskTrail's hooks in Codex once with `/hooks`. |
+| A card won't go back to Planning | Once a task has its branch, it can only move between Work in Progress, Review and the branch columns. |
+| *"isn't a model name"* | Model names contain no spaces, for example `opus` or `openai/gpt-5`. Clear the Model field to use the default. |
+| The installer can't replace a file | Close TaskTrail and any running agents, then run the installer again. |
+| Something else | Check the daemon's log in `data\daemon\`, and see `tasktrail daemon status`. |
+
+## Development
+
+TaskTrail is a Rust workspace:
+
+| Crate | Purpose |
+|---|---|
+| `core` | Projects, boards, cards, settings and storage |
+| `proto` | The protocol between the daemon and its front ends |
+| `client` | Front-end logic shared by user interfaces (no terminal code) |
+| `daemon` | `tasktraild`: sessions, agents, worktrees and merges; the only writer of data |
+| `tui` | `tasktrail`: the terminal interface (Ratatui) and the command line |
+| `setup` | Worktree setup: env files, ports and links |
+| `resolver` | The merge conflict resolver |
+| `adapters/vivaos` | The optional VivaOS integration |
+
+Build and test:
+
+```powershell
+cargo build --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets
+```
+
+The end-to-end tests in `tui/tests` start their own daemon, with separate data and fake agent CLIs, so they don't touch your installation. Run `cargo build --workspace` before them so the daemon binary they use is current.
+
+To try a development build without installing it, run `target\debug\tasktrail.exe`. Development builds report Cargo.toml's version as `0.1.0 (dev build)`. Only the installer sets the version number from git.

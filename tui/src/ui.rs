@@ -90,8 +90,11 @@ pub fn draw(frame: &mut Frame, app: &App) -> Hits {
 /// The top bar: where you are on the left, what needs you on the right (as k9s does).
 fn header(app: &App, area: Rect, hits: &mut Hits) -> Line<'static> {
     let width = area.width;
-    let mut left = vec![Span::styled(" ◆ TaskTrail ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))];
-    hits.add(Rect { width: left[0].width() as u16, ..area }, Target::Home);
+    let mut left = vec![
+        Span::styled(" ◆ TaskTrail ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("v{} ", tasktrail_core::version_number()), Style::default().fg(DIM)),
+    ];
+    hits.add(Rect { width: (left[0].width() + left[1].width()) as u16, ..area }, Target::Home);
     let crumbs = title(app);
     if !crumbs.is_empty() {
         left.push(Span::styled("│ ", Style::default().fg(FAINT)));
@@ -384,7 +387,7 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                     Line::styled("No tasks yet.", dim),
                     Line::raw(""),
                     Line::from(vec![key_chip("n"), Span::styled(" new task", faint)]),
-                    Line::from(vec![key_chip("i"), Span::styled(" fetch VivaOS", faint)]),
+                    Line::from(vec![key_chip("i"), Span::styled(" import from VivaOS", faint)]),
                 ],
                 ColumnKind::Regular => vec![
                     Line::raw(""),
@@ -1739,6 +1742,7 @@ mod tests {
         assert!(s.contains("+ add column") && s.contains("Nothing in progress") && s.contains("Nothing merged into"), "{s}");
         assert!(s.contains(" b  add column"), "the footer names the key: {s}");
         assert!(s.contains("◆ TaskTrail") && s.contains("1 task"), "{s}");
+        assert!(s.contains(&format!("◆ TaskTrail v{} │", tasktrail_core::version_number())), "{s}");
         // Too narrow for every column: no add slot, the footer still says how.
         assert!(!screen(&app, 70, 16).contains("+ add column"));
 
@@ -2073,7 +2077,7 @@ mod tests {
         assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
 
         app.col = 3;
-        app.on_key(Key::plain(KeyCode::Char('v')));
+        app.on_key(Key::plain(KeyCode::Char('S')));
         let mut rules = StatusRules { repo_key: Some("app".into()), projects: vec!["Financfy".into()], ..Default::default() };
         rules.workflow.insert("Financfy".into(), Workflow { task: vec!["Test ready-Dev".into()], issue: vec!["Closed".into()] });
         rules.rules.insert("dev".into(), StatusRule { project: "Financfy".into(), task: Some("Test ready-Dev".into()), on_push: true, ..Default::default() });

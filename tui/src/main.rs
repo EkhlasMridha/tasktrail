@@ -45,6 +45,8 @@ enum Command {
         #[command(subcommand)]
         action: BoardAction,
     },
+    /// Show the version and build (the same as --version).
+    Version,
     /// Open TaskTrail on a link (what notification clicks run).
     Open { link: String },
     /// The background daemon.
@@ -173,7 +175,11 @@ enum DaemonAction {
 fn main() {
     // The version names the build the installer stamped (tasktrail_core::version).
     let version: &'static str = Box::leak(tasktrail_core::version().into_boxed_str());
-    let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches()).unwrap_or_else(|e| e.exit());
+    // `-v` as well as clap's `-V` / `--version`.
+    let command = Cli::command().version(version).disable_version_flag(true).arg(
+        clap::Arg::new("version").short('V').visible_short_alias('v').long("version").action(clap::ArgAction::Version).help("Print the version"),
+    );
+    let cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
         None => tui::run(None),
         Some(Command::Init { profile }) => project::init(profile),
@@ -182,6 +188,10 @@ fn main() {
         Some(Command::Board { action: BoardAction::List }) => project::board_list(),
         Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, stage.as_deref()),
         Some(Command::Board { action: BoardAction::Remove { branch } }) => project::board_remove(branch),
+        Some(Command::Version) => {
+            println!("tasktrail {}", tasktrail_core::version());
+            Ok(())
+        }
         Some(Command::Open { link }) => match tasktrail_client::app::parse_link(&link) {
             Some(session) => tui::run(Some(session)),
             None => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),

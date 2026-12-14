@@ -45,7 +45,7 @@ impl App {
     }
 
     /// The card being looked at: the open one, else the selected one on the board.
-    fn current_card(&self) -> Option<CardId> {
+    pub(super) fn current_card(&self) -> Option<CardId> {
         match (&self.screen, &self.card) {
             (Screen::Card, Some(view)) => Some(view.id.clone()),
             _ => self.selected_card(),

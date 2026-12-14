@@ -350,7 +350,7 @@ mod tests {
     fn edits_a_destination_status_rule() {
         let (mut app, _) = vivaos_app();
         app.col = 3;
-        let effects = app.on_key(Key::plain(KeyCode::Char('v')));
+        let effects = app.on_key(Key::plain(KeyCode::Char('S')));
         assert!(matches!(&effects[..], [Effect::Send(ClientMsg::GetStatusRules { .. })]));
         app.on_daemon(DaemonMsg::StatusRules { project: "p".into(), rules: rules() });
         let Some(Dialog::StatusRule(f)) = &app.dialog else { panic!() };
@@ -367,8 +367,11 @@ mod tests {
         assert_eq!((rule.task.as_deref(), rule.issue.as_deref(), rule.on_push), (Some("Done"), Some("Closed"), true));
         assert_eq!(rule.note.as_deref(), Some("n"), "what the form doesn't edit is kept");
 
-        // Elsewhere v opens the card's worktree, which this card doesn't have yet.
+        // v opens the card's worktree, which this card doesn't have yet; S is only for
+        // destination columns.
         app.col = 0;
+        assert!(app.on_key(Key::plain(KeyCode::Char('S'))).is_empty());
+        assert!(app.dialog.is_none());
         assert!(app.on_key(Key::plain(KeyCode::Char('v'))).is_empty());
         assert!(app.message.as_deref().unwrap().contains("no workspace yet"));
     }

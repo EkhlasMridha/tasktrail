@@ -80,6 +80,18 @@ function Invoke-Tool([scriptblock]$Block, [switch]$Quiet) {
 
 function Test-Command([string]$Name) { return [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
 
+# The version number: Cargo.toml's major.minor, and the number of commits as the patch, so
+# it goes up with every install of newer code (0.1.21, 0.1.22, ...). Empty without git.
+function Get-VersionNumber([string]$Dir) {
+    if (-not (Test-Command 'git')) { return '' }
+    $count = Invoke-Tool { git -C $Dir rev-list --count HEAD 2>$null }
+    if ($LASTEXITCODE -ne 0 -or -not $count) { return '' }
+    $line = Select-String -Path (Join-Path $Dir 'Cargo.toml') -Pattern '^version\s*=\s*"(\d+)\.(\d+)\.' | Select-Object -First 1
+    if (-not $line) { return '' }
+    $m = $line.Matches[0]
+    return "$($m.Groups[1].Value).$($m.Groups[2].Value).$count"
+}
+
 # Which build this is, for `tasktrail --version`: the git commit (with "+ local changes" when
 # the working tree has uncommitted edits) and when it was built.
 function Get-BuildStamp([string]$Dir) {
@@ -213,15 +225,17 @@ if ($From) {
     }
     Invoke-Tool { rustup toolchain install $Toolchain --profile minimal } -Quiet
     $stamp = Get-BuildStamp $PSScriptRoot
-    Write-Note "compiling $stamp (the first build takes a few minutes)..."
+    $number = Get-VersionNumber $PSScriptRoot
+    Write-Note "compiling $number, $stamp (the first build takes a few minutes)..."
     Push-Location $PSScriptRoot
-    # The programs read the stamp while they compile (tasktrail_core::version).
+    # The programs read these while they compile (tasktrail_core::version).
     $env:TASKTRAIL_BUILD = $stamp
+    if ($number) { $env:TASKTRAIL_VERSION = $number }
     try {
         Invoke-Tool { cargo "+$Toolchain" build --release --locked -p tasktrail-tui -p tasktrail-daemon }
         if ($LASTEXITCODE -ne 0) { throw 'The build failed (see the errors above).' }
     } finally {
-        Remove-Item Env:TASKTRAIL_BUILD -ErrorAction SilentlyContinue
+        Remove-Item Env:TASKTRAIL_BUILD, Env:TASKTRAIL_VERSION -ErrorAction SilentlyContinue
         Pop-Location
     }
     $sourceDir = Join-Path $PSScriptRoot 'target\release'

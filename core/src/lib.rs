@@ -11,9 +11,16 @@ pub mod repo;
 pub mod settings;
 pub mod store;
 
-/// TaskTrail's version and which build this is: `0.1.0 (build 3f2a9c1, 2026-12-14 10:32)`.
-/// The installer stamps the build (`TASKTRAIL_BUILD`: the git commit, whether it had local
+/// TaskTrail's version number: `0.1.<commits>`, which the installer works out from git
+/// (`TASKTRAIL_VERSION`), so it goes up with every install of newer code. A plain
+/// `cargo build` has Cargo.toml's version.
+pub fn version_number() -> &'static str {
+    option_env!("TASKTRAIL_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+/// The version and which build this is: `0.1.21 (build 3f2a9c1, 2026-12-14 10:32)`. The
+/// installer stamps the build (`TASKTRAIL_BUILD`: the git commit, whether it had local
 /// changes, when it was built); a plain `cargo build` is a "dev build".
 pub fn version() -> String {
-    format!("{} ({})", env!("CARGO_PKG_VERSION"), option_env!("TASKTRAIL_BUILD").unwrap_or("dev build"))
+    format!("{} ({})", version_number(), option_env!("TASKTRAIL_BUILD").unwrap_or("dev build"))
 }

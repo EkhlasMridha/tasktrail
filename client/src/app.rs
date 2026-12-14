@@ -552,6 +552,13 @@ impl App {
         let shift = key.mods.shift;
         let row = self.row(self.col);
         let len = cols[self.col].cards.len();
+        // A destination column's own key, then the card keys (the same as in the card view).
+        if key.code == KeyCode::Char('S') && cols[self.col].kind == ColumnKind::Destination {
+            return self.open_status_rule();
+        }
+        if let Some(out) = self.on_key_card_action(key) {
+            return out;
+        }
         match key.code {
             KeyCode::Char('q') => return vec![Effect::Quit],
             KeyCode::Char('?') => self.dialog = Some(Dialog::Help { scroll: 0 }),
@@ -600,28 +607,9 @@ impl App {
                     self.moving = Some(Moving { card, target: self.col });
                 }
             }
-            KeyCode::Char('w') => {
-                if let Some(card) = self.selected_card() {
-                    return self.open_work(card);
-                }
-            }
-            KeyCode::Char('c') => {
-                if let Some(card) = self.selected_card() {
-                    return self.agent_key(card);
-                }
-            }
-            KeyCode::Char('p') => {
-                if let Some(card) = self.selected_card() {
-                    return self.open_agent_panel(card, agents::PANEL_INSTRUCTION);
-                }
-            }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('f') => self.waiting_filter(),
             KeyCode::Char('i') => self.open_fetch(),
-            // On a destination: what VivaOS does when work lands there; elsewhere the
-            // card's worktree in the editor.
-            KeyCode::Char('v') if cols[self.col].kind == ColumnKind::Destination => return self.open_status_rule(),
-            KeyCode::Char('v') => return self.on_key_workspace(key),
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
@@ -636,7 +624,7 @@ impl App {
                     self.message = Some("Planning, Work in Progress and Review always stay (z minimizes one): only columns you added can be removed.".into());
                 }
             }
-            KeyCode::Char('R') => {
+            KeyCode::Char('N') => {
                 let name = self.model().map(|m| m.meta.name.clone()).unwrap_or_default();
                 self.dialog = Some(Dialog::RenameProject { name: TextInput::new(&name) });
             }
@@ -760,7 +748,34 @@ impl App {
         self.dialog = Some(Dialog::ConfirmDelete { card, title });
     }
 
+    /// The keys that act on a card: the same on the board (the selected card) and in the
+    /// card view, so a key always means one thing. `None`: not a card key, or no card.
+    fn on_key_card_action(&mut self, key: Key) -> Option<Vec<Effect>> {
+        if key.mods.ctrl || key.mods.alt {
+            return None;
+        }
+        let KeyCode::Char(c) = key.code else { return None };
+        if !"cpMwrxovREXCADT".contains(c) {
+            return None;
+        }
+        let card = self.current_card()?;
+        Some(match c {
+            'c' => self.agent_key(card),
+            'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
+            'M' => self.pick_model(card),
+            'w' | 'r' | 'x' | 'o' | 'v' => self.on_key_workspace(key),
+            'R' => self.open_resolver(card),
+            'E' | 'C' | 'X' => self.on_key_merge(key),
+            'A' => self.open_also(card),
+            'D' => self.ask_clean_up(card),
+            _ => self.open_make_task(card),
+        })
+    }
+
     fn on_key_card(&mut self, key: Key) -> Vec<Effect> {
+        if let Some(out) = self.on_key_card_action(key) {
+            return out;
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
                 self.screen = Screen::Board;
@@ -774,55 +789,13 @@ impl App {
                     self.moving = Some(Moving { card: view.id, target: self.col });
                 }
             }
-            KeyCode::Char('w' | 'r' | 'x' | 'o' | 'v' | 'l') => return self.on_key_workspace(key),
-            KeyCode::Char('R') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.open_resolver(id);
-                }
-            }
-            KeyCode::Char('E' | 'C' | 'X') => return self.on_key_merge(key),
+            // The dev server's output: `l` is "next column" on the board, so only here.
+            KeyCode::Char('l') => return self.on_key_workspace(key),
             KeyCode::Char('F') => return self.refresh(),
-            KeyCode::Char('c') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.agent_key(id);
-                }
-            }
-            KeyCode::Char('p') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.open_agent_panel(id, agents::PANEL_INSTRUCTION);
-                }
-            }
-            KeyCode::Char('M') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.pick_model(id);
-                }
-            }
             KeyCode::Char('L') => {
                 if let Some(view) = &self.card {
                     let id = view.id.clone();
                     return self.commit_and_log(id);
-                }
-            }
-            KeyCode::Char('T') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.open_make_task(id);
-                }
-            }
-            KeyCode::Char('A') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.open_also(id);
-                }
-            }
-            KeyCode::Char('D') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.ask_clean_up(id);
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -1253,7 +1226,7 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
-            Screen::Card => "c agent · p prompt · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R resolve · E editor · C commit · X cancel merge · Esc back",
+            Screen::Card => "p prompt · c agent · M model · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1279,39 +1252,55 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
         ("Enter", "open the card"),
         ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
-        ("f  (destination column)", "what is in this branch but not yet in the next stage's (again: clear)"),
-        ("a", "agent sessions (Claude in a live window)"),
+        ("a", "agent sessions (every agent, live)"),
         ("s", "settings: this project, all projects, linked groups"),
         ("?", "this help"),
         ("q", "quit (agents keep running)"),
     ]),
-    ("Tasks", &[
+    ("Tasks  (the selected card, on the board or in its view)", &[
         ("n", "new local task"),
         ("e", "edit the card's title and story"),
         ("m, then ← → and Enter", "move the card to another column (or m then 1-9)"),
-        ("Shift+← → / H L", "move the card to the next column"),
+        ("Shift+← → / H L", "move the card to the previous / next column"),
         ("Shift+↑ ↓ / K J", "move the card up / down in its column"),
         ("d", "delete the card"),
-        ("D  (card)", "clean up a finished task: worktrees, local branches, port block"),
+        ("D", "clean up a finished task: worktrees, local branches, port block"),
     ]),
-    ("Columns", &[
+    ("Agents", &[
+        ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
+        ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; prompt; Enter runs)"),
+        ("M", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
+        ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting or starting it again moves it back"),
+        ("L  (card view)", "Commit & log: the project's log action (/commit-log) in the Worker"),
+        ("Ctrl+]", "leave an agent's terminal"),
+    ]),
+    ("Branch & dev server", &[
+        ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment)"),
+        ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
+        ("r / x", "run / stop the task's dev server"),
+        ("o", "open the task's dev server in the browser"),
+        ("l  (card view)", "show the dev server's output"),
+        ("A", "also open the branch in other projects of the linked group (same ports)"),
+    ]),
+    ("Merging", &[
+        ("move to a destination", "merges the task branch there (locally, never pushed)"),
+        ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
+        ("R", "resolve an open merge's conflicts in the built-in resolver (1-4 keep a side, v lines, e edit, c Claude, s commit)"),
+        ("E / C / X", "an open merge: open it in the editor / commit it / cancel it"),
+        ("F", "fetch, then check which branches each task is in (pushed, found)"),
+        ("f  (destination column)", "what is in this branch but not yet in the next stage's (again: clear)"),
+    ]),
+    ("Columns & project", &[
         ("b / +", "add a column: a branch of the repo (moving a card there merges it) or a regular one"),
         ("B", "remove the selected column (only ones you added, and only when empty)"),
         ("z", "minimize the selected column to a thin strip, or open it again (Enter opens it too)"),
-        ("R", "rename the project"),
+        ("N", "rename the project"),
         ("F5", "reload the project"),
     ]),
-    ("Branches & agents", &[
-        ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment)"),
-        ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting it again moves it back. Move cards there by hand too"),
-        ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; prompt; Enter runs)"),
-        ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
-        ("M  (card)", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
-        ("r / x  (card)", "run / stop the task's dev server"),
-        ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
-        ("v  (board)", "open the selected card's worktree in the editor (click ⎇ on a Work in Progress or Review card too)"),
-        ("A  (card)", "also open the branch in other projects of the linked group (same ports)"),
-        ("L  (card)", "Commit & log: the project's log action (/commit-log) in the Worker"),
+    ("VivaOS", &[
+        ("i", "import: search VivaOS by code or title, then load the card you pick onto Planning"),
+        ("T", "make the local task a VivaOS story"),
+        ("S  (destination column)", "the status cards move to when work lands on this branch"),
     ]),
     ("Mouse", &[
         ("click", "select a card, column, row, tab or field; key chips in the bars act as their key"),
@@ -1321,18 +1310,6 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("− on a column", "minimize it; click the thin strip to open it again"),
         ("◆ TaskTrail / waiting", "back to the board / the agent sessions"),
         ("Shift+drag", "select text to copy (the terminal's own selection)"),
-    ]),
-    ("Merging", &[
-        ("move to a destination", "merges the task branch there (locally, never pushed)"),
-        ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
-        ("R  (card)", "open merge with conflicts: the built-in resolver (1-4 keep a side, v lines, e edit, c Claude, s commit)"),
-        ("E / C / X  (card)", "open merge: open it in the editor / commit it / cancel it"),
-        ("F", "fetch, then check which branches each task is in (pushed, found)"),
-    ]),
-    ("VivaOS", &[
-        ("i", "search VivaOS by code or title, then load the card you pick onto Planning"),
-        ("v  (destination column)", "the status cards move to when work lands here"),
-        ("T  (card)", "make the local task a VivaOS story"),
     ]),
 ];
 
@@ -1505,6 +1482,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn card_keys_work_on_the_board_as_in_the_card_view() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let a = app.selected_card().unwrap();
+        // No workspace yet: the dev server keys say why, on the board as in the card view.
+        assert!(app.on_key(key('r')).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("no workspace yet")), "{:?}", app.message);
+        with_workspace(&mut app, &mut p, &a);
+        assert!(matches!(sent(&app.on_key(key('r')))[..], [ClientMsg::RunDev { card, .. }] if *card == a));
+        assert!(matches!(sent(&app.on_key(key('x')))[..], [ClientMsg::StopDev { .. }]));
+        // M: the model list of the card's agent; C: an open merge, which it has none of.
+        app.on_key(key('M'));
+        assert!(matches!(app.dialog, Some(Dialog::PickModel { .. }) | Some(Dialog::Agent(_))), "{:?}", app.dialog);
+        app.dialog = None;
+        assert!(app.on_key(key('C')).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("no open merge")), "{:?}", app.message);
+        // Ctrl+R is not r.
+        let ctrl_r = Key { code: KeyCode::Char('r'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
+        assert!(app.on_key(ctrl_r).is_empty());
+    }
+
+    #[test]
     fn move_mode_picks_a_board() {
         let (mut app, mut p) = open_app(&["a"]);
         let a = app.selected_card().unwrap();
@@ -1601,7 +1599,7 @@ pub(crate) mod tests {
     #[test]
     fn renaming_the_project() {
         let (mut app, p) = open_app(&[]);
-        app.on_key(Key::plain(KeyCode::Char('R')));
+        app.on_key(Key::plain(KeyCode::Char('N')));
         for _ in 0.."repo".len() {
             app.on_key(Key::plain(KeyCode::Backspace));
         }
