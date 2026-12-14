@@ -298,6 +298,7 @@ impl App {
             }
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
             Some(Dialog::MakeTask(f)) => f.field = i.min(1),
+            Some(Dialog::LogWork(f)) => f.field = i.min(1),
             Some(Dialog::Fetch(f)) => f.in_list = false,
             Some(Dialog::Agent(f)) => match f.editor.as_mut() {
                 Some(e) => e.field = i.min(super::agents::EDIT_TEXT),
@@ -339,7 +340,7 @@ impl App {
 
 /// Dialogs a click outside closes; ones with typed text stay, so nothing typed is lost.
 fn closes_on_outside_click(d: &Dialog) -> bool {
-    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_))
+    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_))
 }
 
 #[cfg(test)]

@@ -169,11 +169,13 @@ Planning ──► Work in Progress ◄──► Review ──► destination br
 
 1. **Plan.** In Planning, prepare the card's prompt and run the **Planner**. The Planner reads the code and writes a plan without changing anything. Talk to it to refine the plan.
 2. **Start the work.** Moving the card to Work in Progress the first time asks where the task works:
-   - **New branch:** pick a source branch (the most stable branch the task will reach is suggested), an environment and a name. TaskTrail creates the branch and a worktree.
+   - **New branch + worktree:** pick the branch to start from (your own checked-out branch is tagged *your checkout*), then the prefix and environment. The part after `@` is the task number, so TK-0084 becomes `feature/dev@tk-0084`. TaskTrail creates the branch and a worktree; your checkout is left as it is.
    - **Existing branch:** pick a branch that already exists.
 
-   The Planner stops and the **Worker** starts on the plan, inside the worktree.
-3. **Review.** When the Worker finishes its turn, the card moves to **Review** by itself. If you answer the Worker, or start it again, the card goes back to **Work in Progress**. You can also move cards between these two columns yourself.
+   The Planner stops and the **Worker** starts on the plan, inside the worktree. The card shows each step: creating the worktree, then *starting* until the Worker shows its first sign of work, then working.
+
+   **`W`** (quick start) does all of this in one key, with the source, prefix and environment you used last time. It asks only when it can't: the first time in a project, or when that branch name is taken.
+3. **Review.** When the Worker finishes its turn, the card moves to **Review** by itself, and the project's checks run in the worktree (see [Checks](#checks)). If you answer the Worker, or start it again, the card goes back to **Work in Progress**. You can also move cards between these two columns yourself.
 4. **Merge.** Move the card onto a destination branch column to merge its branch there.
 
 > **Note:** Once a task has its branch, it can't return to Planning. Move it to Review instead. A task that never got a branch can move anywhere.
@@ -211,6 +213,18 @@ A card is **● ready** once its prompt has been saved with a template and the c
 - **`M`** changes the model of the card's agent. The choice also becomes that provider's default for the role.
 - Starting an agent that has run before **resumes its earlier conversation**, as long as the provider and model are the same.
 - When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
+- **Honest statuses.** An agent shows **◌ starting** until its first hook event, not *working*. If it shows nothing within 90 seconds (for example, it never got its prompt), or a working agent shows nothing for 15 minutes, the card shows **⚠ no activity** and a notification appears. **`c`** opens the agent to see why.
+- **The Worker's brief** is the plan with the original story below it. For a VivaOS card, the Worker and the Planner are also told to read the card's screenshots, attachments and latest comments with their VivaOS tools.
+- **Notifications** come in three kinds, each of which can be turned off under **Settings → All projects**: *needs you*, *finished* (with the checks' result) and *problems* (an agent didn't start, went quiet or failed, or the checks failed). None appears for the session you're looking at.
+
+#### Checks
+
+Set **Settings → This project → Check command** (`checks.command`) to what should pass before you review, for example `npm run lint && npx tsc --noEmit`. When the Worker finishes a turn:
+
+- The command runs in the task's worktree, and the card shows the result with the size of the change: **✓ 7f +210 −40**, or **✗ checks**. `{base}` in the command is replaced with where the task started.
+- A failure goes back to the Worker as its next prompt, pointing at the output in the card's `checks.log`, up to `checks.retries` times in a row (default 2). After that, the card waits in Review with the failure on it.
+- Without a check command, the card still shows the size of the change.
+- **`V`** runs the checks again by hand. The card view (**Enter**) shows the last lines of a failure.
 
 ### AI providers
 
@@ -236,7 +250,8 @@ TaskTrail's built-in setup prepares each task's worktree:
 - **Env files** are copied from your main checkout. The task's environment file (`.env.local.{env}`) is used, falling back to `.env.local`.
 - **Ports:** each task gets its own port block, and localhost URLs in its env files are rewritten to use it. Two tasks can run their dev servers side by side.
 - **Dev server:** **`r`** starts it and **`x`** stops it. **`l`** shows its output and **`o`** opens it in the browser.
-- **Editor:** **`v`** opens the task's worktree in your editor.
+- **Editor:** **`v`** opens the task's worktree in your editor. If the editor command fails (for example, it isn't on `PATH`), TaskTrail says so.
+- **Missing worktrees:** if a task's worktree folder is deleted, its card shows **⚠ worktree folder gone**. **`w`** makes it again from the task's branch, keeping where the task started.
 - **Linked groups:** apps that call each other in local development, such as a frontend and its API, can be grouped so their tasks point at each other's ports. **`A`** opens the same branch in the other projects of the group.
 
 Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script, or a plain `git worktree` (see `setup.provider` under [Configuration](#configuration)).
@@ -256,6 +271,7 @@ Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos
 - **`i`** searches VivaOS by code or title, then loads the chosen card onto Planning.
 - **`T`** turns a local task into a VivaOS story.
 - **`S`** on a destination column sets the status cards move to when work lands on that branch.
+- **`U`** logs time on the card's VivaOS task. TaskTrail adds up the time the card's agents spent working and suggests what isn't logged yet, rounded up to 5 minutes. Change the time or the note, then **Enter** logs it. The card view shows the agent time and how much is logged.
 
 ## Keyboard reference
 
@@ -293,6 +309,8 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `p` | Prepare the card's prompt |
 | `c` | Open the card's agent, or the Run agent panel |
 | `M` | Change the model of the card's agent |
+| `V` | Run the project's checks in the worktree |
+| `U` | Log time on the VivaOS task (the agents' unlogged time is suggested) |
 | `L` (card view) | Commit & log: the project's log action, run in the Worker |
 | `Ctrl+]` | Leave an agent's terminal |
 
@@ -300,7 +318,8 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 
 | Key | Action |
 |---|---|
-| `w` | The card's branch and worktree |
+| `w` | The card's branch and worktree; makes a missing worktree again |
+| `W` | Quick start: new branch, worktree and Worker with last time's choices |
 | `v` | Open the card's worktree in the editor |
 | `r` / `x` | Run / stop the task's dev server |
 | `o` | Open the task's dev server in the browser |
@@ -394,6 +413,8 @@ tasktrail config show
 | `install` | — | Run once in a new worktree, before the dev server. Example: `"yarn install"`. |
 | `commit.tag` | `#{id}: ` | Prefix added to commit messages in a task's branch. |
 | `commit.log_action` | — | What **`L`** runs in the Worker, e.g. a `/commit-log` skill. |
+| `checks.command` | — | Runs in the worktree when the Worker finishes, e.g. `"npm run lint && npx tsc --noEmit"`. |
+| `checks.retries` | `2` | How many times in a row a failure goes back to the Worker (`0`: never). |
 | `adapter` | `none` | `none` for local tasks only, or `vivaos`. |
 
 ### Common global settings
@@ -407,6 +428,7 @@ tasktrail config show
 | `editor` | `code -n {path}` | The command that opens a worktree. |
 | `terminal` | `wt.exe -w new --` | The command that opens a new terminal window. |
 | `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
+| `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. |
 
 Examples:
 

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, Provider, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::settings::{Adapter, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
@@ -16,7 +16,7 @@ pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Longest line accepted from the other side, so a broken peer can't make us
 /// buffer without limit.
@@ -105,6 +105,10 @@ pub enum ClientMsg {
     RunDev { project: ProjectId, card: CardId },
     StopDev { project: ProjectId, card: CardId },
     OpenWorkspace { project: ProjectId, card: CardId, target: OpenTarget },
+    /// Make the card's worktree again from its branch, when its folder is gone.
+    RecreateWorktree { project: ProjectId, card: CardId },
+    /// Run the project's checks in the card's worktree now (as when the Worker finishes).
+    RunChecks { project: ProjectId, card: CardId },
 
     // --- card agents (build step 5) ---
     /// Start the card's agent for the role, resume it, or return the running one
@@ -144,6 +148,8 @@ pub enum ClientMsg {
     MakeTrackerTask { project: ProjectId, card: CardId, tracker_project: String, status: String },
     /// "Commit & log": the project's log action, in the card's Worker or a short session.
     CommitAndLog { project: ProjectId, card: CardId, cols: u16, rows: u16 },
+    /// Log time on the card's VivaOS task (suggested from its agents' working time).
+    LogWork { project: ProjectId, card: CardId, minutes: u32, note: String },
     /// The VivaOS status rules of the project's destination branches.
     GetStatusRules { project: ProjectId },
     /// Set (or with `None` remove) one destination branch's status rule.

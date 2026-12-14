@@ -29,12 +29,21 @@ pub enum WorkEvent {
         project: ProjectId,
         card: CardId,
         prefix: Option<String>,
-        /// A merged card going back to Work in Progress (Step 7: reopen).
-        reopen: bool,
+        /// The source branch of a new branch, remembered for next time.
+        source: Option<String>,
+        /// Why the worktree was made again, if it was: a merged card going back to Work in
+        /// Progress (Step 7), or a worktree folder that went missing.
+        remade: Option<Remade>,
         result: Result<(Workspace, Vec<String>), String>,
     },
     DevReady { client: ClientId, project: ProjectId, card: CardId, result: Result<DevPlan, String> },
     Notice { client: ClientId, text: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remade {
+    Reopen,
+    Missing,
 }
 
 pub struct DevPlan {
@@ -58,6 +67,11 @@ impl Daemon {
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
             ClientMsg::OpenWorkspace { project, card, target } => self.open_workspace(client, &project, &card, target),
+            ClientMsg::RecreateWorktree { project, card } => self.remake(client, &project, &card, Remade::Missing),
+            ClientMsg::RunChecks { project, card } => {
+                self.check_retries.remove(&format!("{project}/{card}"));
+                self.run_checks(Some(client), &project, &card, false)
+            }
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -103,6 +117,16 @@ impl Daemon {
         c.workspace.clone().with_context(|| format!("{card} has no workspace yet: move it to Work in Progress first"))
     }
 
+    /// The card's workspace, with its folder there to work in.
+    pub(crate) fn ready_workspace(&mut self, project: &str, card: &str) -> Result<Workspace> {
+        let ws = self.card_workspace(project, card)?;
+        if !std::path::Path::new(&ws.worktree).exists() {
+            self.check_worktrees(project);
+            bail!("{card}'s worktree folder {} is gone: w makes it again from {}", ws.worktree, ws.branch);
+        }
+        Ok(ws)
+    }
+
     fn get_branches(&mut self, client: ClientId, project: ProjectId, card: CardId) -> Result<()> {
         let (ctx, destinations, mut linked) = self.work_ctx(&project)?;
         linked.retain(|_, c| *c != card);
@@ -142,9 +166,9 @@ impl Daemon {
                 return Err(e);
             }
         };
-        let (choice, prefix) = match choice {
-            WorkChoice::New { source, branch, prefix } => (Choice::New { source, branch }, Some(prefix)),
-            WorkChoice::Existing { branch, use_primary } => (Choice::Existing { branch, use_primary }, None),
+        let (choice, prefix, source) = match choice {
+            WorkChoice::New { source, branch, prefix } => (Choice::New { source: source.clone(), branch }, Some(prefix), Some(source)),
+            WorkChoice::Existing { branch, use_primary } => (Choice::Existing { branch, use_primary }, None, None),
         };
         let events = self.events.clone();
         let tasktrail_exe = tasktrail_core::paths::sibling_exe("tasktrail");
@@ -177,7 +201,7 @@ impl Daemon {
                 (ws, notes)
             });
             let result = result.map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, reopen: false, result }));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, source, remade: None, result }));
         });
         Ok(())
     }
@@ -185,6 +209,11 @@ impl Daemon {
     /// Reopen: a merged card goes back to Work in Progress. Its worktree, removed after
     /// the first merge, is made again from the task branch; the fork point stays.
     pub(crate) fn reopen(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
+        self.remake(client, project, card, Remade::Reopen)
+    }
+
+    /// Makes the card's worktree again from its branch (the fork point stays).
+    fn remake(&mut self, client: ClientId, project: &str, card: &str, why: Remade) -> Result<()> {
         let old = self.card_workspace(project, card)?;
         if !self.busy.insert(key(project, card)) {
             bail!("{card}'s workspace is already being made");
@@ -203,6 +232,11 @@ impl Daemon {
             let mut progress = |text: &str| {
                 let _ = events.blocking_send(Event::Work(WorkEvent::Progress { client, project: project.clone(), card: card.clone(), text: text.to_string() }));
             };
+            // A folder deleted by hand is still in git's list until pruned: the worktree
+            // would look made already.
+            if let Err(e) = tasktrail_core::proc::git(&ctx.primary, &["worktree", "prune"]) {
+                warn!("git worktree prune: {e:#}");
+            }
             let choice = Choice::Existing { branch: old.branch.clone(), use_primary: false };
             let result = tasktrail_setup::start(&ctx, &choice, &destinations, &mut progress)
                 .map(|(mut ws, notes)| {
@@ -210,13 +244,13 @@ impl Daemon {
                     (ws, notes)
                 })
                 .map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix: None, reopen: true, result }));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix: None, source: None, remade: Some(why), result }));
         });
         Ok(())
     }
 
     fn run_dev(&mut self, client: ClientId, project: ProjectId, card: CardId) -> Result<()> {
-        let ws = self.card_workspace(&project, &card)?;
+        let ws = self.ready_workspace(&project, &card)?;
         if self.dev_session(&card).is_some() {
             bail!("{card}'s dev server is already running (l shows its output)");
         }
@@ -276,7 +310,7 @@ impl Daemon {
     }
 
     fn open_workspace(&mut self, client: ClientId, project: &str, card: &str, target: OpenTarget) -> Result<()> {
-        let ws = self.card_workspace(project, card)?;
+        let ws = self.ready_workspace(project, card)?;
         match target {
             OpenTarget::Browser => {
                 let url = ws.url().context("this task has no port")?;
@@ -315,10 +349,10 @@ impl Daemon {
                 self.send(client, &DaemonMsg::WorkProgress { project, card, text })
             }
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
-            WorkEvent::Started { client, project, card, prefix, reopen, result } => {
+            WorkEvent::Started { client, project, card, prefix, source, remade, result } => {
                 self.busy.remove(&key(&project, &card));
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|(ws, notes)| {
-                    self.adopt_workspace(&project, &card, ws, prefix, reopen)?;
+                    self.adopt_workspace(&project, &card, ws, prefix, source, remade)?;
                     Ok(notes)
                 });
                 match outcome {
@@ -336,7 +370,7 @@ impl Daemon {
     }
 
     /// Saves a new workspace on the card; a card in Planning moves to Work in Progress.
-    fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>, reopen: bool) -> Result<()> {
+    fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>, source: Option<String>, remade: Option<Remade>) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
@@ -353,16 +387,24 @@ impl Daemon {
             meta = m;
             moved = Some(p.state.board(&from).map(|b| b.name.clone()).unwrap_or(from));
         }
-        let prefix_changed = prefix.is_some() && prefix != p.state.meta.last_prefix;
-        if prefix_changed {
+        // A new branch's choices are offered first next time, and used by quick start.
+        let before = p.state.meta.clone();
+        if prefix.is_some() {
             p.state.meta.last_prefix = prefix;
+            p.state.meta.last_source = source;
+            p.state.meta.last_env = meta.workspace.as_ref().and_then(|w| w.env.clone());
+        }
+        let prefix_changed = p.state.meta != before;
+        if prefix_changed {
             store.save_meta(&p.state.meta)?;
         }
         store.save_card(project, &meta)?;
         store.save_boards(&p.state)?;
         timeline(&store, project, card, at, "workspace", &summary);
-        if reopen {
-            timeline(&store, project, card, at, "reopened", "back to Work in Progress; the worktree was made again from the task branch");
+        match remade {
+            Some(Remade::Reopen) => timeline(&store, project, card, at, "reopened", "back to Work in Progress; the worktree was made again from the task branch"),
+            Some(Remade::Missing) => timeline(&store, project, card, at, "workspace", "the worktree folder was gone: made again from the task branch"),
+            None => {}
         }
         if let Some(from) = &moved {
             timeline(&store, project, card, at, "moved", &format!("{from} → Work in Progress"));

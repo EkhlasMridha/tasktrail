@@ -125,6 +125,8 @@ pub enum Dialog {
         other: Vec<tasktrail_proto::CommitLine>,
         index: usize,
     },
+    /// Logging time on the card's tracker task (`U`).
+    LogWork(Box<crate::worklog::LogForm>),
     /// The keys, grouped; `scroll` is the first line shown.
     Help { scroll: u16 },
 }
@@ -186,6 +188,8 @@ pub struct App {
     pub providers: Option<Vec<tasktrail_proto::ProviderInfo>>,
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
+    /// Quick start (`W`) waiting for the branches, with no dialog shown.
+    pub quick_form: Option<Box<crate::work::WorkForm>>,
     /// Work in flight per card, shown on its tile.
     pub busy: std::collections::HashMap<CardId, busy::Busy>,
     /// VivaOS cards being loaded onto Planning.
@@ -403,13 +407,7 @@ impl App {
                     }
                 }
             }
-            DaemonMsg::Branches { card, list, .. } => {
-                if let Some(Dialog::Work(form)) = &mut self.dialog {
-                    if form.card == card {
-                        form.list = Some(list);
-                    }
-                }
-            }
+            DaemonMsg::Branches { card, list, .. } => effects.extend(self.on_branches(card, list)),
             // Shown on the card's tile.
             DaemonMsg::WorkProgress { .. } => {}
             DaemonMsg::WorkDone { card, notes, .. } => {
@@ -755,7 +753,7 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpMwrxovREXCADT".contains(c) {
+        if !"cpMwWrxovVREXCADTU".contains(c) {
             return None;
         }
         let card = self.current_card()?;
@@ -763,7 +761,8 @@ impl App {
             'c' => self.agent_key(card),
             'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
             'M' => self.pick_model(card),
-            'w' | 'r' | 'x' | 'o' | 'v' => self.on_key_workspace(key),
+            'w' | 'W' | 'r' | 'x' | 'o' | 'v' | 'V' => self.on_key_workspace(key),
+            'U' => self.open_log_work(card),
             'R' => self.open_resolver(card),
             'E' | 'C' | 'X' => self.on_key_merge(key),
             'A' => self.open_also(card),
@@ -881,6 +880,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Work(_))) {
             return self.on_key_work_dialog(key);
         }
+        if matches!(self.dialog, Some(Dialog::LogWork(_))) {
+            return self.on_key_log_work(key);
+        }
         if matches!(self.dialog, Some(Dialog::PickModel { .. })) {
             return self.on_key_model_dialog(key);
         }
@@ -898,7 +900,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1203,6 +1205,7 @@ impl App {
             Some(Dialog::Fetch(_)) => return "type a code (ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
+            Some(Dialog::LogWork(_)) => return "Tab time · note · Enter log it in VivaOS · Esc cancel",
             Some(Dialog::Agent(f)) if f.editor.as_ref().is_some_and(|e| e.field == agents::EDIT_KIND) => return "←→ stories · issues · both · Tab next · Ctrl+S save the template · Esc back",
             Some(Dialog::Agent(f)) if f.editor.is_some() => return "Tab name · for · text · Ctrl+S save the template · Esc back",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_INSTRUCTION => return "your own words, first in the prompt (optional) · Tab template · Ctrl+S save prompt · Ctrl+R run · Esc cancel",
@@ -1276,11 +1279,15 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; prompt; Enter runs)"),
         ("M", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
         ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting or starting it again moves it back"),
+        ("◌ / ⚠ on a card", "starting: the agent runs but hasn't shown work yet; no activity: it didn't start or went quiet (c opens it)"),
+        ("V", "run the project's checks in the worktree (they also run when the Worker finishes; a failure goes back to it)"),
+        ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
         ("L  (card view)", "Commit & log: the project's log action (/commit-log) in the Worker"),
         ("Ctrl+]", "leave an agent's terminal"),
     ]),
     ("Branch & dev server", &[
-        ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment)"),
+        ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment); a worktree whose folder is gone is made again"),
+        ("W", "quick start: a new branch with last time's source, prefix and environment, its worktree, and the Worker, at once"),
         ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
         ("r / x", "run / stop the task's dev server"),
         ("o", "open the task's dev server in the browser"),
@@ -1367,6 +1374,8 @@ pub(crate) mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         for c in cards {
             p.create_card(c, 0).unwrap();
@@ -1420,6 +1429,7 @@ pub(crate) mod tests {
             installed: false,
             in_primary: false,
             created: false,
+            missing: false,
         };
         let meta = p.set_workspace(card, Some(ws), 0).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
@@ -1477,6 +1487,7 @@ pub(crate) mod tests {
             installed: false,
             in_primary: false,
             created: true,
+            missing: false,
         };
         p.set_workspace(&a, Some(ws), 0).unwrap();
         let (meta, _) = p.move_card(&a, "wip", None, 1).unwrap();

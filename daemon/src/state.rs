@@ -32,6 +32,10 @@ pub enum Event {
     Flush { session: SessionId },
     NotificationClicked { session: SessionId },
     IdleCheck { generation: u64 },
+    /// The watchdog's tick: stalled agents, missing worktrees.
+    Watchdog,
+    /// The checks after a Worker's turn finished (or ones run by hand).
+    Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
     ProjectFound { client: ClientId, path: String, found: crate::projects::Found },
     /// Workspace and dev server work finished (or moved on) off the event loop.
@@ -80,6 +84,10 @@ pub(crate) struct Session {
     /// What subscribers have been sent, to send only changed rows next time.
     sent: Vec<Line>,
     sent_cursor: Cursor,
+    /// The last hook event (or the start): how long an agent has shown no sign of work.
+    pub(crate) last_sign: Instant,
+    /// Since when it works, to add the time to its card.
+    pub(crate) working_since: Option<Instant>,
     flush_pending: bool,
     last_flush: Instant,
     subscribers: HashSet<ClientId>,
@@ -111,6 +119,9 @@ pub struct Daemon {
     next_session: u64,
     idle_generation: u64,
     started: Instant,
+    pub(crate) watch_ticks: u64,
+    /// Checks failures sent back to the Worker in a row, per `project/card`.
+    pub(crate) check_retries: HashMap<String, u32>,
 }
 
 impl Daemon {
@@ -133,12 +144,15 @@ impl Daemon {
             next_session: 1,
             idle_generation: 0,
             started: Instant::now(),
+            watch_ticks: 0,
+            check_retries: HashMap::new(),
         }
     }
 
     /// Runs until the daemon should exit.
     pub async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
         self.schedule_idle_check();
+        self.start_watchdog();
         while let Some(event) = rx.recv().await {
             if self.handle(event).is_break() {
                 break;
@@ -208,10 +222,14 @@ impl Daemon {
                     info!(session, code, "session exited");
                     // Dropping the pty closes ConPTY, which ends the reader thread.
                     s.pty = None;
-                    s.info.status = AgentStatus::Exited { code };
+                    let old = std::mem::replace(&mut s.info.status, AgentStatus::Exited { code });
                     let info = s.info.clone();
+                    self.agent_time(&session, &old);
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
                     self.on_agent_status(&session);
+                    if code != 0 && self.agent_links.contains_key(&session) && !self.stopped_agents.contains(&session) {
+                        self.toast(crate::watch::Toast::Problem, &session, &format!("The agent stopped with an error (exit code {code})"));
+                    }
                     if code == 0 && !self.stopped_agents.contains(&session) {
                         self.on_worker_turn(&session, crate::agents::Turn::Finished);
                     }
@@ -225,6 +243,8 @@ impl Daemon {
             Event::Tracker(event) => self.on_tracker_event(event),
             Event::Linked(event) => self.on_linked_event(event),
             Event::Providers(list) => self.on_providers(list),
+            Event::Watchdog => self.on_watchdog(),
+            Event::Checked(done) => self.on_checked(done),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");
@@ -341,6 +361,13 @@ impl Daemon {
 
         let mut agent_session_id = None;
         let mut provider = None;
+        // A card agent given a prompt is "starting" until its first hook event; resumed
+        // without one, it waits for the user. Plain sessions show as working.
+        let status = match &agent {
+            Some(launch) if launch.prompt.is_some() && !launch.resume => AgentStatus::Starting,
+            Some(_) => AgentStatus::Idle,
+            None => AgentStatus::Working,
+        };
         let mut builder = match (cmd, agent) {
             (_, Some(launch)) => {
                 let b = crate::providers::command(&launch, &id)?;
@@ -392,7 +419,7 @@ impl Daemon {
                 info: SessionInfo {
                     id: id.clone(),
                     title,
-                    status: AgentStatus::Working,
+                    status,
                     last_event: None,
                     agent_session_id,
                     provider,
@@ -403,6 +430,8 @@ impl Daemon {
                 parser,
                 sent: Vec::new(),
                 sent_cursor: Cursor::default(),
+                last_sign: Instant::now(),
+                working_since: None,
                 flush_pending: false,
                 last_flush: Instant::now() - FLUSH_DELAY,
                 subscribers: HashSet::new(),
@@ -505,6 +534,8 @@ impl Daemon {
             return;
         };
         let mut notify_text = None;
+        let old = s.info.status.clone();
+        s.last_sign = Instant::now();
         match event {
             "Notification" => {
                 s.info.status = AgentStatus::WaitingForInput;
@@ -534,9 +565,18 @@ impl Daemon {
             }
             _ => {}
         }
+        // Any other sign of life ends "starting" and "no activity" (Codex's SessionStart
+        // comes before it reads the prompt, so it doesn't count).
+        if matches!(s.info.status, AgentStatus::Starting | AgentStatus::Stalled) && event != "SessionStart" {
+            s.info.status = AgentStatus::Working;
+        }
+        if old == AgentStatus::Stalled && s.info.status != AgentStatus::Stalled && !matches!(event, "Notification" | "PreToolUse" | "PermissionRequest") {
+            s.info.last_event = None;
+        }
         if event == "SessionStart" {
             self.learn_agent_session_id(session);
         }
+        self.agent_time(session, &old);
         let Some(s) = self.sessions.get(session) else { return };
         let info = s.info.clone();
         self.broadcast_ui(&DaemonMsg::SessionChanged { info: info.clone() });
@@ -548,15 +588,7 @@ impl Daemon {
         }
 
         if let Some(text) = notify_text {
-            if self.is_watched(session) {
-                info!(session, "notification skipped: the user is watching this session");
-            } else {
-                let events = self.events.clone();
-                let id = session.clone();
-                notify::show(&info.title, &text, move || {
-                    let _ = events.blocking_send(Event::NotificationClicked { session: id.clone() });
-                });
-            }
+            self.toast(crate::watch::Toast::NeedsYou, session, &text);
         }
     }
 

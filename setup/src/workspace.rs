@@ -141,6 +141,7 @@ pub fn start(
         installed: provider == SetupProvider::Worktrunk,
         in_primary,
         created,
+        missing: false,
     };
     progress("Setting up env files and ports…");
     notes.extend(refresh(ctx, &mut ws)?);

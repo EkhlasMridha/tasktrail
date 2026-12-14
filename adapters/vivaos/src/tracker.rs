@@ -50,6 +50,7 @@ const FETCH_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"str
 const SEARCH_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"project":{"type":"string"},"status":{"type":"string"}},"required":["code","title","project","status"]}},"error":{"type":"string"}},"required":["items"]}"#;
 /// Most search results shown.
 pub const SEARCH_LIMIT: usize = 20;
+const LOG_SCHEMA: &str = r#"{"type":"object","properties":{"logged":{"type":"boolean"},"error":{"type":"string"}},"required":["logged"]}"#;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"error":{"type":"string"}},"required":["code"]}"#;
 
 /// Reads a card from VivaOS.
@@ -121,6 +122,26 @@ pub fn create(claude: Command, dir: &Path, story: &NewStory, model: &str) -> Res
         bail!("Claude did not return a VivaOS code (got \"{code}\")");
     }
     Ok(code)
+}
+
+/// Logs `minutes` of work today on a VivaOS card, with `note` as its description.
+pub fn log_work(claude: Command, dir: &Path, code: &str, minutes: u32, note: &str, model: &str) -> Result<()> {
+    let code = code.trim().to_uppercase();
+    if !crate::is_code(&code) {
+        bail!("\"{code}\" is not a VivaOS code (like ST-0050)");
+    }
+    if minutes == 0 {
+        bail!("nothing to log: the time is zero");
+    }
+    let prompt = format!(
+        "Log {minutes} minutes of work for today on the VivaOS card {code} with vivaos_log_work, described as {note:?}. \
+         Log it once and change nothing else. Answer with logged set to true when it was logged."
+    );
+    let data = headless(claude, dir, &prompt, LOG_SCHEMA, &["mcp__vivaos__vivaos_log_work"], model)?;
+    if data.get("logged").and_then(Value::as_bool) != Some(true) {
+        bail!("VivaOS didn't confirm the worklog on {code}");
+    }
+    Ok(())
 }
 
 /// Added to every prompt, so a failing VivaOS tool reaches the user instead of an empty or prose answer.

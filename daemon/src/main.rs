@@ -19,6 +19,8 @@ mod linked;
 mod tracker;
 mod work;
 mod providers;
+mod watch;
+mod checks;
 
 use std::time::Duration;
 

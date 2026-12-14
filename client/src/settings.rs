@@ -54,6 +54,8 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     f("Git hooks during merges", "/merge/run_hooks", Kind::Bool, ""),
     f("Commit tag", "/commit/tag", Kind::Text, "put in front of commit messages; {id} is the task id"),
     f("Commit & log action", "/commit/log_action", Kind::OptText, "a command or a Claude skill (/name)"),
+    f("Check command", "/checks/command", Kind::OptText, "runs in the worktree when the Worker finishes, e.g. npm run lint && npx tsc --noEmit; {base} is where the task started"),
+    f("Check retries", "/checks/retries", Kind::Number, "a failure goes back to the Worker this many times in a row (0: never)"),
     f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "vivaos: fetch cards (i), NV- ids, status rules (v), make it a VivaOS task (T)"),
 ];
 
@@ -68,6 +70,9 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Fetcher model · Claude", "/models/fetcher", Kind::Text, "reads a tracker card (always Claude)"),
     f("Resolver model · Claude", "/models/resolver", Kind::Text, "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced"),
+    f("Notify: needs you", "/notifications/needs_you", Kind::Bool, "a Windows notification when an agent asks something or wants permission"),
+    f("Notify: finished", "/notifications/finished", Kind::Bool, "when a Worker finishes its turn (with the checks' result)"),
+    f("Notify: problems", "/notifications/problems", Kind::Bool, "when an agent doesn't start, goes quiet or fails, and when the checks fail"),
     f("Terminal", "/terminal", Kind::Text, "opens a new terminal window; the command is appended"),
     f("Port base", "/ports/base", Kind::Number, "first port for groups that don't set their own"),
     f("Ports per group", "/ports/span", Kind::Number, "how many ports a group spans"),
@@ -289,6 +294,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         };
         let (name, repo) = repo_entry(&meta);
         assert_eq!((name.as_str(), repo.remote.as_str(), repo.paths[0].as_str()), ("my-app", "my-app", "D:/code/my-app"));

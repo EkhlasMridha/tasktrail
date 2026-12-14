@@ -92,6 +92,9 @@ impl ProjectState {
             instruction: None,
             template: None,
             prompt_ready: false,
+            checks: None,
+            worked_secs: 0,
+            logged_secs: 0,
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());
@@ -349,6 +352,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         })
     }
 
@@ -391,6 +396,7 @@ mod tests {
             installed: false,
             in_primary: false,
             created: true,
+            missing: false,
         });
         let e = p.move_card(&c.id, PLANNING, None, 3).unwrap_err();
         assert!(e.to_string().contains("Review"), "{e}");

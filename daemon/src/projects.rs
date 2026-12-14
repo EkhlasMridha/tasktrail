@@ -67,6 +67,7 @@ impl Daemon {
             | ClientMsg::FetchCard { .. }
             | ClientMsg::MakeTrackerTask { .. }
             | ClientMsg::CommitAndLog { .. }
+            | ClientMsg::LogWork { .. }
             | ClientMsg::GetStatusRules { .. }
             | ClientMsg::SaveStatusRule { .. }) => {
                 self.on_tracker_message(client, msg);
@@ -85,7 +86,9 @@ impl Daemon {
             | ClientMsg::StartWork { .. }
             | ClientMsg::RunDev { .. }
             | ClientMsg::StopDev { .. }
-            | ClientMsg::OpenWorkspace { .. }) => {
+            | ClientMsg::OpenWorkspace { .. }
+            | ClientMsg::RecreateWorktree { .. }
+            | ClientMsg::RunChecks { .. }) => {
                 self.on_work_message(client, msg);
                 Ok(())
             }
@@ -220,6 +223,8 @@ impl Daemon {
                     cards: loaded.state.cards.values().cloned().collect(),
                 };
                 self.send(client, &DaemonMsg::ProjectOpened { project: view });
+                // Worktree folders deleted while it was closed show at once.
+                self.check_worktrees(&id);
                 // Which branches the cards are in, as git says now (no fetch: that's F).
                 if let Err(e) = self.refresh_placements(None, &id, false) {
                     warn!(project = id, "placements not checked: {e:#}");
@@ -457,6 +462,8 @@ fn meta_of(info: &repo::RepoInfo) -> ProjectMeta {
         profile: None,
         settings: Default::default(),
         last_prefix: None,
+        last_source: None,
+        last_env: None,
     }
 }
 

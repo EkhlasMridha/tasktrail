@@ -519,7 +519,34 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             if let Some(f) = &w.fork_point {
                 lines.push(row("started from", format!("{} at {}", f.branch, &f.commit[..f.commit.len().min(10)])));
             }
+            if w.missing {
+                lines.push(Line::styled(" ⚠ the worktree folder is gone: w makes it again from the branch", Style::default().fg(Color::Yellow)));
+            }
             lines.push(row("environment", w.env.clone().unwrap_or_else(|| "none (fallback env file)".into())));
+            if let Some(c) = &card.checks {
+                let size = format!("{} files, +{} −{}", c.files, c.added, c.removed);
+                let (text, color) = match c.state {
+                    tasktrail_proto::CheckState::Running => (format!("running… · {size}"), Color::Yellow),
+                    tasktrail_proto::CheckState::Passed => (format!("passed · {size}"), Color::Green),
+                    tasktrail_proto::CheckState::Failed => (format!("failed · {size} · V runs them again"), Color::Red),
+                    tasktrail_proto::CheckState::None => (format!("{size} (no check command: Settings → Check command)"), DIM),
+                };
+                lines.push(Line::from(vec![Span::styled(format!(" {:<13}", "checks"), Style::default().fg(DIM)), Span::styled(text, Style::default().fg(color))]));
+                for l in c.summary.lines() {
+                    lines.push(Line::styled(format!("   {}", clip(l, 110)), Style::default().fg(DIM)));
+                }
+            }
+            if card.worked_secs > 0 {
+                let unlogged = card.unlogged_secs();
+                let mut text = format!("{} working", tasktrail_proto::duration_text(card.worked_secs));
+                if card.logged_secs > 0 {
+                    text.push_str(&format!(" · {} logged", tasktrail_proto::duration_text(card.logged_secs)));
+                }
+                if unlogged > 0 && card.tracker.is_some() {
+                    text.push_str(" · U logs it");
+                }
+                lines.push(row("agent time", text));
+            }
             if let Some(url) = w.url() {
                 let state = match app.dev_session(&card.id) {
                     Some(_) => Span::styled("  running", Style::default().fg(Color::Green)),
@@ -840,6 +867,38 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             choice_hits(hits, rect, &choices);
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("Make it a VivaOS task")), rect);
+        }
+        Dialog::LogWork(f) => {
+            let field = |i: usize, label: &str, value: String| {
+                let on = f.field == i;
+                Line::from(vec![
+                    Span::styled(format!(" {label:<10}"), if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().fg(DIM) }),
+                    Span::styled(format!(" {value}{} ", if on { "▏" } else { "" }), if on { Style::default().bg(SELECTED_BG) } else { Style::default() }),
+                ])
+            };
+            let agents = if f.suggested == 0 {
+                "No agent time is unlogged on this card: type the time you spent.".to_string()
+            } else {
+                format!("Its agents worked {} that isn't logged yet; rounded up below.", tasktrail_client::worklog::duration_text(f.suggested))
+            };
+            let mut lines = vec![
+                Line::raw(format!(" Log time today on VivaOS {}.", f.code)),
+                Line::styled(format!(" {agents}"), Style::default().fg(DIM)),
+                Line::raw(""),
+                field(0, "Time", f.duration.text()),
+                field(1, "Note", f.note.text()),
+            ];
+            if let Some(p) = &f.problem {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(format!(" {p}"), Style::default().fg(Color::Red)));
+            }
+            let rect = centered(area, 76, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            for i in 0..2 {
+                hits.add(Rect { x: rect.x + 1, y: rect.y + 4 + i as u16, width: rect.width.saturating_sub(2), height: 1 }, Target::Field { index: i, step: 0 });
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Log work")), rect);
         }
         Dialog::MergeChoice { card, branch, own, other, index, .. } => {
             let short = |c: &tasktrail_proto::CommitLine| format!("   {} {}", &c.hash[..c.hash.len().min(8)], clip(&c.subject, 70));
@@ -1674,6 +1733,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.create_card("Login page", 0).unwrap();
         p.create_card("Sign up", 0).unwrap();
@@ -1715,6 +1776,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
         let c = p.create_card("Login page", 0).unwrap();
@@ -1767,6 +1830,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.add_destination("develop", Stage::Dev).unwrap();
         p.create_card("Login page", 0).unwrap();
@@ -1800,6 +1865,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.add_destination("develop", Stage::Dev).unwrap();
         p.create_card("Login page", 0).unwrap();
@@ -1869,6 +1936,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: Some("fix".into()),
+            last_source: None,
+            last_env: None,
         };
         let mut p = ProjectState::new(meta);
         let c = p.create_card("Login page", 0).unwrap();
@@ -1915,6 +1984,7 @@ mod tests {
             installed: false,
             in_primary: false,
             created: false,
+            missing: false,
         };
         let card = p.set_workspace(&c.id, Some(ws), 1).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: card.clone() });
@@ -1954,6 +2024,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.add_destination("develop", Stage::Dev).unwrap();
         p.add_destination("main", Stage::Staging).unwrap();
@@ -1994,6 +2066,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         let c = p.create_card("Login", 0).unwrap();
         let ws = tasktrail_proto::Workspace {
@@ -2008,6 +2082,7 @@ mod tests {
             installed: false,
             in_primary: false,
             created: true,
+            missing: false,
         };
         p.set_workspace(&c.id, Some(ws), 0).unwrap();
         p.move_card(&c.id, "wip", None, 1).unwrap();
@@ -2030,6 +2105,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         let c = p.create_card("Login", 0).unwrap();
         let card = p.cards.get_mut(&c.id).unwrap();
@@ -2064,6 +2141,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         let c = p.create_card("Login page with a remember-me box and a forgotten password link", 0).unwrap();
         let mut app = App::new(Some("/r".into()), None);
@@ -2140,6 +2219,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.meta.settings.adapter = Adapter::Vivaos;
         p.add_destination("dev", Stage::Dev).unwrap();
@@ -2191,6 +2272,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.add_destination("main", Stage::Staging).unwrap();
         let c = p.create_card("Login page", 0).unwrap();
@@ -2225,6 +2308,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.add_destination("main", Stage::Staging).unwrap();
         let c = p.create_card("Login page", 0).unwrap();
@@ -2279,6 +2364,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {

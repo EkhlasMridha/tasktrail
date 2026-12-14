@@ -136,6 +136,7 @@ mod tests {
             installed: false,
             in_primary: false,
             created: true,
+            missing: false,
         };
         let card = p.set_workspace(&id, Some(ws), 1).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card });

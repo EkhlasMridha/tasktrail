@@ -48,6 +48,19 @@ pub struct WorkForm {
     pub confirm_primary: bool,
     /// Why Enter did nothing.
     pub problem: Option<String>,
+    /// The choices made last time, picked when the branches arrive.
+    pub last_source: Option<String>,
+    pub last_env: Option<String>,
+    /// Quick start (`W`): submit as soon as the branches arrive, if nothing is wrong.
+    pub quick: bool,
+}
+
+/// What a new branch starts from by default: the choices made last time.
+#[derive(Debug, Clone, Default)]
+pub struct LastChoice<'a> {
+    pub prefix: Option<&'a str>,
+    pub source: Option<&'a str>,
+    pub env: Option<&'a str>,
 }
 
 pub enum FormResult {
@@ -58,7 +71,7 @@ pub enum FormResult {
 
 impl WorkForm {
     /// `code` is the task number: the branch's feature part, lower case like the rest.
-    pub fn new(card: CardId, code: &str, last_prefix: Option<&str>, pattern: &str) -> Self {
+    pub fn new(card: CardId, code: &str, last: LastChoice, pattern: &str) -> Self {
         WorkForm {
             card,
             tab: WorkTab::New,
@@ -67,13 +80,50 @@ impl WorkForm {
             field: NewField::Source,
             source_filter: TextInput::default(),
             source: 0,
-            prefix: TextInput::new(last_prefix.unwrap_or("feature")),
+            prefix: TextInput::new(last.prefix.unwrap_or("feature")),
             env: 0,
             feature: TextInput::new(&naming::feature_from(code)),
             filter: TextInput::default(),
             selected: 0,
             confirm_primary: false,
             problem: None,
+            last_source: last.source.map(str::to_string),
+            last_env: last.env.map(str::to_string),
+            quick: false,
+        }
+    }
+
+    /// The branches arrived: last time's source and environment are picked. On quick
+    /// start, the choice to submit at once, or why it can't be (the dialog then stays).
+    pub fn set_list(&mut self, list: BranchList) -> Option<Result<WorkChoice, String>> {
+        self.list = Some(list);
+        if let Some(i) = self.last_source.as_ref().and_then(|s| self.source_matches().iter().position(|m| *m == s)) {
+            self.source = i;
+        }
+        if let Some(i) = self.last_env.as_ref().and_then(|e| self.environments().iter().position(|m| m == e)) {
+            self.env = i;
+        }
+        if !self.quick {
+            return None;
+        }
+        self.quick = false;
+        if self.last_source.is_none() {
+            return Some(Err("no branch made here yet: pick its source once, W uses it from then on".into()));
+        }
+        if self.chosen_source() != self.last_source {
+            return Some(Err(format!("{} isn't a branch any more: pick the source", self.last_source.as_deref().unwrap_or_default())));
+        }
+        Some(match self.new_problem() {
+            Some(p) => Err(p),
+            None => Ok(self.new_choice()),
+        })
+    }
+
+    fn new_choice(&self) -> WorkChoice {
+        WorkChoice::New {
+            source: self.chosen_source().unwrap_or_default(),
+            branch: self.branch_name(),
+            prefix: self.prefix.text().trim().trim_end_matches('/').to_string(),
         }
     }
 
@@ -180,11 +230,7 @@ impl WorkForm {
                     self.problem = Some(p);
                     return FormResult::Stay;
                 }
-                return FormResult::Submit(WorkChoice::New {
-                    source: self.chosen_source().unwrap_or_default(),
-                    branch: self.branch_name(),
-                    prefix: self.prefix.text().trim().trim_end_matches('/').to_string(),
-                });
+                return FormResult::Submit(self.new_choice());
             }
             KeyCode::Left | KeyCode::Right if self.field == NewField::Env => {
                 let count = self.environments().len();
@@ -261,7 +307,7 @@ mod tests {
 
     #[test]
     fn new_branch_from_a_source() {
-        let mut f = WorkForm::new("TT-1".into(), "TK-0084", Some("fix"), "{prefix}/{env}@{feature}");
+        let mut f = WorkForm::new("TT-1".into(), "TK-0084", LastChoice { prefix: Some("fix"), ..Default::default() }, "{prefix}/{env}@{feature}");
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay), "nothing before the list arrives");
         f.list = Some(list());
         assert_eq!(f.branch_name(), "fix/dev@tk-0084", "the feature part is the task number");
@@ -283,7 +329,7 @@ mod tests {
 
     #[test]
     fn existing_branch_asks_before_the_primary_checkout() {
-        let mut f = WorkForm::new("TT-1".into(), "x", None, "{prefix}/{env}@{feature}");
+        let mut f = WorkForm::new("TT-1".into(), "x", LastChoice::default(), "{prefix}/{env}@{feature}");
         f.list = Some(list());
         press(&mut f, KeyCode::Tab);
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
@@ -291,7 +337,7 @@ mod tests {
         let FormResult::Submit(WorkChoice::Existing { branch, use_primary }) = press(&mut f, KeyCode::Enter) else { panic!() };
         assert_eq!((branch.as_str(), use_primary), ("main", true));
 
-        let mut f = WorkForm::new("TT-1".into(), "x", None, "{prefix}/{env}@{feature}");
+        let mut f = WorkForm::new("TT-1".into(), "x", LastChoice::default(), "{prefix}/{env}@{feature}");
         f.list = Some(list());
         press(&mut f, KeyCode::Tab);
         for c in "old".chars() {
@@ -302,8 +348,34 @@ mod tests {
     }
 
     #[test]
+    fn last_choices_are_picked_and_quick_start_submits() {
+        let last = LastChoice { prefix: Some("fix"), source: Some("main"), env: Some("stylent") };
+        let mut f = WorkForm::new("TT-1".into(), "TK-7", last.clone(), "{prefix}/{env}@{feature}");
+        assert!(f.set_list(list()).is_none(), "the dialog: nothing submitted");
+        assert_eq!((f.chosen_source().as_deref(), f.chosen_env().as_deref()), (Some("main"), Some("stylent")));
+
+        let mut f = WorkForm::new("TT-1".into(), "TK-7", last, "{prefix}/{env}@{feature}");
+        f.quick = true;
+        let Some(Ok(WorkChoice::New { source, branch, prefix })) = f.set_list(list()) else { panic!() };
+        assert_eq!((source.as_str(), branch.as_str(), prefix.as_str()), ("main", "fix/stylent@tk-7", "fix"));
+
+        // Never made a branch here: quick start can't guess the source.
+        let mut f = WorkForm::new("TT-1".into(), "TK-7", LastChoice::default(), "{prefix}/{env}@{feature}");
+        f.quick = true;
+        assert!(f.set_list(list()).unwrap().unwrap_err().contains("pick its source once"));
+        // The source is gone.
+        let mut f = WorkForm::new("TT-1".into(), "TK-7", LastChoice { source: Some("gone"), ..Default::default() }, "{prefix}/{env}@{feature}");
+        f.quick = true;
+        assert!(f.set_list(list()).unwrap().unwrap_err().contains("gone isn't a branch"));
+        // The branch exists already.
+        let mut f = WorkForm::new("TT-1".into(), "old", LastChoice { prefix: Some("feature"), source: Some("main"), env: Some("dev") }, "{prefix}/{env}@{feature}");
+        f.quick = true;
+        assert!(f.set_list(list()).unwrap().unwrap_err().contains("already exists"));
+    }
+
+    #[test]
     fn taken_names_are_refused() {
-        let mut f = WorkForm::new("TT-1".into(), "old", Some("feature"), "{prefix}/{env}@{feature}");
+        let mut f = WorkForm::new("TT-1".into(), "old", LastChoice { prefix: Some("feature"), ..Default::default() }, "{prefix}/{env}@{feature}");
         f.list = Some(list());
         f.field = NewField::Env;
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));

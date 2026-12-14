@@ -33,6 +33,26 @@ pub struct ProjectSettings {
     pub commit: CommitSettings,
     /// The tracker adapter: none (local tasks only) or VivaOS.
     pub adapter: Adapter,
+    /// Run in the worktree when the Worker finishes its turn.
+    pub checks: CheckSettings,
+}
+
+/// Checks run when the Worker finishes its turn: lint, type check, tests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CheckSettings {
+    /// Runs in the task's worktree; `{base}` is the branch the task started from. None:
+    /// no checks, only the size of the change is shown.
+    pub command: Option<String>,
+    /// A failure goes back to the Worker as its next prompt, at most this many times in a
+    /// row (0: never; the card then waits in Review with the failure on it).
+    pub retries: u32,
+}
+
+impl Default for CheckSettings {
+    fn default() -> Self {
+        CheckSettings { command: None, retries: 2 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +198,7 @@ impl Default for ProjectSettings {
             merge: MergeSettings::default(),
             commit: CommitSettings::default(),
             adapter: Adapter::None,
+            checks: CheckSettings::default(),
         }
     }
 }
@@ -262,6 +283,27 @@ pub struct GlobalSettings {
     /// The template an issue card starts with (by name).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_issue: Option<String>,
+    /// Which Windows notifications to show.
+    pub notifications: NotificationSettings,
+}
+
+/// Windows notifications, by what they are about. None is shown for a session the user
+/// is looking at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    /// An agent asks a question or wants permission.
+    pub needs_you: bool,
+    /// A Worker finished its turn; the checks passed.
+    pub finished: bool,
+    /// An agent didn't start, went quiet, or failed; the checks failed.
+    pub problems: bool,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        NotificationSettings { needs_you: true, finished: true, problems: true }
+    }
 }
 
 /// A named prompt template, for stories, issues or both.
@@ -372,6 +414,7 @@ impl Default for GlobalSettings {
             templates: Vec::new(),
             default_story: None,
             default_issue: None,
+            notifications: NotificationSettings::default(),
         }
     }
 }

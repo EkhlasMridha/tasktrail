@@ -13,3 +13,4 @@ pub mod settings;
 pub mod term;
 pub mod text;
 pub mod work;
+pub mod worklog;

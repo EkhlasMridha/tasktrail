@@ -30,6 +30,12 @@ pub struct ProjectMeta {
     /// The branch prefix picked last, offered first next time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prefix: Option<String>,
+    /// The source branch picked last for a new branch, offered first (and used by quick start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_source: Option<String>,
+    /// The environment picked last for a new branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_env: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +209,63 @@ pub struct CardMeta {
     /// ready on Planning.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_ready: bool,
+    /// The last checks run in the worktree when the Worker finished (or by hand).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
+    /// Seconds the card's agents spent working (from their hooks), all roles together.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub worked_secs: u64,
+    /// Of those, the seconds already logged in the tracker.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub logged_secs: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// What the checks found, and how big the change is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checks {
+    pub state: CheckState,
+    pub at: u64,
+    /// The size of the task's change against where it started.
+    #[serde(default)]
+    pub files: u32,
+    #[serde(default)]
+    pub added: u32,
+    #[serde(default)]
+    pub removed: u32,
+    /// The failure's last lines (the whole output is in the card's `checks.log`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    Running,
+    Passed,
+    Failed,
+    /// No check command: only the size of the change.
+    None,
+}
+
+/// Seconds as "1h 25m", rounded up to whole minutes.
+pub fn duration_text(secs: u64) -> String {
+    let m = secs.div_ceil(60);
+    match (m / 60, m % 60) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+impl CardMeta {
+    /// Agent time not logged yet.
+    pub fn unlogged_secs(&self) -> u64 {
+        self.worked_secs.saturating_sub(self.logged_secs)
+    }
 }
 
 /// The task's branch in another repo of the linked group.
@@ -452,6 +515,10 @@ pub struct AgentRecord {
 #[serde(tag = "s", rename_all = "snake_case")]
 pub enum AgentStatus {
     Queued,
+    /// The CLI runs but hasn't shown a sign of work yet (no hook event).
+    Starting,
+    /// Running, but no sign of work for a long while: it may be stuck.
+    Stalled,
     Idle,
     Working,
     WaitingForInput,
@@ -465,6 +532,8 @@ impl AgentStatus {
     pub fn label(&self) -> String {
         match self {
             AgentStatus::Queued => "queued".into(),
+            AgentStatus::Starting => "starting".into(),
+            AgentStatus::Stalled => "no activity".into(),
             AgentStatus::Idle => "idle".into(),
             AgentStatus::Working => "working".into(),
             AgentStatus::WaitingForInput => "waiting for you".into(),
@@ -508,6 +577,9 @@ pub struct Workspace {
     /// TaskTrail made the worktree, so it may remove it after the first merge (6.1 #2).
     #[serde(default)]
     pub created: bool,
+    /// The worktree folder is gone (found by the daemon; `w` makes it again).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 impl Workspace {

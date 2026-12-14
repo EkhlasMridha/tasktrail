@@ -84,6 +84,10 @@ pub struct CardRow {
     pub busy: Option<String>,
     /// What its live agent did last ("Edit src/main.rs").
     pub activity: Option<String>,
+    /// The last checks in its worktree, with the size of the change.
+    pub checks: Option<tasktrail_proto::Checks>,
+    /// Its worktree folder is gone.
+    pub missing: bool,
 }
 
 impl ColumnKind {
@@ -150,6 +154,8 @@ impl ProjectModel {
                         ready: c.prompt_ready,
                         busy: None,
                         activity: None,
+                        checks: c.checks.clone(),
+                        missing: c.workspace.as_ref().is_some_and(|w| w.missing),
                     })
                     .collect();
                 Column {
@@ -226,6 +232,8 @@ mod tests {
             profile: None,
             settings: Default::default(),
             last_prefix: None,
+            last_source: None,
+            last_env: None,
         });
         p.add_destination("financfy-dev", tasktrail_proto::Stage::Dev).unwrap();
         for i in 0..cards {

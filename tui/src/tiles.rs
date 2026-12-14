@@ -13,7 +13,7 @@ use tasktrail_client::app::App;
 use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingTile};
 use tasktrail_client::keys::{Key, KeyCode};
 use tasktrail_client::mouse::Target;
-use tasktrail_proto::{AgentRole, AgentStatus, Placement, PlacementState, Provider};
+use tasktrail_proto::{AgentRole, AgentStatus, CheckState, Placement, PlacementState, Provider};
 
 use crate::hits::Hits;
 use crate::ui::{clip, ACCENT, DIM, FAINT, SELECTED_BG};
@@ -125,12 +125,23 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         Some((_, AgentStatus::WaitingForInput)) => {
             return Some(vec![Span::styled("needs your answer · ", bg.fg(Color::Yellow)), Span::styled("c", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
         }
+        Some((_, AgentStatus::Stalled)) => {
+            let why = card.activity.clone().unwrap_or_else(|| "no sign of work for a while".into());
+            return Some(vec![Span::styled(format!("{why} · "), bg.fg(Color::Yellow)), Span::styled("c", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
+        }
+        Some((_, AgentStatus::Starting)) => {
+            return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled("starting the agent…", bg.fg(Color::Yellow))]);
+        }
         Some((_, AgentStatus::Working)) => {
             if let Some(a) = &card.activity {
                 return Some(vec![Span::styled("↳ ", dim), Span::styled(a.clone(), dim)]);
             }
         }
         _ => {}
+    }
+    if card.missing {
+        let warn = bg.fg(Color::Yellow);
+        return Some(vec![Span::styled("⚠ worktree folder gone · ", warn), Span::styled("w", warn.add_modifier(Modifier::BOLD)), Span::styled(" makes it again", warn)]);
     }
     let mut parts: Vec<Span> = Vec::new();
     let mut push_all = |s: Vec<Span<'static>>| {
@@ -152,6 +163,16 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
     if card.running {
         push(Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green)));
     }
+    if let Some(c) = card.checks.as_ref().filter(|_| ctx.col.kind.is_work()) {
+        let size = format!("{}f +{} −{}", c.files, c.added, c.removed);
+        let (text, style) = match c.state {
+            CheckState::Running => (format!("{} checking", spinner()), bg.fg(Color::Yellow)),
+            CheckState::Passed => (format!("✓ {size}"), bg.fg(Color::Green)),
+            CheckState::Failed => (format!("✗ checks · {size}"), bg.fg(Color::Red)),
+            CheckState::None => (size, dim),
+        };
+        push(Span::styled(text, style));
+    }
     if card.prompt && !card.ready && card.agent.is_none() {
         push(Span::styled("✎ prompt", dim));
     }
@@ -167,9 +188,9 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
 /// flight: mirrors [`context_line`].
 fn context_shows_branch(card: &CardRow) -> bool {
     let busy_line = card.busy.is_some()
-        || matches!(&card.agent, Some((_, AgentStatus::WaitingForInput)))
+        || matches!(&card.agent, Some((_, AgentStatus::WaitingForInput | AgentStatus::Stalled | AgentStatus::Starting)))
         || (matches!(&card.agent, Some((_, AgentStatus::Working))) && card.activity.is_some());
-    card.branch.is_some() && !busy_line
+    card.branch.is_some() && !busy_line && !card.missing
 }
 
 /// The status at the right of the first line: a merge, else work in flight, else the agent.
@@ -213,6 +234,8 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
         AgentStatus::Failed | AgentStatus::Exited { .. } => ("✗", "failed", Style::default().fg(Color::Red)),
         AgentStatus::Interrupted => ("⏸", "stopped", Style::default().fg(Color::Red)),
         AgentStatus::Queued => ("…", "queued", Style::default().fg(DIM)),
+        AgentStatus::Starting => ("◌", "starting", Style::default().fg(Color::Yellow)),
+        AgentStatus::Stalled => ("⚠", "no activity", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
     };
     // The CLI, when it isn't Claude: cards on different providers tell apart at a glance.
     let who = match card.provider {

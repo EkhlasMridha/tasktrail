@@ -90,11 +90,13 @@ impl Daemon {
                 let Some(ws) = meta.workspace.clone() else {
                     bail!("{card} has no workspace yet: move it to Work in Progress first");
                 };
+                if !std::path::Path::new(&ws.worktree).exists() {
+                    bail!("{card}'s worktree folder {} is gone: w makes it again from {}", ws.worktree, ws.branch);
+                }
                 // The brief is fixed when the Worker first starts (PLAN.md, Step 5).
                 let brief = dir.join("brief.md");
                 if !brief.exists() {
-                    let text = store.read_plan(project, card).unwrap_or_else(|| store.read_story(project, card));
-                    let text = if text.trim().is_empty() { meta.title.clone() } else { text };
+                    let text = brief_text(&meta.title, store.read_plan(project, card).as_deref(), &store.read_story(project, card));
                     tasktrail_core::store::write_atomic(&brief, text.as_bytes())?;
                 }
                 let prompt = worker_prompt(&meta, &ws, &brief);
@@ -137,7 +139,9 @@ impl Daemon {
         self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role });
         info!(project, card, role = role.name(), session = id, resume, "agent started");
 
-        let record = AgentRecord { role, provider, model, session_id, status: AgentStatus::Working, started_at: now() };
+        // As the session says: starting (a prompt was given) or idle (resumed, waiting).
+        let status = self.sessions.get(&id).map(|s| s.info.status.clone()).unwrap_or(AgentStatus::Starting);
+        let record = AgentRecord { role, provider, model, session_id, status, started_at: now() };
         let what = if resume { "resumed" } else { "started" };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
@@ -424,13 +428,12 @@ impl Daemon {
             warn!(card = link.card, "not moved to {to}: {e:#}");
             return;
         }
-        if turn == Turn::Finished && !self.is_watched(session) {
-            let title = self.sessions.get(session).map(|s| s.info.title.clone()).unwrap_or_else(|| link.card.clone());
-            let events = self.events.clone();
-            let id = session.clone();
-            crate::notify::show(&title, "The Worker finished: ready for review", move || {
-                let _ = events.blocking_send(Event::NotificationClicked { session: id.clone() });
-            });
+        // The checks run, then tell the user (or send a failure back to the Worker).
+        if turn == Turn::Finished {
+            if let Err(e) = self.run_checks(None, &link.project, &link.card, true) {
+                warn!(card = link.card, "no checks: {e:#}");
+                self.toast(crate::watch::Toast::Finished, session, "The Worker finished: ready for review");
+            }
         }
     }
 
@@ -447,7 +450,7 @@ impl Daemon {
         for c in p.state.cards.values_mut() {
             let mut changed = false;
             for a in &mut c.agents {
-                let running = matches!(a.status, AgentStatus::Working | AgentStatus::WaitingForInput | AgentStatus::Idle | AgentStatus::Queued);
+                let running = matches!(a.status, AgentStatus::Working | AgentStatus::WaitingForInput | AgentStatus::Idle | AgentStatus::Queued | AgentStatus::Starting | AgentStatus::Stalled);
                 if running && !live.contains(&(c.id.clone(), a.role)) {
                     a.status = AgentStatus::Interrupted;
                     changed = true;
@@ -503,15 +506,45 @@ fn story_part(story: &str, dir: &std::path::Path) -> String {
     }
 }
 
+/// The Worker's brief: the plan, with the story it came from below it (the plan may leave
+/// out details the story has); the story alone when there is no plan.
+fn brief_text(title: &str, plan: Option<&str>, story: &str) -> String {
+    let (plan, story) = (plan.map(str::trim).filter(|p| !p.is_empty()), story.trim());
+    match (plan, story.is_empty()) {
+        (Some(plan), false) => format!("{plan}\n\n---\n\n## The original story\n\nThe plan above was made from this; where they differ, the plan wins.\n\n{story}\n"),
+        (Some(plan), true) => format!("{plan}\n"),
+        (None, false) => format!("{story}\n"),
+        (None, true) => format!("{title}\n"),
+    }
+}
+
+/// Where the task lives in its tracker, and how to see what the brief can't carry: the
+/// card's screenshots, attachments and newest comments.
+fn tracker_part(card: &CardMeta) -> String {
+    let Some(t) = &card.tracker else { return String::new() };
+    if t.adapter != tasktrail_vivaos::ADAPTER {
+        return format!(" The task is {} in {}.", t.code, t.adapter);
+    }
+    format!(
+        " The task is VivaOS card {code} (project \"{project}\"). If you have the VivaOS tools, first read the card with \
+         vivaos_get_item and include [\"images\"] to see its screenshots and attachments, and read its latest comments: \
+         they show what the result should look like and may add requirements made after the brief was written. \
+         Change nothing in VivaOS.",
+        code = t.code,
+        project = t.project.replace('"', "'"),
+    )
+}
+
 fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     let story = dir.join("story.md");
     let plan = dir.join("plan.md");
+    let tracker = tracker_part(card);
     format!(
         "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
          Rewrite it into a clear plan of what will actually be done: scope, steps, files likely touched, open questions. \
          Read the code to make the plan concrete, but change no code and make no commits. \
          Write the plan as Markdown to {plan}, replacing the whole file each time. \
-         Then wait: the user will tell you what to add, drop, split or change, and you update {plan} again.",
+         Then wait: the user will tell you what to add, drop, split or change, and you update {plan} again.{tracker}",
         id = card.id,
         title = card.title.replace('"', "'"),
         story = story.display(),
@@ -527,23 +560,41 @@ fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: 
     format!(
         "You are the Worker for task {id} \"{title}\". Your brief is in {brief}: do that work in this worktree, \
          on branch {branch}.{run} Commit your work on this branch with clear messages as you go \
-         (TaskTrail tags them with the task id). When you are done, say what you changed and what is left.",
+         (TaskTrail tags them with the task id). When you are done, say what you changed and what is left.{tracker}",
         id = card.id,
         title = card.title.replace('"', "'"),
         brief = brief.display(),
         branch = ws.branch,
+        tracker = tracker_part(card),
     )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, story_part, STORY_INLINE};
+    use super::{brief_text, compose, story_part, tracker_part, STORY_INLINE};
 
     #[test]
     fn the_prompt_is_instruction_then_template_then_the_rest() {
         assert_eq!(compose(Some(" Keep the API. "), Some("Plan in steps."), "Story".into()), "Keep the API.\n\n---\n\nPlan in steps.\n\n---\n\nStory");
         assert_eq!(compose(Some("  "), Some("Plan in steps."), "Story".into()), "Plan in steps.\n\n---\n\nStory", "no instruction: optional");
         assert_eq!(compose(None, None, "Story".into()), "Story");
+    }
+
+    #[test]
+    fn the_brief_is_the_plan_then_the_story() {
+        let b = brief_text("T", Some("Do A then B."), "As a user I want A.");
+        assert!(b.starts_with("Do A then B.") && b.contains("## The original story") && b.contains("As a user I want A."), "{b}");
+        assert_eq!(brief_text("T", None, "Story"), "Story\n");
+        assert_eq!(brief_text("T", Some("  "), ""), "T\n", "nothing written: the title");
+    }
+
+    #[test]
+    fn vivaos_cards_point_the_agent_at_their_screenshots() {
+        let mut card: tasktrail_core::model::CardMeta = serde_json::from_str(r#"{"id":"TK-0084","title":"x","stage":"planning","home_board":"planning","created_at":1,"updated_at":1}"#).unwrap();
+        assert_eq!(tracker_part(&card), "", "a local card has no tracker");
+        card.tracker = Some(tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Garments".into(), kind: Default::default() });
+        let t = tracker_part(&card);
+        assert!(t.contains("VivaOS card TK-0084") && t.contains("[\"images\"]") && t.contains("Change nothing"), "{t}");
     }
 
     #[test]

@@ -26,6 +26,8 @@ pub enum TrackerEvent {
     Made { client: ClientId, project: ProjectId, card: CardId, tracker_project: String, result: Result<(String, Vec<String>), String> },
     /// The status rules were saved (notes), or refused.
     RulesSaved { client: ClientId, project: ProjectId, result: Result<Vec<String>, String> },
+    /// Time was logged on the card's VivaOS task (or not).
+    Logged { client: ClientId, project: ProjectId, card: CardId, minutes: u32, result: Result<(), String> },
     /// Something done in the background has a note for the user.
     Notes { client: Option<ClientId>, notes: Vec<String> },
 }
@@ -50,6 +52,7 @@ impl Daemon {
             ClientMsg::SearchCards { project, query } => self.search_cards(client, &project, query),
             ClientMsg::MakeTrackerTask { project, card, tracker_project, status } => self.make_tracker_task(client, &project, &card, tracker_project, status),
             ClientMsg::CommitAndLog { project, card, cols, rows } => self.commit_and_log(client, &project, &card, cols, rows),
+            ClientMsg::LogWork { project, card, minutes, note } => self.log_work(client, &project, &card, minutes, note),
             ClientMsg::GetStatusRules { project } => self.send_status_rules(client, &project),
             ClientMsg::SaveStatusRule { project, branch, rule } => self.save_status_rule(client, &project, branch, rule),
             _ => Ok(()),
@@ -187,6 +190,30 @@ impl Daemon {
                 })
                 .map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::Made { client, project, card, tracker_project, result }));
+        });
+        Ok(())
+    }
+
+    /// Logs time on the card's VivaOS task: what the user confirmed, suggested from the
+    /// agents' working time.
+    fn log_work(&mut self, client: ClientId, project: &str, card: &str, minutes: u32, note: String) -> Result<()> {
+        self.need_vivaos(project)?;
+        let meta = self.project_mut(project)?.state.cards.get(card).cloned().with_context(|| format!("no card {card}"))?;
+        let Some(t) = meta.tracker.clone() else {
+            bail!("{card} is a local task: make it a VivaOS task first (T)");
+        };
+        if minutes == 0 || minutes > 24 * 60 {
+            bail!("log between 1 minute and 24 hours");
+        }
+        let note = if note.trim().is_empty() { meta.title.clone() } else { note.trim().to_string() };
+        let repo = self.repo_of(project)?;
+        let model = self.store.global_settings().models.fetcher;
+        let events = self.events.clone();
+        let (project, card) = (project.to_string(), card.to_string());
+        self.send(client, &DaemonMsg::Notice { text: format!("Logging {} on {} in VivaOS…", crate::watch::duration_text(u64::from(minutes) * 60), t.code) });
+        tokio::task::spawn_blocking(move || {
+            let result = tracker::log_work(crate::resolve::claude_process(), &repo, &t.code, minutes, &note, &model).map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Logged { client, project, card, minutes, result }));
         });
         Ok(())
     }
@@ -359,6 +386,10 @@ impl Daemon {
                 (Some(client), r)
             }
             TrackerEvent::Notes { client, notes } => (client, Ok(notes)),
+            TrackerEvent::Logged { client, project, card, minutes, result } => {
+                let r = result.map_err(anyhow::Error::msg).and_then(|()| self.add_logged(&project, &card, minutes));
+                (Some(client), r)
+            }
         };
         let Some(client) = client else { return };
         match result {
@@ -369,6 +400,21 @@ impl Daemon {
                 self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
             }
         }
+    }
+
+    /// The time logged in VivaOS no longer counts as unlogged on the card.
+    fn add_logged(&mut self, project: &str, card: &str, minutes: u32) -> Result<Vec<String>> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
+        let secs = u64::from(minutes) * 60;
+        c.logged_secs += secs;
+        let meta = c.clone();
+        store.save_card(project, &meta)?;
+        let time = crate::watch::duration_text(secs);
+        timeline(&store, project, card, now(), "worklog", &format!("{time} logged in VivaOS"));
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta.clone() }]);
+        Ok(vec![format!("{time} logged on {}", meta.code())])
     }
 
     fn add_card(&mut self, project: &str, id: &str, title: &str, story: &str, tracker: Option<Tracker>, what: &str) -> Result<()> {

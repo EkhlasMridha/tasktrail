@@ -116,6 +116,7 @@ mod tests {
                 installed: false,
                 in_primary: false,
                 created: false,
+                missing: false,
             }),
             agents: vec![],
             models: Default::default(),
@@ -126,6 +127,9 @@ mod tests {
             instruction: None,
             template: None,
             prompt_ready: false,
+            checks: None,
+            worked_secs: 0,
+            logged_secs: 0,
         }
     }
 

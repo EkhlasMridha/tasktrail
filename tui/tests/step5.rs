@@ -194,7 +194,9 @@ fn planner_and_worker_run_as_card_agents() {
         assert!(second.contains("--model haiku") && second.contains("prompt.md"), "{second}");
         let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&worker.id).join("prompt.md")).unwrap();
         assert!(prompt.contains("brief.md") && prompt.contains("feature/plan-me"), "{prompt}");
-        assert_eq!(std::fs::read_to_string(card_dir.join("brief.md")).unwrap(), "1. Do X\n2. Test X\n");
+        // The brief: the plan, then the story it was made from.
+        let brief = std::fs::read_to_string(card_dir.join("brief.md")).unwrap();
+        assert!(brief.starts_with("1. Do X\n2. Test X\n") && brief.contains("## The original story") && brief.contains("As a user I want X."), "{brief}");
 
         // Planning is locked now.
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
