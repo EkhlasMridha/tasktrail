@@ -1902,6 +1902,42 @@ mod tests {
     }
 
     #[test]
+    fn work_tiles_show_where_the_branch_came_from() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        let c = p.create_card("Login", 0).unwrap();
+        let ws = tasktrail_proto::Workspace {
+            branch: "feature/login".into(),
+            worktree: "D:/x".into(),
+            origin: tasktrail_proto::WorkspaceOrigin::NewFromSource { source: "financfy-dev".into() },
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+        };
+        p.set_workspace(&c.id, Some(ws), 0).unwrap();
+        p.move_card(&c.id, "wip", None, 1).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 140, 14);
+        assert!(s.contains("⎇ feature/login ← financfy-dev"), "{s}");
+    }
+
+    #[test]
     fn a_ready_prompt_shows_on_the_tile_and_the_card() {
         let mut p = ProjectState::new(ProjectMeta {
             id: "p".into(),

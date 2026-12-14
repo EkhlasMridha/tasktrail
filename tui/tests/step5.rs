@@ -222,6 +222,10 @@ fn planner_and_worker_run_as_card_agents() {
         c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
         let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
         assert_eq!(card.home_board, "review");
+        // With its branch made, the card never goes back to Planning.
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "planning".into(), index: None });
+        let DaemonMsg::Error { message } = next(&mut c, "error: not to Planning", |m| matches!(m, DaemonMsg::Error { .. })).await else { unreachable!() };
+        assert!(message.contains("can't go back to Planning"), "{message}");
         (p, id, worker.agent_session_id.unwrap())
     });
 
@@ -237,8 +241,12 @@ fn planner_and_worker_run_as_card_agents() {
         assert_eq!(card.agent(AgentRole::Planner).unwrap().status, AgentStatus::Done);
         assert_eq!(card.agent(AgentRole::Worker).unwrap().status, AgentStatus::Interrupted);
         let before = calls(&log).len();
+        assert_eq!(card.home_board, "review");
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 100, rows: 30 });
         next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await;
+        // Work starts again: the card is back in Work in Progress by itself.
+        let back = id.clone();
+        next(&mut c, "card back in WiP", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == back && card.home_board == "wip")).await;
         let resumed = wait_calls(&log, before + 1).await.remove(before);
         assert!(resumed.contains(&format!("--resume {worker_uuid}")) && !resumed.contains("brief.md"), "{resumed}");
     });

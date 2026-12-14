@@ -133,19 +133,22 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         _ => {}
     }
     let mut parts: Vec<Span> = Vec::new();
-    let mut push = |s: Span<'static>| {
+    let mut push_all = |s: Vec<Span<'static>>| {
         if !parts.is_empty() {
             parts.push(Span::styled(" · ", bg.fg(FAINT)));
         }
-        parts.push(s);
+        parts.extend(s);
     };
     if let Some(b) = &card.branch {
-        if ctx.col.kind.is_work() && context_shows_branch(card) {
-            push(Span::styled(format!("⎇ {b}"), dim.add_modifier(Modifier::UNDERLINED)));
-        } else {
-            push(Span::styled(format!("⎇ {b}"), dim));
+        let style = if ctx.col.kind.is_work() && context_shows_branch(card) { dim.add_modifier(Modifier::UNDERLINED) } else { dim };
+        let mut spans = vec![Span::styled(format!("⎇ {b}"), style)];
+        // Where it came from, while the task is worked on (PLAN.md, section 21).
+        if let Some(src) = card.source.as_ref().filter(|s| ctx.col.kind.is_work() && *s != b) {
+            spans.push(Span::styled(format!(" ← {src}"), bg.fg(FAINT)));
         }
+        push_all(spans);
     }
+    let mut push = |s: Span<'static>| push_all(vec![s]);
     if card.running {
         push(Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green)));
     }

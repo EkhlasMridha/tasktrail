@@ -138,6 +138,13 @@ impl Daemon {
         let what = if resume { "resumed" } else { "started" };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
+        // Work starts again on a card in Review: back to Work in Progress (PLAN.md, section 21).
+        if role == AgentRole::Worker && meta.home_board == REVIEW {
+            info!(card, "the Worker started on a card in Review: back to {WIP}");
+            if let Err(e) = self.move_card(project, card, WIP, None) {
+                warn!(card, "not moved to {WIP}: {e:#}");
+            }
+        }
         Ok(id)
     }
 

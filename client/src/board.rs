@@ -71,6 +71,8 @@ pub struct CardRow {
     pub placed_only: bool,
     /// The task's branch, once it has a workspace.
     pub branch: Option<String>,
+    /// The branch it was made from (or, for an existing branch, its fork point's).
+    pub source: Option<String>,
     /// It is a tracker issue (not a task).
     pub issue: bool,
     /// The card has a saved prompt (instruction or template).
@@ -139,6 +141,10 @@ impl ProjectModel {
                         placement: branch.and_then(|br| c.placement(br).cloned()),
                         placed_only: !b.card_ids.contains(&c.id),
                         branch: c.workspace.as_ref().map(|w| w.branch.clone()),
+                        source: c.workspace.as_ref().and_then(|w| match &w.origin {
+                            tasktrail_proto::WorkspaceOrigin::NewFromSource { source } => Some(source.clone()),
+                            tasktrail_proto::WorkspaceOrigin::Existing => w.fork_point.as_ref().map(|f| f.branch.clone()),
+                        }),
                         issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
                         prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
                         ready: c.prompt_ready,

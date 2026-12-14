@@ -686,6 +686,16 @@ impl App {
 
     fn move_to(&mut self, card: CardId, board: BoardId, index: Option<u32>) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
+        // A card with its branch doesn't go back to Planning (PLAN.md, section 21); the
+        // daemon refuses it too, this just says so at once.
+        let back_to_planning = self.model().is_some_and(|m| {
+            m.boards.iter().any(|b| b.id == board && b.kind == tasktrail_proto::BoardKind::Planning)
+                && m.cards.get(&card).is_some_and(|c| c.workspace.is_some() && c.home_board != board)
+        });
+        if back_to_planning {
+            self.message = Some(format!("{card} has its branch: it can't go back to Planning; move it to Review instead"));
+            return vec![];
+        }
         // To Work in Progress (or Review) without a workspace: choose the branch and
         // environment first (PLAN.md, Step 2); the card then starts in Work in Progress.
         let needs_workspace = self.model().is_some_and(|m| {
@@ -1440,6 +1450,50 @@ pub(crate) mod tests {
         app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
         assert_eq!(app.col, 1);
         assert_eq!(app.selected_card(), Some(b));
+    }
+
+    #[test]
+    fn a_card_with_its_branch_goes_to_review_not_planning() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let a = app.selected_card().unwrap();
+        with_workspace(&mut app, &mut p, &a);
+        let (meta, _) = p.move_card(&a, "wip", None, 1).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        app.on_key(Key::plain(KeyCode::Right));
+        assert_eq!(app.selected_card(), Some(a));
+        // Shift+← to Planning: refused, with the reason.
+        let left = Key { code: KeyCode::Left, mods: crate::keys::Mods { shift: true, ..Default::default() } };
+        assert!(app.on_key(left).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("Review")), "{:?}", app.message);
+        // Shift+→ to Review: a move.
+        let right = Key { code: KeyCode::Right, mods: crate::keys::Mods { shift: true, ..Default::default() } };
+        assert!(matches!(sent(&app.on_key(right))[..], [ClientMsg::MoveCard { board, .. }] if board == "review"));
+    }
+
+    #[test]
+    fn work_tiles_show_the_source_branch() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let a = app.selected_card().unwrap();
+        let ws = tasktrail_proto::Workspace {
+            branch: "feature/login".into(),
+            worktree: "D:/x".into(),
+            origin: tasktrail_proto::WorkspaceOrigin::NewFromSource { source: "financfy-dev".into() },
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+        };
+        p.set_workspace(&a, Some(ws), 0).unwrap();
+        let (meta, _) = p.move_card(&a, "wip", None, 1).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        let row = &app.columns()[1].cards[0];
+        assert_eq!((row.branch.as_deref(), row.source.as_deref()), (Some("feature/login"), Some("financfy-dev")));
     }
 
     #[test]

@@ -132,7 +132,13 @@ impl ProjectState {
     /// to any board (PLAN.md, Step 9). Returns the card and the board it came from.
     pub fn move_card(&mut self, id: &str, to: &str, index: Option<usize>, at: u64) -> Result<(CardMeta, BoardId)> {
         let to_i = self.board_index(to)?;
-        let from = self.cards.get(id).with_context(|| format!("no card {id}"))?.home_board.clone();
+        let card = self.cards.get(id).with_context(|| format!("no card {id}"))?;
+        let from = card.home_board.clone();
+        // A card that went to Work in Progress has its branch: it doesn't go back to
+        // planning, it goes to Review (PLAN.md, section 21).
+        if self.boards[to_i].kind == BoardKind::Planning && from != to && card.workspace.is_some() {
+            bail!("{id} has been in Work in Progress (it has its branch): it can't go back to Planning; move it to Review instead");
+        }
         for b in &mut self.boards {
             b.card_ids.retain(|c| c != id);
         }
@@ -362,10 +368,36 @@ mod tests {
 
         let (m, _) = p.move_card(&a.id, "dest:financfy-dev", None, 5).unwrap();
         assert_eq!(m.stage, CardStage::Merged);
-        // Back to Planning: allowed (free moves).
+        // Back to Planning: allowed while the card has no branch yet.
         let (m, _) = p.move_card(&a.id, PLANNING, None, 6).unwrap();
         assert_eq!(m.stage, CardStage::Planning);
         assert!(p.create_card("   ", 7).is_err());
+    }
+
+    #[test]
+    fn a_card_with_its_branch_never_goes_back_to_planning() {
+        let mut p = project();
+        let c = p.create_card("task", 1).unwrap();
+        p.move_card(&c.id, WIP, None, 2).unwrap();
+        p.card_mut(&c.id).unwrap().workspace = Some(Workspace {
+            branch: "feature/task".into(),
+            worktree: "/w".into(),
+            origin: WorkspaceOrigin::NewFromSource { source: "main".into() },
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+        });
+        let e = p.move_card(&c.id, PLANNING, None, 3).unwrap_err();
+        assert!(e.to_string().contains("Review"), "{e}");
+        assert_eq!(p.cards[&c.id].home_board, WIP, "nothing moved");
+        // Review and back are fine.
+        p.move_card(&c.id, REVIEW, None, 4).unwrap();
+        p.move_card(&c.id, WIP, None, 5).unwrap();
     }
 
     #[test]
