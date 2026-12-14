@@ -95,6 +95,7 @@ impl ProjectState {
             checks: None,
             worked_secs: 0,
             logged_secs: 0,
+            priority: Default::default(),
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());

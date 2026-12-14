@@ -40,7 +40,7 @@ pub fn show(title: &str, body: &str, _on_click: impl Fn() + Send + 'static) {
 /// No front end is open: start one in a new terminal window, on the given link.
 pub fn open_terminal_on(link: &str) {
     let exe = tasktrail_core::paths::sibling_exe("tasktrail");
-    let mut tried = Vec::new();
+    let mut tried: Vec<String> = Vec::new();
     #[cfg(windows)]
     {
         let wt = std::process::Command::new("wt.exe")

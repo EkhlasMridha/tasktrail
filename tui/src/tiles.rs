@@ -86,9 +86,16 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> Vec
     let inner = width.saturating_sub(3);
 
     // 1: the code (and issue), the status on the right.
-    let (status, status_style) = status_chip(card, inner.saturating_sub(card.code.chars().count() + 2));
+    let marker = if card.priority == tasktrail_proto::Priority::Normal { 0 } else { 2 };
+    let (status, status_style) = status_chip(card, inner.saturating_sub(card.code.chars().count() + marker + 2));
     let code_style = if card.placed_only { bg.fg(DIM) } else { bg.fg(ACCENT).add_modifier(Modifier::BOLD) };
     let mut left = vec![Span::styled(card.code.clone(), code_style)];
+    // Priority, when it isn't normal: which waiting Worker starts first.
+    match card.priority {
+        tasktrail_proto::Priority::High => left.push(Span::styled(" ▲", bg.fg(Color::LightRed).add_modifier(Modifier::BOLD))),
+        tasktrail_proto::Priority::Low => left.push(Span::styled(" ▼", bg.fg(DIM))),
+        tasktrail_proto::Priority::Normal => {}
+    }
     if card.issue {
         left.push(Span::styled(" issue", bg.fg(Color::LightRed)));
     }
@@ -131,6 +138,10 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         }
         Some((_, AgentStatus::Starting)) => {
             return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled("starting the agent…", bg.fg(Color::Yellow))]);
+        }
+        _ if card.queued.is_some() => {
+            let warn = bg.fg(Color::Yellow);
+            return Some(vec![Span::styled("waits for a slot · ", warn), Span::styled("c", warn.add_modifier(Modifier::BOLD)), Span::styled(" leaves the queue", warn)]);
         }
         Some((_, AgentStatus::Working)) => {
             if let Some(a) = &card.activity {
@@ -194,6 +205,7 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
 /// flight: mirrors [`context_line`].
 fn context_shows_branch(card: &CardRow) -> bool {
     let busy_line = card.busy.is_some()
+        || card.queued.is_some()
         || matches!(&card.agent, Some((_, AgentStatus::WaitingForInput | AgentStatus::Stalled | AgentStatus::Starting)))
         || (matches!(&card.agent, Some((_, AgentStatus::Working))) && card.activity.is_some());
     card.branch.is_some() && !busy_line && !card.missing
@@ -216,6 +228,12 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
     }
     if card.busy.is_some() {
         return (spinner().to_string(), Style::default().fg(Color::Yellow));
+    }
+    // The Worker waits for a free slot: its place in the queue.
+    if let Some(pos) = card.queued {
+        let place = tasktrail_core::model::ordinal(pos);
+        let text = if short { format!("… W {place}") } else { format!("… Worker queued ({place})") };
+        return (text, Style::default().fg(Color::Yellow));
     }
     let Some((role, status)) = &card.agent else {
         // No agent yet: the prompt is ready (PLAN.md, section 20).

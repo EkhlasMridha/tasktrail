@@ -218,6 +218,64 @@ pub struct CardMeta {
     /// Of those, the seconds already logged in the tracker.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub logged_secs: u64,
+    /// How soon its Worker gets a free slot when the "agents at once" limit is reached:
+    /// higher first, then first come, first served (PLAN.md, section 22).
+    #[serde(default, skip_serializing_if = "Priority::is_normal")]
+    pub priority: Priority,
+}
+
+/// A card's priority in the Worker queue (PLAN.md, section 22). Cards start at Normal.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Priority {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+impl Priority {
+    pub fn is_normal(&self) -> bool {
+        *self == Priority::Normal
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Low => "low",
+            Priority::Normal => "normal",
+            Priority::High => "high",
+        }
+    }
+
+    /// `!` on a card: normal → high → low → normal.
+    pub fn next(self) -> Priority {
+        match self {
+            Priority::Normal => Priority::High,
+            Priority::High => Priority::Low,
+            Priority::Low => Priority::Normal,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Priority> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "low" => Some(Priority::Low),
+            "normal" | "" => Some(Priority::Normal),
+            "high" => Some(Priority::High),
+            _ => None,
+        }
+    }
+}
+
+/// A place in a queue: "1st", "2nd", "3rd", "4th", "11th", "21st".
+pub fn ordinal(n: u32) -> String {
+    let suffix = match (n % 10, n % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{n}{suffix}")
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -664,6 +722,25 @@ mod tests {
         assert_eq!(id.len(), 9);
         assert!(id.starts_with("TT-"));
         assert!(id[3..].chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_lowercase()));
+    }
+
+    #[test]
+    fn priority_is_left_out_when_normal() {
+        let card: CardMeta = serde_json::from_str(r#"{"id":"TT-1","title":"x","stage":"planning","home_board":"planning","created_at":1,"updated_at":1}"#).unwrap();
+        assert_eq!(card.priority, Priority::Normal, "older cards have none");
+        assert!(!serde_json::to_string(&card).unwrap().contains("priority"));
+        let high = CardMeta { priority: Priority::High, ..card };
+        let json = serde_json::to_string(&high).unwrap();
+        assert!(json.contains(r#""priority":"high""#), "{json}");
+        assert_eq!(serde_json::from_str::<CardMeta>(&json).unwrap().priority, Priority::High);
+        assert!(Priority::High > Priority::Normal && Priority::Normal > Priority::Low);
+        assert_eq!([Priority::Normal.next(), Priority::High.next(), Priority::Low.next()], [Priority::High, Priority::Low, Priority::Normal]);
+    }
+
+    #[test]
+    fn places_read_as_ordinals() {
+        let got: Vec<String> = [1, 2, 3, 4, 11, 12, 13, 21, 22, 101].into_iter().map(ordinal).collect();
+        assert_eq!(got, ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "22nd", "101st"]);
     }
 
     #[test]

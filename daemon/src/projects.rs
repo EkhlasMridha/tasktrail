@@ -44,7 +44,8 @@ impl Daemon {
             ClientMsg::ApplyProfile { project, profile } => self.apply_profile(&project, &profile),
             ClientMsg::GetConfig => self.send_config(Some(client)),
             ClientMsg::SetGlobalSettings { settings } => {
-                self.store.save_global_settings(&settings).and_then(|()| self.send_config(None))
+                // A higher Worker limit starts waiting Workers at once.
+                self.store.save_global_settings(&settings).and_then(|()| self.send_config(None)).map(|()| self.pump_queue())
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
             msg @ (ClientMsg::FinishMerge { .. }
@@ -77,7 +78,9 @@ impl Daemon {
             | ClientMsg::SetCardModel { .. }
             | ClientMsg::SetCardProvider { .. }
             | ClientMsg::ListProviders { .. }
-            | ClientMsg::SetCardPrompt { .. }) => {
+            | ClientMsg::SetCardPrompt { .. }
+            | ClientMsg::SetCardPriority { .. }
+            | ClientMsg::LeaveQueue { .. }) => {
                 self.on_agent_message(client, msg);
                 Ok(())
             }
@@ -228,6 +231,8 @@ impl Daemon {
                     cards: loaded.state.cards.values().cloned().collect(),
                 };
                 self.send(client, &DaemonMsg::ProjectOpened { project: view });
+                let list = self.queue_list();
+                self.send(client, &DaemonMsg::Queue { list });
                 // Worktree folders deleted while it was closed show at once.
                 self.check_worktrees(&id);
                 // Which branches the cards are in, as git says now (no fetch: that's F).
@@ -377,7 +382,9 @@ impl Daemon {
             self.hand_to_worker(project, card);
         }
         if to_planning {
-            // Back to planning: the Worker stops (it can be resumed later).
+            // Back to planning: the Worker stops (it can be resumed later), or stops
+            // waiting for a slot.
+            self.dequeue(project, card, true);
             self.stop_agent(card, tasktrail_core::model::AgentRole::Worker);
         }
         Ok(())
@@ -387,6 +394,8 @@ impl Daemon {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         p.state.delete_card(card)?;
+        self.dequeue(project, card, false);
+        let p = self.project_mut(project)?;
         store.save_boards(&p.state)?;
         store.delete_card(project, card)?;
         let boards = p.state.boards.clone();

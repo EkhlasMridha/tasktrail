@@ -216,6 +216,8 @@ A card is **● ready** once its prompt has been saved with a template and the c
 - When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
 - **Honest statuses.** An agent shows **◌ starting** until its first hook event, not *working*. If it shows nothing within 90 seconds (for example, it never got its prompt), or a working agent shows nothing for 15 minutes, the card shows **⚠ no activity** and a notification appears. **`c`** opens the agent to see why.
 - **The Worker's brief** is the plan with the original story below it. For a VivaOS card, the Worker and the Planner are also told to read the card's screenshots, attachments and latest comments with their VivaOS tools.
+- **Workers at once.** At most 3 Workers run at the same time, across all projects (**Settings → All projects → Workers at once**, `agents.max_workers`; `0` means no limit). Planners, Commit & log and the resolver don't count. Starting another Worker puts it in a queue on its card (**… Worker queued (2nd)**), and it starts by itself when a slot frees up. To make room, a Worker that has been idle for a minute, isn't open in a window and has no checks or Commit & log running is closed; its card says so, and **`c`** resumes it later. **`c`** on a queued card offers to take it out of the queue. The queue is kept in memory: if the daemon restarts, queued Workers show as stopped and **`c`** starts them again.
+- **Priority.** **`!`** cycles the card's priority: normal → high (**▲**) → low (**▼**). Waiting Workers start highest priority first, then in the order they were started. The card view shows the priority.
 - **Notifications** come in three kinds, each of which can be turned off under **Settings → All projects**: *needs you*, *finished* (with the checks' result) and *problems* (an agent didn't start, went quiet or failed, or the checks failed). None appears for the session you're looking at.
 
 #### Checks
@@ -319,6 +321,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `p` | Prepare the card's prompt |
 | `c` | Open the card's agent, or the Run agent panel |
 | `M` | Change the model of the card's agent |
+| `!` | Change the card's priority: normal → high → low (waiting Workers start by priority, then first come) |
 | `V` | Run the project's checks in the worktree |
 | `U` | Log time on the VivaOS task (the agents' unlogged time is suggested) |
 | `L` (card view) | Commit & log: the project's log action, run in the Worker |
@@ -441,6 +444,7 @@ tasktrail config show
 | `terminal` | `wt.exe -w new --` | The command that opens a new terminal window. |
 | `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
 | `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. |
+| `agents.max_workers` | `3` | Workers that run at once, across all projects. More wait in a queue by card priority, then first come. `0` means no limit. |
 
 Examples:
 
@@ -449,6 +453,7 @@ tasktrail config set dev.command "yarn dev -p {port}"
 tasktrail config set install "yarn install"
 tasktrail config set provider opencode --global
 tasktrail config set opencode.worker openai/gpt-5 --global
+tasktrail config set agents.max_workers 2 --global
 ```
 
 Values are text, or JSON for other types (`true`, `["a","b"]`, `null` to clear).

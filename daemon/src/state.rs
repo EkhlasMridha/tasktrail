@@ -126,6 +126,9 @@ pub struct Daemon {
     pub(crate) check_retries: HashMap<String, u32>,
     /// The Commit & log session per `project/card`, so one runs at a time.
     pub(crate) commit_runs: HashMap<String, SessionId>,
+    /// Workers waiting for a free slot (PLAN.md, section 22), and the last join number.
+    pub(crate) queue: Vec<crate::queue::Waiting>,
+    pub(crate) queue_seq: u64,
 }
 
 impl Daemon {
@@ -151,6 +154,8 @@ impl Daemon {
             watch_ticks: 0,
             check_retries: HashMap::new(),
             commit_runs: HashMap::new(),
+            queue: Vec::new(),
+            queue_seq: 0,
         }
     }
 
@@ -239,6 +244,8 @@ impl Daemon {
                         self.on_worker_turn(&session, crate::agents::Turn::Finished);
                     }
                 }
+                // A Worker slot may have come free.
+                self.pump_queue();
                 self.schedule_idle_check();
             }
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
@@ -330,6 +337,8 @@ impl Daemon {
                 if let Some(c) = self.clients.get_mut(&client) {
                     c.focus = session;
                 }
+                // An idle Worker nobody looks at any more may make room for a waiting one.
+                self.pump_queue();
             }
             ClientMsg::HookEvent { session, event, payload } => {
                 self.on_hook(&session, &event, &payload)
@@ -672,7 +681,7 @@ impl Daemon {
     fn is_idle(&self) -> bool {
         let ui = self.clients.values().any(|c| c.kind == ClientKind::Ui);
         let running = self.sessions.values().any(|s| s.pty.is_some());
-        !ui && !running
+        !ui && !running && self.queue.is_empty()
     }
 
     fn schedule_idle_check(&mut self) {

@@ -119,7 +119,29 @@ impl App {
         if let Some(id) = self.agent_sessions(&card).into_iter().find(|s| s.role == Some(role)).map(|s| s.id.clone()) {
             return self.open_session(id);
         }
+        // Its Worker waits for a slot: `c` offers to take it out of the queue.
+        if let Some(position) = self.queue_position(&card).filter(|_| role == AgentRole::Worker) {
+            self.dialog = Some(Dialog::LeaveQueue { card, position });
+            return Vec::new();
+        }
         self.open_agent_panel(card, PANEL_PROVIDER)
+    }
+
+    /// The place of the card's Worker in the queue (1: next), in the open project.
+    pub fn queue_position(&self, card: &str) -> Option<u32> {
+        let project = self.model()?.meta.id.as_str();
+        self.queue.iter().find(|q| q.project == project && q.card == card).map(|q| q.position)
+    }
+
+    /// `!`: normal → high → low → normal. A waiting Worker moves in the queue at once.
+    pub(super) fn cycle_priority(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(m) = self.model() else { return Vec::new() };
+        let Some(c) = m.cards.get(&card) else { return Vec::new() };
+        let project = m.meta.id.clone();
+        let priority = c.priority.next();
+        let waits = if self.queue_position(&card).is_some() { " · its waiting Worker moves in the queue" } else { "" };
+        self.message = Some(format!("{card}: {} priority{waits}", priority.label()));
+        vec![Effect::Send(ClientMsg::SetCardPriority { project, card, priority })]
     }
 
     /// The prompt templates.
@@ -868,5 +890,51 @@ mod tests {
         app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
         app.on_key(Key::plain(KeyCode::Char('M')));
         assert_eq!(panel(&app).field, PANEL_MODEL);
+    }
+
+    #[test]
+    fn a_queued_worker_shows_its_place_and_c_takes_it_out() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        p.cards.get_mut(&card).unwrap().stage = CardStage::WorkInProgress;
+        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        app.on_daemon(tasktrail_proto::DaemonMsg::AgentQueued { project: "p".into(), card: card.clone(), role: AgentRole::Worker, position: 2, limit: 3 });
+        assert!(app.message.as_deref().unwrap().contains("2nd in the queue; 3 run at once"), "{:?}", app.message);
+        let queued = |pos: u32| tasktrail_proto::DaemonMsg::Queue {
+            list: vec![tasktrail_proto::QueuedAgent { project: "p".into(), card: card.clone(), role: AgentRole::Worker, position: pos }],
+        };
+        app.on_daemon(queued(2));
+        assert_eq!(app.columns()[0].cards[0].queued, Some(2), "the tile shows its place");
+        app.on_daemon(queued(1));
+        assert_eq!(app.columns()[0].cards[0].queued, Some(1), "it moves up");
+        // Another project's queue doesn't show here.
+        app.on_daemon(tasktrail_proto::DaemonMsg::Queue {
+            list: vec![tasktrail_proto::QueuedAgent { project: "other".into(), card: card.clone(), role: AgentRole::Worker, position: 1 }],
+        });
+        assert_eq!(app.columns()[0].cards[0].queued, None);
+        app.on_daemon(queued(1));
+
+        // c on a queued card asks to take it out of the queue; y does.
+        assert!(app.on_key(Key::plain(KeyCode::Char('c'))).is_empty());
+        assert!(matches!(&app.dialog, Some(Dialog::LeaveQueue { position: 1, .. })), "{:?}", app.dialog);
+        let effects = app.on_key(Key::plain(KeyCode::Char('y')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::LeaveQueue { .. }]), "{effects:?}");
+        app.on_daemon(tasktrail_proto::DaemonMsg::Queue { list: vec![] });
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(&app.dialog, Some(Dialog::Agent(_))), "out of the queue: c opens the Run agent panel again");
+    }
+
+    #[test]
+    fn bang_cycles_the_cards_priority() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        let effects = app.on_key(Key::plain(KeyCode::Char('!')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::SetCardPriority { priority: tasktrail_proto::Priority::High, .. }]), "{effects:?}");
+        assert_eq!(app.message.as_deref(), Some(format!("{card}: high priority").as_str()));
+        p.cards.get_mut(&card).unwrap().priority = tasktrail_proto::Priority::High;
+        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        assert_eq!(app.columns()[0].cards[0].priority, tasktrail_proto::Priority::High);
+        let effects = app.on_key(Key::plain(KeyCode::Char('!')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::SetCardPriority { priority: tasktrail_proto::Priority::Low, .. }]), "{effects:?}");
     }
 }

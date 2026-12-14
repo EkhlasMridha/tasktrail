@@ -122,7 +122,9 @@ impl Daemon {
         if !self.busy.insert(busy_key(project, card)) {
             bail!("{card} is already being merged");
         }
-        // The Worker (idle) and the dev server stop before a merge (rule 2).
+        // The Worker (idle) and the dev server stop before a merge (rule 2); a queued
+        // one stops waiting.
+        self.dequeue(project, card, true);
         self.stop_agent(card, AgentRole::Worker);
         let dev_pid = self.dev_pid(card);
         // The first merge removes the worktree TaskTrail made (rule 6, 6.1 #2).

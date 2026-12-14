@@ -19,6 +19,14 @@ pub struct AgentLink {
     pub role: AgentRole,
 }
 
+/// What asking for an agent did: started it (or it was running), or queued it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Started {
+    Session(SessionId),
+    /// Every Worker slot is taken: it waits, at this place in the queue (1: next).
+    Queued(u32),
+}
+
 /// A Worker's turn, as its hooks tell it: what moves its card between Work in Progress
 /// and Review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,14 +41,22 @@ impl Daemon {
     pub(crate) fn on_agent_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::StartAgent { project, card, role, cols, rows } => {
-                self.start_agent(&project, &card, role, cols, rows).map(|id| {
-                    let info = self.sessions[&id].info.clone();
-                    self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
-                    let others: Vec<ClientId> =
-                        self.ui_clients().into_iter().filter(|c| *c != client).collect();
-                    self.send_to(&others, &DaemonMsg::SessionChanged { info });
+                self.start_agent(&project, &card, role, cols, rows, false).map(|started| match started {
+                    Started::Session(id) => {
+                        let info = self.sessions[&id].info.clone();
+                        self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
+                        let others: Vec<ClientId> =
+                            self.ui_clients().into_iter().filter(|c| *c != client).collect();
+                        self.send_to(&others, &DaemonMsg::SessionChanged { info });
+                    }
+                    Started::Queued(position) => {
+                        let limit = self.worker_limit().unwrap_or(0) as u32;
+                        self.send(client, &DaemonMsg::AgentQueued { project, card, role, position, limit });
+                    }
                 })
             }
+            ClientMsg::SetCardPriority { project, card, priority } => self.set_card_priority(&project, &card, priority).map(|()| self.pump_queue()),
+            ClientMsg::LeaveQueue { project, card } => self.leave_queue(&project, &card),
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
             ClientMsg::SetCardPrompt { project, card, instruction, template } => self.set_card_prompt(&project, &card, instruction, template),
             ClientMsg::SetCardProvider { project, card, role, provider } => self.set_card_provider(&project, &card, role, provider),
@@ -63,14 +79,21 @@ impl Daemon {
             .map(|(id, _)| id.clone())
     }
 
-    /// Starts (or resumes) a card's agent; a running one is returned as it is.
-    pub(crate) fn start_agent(&mut self, project: &str, card: &str, role: AgentRole, cols: u16, rows: u16) -> Result<SessionId> {
+    /// Starts (or resumes) a card's agent; a running one is returned as it is. A Worker
+    /// over the limit waits in the queue instead (PLAN.md, section 22); `from_queue`: the
+    /// queue starts it, its slot is already free.
+    pub(crate) fn start_agent(&mut self, project: &str, card: &str, role: AgentRole, cols: u16, rows: u16, from_queue: bool) -> Result<Started> {
         let stage = self.project_mut(project)?.state.cards.get(card).map(|c| c.stage);
         if role == AgentRole::Planner && stage.is_some_and(|s| s != CardStage::Planning) {
             bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
         }
         if let Some(id) = self.agent_session(card, role) {
-            return Ok(id);
+            return Ok(Started::Session(id));
+        }
+        if role == AgentRole::Worker && !from_queue {
+            if let Some(pos) = self.queue_position(project, card) {
+                return Ok(Started::Queued(pos));
+            }
         }
         let global = self.store.global_settings();
         let store = self.store.clone();
@@ -122,6 +145,24 @@ impl Daemon {
             (Some(a), true) => a.session_id.clone(),
             _ => providers::new_session_id(provider),
         };
+        // Over the Worker limit, or others already waiting: it joins the queue, and the
+        // queue starts what it can (closing an idle Worker if that makes room).
+        if role == AgentRole::Worker && !from_queue && self.worker_limit().is_some() {
+            let full = self.worker_limit().is_some_and(|limit| self.workers_running() >= limit);
+            if full || !self.queue.is_empty() {
+                let record = match previous.clone() {
+                    Some(a) => a,
+                    None => AgentRecord { role, provider, model: model.clone(), session_id: String::new(), status: AgentStatus::Queued, started_at: now() },
+                };
+                let waiting = crate::queue::Waiting { project: project.into(), card: card.into(), role, cols, rows, seq: 0, previous: previous.clone() };
+                let pos = self.enqueue(waiting, record);
+                self.pump_queue();
+                return Ok(match self.agent_session(card, role) {
+                    Some(id) => Started::Session(id),
+                    None => Started::Queued(self.queue_position(project, card).unwrap_or(pos)),
+                });
+            }
+        }
         let title = format!("{card} {} · {}", role.name(), meta.title);
         let extra = SessionExtra {
             env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
@@ -154,7 +195,7 @@ impl Daemon {
                 warn!(card, "not moved to {WIP}: {e:#}");
             }
         }
-        Ok(id)
+        Ok(Started::Session(id))
     }
 
     /// The card's prompt: the instruction (empty: none) and the template (`None`: the
@@ -216,7 +257,7 @@ impl Daemon {
     }
 
     /// Keeps the card's record for the role (one per role) and tells the windows.
-    fn save_agent(&mut self, project: &str, card: &str, record: AgentRecord) -> Result<()> {
+    pub(crate) fn save_agent(&mut self, project: &str, card: &str, record: AgentRecord) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
@@ -424,7 +465,8 @@ impl Daemon {
         }
     }
 
-    /// Agents that were running when the daemon last stopped show as Interrupted.
+    /// Agents that were running (or queued) when the daemon last stopped show as
+    /// Interrupted: the queue lives in memory only.
     pub(crate) fn mark_interrupted(&mut self, project: &str) {
         let store = self.store.clone();
         let live: Vec<(CardId, AgentRole)> = self
@@ -452,10 +494,13 @@ impl Daemon {
     }
 
     /// The project has a running agent: it stays in memory with no window open.
+    /// A Worker waiting in the queue counts: it starts later.
     pub(crate) fn has_live_agents(&self, project: &str) -> bool {
-        self.agent_links
-            .iter()
-            .any(|(id, l)| l.project == project && self.sessions.get(id).is_some_and(|s| s.pty.is_some()))
+        self.queue.iter().any(|w| w.project == project)
+            || self
+                .agent_links
+                .iter()
+                .any(|(id, l)| l.project == project && self.sessions.get(id).is_some_and(|s| s.pty.is_some()))
     }
 }
 

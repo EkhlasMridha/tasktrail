@@ -56,6 +56,8 @@ impl App {
         match msg {
             DaemonMsg::CardChanged { card, .. } => self.card_arrived(card),
             DaemonMsg::SessionStarted { info } | DaemonMsg::SessionChanged { info } => self.session_for(info),
+            // The Worker waits for a slot: nothing starts now.
+            DaemonMsg::AgentQueued { card, .. } => self.busy.retain(|c, b| !(c == card && b.until == Until::Session)),
             DaemonMsg::OpenSession { session } => {
                 if let Some(card) = self.sessions.iter().find(|s| s.id == *session).and_then(|s| s.card.clone()) {
                     self.busy.retain(|c, b| !(*c == card && b.until == Until::Session));

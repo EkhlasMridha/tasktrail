@@ -88,6 +88,10 @@ pub struct CardRow {
     pub checks: Option<tasktrail_proto::Checks>,
     /// Its worktree folder is gone.
     pub missing: bool,
+    /// Which of its Workers start first when they wait for a slot (PLAN.md, section 22).
+    pub priority: tasktrail_proto::Priority,
+    /// Its Worker waits for a free slot, at this place in the queue (filled in by the app).
+    pub queued: Option<u32>,
 }
 
 impl ColumnKind {
@@ -156,6 +160,8 @@ impl ProjectModel {
                         activity: None,
                         checks: c.checks.clone(),
                         missing: c.workspace.as_ref().is_some_and(|w| w.missing),
+                        priority: c.priority,
+                        queued: None,
                     })
                     .collect();
                 Column {

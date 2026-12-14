@@ -132,6 +132,8 @@ pub enum Dialog {
     Projects { list: Option<Vec<tasktrail_proto::ProjectEntry>>, index: usize },
     /// The keys, grouped; `scroll` is the first line shown.
     Help { scroll: u16 },
+    /// `c` on a card whose Worker waits for a slot: take it out of the queue?
+    LeaveQueue { card: CardId, position: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +204,8 @@ pub struct App {
     pub resolver: Option<Box<ResolverView>>,
     /// The VivaOS status rules, once asked for.
     pub status_rules: Option<tasktrail_proto::StatusRules>,
+    /// Workers waiting for a free slot, in every project, in the order they start.
+    pub queue: Vec<tasktrail_proto::QueuedAgent>,
 
     // --- agent sessions ---
     pub sessions: Vec<SessionInfo>,
@@ -257,6 +261,7 @@ impl App {
                 row.provider = s.provider.or(row.provider);
             }
             row.busy = self.busy_text(&row.id);
+            row.queued = self.queue_position(&row.id);
         }
         if let Some(planning) = cols.iter_mut().find(|c| c.kind == ColumnKind::Planning) {
             planning.pending = self.fetching.clone();
@@ -429,6 +434,15 @@ impl App {
                 self.fix_selection();
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
+            DaemonMsg::AgentQueued { card, role, position, limit, .. } => {
+                let max = if limit == 1 { "1 runs".to_string() } else { format!("{limit} run") };
+                self.message = Some(format!(
+                    "{card}'s {} waits for a free slot ({} in the queue; {max} at once): it starts when a Worker closes · ! changes its priority",
+                    role.name(),
+                    tasktrail_core::model::ordinal(position)
+                ));
+            }
+            DaemonMsg::Queue { list } => self.queue = list,
             DaemonMsg::Providers { list } => self.providers = Some(list),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
             msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. }) => self.on_tracker_daemon(msg),
@@ -760,7 +774,7 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpMwWrxovVREXCADTU".contains(c) {
+        if !"cpMwWrxovVREXCADTU!".contains(c) {
             return None;
         }
         let card = self.current_card()?;
@@ -774,6 +788,7 @@ impl App {
             'E' | 'C' | 'X' => self.on_key_merge(key),
             'A' => self.open_also(card),
             'D' => self.ask_clean_up(card),
+            '!' => self.cycle_priority(card),
             _ => self.open_make_task(card),
         })
     }
@@ -925,6 +940,16 @@ impl App {
                     self.dialog = None;
                     if let Some(project) = project {
                         return vec![Effect::Send(ClientMsg::DeleteCard { project, card })];
+                    }
+                }
+                _ => self.dialog = None,
+            },
+            Dialog::LeaveQueue { card, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let card = card.clone();
+                    self.dialog = None;
+                    if let Some(project) = project {
+                        return vec![Effect::Send(ClientMsg::LeaveQueue { project, card })];
                     }
                 }
                 _ => self.dialog = None,
@@ -1201,7 +1226,7 @@ impl App {
                 }
             }
             Some(Dialog::RenameProject { .. }) => return "type the new name · Enter save · Esc cancel",
-            Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) => {
+            Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) | Some(Dialog::LeaveQueue { .. }) => {
                 return "y yes · any other key no"
             }
             Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
@@ -1292,6 +1317,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
         ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; prompt; Enter runs)"),
         ("M", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
+        ("!", "the card's priority: normal → high (▲) → low (▼); Workers waiting for a slot start by priority, then first come"),
+        ("Workers at once", "Settings (all projects) sets how many Workers run at once (default 3); another waits on its card as queued, and an idle Worker nobody looks at closes after a minute to make room (c resumes it); c on a queued card takes it out of the queue"),
         ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting or starting it again moves it back"),
         ("◌ / ⚠ on a card", "starting: the agent runs but hasn't shown work yet; no activity: it didn't start or went quiet (c opens it)"),
         ("V", "run the project's checks in the worktree (they also run when the Worker finishes; a failure goes back to it)"),

@@ -69,6 +69,7 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Worker model · opencode", "/opencode/worker", Kind::Text, "empty: opencode's own default"),
     f("Planner model · Codex", "/codex/planner", Kind::Text, "for example gpt-5; empty: Codex's own default"),
     f("Worker model · Codex", "/codex/worker", Kind::Text, "empty: Codex's own default"),
+    f("Workers at once", "/agents/max_workers", Kind::Number, "across all projects; more wait in a queue by card priority (! on a card), then first come; an idle Worker closes to make room; 0: no limit"),
     f("Fetcher model · Claude", "/models/fetcher", Kind::Text, "reads a tracker card (always Claude)"),
     f("Resolver model · Claude", "/models/resolver", Kind::Text, "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced"),

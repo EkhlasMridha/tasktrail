@@ -74,6 +74,8 @@ impl Daemon {
             self.on_agent_status(&id);
             self.toast(Toast::Problem, &id, &why);
         }
+        // Idle Workers past their grace time can make room for waiting ones.
+        self.pump_queue();
         if self.watch_ticks % FOLDER_EVERY == 1 {
             let projects: Vec<String> = self.projects.keys().cloned().collect();
             for p in projects {

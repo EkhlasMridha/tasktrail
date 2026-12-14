@@ -302,6 +302,31 @@ pub struct GlobalSettings {
     pub default_issue: Option<String>,
     /// Which Windows notifications to show.
     pub notifications: NotificationSettings,
+    /// How many agents run at once (PLAN.md, 6.2 and section 22).
+    pub agents: AgentLimits,
+}
+
+/// The "agents at once" limit (PLAN.md, 6.2 and section 22). Only Workers count: each
+/// one is an AI CLI that stays open, often a few hundred MB, until it is closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentLimits {
+    /// Workers open at once, across all projects; 0: no limit. More wait in a queue on
+    /// their cards, by the card's priority, then first come, first served.
+    pub max_workers: u32,
+}
+
+impl Default for AgentLimits {
+    fn default() -> Self {
+        AgentLimits { max_workers: 3 }
+    }
+}
+
+impl AgentLimits {
+    /// The limit, if there is one.
+    pub fn limit(&self) -> Option<usize> {
+        (self.max_workers > 0).then_some(self.max_workers as usize)
+    }
 }
 
 /// Windows notifications, by what they are about. None is shown for a session the user
@@ -432,6 +457,7 @@ impl Default for GlobalSettings {
             default_story: None,
             default_issue: None,
             notifications: NotificationSettings::default(),
+            agents: AgentLimits::default(),
         }
     }
 }
@@ -532,6 +558,9 @@ impl GlobalSettings {
         if self.ports.base < 1024 || self.ports.base as u64 + self.ports.span as u64 > 65_536 || self.ports.span < 10 {
             out.push("default ports must stay between 1024 and 65535, spanning at least 10".into());
         }
+        if self.agents.max_workers > 50 {
+            out.push("at most 50 Workers at once (0 means no limit)".into());
+        }
         out
     }
 
@@ -602,6 +631,16 @@ mod tests {
         assert_eq!(g.templates_for(TaskKind::Task).len(), 1, "an issue template isn't offered for stories");
         g.default_story = Some("Gone".into());
         assert_eq!(g.default_template(TaskKind::Task), None, "a removed template is no default");
+    }
+
+    #[test]
+    fn three_workers_at_once_unless_set() {
+        let g: GlobalSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!((g.agents.max_workers, g.agents.limit()), (3, Some(3)), "older config.json files get the default");
+        let g: GlobalSettings = serde_json::from_str(r#"{"agents":{"max_workers":0}}"#).unwrap();
+        assert_eq!(g.agents.limit(), None, "0: no limit");
+        let g: GlobalSettings = serde_json::from_str(r#"{"agents":{"max_workers":80}}"#).unwrap();
+        assert_eq!(g.problems().len(), 1);
     }
 
     #[test]

@@ -130,6 +130,7 @@ mod tests {
             checks: None,
             worked_secs: 0,
             logged_secs: 0,
+            priority: Default::default(),
         }
     }
 

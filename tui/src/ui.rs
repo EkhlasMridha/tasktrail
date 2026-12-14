@@ -658,6 +658,18 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Story"), Style::default().fg(DIM)), Span::raw(story)]));
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Agents", heading));
+    // Which waiting Worker starts first (PLAN.md, section 22).
+    let (prio, prio_style) = match card.priority {
+        tasktrail_proto::Priority::High => ("▲ high", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
+        tasktrail_proto::Priority::Low => ("▼ low", Style::default().fg(DIM)),
+        tasktrail_proto::Priority::Normal => ("normal", Style::default()),
+    };
+    lines.push(Line::from(vec![
+        Span::styled(format!(" {:<12}", "Priority"), Style::default().fg(DIM)),
+        Span::styled(prio, prio_style),
+        Span::styled("  ! changes it", Style::default().fg(DIM)),
+    ]));
+    let queued = app.queue_position(&card.id);
     let now_role = app.agent_role(&card.id);
     for role in [AgentRole::Planner, AgentRole::Worker] {
         let live = app.agent_sessions(&card.id).into_iter().find(|s| s.role == Some(role)).cloned();
@@ -680,10 +692,15 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
                 }
                 (t, status_style(&s.status))
             }
+            (None, _) if role == AgentRole::Worker && queued.is_some() => {
+                let place = tasktrail_core::model::ordinal(queued.unwrap_or(1));
+                (format!("queued ({place}): waits for a free slot"), status_style(&AgentStatus::Queued))
+            }
             (None, Some(r)) => (r.status.label(), status_style(&r.status)),
             (None, None) => ("not started".into(), Style::default().fg(DIM)),
         };
         let hint = match (role == now_role, &live, record) {
+            (true, None, _) if role == AgentRole::Worker && queued.is_some() => "  c leaves the queue",
             (false, _, _) if role == AgentRole::Planner => "  (locked)",
             (false, _, _) => "",
             (true, Some(_), _) => "  c opens it",
@@ -758,6 +775,10 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
         Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits),
         Dialog::ConfirmDelete { card, title } => {
             confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too."), hits)
+        }
+        Dialog::LeaveQueue { card, position } => {
+            let place = tasktrail_core::model::ordinal(*position);
+            confirm(frame, area, "Waiting for a slot", &format!("{card}'s Worker is {place} in the queue. Take it out? It won't start by itself then."), hits)
         }
         Dialog::ConfirmRemoveBoard { name, .. } => {
             confirm(frame, area, "Remove board", &format!("Remove the {name} board?"), hits)
@@ -2189,6 +2210,45 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "As a user I want to log in.".into(), plan: None, timeline: vec![] });
         let s = screen(&app, 110, 40);
         assert!(s.contains("Prompt  ● ready") && s.contains("Keep the API.") && s.contains("Story plan") && s.contains("8 words"), "{s}");
+    }
+
+    #[test]
+    fn a_queued_worker_and_the_priority_show_on_the_tile_and_the_card() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Login", 0).unwrap();
+        let card = p.cards.get_mut(&c.id).unwrap();
+        card.stage = tasktrail_proto::CardStage::WorkInProgress;
+        card.priority = tasktrail_proto::Priority::High;
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_daemon(DaemonMsg::Queue {
+            list: vec![tasktrail_proto::QueuedAgent { project: "p".into(), card: c.id.clone(), role: tasktrail_proto::AgentRole::Worker, position: 2 }],
+        });
+        let s = screen(&app, 110, 14);
+        assert!(s.contains(&format!("{} ▲", c.id)) && s.contains("… W 2nd") && s.contains("waits for a slot · c"), "{s}");
+        let s = screen(&app, 170, 14);
+        assert!(s.contains("… Worker queued (2nd)") && s.contains("waits for a slot · c leaves the queue"), "{s}");
+
+        app.on_key(Key::plain(KeyCode::Enter));
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });
+        let s = screen(&app, 110, 40);
+        assert!(s.contains("▲ high") && s.contains("queued (2nd): waits for a free slot") && s.contains("c leaves the queue"), "{s}");
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        let s = screen(&app, 110, 40);
+        assert!(s.contains("2nd in the queue. Take it out?"), "{s}");
     }
 
     #[test]

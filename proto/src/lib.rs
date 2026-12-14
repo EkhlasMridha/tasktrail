@@ -7,16 +7,16 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
-pub use tasktrail_core::settings::{Adapter, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
+pub use tasktrail_core::settings::{Adapter, AgentLimits, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -120,7 +120,8 @@ pub enum ClientMsg {
 
     // --- card agents (build step 5) ---
     /// Start the card's agent for the role, resume it, or return the running one
-    /// (answered with SessionStarted, which opens it).
+    /// (answered with SessionStarted, which opens it). A Worker over the "agents at once"
+    /// limit waits in the queue instead (answered with AgentQueued; PLAN.md, section 22).
     StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
     /// The card's prompt (PLAN.md, section 20): the user's instruction (optional) and the
     /// template (`None`: the default for the card's kind), used from its agent's next
@@ -134,6 +135,10 @@ pub enum ClientMsg {
     /// Which agent CLIs are installed, and their models (answered with Providers; checked
     /// once, then cached; `refresh` checks again).
     ListProviders { refresh: bool },
+    /// The card's priority in the Worker queue (PLAN.md, section 22).
+    SetCardPriority { project: ProjectId, card: CardId, priority: Priority },
+    /// Take the card's waiting Worker out of the queue.
+    LeaveQueue { project: ProjectId, card: CardId },
 
     // --- merges and placements (build step 6) ---
     /// Commit an open merge whose conflicts are resolved (or whose hook passes now).
@@ -228,6 +233,12 @@ pub enum DaemonMsg {
     Notice { text: String },
     /// The agent CLIs, on ListProviders.
     Providers { list: Vec<ProviderInfo> },
+    /// StartAgent couldn't start the Worker now: every slot is taken by a Worker that
+    /// isn't idle, so it waits in the queue at `position` (1: next).
+    AgentQueued { project: ProjectId, card: CardId, role: AgentRole, position: u32, limit: u32 },
+    /// The Worker queue, in the order the Workers will start (sent when a project opens
+    /// and whenever it changes). Cards in it show as queued, with their place.
+    Queue { list: Vec<QueuedAgent> },
     /// The Planner wrote a new plan for the card.
     PlanChanged { project: ProjectId, card: CardId, plan: String },
     /// Sent on GetConfig, and to every window when global settings or groups change.
@@ -316,6 +327,16 @@ pub struct SessionInfo {
     /// The project it belongs to; the session list shows only the open project's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectId>,
+}
+
+/// A Worker waiting for a free slot (PLAN.md, section 22).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedAgent {
+    pub project: ProjectId,
+    pub card: CardId,
+    pub role: AgentRole,
+    /// 1: it starts next.
+    pub position: u32,
 }
 
 /// An agent CLI as found on this machine (PLAN.md, section 19).

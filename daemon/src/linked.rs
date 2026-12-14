@@ -239,6 +239,8 @@ impl Daemon {
             if self.sessions.values().any(|s| s.info.card.as_deref() == Some(card) && s.info.role.is_none() && s.pty.is_some()) {
                 bail!("{card} has a session running in the worktree (dev server?): stop it first");
             }
+            // The worktree goes: a Worker waiting for a slot couldn't start in it.
+            self.dequeue(project, card, true);
         }
         let destinations = self.destinations(project)?;
         let helpers: Vec<String> = c.placements.iter().filter_map(|p| p.picked.as_ref().map(|k| k.branch.clone())).collect();
