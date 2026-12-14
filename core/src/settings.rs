@@ -376,6 +376,19 @@ impl Default for GlobalSettings {
     }
 }
 
+/// Why a model name can't be passed to a CLI (`--model`, `-m`, opencode's config), if it
+/// can't: names like `opus`, `claude-opus-4-1` or `openai/gpt-5` have no spaces.
+pub fn model_problem(model: &str) -> Option<String> {
+    let m = model.trim();
+    if m.chars().any(char::is_whitespace) {
+        return Some(format!("\"{}\" isn't a model name (a name has no spaces, like opus or openai/gpt-5)", m.chars().take(40).collect::<String>()));
+    }
+    if m.len() > 100 {
+        return Some("that model name is too long".into());
+    }
+    None
+}
+
 impl GlobalSettings {
     /// The default model of a provider's role; `None`: the CLI's own default.
     pub fn default_model(&self, provider: Provider, role: AgentRole) -> Option<String> {
@@ -434,6 +447,15 @@ impl GlobalSettings {
         ] {
             if m.trim().is_empty() {
                 out.push(format!("the {role} model can't be empty"));
+            } else if let Some(why) = model_problem(m) {
+                out.push(format!("the {role} model: {why}"));
+            }
+        }
+        for (name, m) in [("opencode", &self.opencode), ("Codex", &self.codex)] {
+            for (role, model) in [("planner", &m.planner), ("worker", &m.worker)] {
+                if let Some(why) = model_problem(model) {
+                    out.push(format!("the {name} {role} model: {why}"));
+                }
             }
         }
         let mut names = std::collections::HashSet::new();

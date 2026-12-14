@@ -109,6 +109,9 @@ impl Daemon {
         let provider = meta.providers.get(&role).copied().unwrap_or(global.provider);
         // The card's model belongs to its provider; else that provider's default.
         let model = meta.models.get(&role).cloned().or_else(|| global.default_model(provider, role)).unwrap_or_default();
+        if let Some(why) = tasktrail_core::settings::model_problem(&model) {
+            anyhow::bail!("the {}'s model: {why}; M picks another", role.name());
+        }
         let previous = meta.agent(role).cloned();
         // Resume only the same CLI on the same model, and only with a session id to resume.
         let resume = previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && !a.session_id.is_empty());
@@ -262,6 +265,9 @@ impl Daemon {
     /// back to the default.
     fn set_card_model(&mut self, project: &str, card: &str, role: AgentRole, model: Option<String>) -> Result<()> {
         let model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
+        if let Some(why) = model.as_deref().and_then(tasktrail_core::settings::model_problem) {
+            anyhow::bail!("{why}");
+        }
         let store = self.store.clone();
         let mut global = store.global_settings();
         let provider = {

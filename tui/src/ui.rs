@@ -505,7 +505,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
         None => lines.push(Line::styled(" none yet: w picks a branch (moving to Work in Progress asks too)", Style::default().fg(DIM))),
         Some(w) => {
             let row = |k: &str, v: String| {
-                Line::from(vec![Span::styled(format!(" {k:<12}"), Style::default().fg(DIM)), Span::raw(v)])
+                Line::from(vec![Span::styled(format!(" {k:<13}"), Style::default().fg(DIM)), Span::raw(v)])
             };
             lines.push(row("branch", w.branch.clone()));
             let mut place = w.worktree.clone();
@@ -612,7 +612,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     let first = instruction.map(|i| clip(i.lines().next().unwrap_or(""), 70)).unwrap_or_else(|| "—".into());
     lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Instruction"), Style::default().fg(DIM)), Span::raw(first)]));
     let template = match card.template.as_deref() {
-        Some(t) if app.templates().iter().any(|x| x.name == t) => t.to_string(),
+        Some(t) if app.config.is_none() || app.templates().iter().any(|x| x.name == t) => t.to_string(),
         Some(t) => format!("{t} (removed)"),
         None => match app.default_template(card.kind()) {
             Some(d) => format!("— (the default, {d}, until one is saved)"),

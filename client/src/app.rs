@@ -295,6 +295,10 @@ impl App {
             DaemonMsg::ProjectOpened { project } => {
                 self.project = ProjectStatus::Open(Box::new(ProjectModel::new(project)));
                 self.fix_selection();
+                // The board and card view show prompt templates: the settings come now.
+                if self.config.is_none() {
+                    effects.push(Effect::Send(ClientMsg::GetConfig));
+                }
             }
             DaemonMsg::NoProject { reason, repo_root, .. } => {
                 self.project = ProjectStatus::Missing { reason, repo_root };
@@ -442,8 +446,12 @@ impl App {
                 self.message = Some(format!("{card}: the Planner updated the plan"));
             }
             DaemonMsg::Config { settings, groups, profiles } => {
+                let first = self.config.is_none();
                 self.config = Some(ConfigView { settings, groups, profiles });
                 self.clamp_settings_row();
+                if first {
+                    self.settings_came();
+                }
             }
             DaemonMsg::Pong { .. } | DaemonMsg::Status(_) => return (effects, false),
         }

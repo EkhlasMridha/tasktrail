@@ -205,10 +205,12 @@ impl App {
         };
         // The card's template, else the default one for its kind (saving confirms it).
         let kind = meta.kind();
+        // Before the settings come, the card's own template is kept as it is.
+        let known = self.config.is_none();
         let template = meta
             .template
             .clone()
-            .filter(|t| self.templates().iter().any(|x| x.name == *t))
+            .filter(|t| known || self.templates().iter().any(|x| x.name == *t))
             .or_else(|| self.default_template(kind).map(str::to_string));
         let instruction = meta.instruction.clone().unwrap_or_default();
         self.dialog = Some(Dialog::Agent(Box::new(AgentForm {
@@ -235,6 +237,19 @@ impl App {
             out.push(Effect::Send(ClientMsg::GetConfig));
         }
         out
+    }
+
+    /// The settings came while the panel is open (it opened before them): a card with no
+    /// template of its own gets its kind's default, as if they had been there.
+    pub(super) fn settings_came(&mut self) {
+        let Some(Dialog::Agent(f)) = &self.dialog else { return };
+        if f.template.is_some() || f.template0.is_some() || f.editor.is_some() {
+            return;
+        }
+        let default = self.default_template(f.kind).map(str::to_string);
+        if let Some(Dialog::Agent(f)) = &mut self.dialog {
+            f.template = default;
+        }
     }
 
     pub(super) fn on_key_agent_panel(&mut self, key: Key) -> Vec<Effect> {
@@ -467,6 +482,13 @@ impl App {
                 return vec![];
             }
         }
+        if let Some(why) = f.model_name().as_deref().and_then(tasktrail_proto::model_problem) {
+            self.message = Some(format!("Model: {why}"));
+            if let Some(Dialog::Agent(f)) = &mut self.dialog {
+                f.field = PANEL_MODEL;
+            }
+            return vec![];
+        }
         let f = f.clone();
         let mut out = Vec::new();
         // The provider first: changing it clears the card's model, which comes next.
@@ -482,7 +504,8 @@ impl App {
         // The prompt: saving it (or running) confirms the template, which makes it ready.
         let instruction = f.instruction.text().trim().to_string();
         let changed = instruction != f.instruction0.trim() || f.template != f.template0;
-        if changed || (!f.ready0 && f.template.is_some()) {
+        let prompt_sent = changed || (!f.ready0 && f.template.is_some());
+        if prompt_sent {
             out.push(Effect::Send(ClientMsg::SetCardPrompt {
                 project: project.clone(),
                 card: f.card.clone(),
@@ -498,7 +521,10 @@ impl App {
             out.push(Effect::Send(ClientMsg::StartAgent { project, card: f.card, role: f.role, cols, rows }));
         } else {
             self.message = Some(match &f.template {
-                Some(t) => format!("{}: prompt saved with \"{t}\": ready once the card has a story", f.card),
+                _ if !prompt_sent && out.is_empty() => format!("{}: nothing changed", f.card),
+                _ if !prompt_sent => format!("{}: saved", f.card),
+                // The daemon says so when the card has no story (it alone knows for sure).
+                Some(t) => format!("{}: prompt saved with \"{t}\"", f.card),
                 None => format!("{}: prompt saved; choose a template to make it ready", f.card),
             });
         }
@@ -674,6 +700,44 @@ mod tests {
         assert!(app.on_key(Key::plain(KeyCode::Delete)).is_empty());
         let s = settings_sent(&app.on_key(Key::plain(KeyCode::Delete)));
         assert!(s.templates.is_empty() && s.default_story.is_none());
+    }
+
+    #[test]
+    fn the_panel_keeps_the_card_template_when_it_opens_before_the_settings() {
+        let (mut app, mut p) = open_app(&["a", "b"]);
+        let card = app.selected_card().unwrap();
+        let c = p.cards.get_mut(&card).unwrap();
+        (c.template, c.prompt_ready) = (Some("Story plan".into()), true);
+        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        assert_eq!(panel(&app).template.as_deref(), Some("Story plan"), "no settings yet: kept");
+        config(&mut app, &[("Story plan", "Plan it.", TemplateKind::Story)], Some("Story plan"));
+        assert_eq!(panel(&app).template.as_deref(), Some("Story plan"));
+        assert!(app.on_key(AgentForm::SAVE).is_empty(), "nothing changed, nothing to send");
+
+        // Another card, without a template: the default comes with the settings.
+        app.dialog = None;
+        app.config = None;
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        assert_eq!(panel(&app).template, None);
+        config(&mut app, &[("Story plan", "Plan it.", TemplateKind::Story)], Some("Story plan"));
+        assert_eq!(panel(&app).template.as_deref(), Some("Story plan"));
+    }
+
+    #[test]
+    fn a_sentence_is_not_a_model() {
+        let (mut app, _) = open_app(&["a"]);
+        config(&mut app, &[], None);
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Down)); // model
+        for ch in "Keep the API".chars() {
+            app.on_key(Key::plain(KeyCode::Char(ch)));
+        }
+        app.on_key(Key::plain(KeyCode::Down)); // instruction
+        assert!(app.on_key(AgentForm::SAVE).is_empty());
+        assert_eq!(panel(&app).field, PANEL_MODEL, "back on the model");
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("isn't a model name")), "{:?}", app.message);
     }
 
     #[test]

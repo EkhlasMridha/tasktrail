@@ -10,7 +10,7 @@ pub use tasktrail_core::model::{
     AgentRecord, AgentRole, AgentStatus, Provider, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
-pub use tasktrail_core::settings::{Adapter, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind};
+pub use tasktrail_core::settings::{Adapter, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};

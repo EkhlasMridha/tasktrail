@@ -181,7 +181,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     // 2. The template, with the start of its text.
     let mut t = vec![label_span(" 2 Template", f.field == PANEL_TEMPLATE && !editing), choice(PANEL_TEMPLATE, &template)];
     if is_default {
-        t.push(Span::styled(format!("  ★ default for {kind_word}s"), Style::default().fg(Color::Yellow)));
+        t.push(Span::styled(format!("  ★ default for {}", if kind_word == "story" { "stories" } else { "issues" }), Style::default().fg(Color::Yellow)));
     } else if f.template.is_some() {
         t.push(Span::styled("  Ctrl+D make it the default", Style::default().fg(FAINT)));
     }
