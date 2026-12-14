@@ -74,6 +74,7 @@ impl Daemon {
             self.on_agent_status(&id);
             self.toast(Toast::Problem, &id, &why);
         }
+        self.check_guards();
         // Idle Workers past their grace time can make room for waiting ones.
         self.pump_queue();
         if self.watch_ticks % FOLDER_EVERY == 1 {

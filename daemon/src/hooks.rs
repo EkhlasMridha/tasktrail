@@ -12,28 +12,31 @@ use serde_json::{json, Value};
 /// The hook events TaskTrail listens to.
 const EVENTS: &[&str] = &["Notification", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"];
 
-pub fn write_settings(session: &str) -> Result<PathBuf> {
+/// `guarded`: the agent works under the user's rules, so a `PreToolUse` hook that fails
+/// stops the call instead of letting it run unchecked (PLAN.md, 23.3).
+pub fn write_settings(session: &str, guarded: bool) -> Result<PathBuf> {
     let dir = tasktrail_core::paths::daemon_dir().join("sessions").join(session);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("settings.json");
-    std::fs::write(&path, serde_json::to_vec_pretty(&settings(&hook_command()))?)
+    std::fs::write(&path, serde_json::to_vec_pretty(&settings(&hook_command(), guarded))?)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 
-/// `"C:/.../tasktrail.exe" hook`: forward slashes and quotes work in both the bash and the
-/// cmd shells Claude Code may run hooks with.
 pub(crate) fn hook_command() -> String {
-    let exe = tasktrail_core::paths::sibling_exe("tasktrail");
-    format!("\"{}\" hook", exe.display().to_string().replace('\\', "/"))
+    tasktrail_core::agent_cli::hook_command()
 }
 
-fn settings(command: &str) -> Value {
+fn settings(command: &str, guarded: bool) -> Value {
     let mut hooks = serde_json::Map::new();
     for event in EVENTS {
         let mut entry = json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] });
         if matches!(*event, "PreToolUse" | "PostToolUse") {
             entry["matcher"] = json!("*");
+        }
+        if guarded && *event == "PreToolUse" {
+            entry["hooks"][0]["timeout"] = json!(10);
+            entry["hooks"][0]["onFailure"] = json!("block");
         }
         hooks.insert(event.to_string(), json!([entry]));
     }
@@ -63,12 +66,17 @@ mod tests {
 
     #[test]
     fn settings_cover_every_event() {
-        let s = settings("\"C:/x/tasktrail.exe\" hook");
+        let s = settings("\"C:/x/tasktrail.exe\" hook", false);
         for e in EVENTS {
             assert_eq!(s["hooks"][e][0]["hooks"][0]["command"], "\"C:/x/tasktrail.exe\" hook");
         }
         assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "*");
         assert!(s["hooks"]["Stop"][0].get("matcher").is_none());
+        assert!(s["hooks"]["PreToolUse"][0]["hooks"][0].get("onFailure").is_none());
+        // Under rules, a check that fails stops the call.
+        let g = settings("x", true);
+        assert_eq!(g["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
+        assert!(g["hooks"]["PostToolUse"][0]["hooks"][0].get("onFailure").is_none());
     }
 
     #[test]

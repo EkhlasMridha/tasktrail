@@ -101,6 +101,7 @@ impl Daemon {
         let meta = p.state.cards.get(card).cloned().with_context(|| format!("no card {card}"))?;
         let repo = p.state.meta.repo_path.clone();
         let dir = store.card_dir(project, card);
+        let checkout = repo.clone();
         let (cwd, prompt) = match role {
             AgentRole::Planner => {
                 if meta.stage != CardStage::Planning {
@@ -127,6 +128,10 @@ impl Daemon {
                 (ws.worktree.clone(), prompt)
             }
         };
+        // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
+        // permissions only to the guard, which checks every tool call.
+        let (rules, guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
+        let prompt = format!("{prompt}\n\n{}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
         // [instruction][template][story and the role's job] (PLAN.md, section 20).
         let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
             global.default_template(meta.kind()).and_then(|n| global.template(n))
@@ -176,6 +181,7 @@ impl Daemon {
                 model: Some(model.clone()).filter(|m| !m.is_empty()),
                 add_dir: Some(dir.clone()),
                 prompt: Some(prompt),
+                guard: Some(guard),
             }),
         };
         let id = self.start_session(None, Some(cwd), title, cols, rows, extra)?;
@@ -567,6 +573,45 @@ fn tracker_part(card: &CardMeta) -> String {
     )
 }
 
+/// An agent's rules as they are now, and what the guard needs to check them. Refuses to
+/// start an agent whose rules don't read: it would run unchecked.
+fn agent_rules(
+    store: &tasktrail_core::store::Store,
+    project: &str,
+    card: &str,
+    role: AgentRole,
+    cwd: &str,
+    repo: &str,
+    dir: &std::path::Path,
+) -> Result<(tasktrail_core::rules::RoleRules, tasktrail_core::rules::GuardSession)> {
+    use tasktrail_core::rules;
+    let data = store.data_dir();
+    let global = rules::read_global(data).context("the agent rules (Settings → Rules)")?;
+    let project_path = rules::project_path(data, project);
+    let own = rules::read(&project_path).context("this project's agent rules (Settings → Rules)")?;
+    let problems: Vec<String> = global.problems().into_iter().chain(own.iter().flat_map(|r| r.problems())).collect();
+    if !problems.is_empty() {
+        bail!("the agent rules need fixing first (Settings → Rules): {}", problems.join("; "));
+    }
+    let merged = rules::merge(&global, own.as_ref(), role.into());
+    let places = rules::Places {
+        worktree: cwd.to_string(),
+        repo: repo.to_string(),
+        card: dir.display().to_string(),
+        ..Default::default()
+    }
+    .with_machine();
+    let guard = rules::GuardSession {
+        role: role.into(),
+        project: project.to_string(),
+        card: card.to_string(),
+        places,
+        global_rules: rules::global_path(data),
+        project_rules: project_path,
+    };
+    Ok((merged, guard))
+}
+
 fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     let story = dir.join("story.md");
     let plan = dir.join("plan.md");
@@ -574,7 +619,7 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     format!(
         "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
          Rewrite it into a clear plan of what will actually be done: scope, steps, files likely touched, open questions. \
-         Read the code to make the plan concrete, but change no code and make no commits. \
+         Read the code to make the plan concrete. \
          Write the plan as Markdown to {plan}, replacing the whole file each time. \
          Then wait: the user will tell you what to add, drop, split or change, and you update {plan} again.{tracker}",
         id = card.id,

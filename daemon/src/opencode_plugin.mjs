@@ -2,8 +2,10 @@
 // folder and loads it into the opencode sessions it starts (OPENCODE_CONFIG_CONTENT).
 // It turns opencode's hooks and events into the Claude-shaped events `tasktrail hook`
 // forwards to the daemon, so a card follows its opencode agent as it follows Claude.
+// For an agent under the user's rules (TASKTRAIL_GUARD), every tool call is checked first
+// and a call that breaks a rule is refused with the rule's message (PLAN.md, 23.3).
 // Outside a TaskTrail session it does nothing.
-import { spawn } from "node:child_process"
+import { spawn, spawnSync } from "node:child_process"
 
 const exe = process.env.TASKTRAIL_HOOK_EXE
 const own = process.env.TASKTRAIL_AGENT_SESSION
@@ -16,6 +18,26 @@ function send(payload) {
     p.stdin.on("error", () => {})
     p.stdin.end(JSON.stringify(payload))
   } catch {}
+}
+
+// Asks TaskTrail whether a tool call may run; returns the reason when it may not. Fails
+// closed: if the check can't run, the call doesn't either.
+function check(payload) {
+  if (!process.env.TASKTRAIL_GUARD || !process.env.TASKTRAIL_SESSION) return null
+  let r
+  try {
+    r = spawnSync(exe, ["hook"], { input: JSON.stringify(payload), encoding: "utf8", windowsHide: true, timeout: 15000 })
+  } catch (e) {
+    return "Stopped by TaskTrail: it couldn't check this step against the user's rules. Tell the user."
+  }
+  if (r.error || r.status !== 0) return "Stopped by TaskTrail: it couldn't check this step against the user's rules. Tell the user."
+  for (const line of String(r.stdout || "").split(/\r?\n/)) {
+    try {
+      const out = JSON.parse(line).hookSpecificOutput
+      if (out && out.permissionDecision === "deny") return out.permissionDecisionReason || "Stopped by TaskTrail's rules."
+    } catch {}
+  }
+  return null
 }
 
 // Only the agent's own session moves the card (not a subagent's).
@@ -42,9 +64,20 @@ export default {
         })
       } catch {}
     }
-    await hook("tool", "execute.before", (e) => {
-      if (mine(e.sessionID)) send({ hook_event_name: "PreToolUse", tool_name: e.tool, tool_input: toolInput(e.input) })
-    })
+    // Not through `hook`: a refusal has to reach opencode as a thrown error.
+    try {
+      await ctx.tool.hook("execute.before", (e) => {
+        e = e || {}
+        const payload = { hook_event_name: "PreToolUse", tool_name: e.tool, tool_input: toolInput(e.input), cwd: process.cwd() }
+        if (process.env.TASKTRAIL_GUARD) {
+          // Subagents are checked too; only the agent's own calls show on the card.
+          const reason = check({ ...payload, tasktrail_forward: mine(e.sessionID) })
+          if (reason) throw new Error(reason)
+        } else if (mine(e.sessionID)) {
+          send(payload)
+        }
+      })
+    } catch {}
     await hook("tool", "execute.after", (e) => {
       if (mine(e.sessionID)) send({ hook_event_name: "PostToolUse", tool_name: e.tool })
     })

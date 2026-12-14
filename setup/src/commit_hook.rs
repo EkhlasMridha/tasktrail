@@ -48,6 +48,61 @@ pub fn install(primary: &Path, tasktrail_exe: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
+const PUSH_MARKER: &str = "# tasktrail pre-push";
+
+/// git's `pre-push` hook for agents under the user's rules (PLAN.md, 23.3): they never
+/// push, whatever command they try; the user's own pushes go ahead. Shared by all the
+/// repo's worktrees. Returns a note when it was left alone.
+pub fn install_pre_push(primary: &Path) -> Result<Option<String>> {
+    let common = PathBuf::from(git(primary, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?.trim());
+    let hooks = PathBuf::from(git(primary, &["rev-parse", "--path-format=absolute", "--git-path", "hooks"])?.trim());
+    if !hooks.starts_with(&common) {
+        return Ok(Some(format!(
+            "agents' pushes are stopped by their rules only: hooks live in {} (core.hooksPath), which TaskTrail doesn't change",
+            hooks.display()
+        )));
+    }
+    let path = hooks.join("pre-push");
+    match std::fs::read_to_string(&path) {
+        Ok(old) if old.contains(PUSH_MARKER) => {
+            if old != PRE_PUSH {
+                std::fs::write(&path, PRE_PUSH)?;
+            }
+            executable(&path)?;
+        }
+        Ok(_) => {
+            return Ok(Some(format!(
+                "agents' pushes are stopped by their rules only: {} already has a pre-push hook; TaskTrail left it",
+                hooks.display()
+            )))
+        }
+        Err(_) => {
+            std::fs::create_dir_all(&hooks)?;
+            std::fs::write(&path, PRE_PUSH).with_context(|| format!("writing {}", path.display()))?;
+            executable(&path)?;
+        }
+    }
+    Ok(None)
+}
+
+/// git runs a hook only if it may (outside Windows).
+fn executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let _ = path;
+    Ok(())
+}
+
+/// TASKTRAIL_GUARD is set only in the sessions of agents under rules.
+const PRE_PUSH: &str = "#!/bin/sh\n# tasktrail pre-push\n\
+if [ -n \"$TASKTRAIL_GUARD\" ]; then\n\
+  echo \"Stopped by TaskTrail: agents don't push. The user pushes, or TaskTrail when it merges the task.\" >&2\n\
+  exit 1\n\
+fi\n";
+
 /// The task a commit belongs to: an id in the branch name, else the card whose worktree
 /// this is.
 pub fn task_for<'a>(cards: impl Iterator<Item = &'a CardMeta> + Clone, branch: Option<&str>, worktree: &str) -> Option<String> {
@@ -146,5 +201,41 @@ mod tests {
         assert_eq!(tag_message("#ST-0040: feat: x", None, "#TT-1A2B3C: "), None);
         assert_eq!(tag_message("Merge branch 'x'", Some("merge"), "#TT-1A2B3C: "), None);
         assert_eq!(tag_message("#7 is fixed", None, "#TT-1A2B3C: ").as_deref(), Some("#TT-1A2B3C: #7 is fixed"));
+    }
+
+    #[test]
+    fn agents_under_rules_cannot_push() {
+        let base = std::env::temp_dir().join(format!("tt-prepush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let run = |dir: &Path, args: &[&str], guard: bool| {
+            let mut c = std::process::Command::new("git");
+            c.current_dir(dir).args(args).env_remove("TASKTRAIL_GUARD");
+            if guard {
+                c.env("TASKTRAIL_GUARD", "1");
+            }
+            c.output().unwrap()
+        };
+        let remote = base.join("remote.git");
+        let repo = base.join("repo");
+        assert!(run(&base, &["init", "-q", "--bare", remote.to_str().unwrap()], false).status.success());
+        assert!(run(&base, &["init", "-q", repo.to_str().unwrap()], false).status.success());
+        for args in [
+            &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"][..],
+            &["remote", "add", "origin", remote.to_str().unwrap()][..],
+        ] {
+            assert!(run(&repo, args, false).status.success());
+        }
+        assert_eq!(install_pre_push(&repo).unwrap(), None);
+        let out = run(&repo, &["push", "-q", "origin", "HEAD:refs/heads/a"], true);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("agents don't push"));
+        assert!(run(&repo, &["push", "-q", "origin", "HEAD:refs/heads/a"], false).status.success(), "the user's push goes ahead");
+        // Installing again changes nothing; another tool's hook is left alone.
+        assert_eq!(install_pre_push(&repo).unwrap(), None);
+        let hook = repo.join(".git/hooks/pre-push");
+        std::fs::write(&hook, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(install_pre_push(&repo).unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

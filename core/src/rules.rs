@@ -1,0 +1,1324 @@
+//! Agent rules (PLAN.md, section 23): each card agent's job, and the permissions TaskTrail
+//! enforces on it. Permissions never go into a prompt: the agent CLI asks TaskTrail before
+//! every tool call (`tasktrail hook` on `PreToolUse`), and a call that breaks a rule is
+//! refused with the rule's message, so the agent only hears a rule when it breaks it.
+//!
+//! The rules live in `rules.toml`: one for all projects in the data folder, and an optional
+//! one per project. A project's rules add to the global ones; a project rule with the same
+//! name replaces the global rule (or turns it off with `off = true`), and a project's job
+//! replaces the global job.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::model::AgentRole;
+
+/// What a rule looks at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    /// Whole tools, by name (`Bash`, `WebFetch`, `mcp__github__*`).
+    Tool,
+    /// Files the agent reads.
+    Read,
+    /// Files the agent writes, with its edit tools or a shell redirection (`> file`).
+    Write,
+    /// Shell commands, each part of a command line on its own.
+    Shell,
+    /// git commands, from the subcommand on (`push origin main`).
+    Git,
+}
+
+impl RuleKind {
+    pub const ALL: [RuleKind; 5] = [RuleKind::Write, RuleKind::Shell, RuleKind::Git, RuleKind::Read, RuleKind::Tool];
+    pub const KEYS: [&'static str; 5] = ["write", "shell", "git", "read", "tool"];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RuleKind::Tool => "tool",
+            RuleKind::Read => "read",
+            RuleKind::Write => "write",
+            RuleKind::Shell => "shell",
+            RuleKind::Git => "git",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<RuleKind> {
+        RuleKind::ALL.into_iter().find(|k| k.key() == key)
+    }
+
+    /// Patterns of this kind are paths.
+    pub fn is_path(self) -> bool {
+        matches!(self, RuleKind::Read | RuleKind::Write)
+    }
+
+    /// What its patterns are, for the board.
+    pub fn about(self) -> &'static str {
+        match self {
+            RuleKind::Tool => "tool names, e.g. WebFetch or mcp__*",
+            RuleKind::Read => "files it may not read, e.g. **/.env",
+            RuleKind::Write => "files it writes, e.g. {worktree}/**",
+            RuleKind::Shell => "commands, e.g. npm test * or rm -rf *",
+            RuleKind::Git => "git subcommands, e.g. push * or reset --hard *",
+        }
+    }
+}
+
+/// One permission.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// Shown when it blocks; a project rule with the same name replaces this one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub kind: RuleKind,
+    /// Always blocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+    /// When set, anything that matches none of these is blocked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub only: Vec<String>,
+    /// What the agent is told when the rule blocks it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+    /// In a project's file: turns off the global rule with the same name.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
+impl Rule {
+    pub fn new(kind: RuleKind) -> Rule {
+        Rule { name: String::new(), kind, deny: vec![], only: vec![], message: String::new(), off: false }
+    }
+
+    /// The name to show: its own, else its kind.
+    pub fn label(&self) -> String {
+        if self.name.trim().is_empty() {
+            format!("{} rule", self.kind.key())
+        } else {
+            self.name.trim().to_string()
+        }
+    }
+}
+
+/// One agent's job and permissions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoleRules {
+    /// What the agent should do, in the user's words; it goes into the first prompt.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub job: String,
+    #[serde(rename = "rule", skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<Rule>,
+}
+
+/// Which agent a section of `rules.toml` is for. The Reviewer's section is read already;
+/// the Review agent itself comes later (PLAN.md, 23.7 phase 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RulesRole {
+    #[default]
+    Planner,
+    Worker,
+    Reviewer,
+}
+
+impl RulesRole {
+    pub const ALL: [RulesRole; 3] = [RulesRole::Planner, RulesRole::Worker, RulesRole::Reviewer];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            RulesRole::Planner => "Planner",
+            RulesRole::Worker => "Worker",
+            RulesRole::Reviewer => "Reviewer",
+        }
+    }
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RulesRole::Planner => "planner",
+            RulesRole::Worker => "worker",
+            RulesRole::Reviewer => "reviewer",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<RulesRole> {
+        RulesRole::ALL.into_iter().find(|r| r.key().eq_ignore_ascii_case(key))
+    }
+}
+
+impl From<AgentRole> for RulesRole {
+    fn from(role: AgentRole) -> RulesRole {
+        match role {
+            AgentRole::Planner => RulesRole::Planner,
+            AgentRole::Worker => RulesRole::Worker,
+        }
+    }
+}
+
+/// A `rules.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RulesFile {
+    pub planner: RoleRules,
+    pub worker: RoleRules,
+    pub reviewer: RoleRules,
+}
+
+impl RulesFile {
+    pub fn role(&self, role: RulesRole) -> &RoleRules {
+        match role {
+            RulesRole::Planner => &self.planner,
+            RulesRole::Worker => &self.worker,
+            RulesRole::Reviewer => &self.reviewer,
+        }
+    }
+
+    pub fn role_mut(&mut self, role: RulesRole) -> &mut RoleRules {
+        match role {
+            RulesRole::Planner => &mut self.planner,
+            RulesRole::Worker => &mut self.worker,
+            RulesRole::Reviewer => &mut self.reviewer,
+        }
+    }
+
+    /// The rules TaskTrail starts with.
+    pub fn defaults() -> RulesFile {
+        parse(DEFAULT_RULES).expect("the default rules parse")
+    }
+
+    /// What is wrong with the rules, one line each.
+    pub fn problems(&self) -> Vec<String> {
+        let mut out = vec![];
+        for role in RulesRole::ALL {
+            for rule in &self.role(role).rules {
+                let at = format!("{} rule \"{}\"", role.key(), rule.label());
+                if rule.off {
+                    if rule.name.trim().is_empty() {
+                        out.push(format!("{at}: off needs the name of the rule it turns off"));
+                    }
+                    continue;
+                }
+                if rule.deny.is_empty() && rule.only.is_empty() {
+                    out.push(format!("{at}: give deny or only patterns"));
+                }
+                for p in rule.deny.iter().chain(&rule.only) {
+                    if p.trim().is_empty() {
+                        out.push(format!("{at}: an empty pattern"));
+                    }
+                    if let Some(bad) = unknown_placeholder(p) {
+                        out.push(format!("{at}: unknown placeholder {{{bad}}} in \"{p}\""));
+                    }
+                }
+                if let Some(bad) = unknown_placeholder(&rule.message) {
+                    out.push(format!("{at}: unknown placeholder {{{bad}}} in its message"));
+                }
+            }
+        }
+        out
+    }
+
+    /// The file's text: the header, then the rules.
+    pub fn to_toml(&self) -> Result<String> {
+        let body = toml::to_string_pretty(self).context("writing the rules")?;
+        Ok(format!("{HEADER}\n{body}"))
+    }
+}
+
+/// Reads a `rules.toml`'s text.
+pub fn parse(text: &str) -> Result<RulesFile> {
+    let rules: RulesFile = toml::from_str(text).map_err(|e| anyhow::anyhow!("{}", e.to_string().trim()))?;
+    Ok(rules)
+}
+
+/// The global rules file (`data\rules.toml`).
+pub fn global_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("rules.toml")
+}
+
+/// A project's rules file (`data\projects\<id>\rules.toml`).
+pub fn project_path(data_dir: &Path, project: &str) -> PathBuf {
+    data_dir.join("projects").join(project).join("rules.toml")
+}
+
+/// Reads a rules file; `None` when there is none.
+pub fn read(path: &Path) -> Result<Option<RulesFile>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => parse(&text).with_context(|| format!("{}", path.display())).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Reads the global rules, writing the defaults first when there is no file yet.
+pub fn read_global(data_dir: &Path) -> Result<RulesFile> {
+    let path = global_path(data_dir);
+    if let Some(rules) = read(&path)? {
+        return Ok(rules);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    crate::store::write_atomic(&path, DEFAULT_RULES.as_bytes())?;
+    Ok(RulesFile::defaults())
+}
+
+/// Writes a rules file (the board's editor); checks it first.
+pub fn write(path: &Path, rules: &RulesFile) -> Result<()> {
+    let problems = rules.problems();
+    if !problems.is_empty() {
+        anyhow::bail!("{}", problems.join("; "));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    crate::store::write_atomic(path, rules.to_toml()?.as_bytes())
+}
+
+/// The rules an agent works under: the global ones, then the project's.
+pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -> RoleRules {
+    let mut out = global.role(role).clone();
+    let Some(project) = project else {
+        out.rules.retain(|r| !r.off);
+        return out;
+    };
+    let own = project.role(role);
+    if !own.job.trim().is_empty() {
+        out.job = own.job.clone();
+    }
+    for rule in &own.rules {
+        let name = rule.name.trim();
+        if !name.is_empty() {
+            if let Some(at) = out.rules.iter().position(|r| r.name.trim().eq_ignore_ascii_case(name)) {
+                out.rules[at] = rule.clone();
+                continue;
+            }
+        }
+        out.rules.push(rule.clone());
+    }
+    out.rules.retain(|r| !r.off);
+    out
+}
+
+/// Loads and merges an agent's rules from the files.
+pub fn load(global: &Path, project: Option<&Path>, role: RulesRole) -> Result<RoleRules> {
+    let g = match read(global)? {
+        Some(g) => g,
+        None => RulesFile::defaults(),
+    };
+    let p = match project {
+        Some(path) => read(path)?,
+        None => None,
+    };
+    let problems: Vec<String> = g.problems().into_iter().chain(p.iter().flat_map(|p| p.problems())).collect();
+    if !problems.is_empty() {
+        anyhow::bail!("{}", problems.join("; "));
+    }
+    Ok(merge(&g, p.as_ref(), role))
+}
+
+// --- places ------------------------------------------------------------------------------
+
+/// What the placeholders stand for, for one agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Places {
+    /// The agent's working folder: the task's worktree (the checkout for the Planner).
+    pub worktree: String,
+    /// The project's checkout.
+    pub repo: String,
+    /// The card's folder (plan.md, story.md).
+    pub card: String,
+    pub temp: String,
+    pub home: String,
+}
+
+const PLACEHOLDERS: [&str; 5] = ["worktree", "repo", "card", "temp", "home"];
+
+fn unknown_placeholder(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(start) = rest.find('{') {
+        let after = &rest[start + 1..];
+        let end = after.find('}')?;
+        let name = &after[..end];
+        if !PLACEHOLDERS.contains(&name) {
+            return Some(name.to_string());
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+impl Places {
+    /// The temp and home folders of this machine.
+    pub fn with_machine(mut self) -> Places {
+        self.temp = std::env::temp_dir().display().to_string();
+        self.home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default();
+        self
+    }
+
+    /// Replaces the placeholders in a text (paths with forward slashes).
+    pub fn fill(&self, text: &str) -> String {
+        text.replace("{worktree}", &slashes(&self.worktree))
+            .replace("{repo}", &slashes(&self.repo))
+            .replace("{card}", &slashes(&self.card))
+            .replace("{temp}", &slashes(&self.temp))
+            .replace("{home}", &slashes(&self.home))
+    }
+}
+
+fn slashes(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_string()
+}
+
+// --- checking ----------------------------------------------------------------------------
+
+/// A call one of the rules refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    /// The rule's name (or kind).
+    pub rule: String,
+    pub kind: RuleKind,
+    /// What was refused: a tool, a path, a command.
+    pub subject: String,
+    /// The rule's message, placeholders filled; empty if it has none.
+    pub message: String,
+}
+
+impl Block {
+    /// What the agent is told.
+    pub fn reason(&self, role: RulesRole) -> String {
+        let what = match self.kind {
+            RuleKind::Tool => format!("the tool {}", self.subject),
+            RuleKind::Read => format!("reading {}", self.subject),
+            RuleKind::Write => format!("writing {}", self.subject),
+            RuleKind::Shell => format!("the command `{}`", self.subject),
+            RuleKind::Git => format!("`git {}`", self.subject),
+        };
+        let head = format!("Stopped by TaskTrail: the user's rule \"{}\" for the {} doesn't allow {what}.", self.rule, role.name());
+        if self.message.trim().is_empty() {
+            format!("{head} Don't try another way to do the same thing; carry on with what is allowed, or tell the user what you need.")
+        } else {
+            format!("{head} {}", self.message.trim())
+        }
+    }
+
+    /// A short line for the card's timeline.
+    pub fn short(&self) -> String {
+        let what = match self.kind {
+            RuleKind::Git => format!("git {}", self.subject),
+            RuleKind::Write => format!("write {}", self.subject),
+            RuleKind::Read => format!("read {}", self.subject),
+            _ => self.subject.clone(),
+        };
+        let what: String = what.chars().take(100).collect();
+        format!("{what} (rule \"{}\")", self.rule)
+    }
+}
+
+/// One thing a tool call does, as the rules see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Call {
+    Tool(String),
+    Read(String),
+    Write(String),
+    Shell(String),
+}
+
+/// What a hook's payload (Claude's shape; opencode's plugin and Codex send the same) asks
+/// to do. Paths are as given; [`check`] makes them absolute.
+pub fn calls(payload: &Value) -> Vec<Call> {
+    let tool = payload["tool_name"].as_str().unwrap_or("").to_string();
+    if tool.is_empty() {
+        return vec![];
+    }
+    let input = &payload["tool_input"];
+    let s = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str().map(str::to_string)).filter(|v| !v.is_empty());
+    let mut out = vec![Call::Tool(tool.clone())];
+    let lower = tool.to_lowercase();
+    let command = || match &input["command"] {
+        Value::String(c) => Some(c.clone()),
+        Value::Array(parts) => Some(parts.iter().filter_map(|p| p.as_str()).map(quote_word).collect::<Vec<_>>().join(" ")),
+        _ => None,
+    };
+    match lower.as_str() {
+        "read" | "notebookread" | "glob" | "grep" | "ls" | "list" | "view" => {
+            if let Some(p) = s(&["file_path", "filePath", "notebook_path", "path"]) {
+                out.push(Call::Read(p));
+            }
+        }
+        "edit" | "write" | "multiedit" | "notebookedit" | "create" => {
+            if let Some(p) = s(&["file_path", "filePath", "notebook_path", "path"]) {
+                out.push(Call::Write(p));
+            }
+        }
+        "apply_patch" | "patch" | "applypatch" => {
+            let text = s(&["patchText", "patch", "input"]).or_else(command).unwrap_or_default();
+            out.extend(patch_paths(&text).into_iter().map(Call::Write));
+        }
+        "bash" | "shell" | "powershell" | "exec_command" | "local_shell" | "terminal" => {
+            if let Some(c) = command().filter(|c| !c.trim().is_empty()) {
+                // Codex can hand a patch to its shell tool.
+                if c.trim_start().starts_with("*** Begin Patch") || c.contains("apply_patch") && c.contains("*** Begin Patch") {
+                    out.extend(patch_paths(&c).into_iter().map(Call::Write));
+                } else {
+                    out.push(Call::Shell(c));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn quote_word(w: &str) -> String {
+    if w.is_empty() || w.contains([' ', '\t', '"', '\'']) {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    } else {
+        w.to_string()
+    }
+}
+
+/// The files a patch in the apply_patch format adds, changes, moves or deletes.
+fn patch_paths(text: &str) -> Vec<String> {
+    const HEADS: [&str; 4] = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "];
+    text.lines()
+        .filter_map(|l| HEADS.iter().find_map(|h| l.trim_start().strip_prefix(h)))
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// Checks a tool call against an agent's rules; `cwd` is where it runs (relative paths
+/// start there). The first rule that refuses it wins.
+pub fn check(rules: &[Rule], places: &Places, cwd: &str, payload: &Value) -> Option<Block> {
+    check_calls(rules, places, cwd, &calls(payload))
+}
+
+pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -> Option<Block> {
+    let cwd = if cwd.trim().is_empty() { places.worktree.as_str() } else { cwd };
+    // Spell every call out the way the rules look at it.
+    let mut subjects: Vec<(RuleKind, String)> = vec![];
+    for call in calls {
+        match call {
+            Call::Tool(t) => subjects.push((RuleKind::Tool, t.clone())),
+            Call::Read(p) => subjects.push((RuleKind::Read, absolute(p, cwd))),
+            Call::Write(p) => subjects.push((RuleKind::Write, absolute(p, cwd))),
+            Call::Shell(c) => {
+                for part in shell_parts(c) {
+                    for w in &part.writes {
+                        subjects.push((RuleKind::Write, absolute(w, cwd)));
+                    }
+                    let words = words(&part.text);
+                    if let Some(git) = git_subcommand(&words) {
+                        subjects.push((RuleKind::Git, git));
+                    }
+                    if !part.text.trim().is_empty() {
+                        subjects.push((RuleKind::Shell, collapse(&part.text)));
+                    }
+                }
+            }
+        }
+    }
+    for rule in rules.iter().filter(|r| !r.off) {
+        for (kind, subject) in subjects.iter().filter(|(k, _)| *k == rule.kind) {
+            let matches = |p: &String| {
+                let p = places.fill(p);
+                if kind.is_path() {
+                    path_matches(&absolute_pattern(&p, &slashes(&places.worktree)), subject)
+                } else {
+                    text_matches(&p, subject)
+                }
+            };
+            let denied = rule.deny.iter().any(matches);
+            let outside = !rule.only.is_empty() && !rule.only.iter().any(matches);
+            if denied || outside {
+                return Some(Block { rule: rule.label(), kind: *kind, subject: subject.clone(), message: places.fill(&rule.message) });
+            }
+        }
+    }
+    None
+}
+
+/// A tool call the board's "test a call" box (and `tasktrail rules test`) describes in a
+/// few words: `write src/a.rs`, `read .env`, `tool WebFetch`, or a shell command.
+pub fn test_payload(call: &str) -> Value {
+    let call = call.trim();
+    let (head, rest) = call.split_once(char::is_whitespace).map(|(h, r)| (h, r.trim())).unwrap_or((call, ""));
+    match head.to_lowercase().as_str() {
+        "write" | "edit" if !rest.is_empty() => json!({ "tool_name": "Write", "tool_input": { "file_path": rest } }),
+        "read" if !rest.is_empty() => json!({ "tool_name": "Read", "tool_input": { "file_path": rest } }),
+        "tool" if !rest.is_empty() => json!({ "tool_name": rest, "tool_input": {} }),
+        _ => json!({ "tool_name": "Bash", "tool_input": { "command": call } }),
+    }
+}
+
+// --- opencode ------------------------------------------------------------------------------
+
+/// opencode's own permission rules for an agent (its `permissions` config), so opencode
+/// refuses the same tools and commands itself. Paths are left to TaskTrail's check in the
+/// plugin: how opencode spells them isn't checked yet.
+pub fn opencode_permissions(rules: &[Rule], places: &Places) -> Vec<Value> {
+    let mut out = vec![];
+    let rule = |action: &str, resource: String, effect: &str| json!({ "action": action, "resource": resource, "effect": effect });
+    for r in rules.iter().filter(|r| !r.off) {
+        match r.kind {
+            RuleKind::Tool => {
+                for p in &r.deny {
+                    if let Some(action) = opencode_action(p) {
+                        out.push(rule(&action, "*".into(), "deny"));
+                    }
+                }
+            }
+            RuleKind::Shell | RuleKind::Git => {
+                let pre = if r.kind == RuleKind::Git { "git " } else { "" };
+                if !r.only.is_empty() {
+                    out.push(rule("shell", format!("{pre}*"), "deny"));
+                    for p in &r.only {
+                        out.push(rule("shell", format!("{pre}{}", places.fill(p)), "allow"));
+                    }
+                }
+                for p in &r.deny {
+                    out.push(rule("shell", format!("{pre}{}", places.fill(p)), "deny"));
+                }
+            }
+            RuleKind::Read | RuleKind::Write => {}
+        }
+    }
+    out
+}
+
+/// opencode's action for a tool name, when it is one plain name.
+fn opencode_action(tool: &str) -> Option<String> {
+    if tool.contains(['*', '?']) {
+        return None;
+    }
+    let lower = tool.to_lowercase();
+    if let Some(rest) = lower.strip_prefix("mcp__") {
+        return Some(rest.replacen("__", "_", 1));
+    }
+    Some(
+        match lower.as_str() {
+            "bash" | "powershell" | "shell" => "shell",
+            "edit" | "write" | "multiedit" | "notebookedit" | "patch" => "edit",
+            "task" | "agent" => "subagent",
+            other => other,
+        }
+        .to_string(),
+    )
+}
+
+// --- shell commands ------------------------------------------------------------------------
+
+/// One command of a command line, without its redirections.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellPart {
+    pub text: String,
+    /// Files it writes with `>` or `>>`.
+    pub writes: Vec<String>,
+}
+
+/// Splits a command line into its commands: at `&&`, `||`, `;`, `|`, `&` and line breaks
+/// outside quotes; `$(...)`, backticks and `( ... )` are commands of their own; a shell
+/// started with a command (`bash -c "..."`, `cmd /c ...`, `powershell -Command ...`) is
+/// looked into too. Best effort: a script file the agent runs isn't read.
+pub fn shell_parts(line: &str) -> Vec<ShellPart> {
+    let mut out = vec![];
+    split_into(line, &mut out, 0);
+    out
+}
+
+fn split_into(line: &str, out: &mut Vec<ShellPart>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut cur = String::new();
+    let mut i = 0;
+    let (mut single, mut double) = (false, false);
+    let flush = |cur: &mut String, out: &mut Vec<ShellPart>| {
+        let text = std::mem::take(cur);
+        if !text.trim().is_empty() {
+            push_part(&text, out, depth);
+        }
+    };
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        if single {
+            cur.push(c);
+            if c == '\'' {
+                single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' if next.is_some() && !cfg!(windows) => {
+                cur.push(c);
+                cur.push(next.unwrap_or_default());
+                i += 2;
+                continue;
+            }
+            '\'' if !double => single = true,
+            '"' => double = !double,
+            '$' if next == Some('(') => {
+                // `$( ... )`: a command of its own, in quotes or not.
+                let (inner, end) = until_close(&chars, i + 2);
+                split_into(&inner, out, depth + 1);
+                cur.push('_');
+                i = end + 1;
+                continue;
+            }
+            '`' => {
+                let end = chars[i + 1..].iter().position(|c| *c == '`').map(|p| p + i + 1).unwrap_or(chars.len());
+                let inner: String = chars[i + 1..end.min(chars.len())].iter().collect();
+                split_into(&inner, out, depth + 1);
+                cur.push('_');
+                i = end + 1;
+                continue;
+            }
+            _ if double => {}
+            '(' if cur.trim().is_empty() => {
+                let (inner, end) = until_close(&chars, i + 1);
+                split_into(&inner, out, depth + 1);
+                i = end + 1;
+                continue;
+            }
+            ';' | '\n' | '\r' => {
+                flush(&mut cur, out);
+                i += 1;
+                continue;
+            }
+            '&' | '|' => {
+                // `2>&1` and `>&2` are redirections, not separators.
+                if c == '&' && cur.ends_with('>') {
+                    cur.push(c);
+                    i += 1;
+                    continue;
+                }
+                flush(&mut cur, out);
+                i += if next == Some(c) { 2 } else { 1 };
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+        i += 1;
+    }
+    flush(&mut cur, out);
+}
+
+/// The text up to the `)` that closes one opened before `start`, and where it is.
+fn until_close(chars: &[char], start: usize) -> (String, usize) {
+    let mut depth = 1;
+    let (mut single, mut double) = (false, false);
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '(' if !single && !double => depth += 1,
+            ')' if !single && !double => {
+                depth -= 1;
+                if depth == 0 {
+                    return (chars[start..i].iter().collect(), i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (chars[start.min(chars.len())..].iter().collect(), chars.len())
+}
+
+/// One command: takes its redirections out, and looks into a shell it starts.
+fn push_part(text: &str, out: &mut Vec<ShellPart>, depth: usize) {
+    let mut ws = words(text);
+    let mut writes = vec![];
+    let mut kept: Vec<String> = vec![];
+    let mut i = 0;
+    while i < ws.len() {
+        let w = &ws[i];
+        let redirect = w.trim_start_matches(|c: char| c.is_ascii_digit());
+        if let Some(rest) = redirect.strip_prefix(">>").or_else(|| redirect.strip_prefix('>')).filter(|_| redirect.starts_with('>')) {
+            let rest = rest.trim_start_matches('|');
+            let target = if rest.is_empty() {
+                i += 1;
+                ws.get(i).cloned().unwrap_or_default()
+            } else {
+                rest.to_string()
+            };
+            if !target.starts_with('&') && !is_null_device(&target) && !target.is_empty() {
+                writes.push(target);
+            }
+            i += 1;
+            continue;
+        }
+        kept.push(w.clone());
+        i += 1;
+    }
+    // Leading `NAME=value` assignments set the environment of the command.
+    while kept.first().is_some_and(|w| is_assignment(w)) {
+        kept.remove(0);
+    }
+    if let Some(inner) = inner_shell(&kept) {
+        split_into(&inner, out, depth + 1);
+    }
+    ws = kept;
+    let text = ws.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" ");
+    out.push(ShellPart { text, writes });
+}
+
+fn is_null_device(t: &str) -> bool {
+    let t = t.to_lowercase();
+    matches!(t.as_str(), "/dev/null" | "nul" | "$null" | "nul:")
+}
+
+fn is_assignment(w: &str) -> bool {
+    match w.split_once('=') {
+        Some((name, _)) => !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !name.starts_with(|c: char| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// The command a shell is started with: `bash -c "..."`, `cmd /c ...`, `pwsh -Command ...`.
+fn inner_shell(words: &[String]) -> Option<String> {
+    let prog = program(words.first()?);
+    let flags: &[&str] = match prog.as_str() {
+        "sh" | "bash" | "zsh" | "dash" | "ksh" => &["-c", "-lc", "-ic", "-lic", "-ilc", "-cl", "-ci"],
+        "cmd" => &["/c", "/k", "/s"],
+        "powershell" | "pwsh" => &["-command", "-c", "-noprofile -command"],
+        _ => return None,
+    };
+    let at = words.iter().position(|w| flags.contains(&w.to_lowercase().as_str()))?;
+    let rest = &words[at + 1..];
+    let rest: Vec<&String> = rest.iter().skip_while(|w| w.eq_ignore_ascii_case("/c") || w.eq_ignore_ascii_case("/s")).collect();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(" "))
+}
+
+/// A program's plain name: `C:/Git/bin/git.exe` is `git`.
+fn program(word: &str) -> String {
+    let base = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_string()
+}
+
+/// Splits a command into words as a shell would, quotes taken off.
+pub fn words(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut cur = String::new();
+    let mut has = false;
+    let (mut single, mut double) = (false, false);
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !double => {
+                single = !single;
+                has = true;
+            }
+            '"' if !single => {
+                double = !double;
+                has = true;
+            }
+            '\\' if !single && !cfg!(windows) => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    has = true;
+                }
+            }
+            c if c.is_whitespace() && !single && !double => {
+                if has || !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if has || !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// For a git command, what follows git's own options: `git -C x --no-pager push -f` is
+/// `push -f`.
+pub fn git_subcommand(words: &[String]) -> Option<String> {
+    if program(words.first()?) != "git" {
+        return None;
+    }
+    let mut i = 1;
+    while i < words.len() && words[i].starts_with('-') {
+        let w = words[i].as_str();
+        let takes_value = matches!(w, "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path" | "--config-env" | "--super-prefix");
+        i += if takes_value { 2 } else { 1 };
+    }
+    let rest = &words[i.min(words.len())..];
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.join(" "))
+}
+
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// --- matching ------------------------------------------------------------------------------
+
+/// A pattern for names and commands: `*` any text, `?` one character, case ignored, the
+/// whole text must match; `git push *` also matches `git push`.
+pub fn text_matches(pattern: &str, subject: &str) -> bool {
+    let p: Vec<char> = collapse(pattern).to_lowercase().chars().collect();
+    let s: Vec<char> = collapse(subject).to_lowercase().chars().collect();
+    if glob(&p, &s, false) {
+        return true;
+    }
+    if p.ends_with(&[' ', '*']) {
+        return glob(&p[..p.len() - 2], &s, false);
+    }
+    false
+}
+
+/// A pattern for paths: `**` any folders, `*` any text within a folder, `?` one
+/// character; case ignored on Windows.
+pub fn path_matches(pattern: &str, path: &str) -> bool {
+    let fold = |s: &str| if cfg!(windows) { s.to_lowercase() } else { s.to_string() };
+    let p: Vec<char> = fold(pattern).chars().collect();
+    let s: Vec<char> = fold(path).chars().collect();
+    glob(&p, &s, true)
+}
+
+fn glob(p: &[char], s: &[char], paths: bool) -> bool {
+    if p.is_empty() {
+        return s.is_empty();
+    }
+    match p[0] {
+        '*' if paths && p.get(1) == Some(&'*') => {
+            // `**/` may also be no folder at all.
+            let rest = &p[2..];
+            if rest.first() == Some(&'/') && glob(&rest[1..], s, paths) {
+                return true;
+            }
+            (0..=s.len()).any(|i| glob(rest, &s[i..], paths))
+        }
+        '*' => {
+            let rest = &p[1..];
+            for i in 0..=s.len() {
+                if glob(rest, &s[i..], paths) {
+                    return true;
+                }
+                if paths && s.get(i) == Some(&'/') {
+                    break;
+                }
+            }
+            false
+        }
+        '?' => !s.is_empty() && !(paths && s[0] == '/') && glob(&p[1..], &s[1..], paths),
+        c => !s.is_empty() && s[0] == c && glob(&p[1..], &s[1..], paths),
+    }
+}
+
+/// A path made absolute from `cwd`, with forward slashes and without `.` and `..`.
+pub fn absolute(path: &str, cwd: &str) -> String {
+    let mut p = path.trim().replace('\\', "/");
+    // Git Bash spells C:\x as /c/x.
+    if cfg!(windows) {
+        let b = p.as_bytes();
+        if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/') {
+            p = format!("{}:{}", b[1] as char, &p[2..]);
+        }
+    }
+    if p == "~" || p.starts_with("~/") {
+        let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_default().replace('\\', "/");
+        p = format!("{home}{}", &p[1..]);
+    }
+    if !is_absolute(&p) {
+        p = format!("{}/{p}", slashes(cwd));
+    }
+    normalize(&p)
+}
+
+fn is_absolute(p: &str) -> bool {
+    p.starts_with('/') || p.as_bytes().get(1) == Some(&b':')
+}
+
+fn normalize(p: &str) -> String {
+    let lead = if p.starts_with('/') { "/" } else { "" };
+    let mut parts: Vec<&str> = vec![];
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > 1 || (parts.len() == 1 && !parts[0].ends_with(':')) {
+                    parts.pop();
+                }
+            }
+            s => parts.push(s),
+        }
+    }
+    format!("{lead}{}", parts.join("/"))
+}
+
+/// A path pattern made absolute: one that isn't starts in the agent's working folder.
+fn absolute_pattern(pattern: &str, worktree: &str) -> String {
+    let p = pattern.trim().replace('\\', "/");
+    if is_absolute(&p) || p.starts_with('~') {
+        absolute(&p, worktree)
+    } else {
+        // Keep the wildcards: only `.` and `./` are taken off.
+        format!("{}/{}", worktree, p.trim_start_matches("./"))
+    }
+}
+
+// --- a running agent's rules ----------------------------------------------------------------
+
+/// What the guard needs for one agent session, written by the daemon to
+/// `daemon\sessions\<id>\guard.json` when it starts the agent. The rules themselves are read
+/// from the rules files at every check, so changed rules apply at the agent's next step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardSession {
+    pub role: RulesRole,
+    pub project: String,
+    pub card: String,
+    pub places: Places,
+    pub global_rules: PathBuf,
+    pub project_rules: PathBuf,
+}
+
+impl GuardSession {
+    pub fn path(daemon_dir: &Path, session: &str) -> PathBuf {
+        daemon_dir.join("sessions").join(session).join("guard.json")
+    }
+
+    pub fn read(daemon_dir: &Path, session: &str) -> Result<Option<GuardSession>> {
+        let path = GuardSession::path(daemon_dir, session);
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes).with_context(|| format!("reading {}", path.display()))?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// The rules as they are now.
+    pub fn rules(&self) -> Result<RoleRules> {
+        load(&self.global_rules, Some(&self.project_rules), self.role)
+    }
+
+    /// Checks a hook payload: `Ok(None)` when it may run.
+    pub fn check(&self, payload: &Value) -> Result<Option<Block>> {
+        let rules = self.rules()?;
+        let cwd = payload["cwd"].as_str().unwrap_or("");
+        Ok(check(&rules.rules, &self.places, cwd, payload))
+    }
+}
+
+/// The one line about rules an agent's first prompt carries, and the job the user wrote.
+pub fn prompt_part(rules: &RoleRules, places: &Places) -> String {
+    let mut out = String::new();
+    if !rules.job.trim().is_empty() {
+        out.push_str("## Your job\n\n");
+        out.push_str(places.fill(rules.job.trim()).as_str());
+        out.push_str("\n\n");
+    }
+    out.push_str(
+        "TaskTrail checks your actions against rules the user set. If one is stopped, you are told the rule: \
+         follow it, and don't look for another way to do the same thing.",
+    );
+    out
+}
+
+// --- the defaults ------------------------------------------------------------------------
+
+const HEADER: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
+#
+# Each agent has a job and rules:
+# - job: what the agent should do, in your words. It goes into the agent's first prompt.
+# - rules: what it may do. Never sent in a prompt: TaskTrail checks every tool call against
+#   them and stops one that breaks a rule. Only then is the agent told the rule's message.
+#
+# A rule:
+#   name    = a short name, shown when it stops something; a project rule with the same
+#             name replaces this one (off = true in the project's file turns it off)
+#   kind    = "write" | "shell" | "git" | "read" | "tool"
+#   deny    = patterns that are always stopped
+#   only    = when set, everything that matches none of these is stopped
+#   message = what the agent is told when the rule stops it
+#
+# Patterns: * is any text, ? one character, case doesn't matter; "git push *" also matches
+# "git push". Shell commands are split at && || ; | and each part is checked; git rules see
+# the command after git's options ("git -C x push -f" is "push -f"); "> file" is a write.
+# Paths: ** is any folders, * any text inside one folder; a path that doesn't start with /,
+# a drive or a placeholder is inside the agent's working folder.
+# Placeholders: {worktree} the agent's working folder (the task's worktree; the project's
+# checkout for the Planner), {repo} the project's checkout, {card} the card's folder
+# (plan.md, story.md), {temp} the temp folder, {home} your home folder.
+#
+# This file is for all projects; a project can have its own rules.toml (Settings → Rules →
+# This project). Saving rules from the board rewrites the file without other comments.
+"#;
+
+const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
+#
+# Each agent has a job and rules:
+# - job: what the agent should do, in your words. It goes into the agent's first prompt.
+# - rules: what it may do. Never sent in a prompt: TaskTrail checks every tool call against
+#   them and stops one that breaks a rule. Only then is the agent told the rule's message.
+#
+# A rule:
+#   name    = a short name, shown when it stops something; a project rule with the same
+#             name replaces this one (off = true in the project's file turns it off)
+#   kind    = "write" | "shell" | "git" | "read" | "tool"
+#   deny    = patterns that are always stopped
+#   only    = when set, everything that matches none of these is stopped
+#   message = what the agent is told when the rule stops it
+#
+# Patterns: * is any text, ? one character, case doesn't matter; "git push *" also matches
+# "git push". Shell commands are split at && || ; | and each part is checked; git rules see
+# the command after git's options ("git -C x push -f" is "push -f"); "> file" is a write.
+# Paths: ** is any folders, * any text inside one folder; a path that doesn't start with /,
+# a drive or a placeholder is inside the agent's working folder.
+# Placeholders: {worktree} the agent's working folder (the task's worktree; the project's
+# checkout for the Planner), {repo} the project's checkout, {card} the card's folder
+# (plan.md, story.md), {temp} the temp folder, {home} your home folder.
+#
+# This file is for all projects; a project can have its own rules.toml (Settings → Rules →
+# This project). Saving rules from the board rewrites the file without other comments.
+
+[planner]
+job = ""
+
+[[planner.rule]]
+name = "plan only"
+kind = "write"
+only = ["{card}/plan.md"]
+message = "You are the Planner and don't change code: the plan ({card}/plan.md) is the only file you write. Put the change you would make into the plan."
+
+[[planner.rule]]
+name = "read-only commands"
+kind = "shell"
+only = [
+  "cd *", "pwd", "ls *", "dir *", "tree *", "cat *", "type *", "head *", "tail *", "wc *", "nl *",
+  "sort *", "uniq *", "cut *", "diff *", "file *", "stat *", "du *", "echo *", "printf *",
+  "which *", "where *", "realpath *", "basename *", "dirname *", "true", "sed -n *", "jq *",
+  "rg *", "grep *", "egrep *", "fgrep *", "fd *", "find *", "git *",
+  "Get-ChildItem *", "Get-Content *", "Select-String *", "Get-Location", "Test-Path *", "Resolve-Path *",
+]
+deny = ["find * -delete*", "find * -exec*", "find * -ok*", "find * -fprint*"]
+message = "You are the Planner: only commands that read run. Put anything that needs changing or running into the plan."
+
+[[planner.rule]]
+name = "read-only git"
+kind = "git"
+only = [
+  "status *", "log *", "diff *", "show *", "blame *", "grep *", "ls-files *", "ls-tree *",
+  "rev-parse *", "rev-list *", "merge-base *", "describe *", "shortlog *", "cat-file *",
+  "branch", "branch --list *", "branch -a *", "branch -r *", "branch -v *", "branch -vv *",
+  "branch --show-current", "remote -v", "tag -l *", "tag --list *", "stash list *",
+  "config --get *", "config --list *", "reflog show *",
+]
+message = "You are the Planner: git only reads here (status, log, diff, show, blame, ...). No commits, branches or other changes."
+
+[worker]
+job = ""
+
+[[worker.rule]]
+name = "stay in the worktree"
+kind = "write"
+only = ["{worktree}/**", "{temp}/**"]
+message = "You are the Worker: write only inside your worktree ({worktree})."
+
+[[worker.rule]]
+name = "no pushing or merging"
+kind = "git"
+deny = [
+  "push *", "merge *", "rebase *", "reset --hard *", "switch *", "checkout -b *", "checkout -B *",
+  "branch -d *", "branch -D *", "branch -m *", "branch -M *", "worktree *", "clean *",
+]
+message = "You are the Worker: stay on your task branch. TaskTrail does the merging and the user pushes, so don't push, merge, rebase, reset --hard, clean or switch branches."
+
+# The Reviewer's rules: read when the Review agent comes (PLAN.md, 23.7 phase 4).
+[reviewer]
+job = ""
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn places() -> Places {
+        Places { worktree: "/w/task".into(), repo: "/w/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into() }
+    }
+
+    fn bash(c: &str) -> Value {
+        json!({"tool_name": "Bash", "tool_input": {"command": c}})
+    }
+
+    fn rules(role: RulesRole) -> Vec<Rule> {
+        RulesFile::defaults().role(role).rules.clone()
+    }
+
+    #[test]
+    fn the_defaults_parse_and_have_no_problems() {
+        let d = RulesFile::defaults();
+        assert!(d.problems().is_empty(), "{:?}", d.problems());
+        assert_eq!(d.planner.rules.len(), 3);
+        assert_eq!(d.worker.rules.len(), 2);
+        // Writing them out reads back the same.
+        assert_eq!(parse(&d.to_toml().unwrap()).unwrap(), d);
+    }
+
+    #[test]
+    fn the_planner_writes_only_its_plan() {
+        let r = rules(RulesRole::Planner);
+        let p = places();
+        let w = |path: &str| json!({"tool_name": "Write", "tool_input": {"file_path": path}});
+        assert_eq!(check(&r, &p, "/w/repo", &w("/data/cards/TT-1/plan.md")), None);
+        let b = check(&r, &p, "/w/repo", &w("src/main.rs")).expect("blocked");
+        assert_eq!(b.rule, "plan only");
+        assert_eq!(b.subject, "/w/repo/src/main.rs");
+        assert!(b.reason(RulesRole::Planner).contains("/data/cards/TT-1/plan.md"), "the message's placeholders are filled");
+        // A redirection is a write too.
+        assert!(check(&r, &p, "/w/repo", &bash("echo hi > src/x.rs")).is_some());
+        assert_eq!(check(&r, &p, "/w/repo", &bash("rg foo src 2>/dev/null | head -5")), None);
+    }
+
+    #[test]
+    fn the_planner_runs_only_reading_commands() {
+        let r = rules(RulesRole::Planner);
+        let p = places();
+        assert_eq!(check(&r, &p, "", &bash("cd src && ls -la && git log --oneline -5")), None);
+        assert_eq!(check(&r, &p, "", &bash("git -C /w/repo diff main...HEAD")), None);
+        let b = check(&r, &p, "", &bash("cargo build")).unwrap();
+        assert_eq!((b.rule.as_str(), b.subject.as_str()), ("read-only commands", "cargo build"));
+        let b = check(&r, &p, "", &bash("git commit -am x")).unwrap();
+        assert_eq!(b.rule, "read-only git");
+        assert!(check(&r, &p, "", &bash("find . -name '*.tmp' -delete")).is_some());
+        assert!(check(&r, &p, "", &bash("ls $(rm -rf x)")).is_some(), "a command inside $( ) is checked");
+        assert!(check(&r, &p, "", &bash("bash -c 'npm install'")).is_some(), "a shell started with a command is looked into");
+    }
+
+    #[test]
+    fn the_worker_stays_in_its_worktree_and_never_pushes() {
+        let r = rules(RulesRole::Worker);
+        let p = places();
+        let e = |path: &str| json!({"tool_name": "Edit", "tool_input": {"file_path": path}});
+        assert_eq!(check(&r, &p, "/w/task", &e("src/a.rs")), None);
+        assert_eq!(check(&r, &p, "/w/task", &e("/tmp/scratch.txt")), None);
+        assert!(check(&r, &p, "/w/task", &e("/w/repo/src/a.rs")).is_some());
+        assert!(check(&r, &p, "/w/task", &e("../repo/src/a.rs")).is_some(), ".. is followed");
+        assert_eq!(check(&r, &p, "/w/task", &bash("cargo test && git add -A && git commit -m wip")), None);
+        for c in ["git push", "git push origin HEAD", "git -C . push -f", "cd x; git merge main", "git reset --hard HEAD~1", "sh -c \"git push\""] {
+            let b = check(&r, &p, "/w/task", &bash(c)).unwrap_or_else(|| panic!("{c} not blocked"));
+            assert_eq!(b.rule, "no pushing or merging", "{c}");
+        }
+        assert_eq!(check(&r, &p, "/w/task", &bash("git reset --soft HEAD~1")), None);
+    }
+
+    #[test]
+    fn codex_patches_and_opencode_inputs_are_read() {
+        let r = rules(RulesRole::Worker);
+        let p = places();
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-x\n+y\n*** Add File: /etc/hosts\n+z\n*** End Patch";
+        let b = check(&r, &p, "/w/task", &json!({"tool_name": "apply_patch", "tool_input": {"command": patch}})).unwrap();
+        assert_eq!(b.subject, "/etc/hosts");
+        let ok = json!({"tool_name": "edit", "tool_input": {"filePath": "/w/task/a.ts"}});
+        assert_eq!(check(&r, &p, "", &ok), None);
+        let arr = json!({"tool_name": "Bash", "tool_input": {"command": ["bash", "-lc", "git push"]}});
+        assert!(check(&r, &p, "", &arr).is_some());
+    }
+
+    #[test]
+    fn tool_and_read_rules() {
+        let r = vec![
+            Rule { name: "no web".into(), kind: RuleKind::Tool, deny: vec!["WebFetch".into(), "mcp__*".into()], only: vec![], message: String::new(), off: false },
+            Rule { name: "secrets".into(), kind: RuleKind::Read, deny: vec!["**/.env".into(), "**/.env.*".into()], only: vec![], message: "No secrets.".into(), off: false },
+        ];
+        let p = places();
+        assert!(check(&r, &p, "", &json!({"tool_name": "webfetch"})).is_some(), "names ignore case");
+        assert!(check(&r, &p, "", &json!({"tool_name": "mcp__github__create_issue"})).is_some());
+        assert_eq!(check(&r, &p, "", &json!({"tool_name": "Read", "tool_input": {"file_path": "src/env.rs"}})), None);
+        let b = check(&r, &p, "/w/task", &json!({"tool_name": "Read", "tool_input": {"file_path": "web/.env.local"}})).unwrap();
+        assert_eq!(b.rule, "secrets");
+        assert!(b.reason(RulesRole::Worker).ends_with("No secrets."));
+        assert!(check(&r, &p, "/w/task", &json!({"tool_name": "Read", "tool_input": {"file_path": ".env"}})).is_some(), "**/ may be no folder");
+    }
+
+    #[test]
+    fn project_rules_add_replace_and_turn_off() {
+        let global = RulesFile::defaults();
+        let project = parse(
+            r#"
+            [worker]
+            job = "Run npm test before you finish."
+            [[worker.rule]]
+            name = "No pushing or merging"
+            off = true
+            kind = "git"
+            [[worker.rule]]
+            name = "no deps"
+            kind = "shell"
+            deny = ["npm install *"]
+            "#,
+        )
+        .unwrap();
+        let m = merge(&global, Some(&project), RulesRole::Worker);
+        assert_eq!(m.job, "Run npm test before you finish.");
+        let names: Vec<&str> = m.rules.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["stay in the worktree", "no deps"]);
+        let planner = merge(&global, Some(&project), RulesRole::Planner);
+        assert_eq!(planner.rules.len(), 3, "a role the project doesn't mention keeps the global rules");
+    }
+
+    #[test]
+    fn problems_are_found() {
+        let f = parse("[[worker.rule]]\nkind = \"shell\"\n[[worker.rule]]\nname = \"x\"\nkind = \"write\"\nonly = [\"{tree}/**\"]\n").unwrap();
+        let p = f.problems();
+        assert_eq!(p.len(), 2, "{p:?}");
+        assert!(parse("[worker]\njob = 1").is_err());
+        assert!(parse("[[worker.rule]]\nkind = \"net\"\ndeny=[\"x\"]").is_err());
+    }
+
+    #[test]
+    fn shell_lines_split_into_commands() {
+        let parts: Vec<String> = shell_parts("cd a && FOO=1 npm test 2>&1 | tee out.log; echo \"a && b\" > x.txt").into_iter().map(|p| p.text).collect();
+        assert_eq!(parts, ["cd a", "npm test", "tee out.log", "echo 'a && b'"]);
+        let p = shell_parts("echo hi >> notes.md");
+        assert_eq!(p[0].writes, ["notes.md"]);
+        assert_eq!(git_subcommand(&words("git -c a=b --no-pager log -1")), Some("log -1".into()));
+        assert_eq!(git_subcommand(&words("/usr/bin/git.exe status")), Some("status".into()));
+    }
+
+    #[test]
+    fn patterns() {
+        assert!(text_matches("git push *", "git  push"));
+        assert!(text_matches("npm test *", "npm test -- --watch"));
+        assert!(!text_matches("npm test", "npm test --watch"));
+        assert!(path_matches("/w/**/*.rs", "/w/a/b/c.rs"));
+        assert!(path_matches("/w/**/*.rs", "/w/c.rs"));
+        assert!(!path_matches("/w/*.rs", "/w/a/c.rs"));
+        assert_eq!(absolute("../b/./c", "/w/a"), "/w/b/c");
+        assert_eq!(absolute("C:\\x\\y", "/w"), "C:/x/y");
+    }
+
+    #[test]
+    fn test_calls_read_like_the_box() {
+        assert_eq!(test_payload("write src/a.rs")["tool_name"], "Write");
+        assert_eq!(test_payload("tool WebFetch")["tool_name"], "WebFetch");
+        assert_eq!(test_payload("git push")["tool_input"]["command"], "git push");
+    }
+
+    #[test]
+    fn opencode_gets_the_command_rules() {
+        let perms = opencode_permissions(&rules(RulesRole::Worker), &places());
+        assert!(perms.contains(&json!({"action": "shell", "resource": "git push *", "effect": "deny"})));
+        let planner = opencode_permissions(&rules(RulesRole::Planner), &places());
+        assert_eq!(planner[0], json!({"action": "shell", "resource": "*", "effect": "deny"}));
+    }
+}

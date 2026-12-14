@@ -4,6 +4,7 @@
 //! no front end is open and nothing is running.
 
 mod grid;
+mod guard;
 mod hooks;
 mod mem;
 mod notify;

@@ -179,16 +179,19 @@ pub enum Tab {
     Project,
     Global,
     Groups,
+    /// The agents' jobs and permissions (PLAN.md, section 23).
+    Rules,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 3] = [Tab::Project, Tab::Global, Tab::Groups];
+    pub const ALL: [Tab; 4] = [Tab::Project, Tab::Global, Tab::Groups, Tab::Rules];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Project => "This project",
             Tab::Global => "All projects",
             Tab::Groups => "Linked groups",
+            Tab::Rules => "Agent rules",
         }
     }
 }

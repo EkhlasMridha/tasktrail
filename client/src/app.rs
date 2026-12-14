@@ -10,6 +10,7 @@ use tasktrail_proto::{
 };
 
 mod settings_screen;
+pub mod rules_screen;
 pub mod agents;
 pub mod busy;
 mod merges;
@@ -100,6 +101,8 @@ pub enum Dialog {
     PickProfile { index: usize, for_init: bool },
     /// Removing a linked group, or one project from it.
     ConfirmGroupRemove { group: String, project: Option<String> },
+    /// Removing an agent rule (the shown rule's place in its list).
+    ConfirmRuleRemove { index: usize, name: String },
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
     /// Choosing the model of a card's agent.
@@ -143,6 +146,12 @@ pub enum InputPurpose {
     NewGroup,
     /// Add this repo to the group, under the typed name.
     JoinGroup(String),
+    /// The shown agent's job.
+    RuleJob,
+    /// An agent rule as one line: a new one (`None`), or the one at this place.
+    RuleEdit(Option<usize>),
+    /// A call to check against the shown agent's rules.
+    RuleTest,
 }
 
 /// Where the settings screen is.
@@ -150,6 +159,10 @@ pub enum InputPurpose {
 pub struct SettingsView {
     pub tab: Tab,
     pub row: usize,
+    /// The Rules tab shows this project's rules file (else all projects').
+    pub rules_here: bool,
+    /// The agent the Rules tab shows.
+    pub rules_role: tasktrail_proto::RulesRole,
 }
 
 /// Picking a board for the selected card (`m`).
@@ -202,6 +215,8 @@ pub struct App {
     pub settings: SettingsView,
     /// The built-in conflict resolver, while it is open.
     pub resolver: Option<Box<ResolverView>>,
+    /// The agents' rules files, once asked for.
+    pub rules: Option<tasktrail_proto::RulesView>,
     /// The VivaOS status rules, once asked for.
     pub status_rules: Option<tasktrail_proto::StatusRules>,
     /// Workers waiting for a free slot, in every project, in the order they start.
@@ -461,6 +476,7 @@ impl App {
                 }
                 self.message = Some(format!("{card}: the Planner updated the plan"));
             }
+            DaemonMsg::Rules(view) => self.on_rules(*view),
             DaemonMsg::Config { settings, groups, profiles } => {
                 let first = self.config.is_none();
                 self.config = Some(ConfigView { settings, groups, profiles });
@@ -895,7 +911,7 @@ impl App {
         let project = self.project_id();
         if matches!(
             self.dialog,
-            Some(Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. })
+            Some(Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. })
         ) {
             return self.on_key_settings_dialog(key);
         }
@@ -925,7 +941,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1232,7 +1248,7 @@ impl App {
             Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
-            Some(Dialog::ConfirmGroupRemove { .. }) => return "y yes · any other key no",
+            Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
             Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
@@ -1274,6 +1290,7 @@ impl App {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
+                Tab::Rules => "←→ tab · ↑↓ select · r agent · g this project/all · Enter change · n new rule · d remove · t test a call · Esc back",
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) if self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos) => {
@@ -1300,7 +1317,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
         ("a", "agent sessions of this project, live (the others are a P away)"),
         ("P", "projects: switch this window to another project; agents everywhere keep running"),
-        ("s", "settings: this project, all projects, linked groups"),
+        ("s", "settings: this project, all projects, linked groups, agent rules"),
         ("?", "this help"),
         ("q", "quit (agents keep running)"),
     ]),

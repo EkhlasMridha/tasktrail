@@ -16,7 +16,7 @@ impl App {
             self.settings.tab = Tab::Global;
         }
         // Always ask: another window may have changed them.
-        vec![Effect::Send(ClientMsg::GetConfig)]
+        vec![Effect::Send(ClientMsg::GetConfig), Effect::Send(ClientMsg::GetRules { project: self.project_id() })]
     }
 
     /// The fields of a settings tab (none for groups).
@@ -24,7 +24,7 @@ impl App {
         match tab {
             Tab::Project => PROJECT_FIELDS,
             Tab::Global => GLOBAL_FIELDS,
-            Tab::Groups => &[],
+            Tab::Groups | Tab::Rules => &[],
         }
     }
 
@@ -33,7 +33,7 @@ impl App {
         match tab {
             Tab::Project => self.model().and_then(|m| serde_json::to_value(&m.meta.settings).ok()),
             Tab::Global => self.config.as_ref().and_then(|c| serde_json::to_value(&c.settings).ok()),
-            Tab::Groups => None,
+            Tab::Groups | Tab::Rules => None,
         }
     }
 
@@ -47,6 +47,7 @@ impl App {
     pub(super) fn settings_len(&self) -> usize {
         match self.settings.tab {
             Tab::Groups => self.group_rows().len(),
+            Tab::Rules => self.rules_rows().len(),
             tab => Self::settings_fields(tab).len(),
         }
     }
@@ -76,6 +77,7 @@ impl App {
             _ => {
                 return match self.settings.tab {
                     Tab::Groups => self.on_key_groups(key),
+                    Tab::Rules => self.on_key_rules(key),
                     tab => self.on_key_fields(tab, key),
                 }
             }
@@ -119,7 +121,7 @@ impl App {
                 Ok(s) => return self.problem(s.problems().join("; ")),
                 Err(e) => return self.problem(e.to_string()),
             },
-            Tab::Groups => None,
+            Tab::Groups | Tab::Rules => None,
         };
         msg.map(|m| vec![Effect::Send(m)]).unwrap_or_default()
     }
@@ -250,6 +252,11 @@ impl App {
                     });
                 }
             }
+            Dialog::ConfirmRuleRemove { index, .. } => {
+                if matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
+                    return self.remove_rule(index);
+                }
+            }
             other => self.dialog = Some(other),
         }
         vec![]
@@ -278,6 +285,7 @@ impl App {
                 let name = text.trim().to_string();
                 self.change_groups(|g, defaults| g.add_project(&group, &name, repo, defaults))
             }
+            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest) => self.finish_rules_input(purpose, text),
         }
     }
 }
@@ -317,7 +325,7 @@ mod tests {
     fn project_fields_toggle_edit_and_refuse_bad_values() {
         let (mut app, _) = open_app(&[]);
         let effects = press(&mut app, KeyCode::Char('s'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig]));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig, ClientMsg::GetRules { .. }]));
         config(&mut app);
         // "Ports per task branch" is a toggle.
         let row = PROJECT_FIELDS.iter().position(|f| f.path == "/ports/enabled").unwrap();

@@ -10,13 +10,14 @@ pub use tasktrail_core::model::{
     AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
+pub use tasktrail_core::rules::{Rule, RuleKind, RulesFile, RulesRole};
 pub use tasktrail_core::settings::{Adapter, AgentLimits, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -103,6 +104,10 @@ pub enum ClientMsg {
     SetGlobalSettings { settings: Box<GlobalSettings> },
     /// Replace the linked groups (checked before saving).
     SetGroups { groups: Groups },
+    /// The agents' rules: all projects', and this project's (PLAN.md, section 23).
+    GetRules { project: Option<ProjectId> },
+    /// Replace a rules file: this project's, or all projects' when `project` is `None`.
+    SetRules { project: Option<ProjectId>, rules: Box<RulesFile> },
 
     // --- workspaces and dev servers (build step 4) ---
     /// Branches to choose from for a card's workspace.
@@ -241,6 +246,8 @@ pub enum DaemonMsg {
     Queue { list: Vec<QueuedAgent> },
     /// The Planner wrote a new plan for the card.
     PlanChanged { project: ProjectId, card: CardId, plan: String },
+    /// The agents' rules (answer to GetRules, and to every window after a change).
+    Rules(Box<RulesView>),
     /// Sent on GetConfig, and to every window when global settings or groups change.
     Config { settings: GlobalSettings, groups: Groups, profiles: Vec<ProfileInfo> },
     CardChanged { project: ProjectId, card: CardMeta },
@@ -491,4 +498,19 @@ mod tests {
         let json = serde_json::to_string(&red).unwrap();
         assert_eq!(serde_json::from_str::<Span>(&json).unwrap(), red);
     }
+}
+
+/// The agents' rules files, as the Rules tab edits them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesView {
+    pub global: RulesFile,
+    pub global_path: String,
+    /// The project these are for, with its own rules (none yet: empty).
+    pub project: Option<ProjectId>,
+    pub project_rules: RulesFile,
+    pub project_path: Option<String>,
+    /// A file that doesn't read: nothing is edited until it is fixed by hand.
+    pub error: Option<String>,
+    /// What is wrong with the rules; agents don't start until it is fixed.
+    pub problems: Vec<String>,
 }

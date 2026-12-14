@@ -46,6 +46,13 @@ enum Command {
         #[command(subcommand)]
         action: BoardAction,
     },
+    /// The agents' rules: their jobs and what they may do (PLAN.md, section 23).
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
+    /// Open Codex once with TaskTrail's hooks, to trust them with /hooks.
+    CodexHooks,
     /// Show the version and build (the same as --version).
     Version,
     /// Open TaskTrail on a link (what notification clicks run).
@@ -55,7 +62,7 @@ enum Command {
         #[command(subcommand)]
         action: DaemonAction,
     },
-    /// Called by Claude Code hooks in TaskTrail's sessions, and as git's
+    /// Called by the agents' hooks in TaskTrail's sessions, and as git's
     /// `prepare-commit-msg` hook (internal).
     #[command(hide = true)]
     Hook {
@@ -166,6 +173,23 @@ enum BoardAction {
 }
 
 #[derive(Subcommand)]
+enum RulesAction {
+    /// Where the rules files are (all projects, and this folder's project).
+    Path,
+    /// Check the rules files and show each agent's rules.
+    Show,
+    /// Whether an agent may make a call: `write src/a.rs`, `read .env`, `tool WebFetch`,
+    /// or a shell command such as `git push origin main`.
+    Test {
+        /// planner, worker or reviewer.
+        #[arg(long, default_value = "worker")]
+        role: String,
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true)]
+        call: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
     /// Show whether the daemon runs, its sessions and memory.
     Status,
@@ -197,6 +221,10 @@ fn main() {
             Some(session) => tui::run(Some(session)),
             None => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),
         },
+        Some(Command::Rules { action: RulesAction::Path }) => tools::rules_path(),
+        Some(Command::Rules { action: RulesAction::Show }) => tools::rules_show(),
+        Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
+        Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Daemon { action: DaemonAction::Status }) => tools::daemon_status(),
         Some(Command::Daemon { action: DaemonAction::Stop }) => tools::daemon_stop(),
         Some(Command::Hook { args }) => match args.split_first() {

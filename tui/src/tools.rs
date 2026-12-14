@@ -1,4 +1,4 @@
-//! Small one-shot commands: `hook`, `daemon status`, `daemon stop`.
+//! Small one-shot commands: `hook`, `daemon status`, `daemon stop`, `rules`.
 
 use std::io::Read;
 use std::time::Duration;
@@ -9,17 +9,42 @@ use tasktrail_proto::{ClientKind, ClientMsg, DaemonMsg};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Forwards a Claude Code hook event to the daemon. Never fails loudly: a hook that errors
-/// would show up in the user's Claude session, so problems are only reported on stderr
-/// and the exit code stays 0.
+/// Forwards an agent's hook event to the daemon (Claude Code, Codex, and the opencode
+/// plugin). For an agent working under rules (`TASKTRAIL_GUARD`), a `PreToolUse` is first
+/// checked against the rules, and a call that breaks one is refused with the rule's message
+/// (PLAN.md, 23.3). The check fails closed: if the rules can't be read, the call is refused.
+/// Everything else never fails loudly: a hook that errors would show up in the agent's
+/// session, so problems are only reported on stderr and the exit code stays 0.
 pub fn hook() -> Result<()> {
     let Ok(session) = std::env::var("TASKTRAIL_SESSION") else {
         return Ok(()); // Not one of TaskTrail's sessions.
     };
     let mut raw = String::new();
     let _ = std::io::stdin().take(4 * 1024 * 1024).read_to_string(&mut raw);
-    let payload: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+    let mut payload: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
     let event = payload["hook_event_name"].as_str().unwrap_or("Unknown").to_string();
+
+    if event == "PreToolUse" && std::env::var_os("TASKTRAIL_GUARD").is_some() {
+        if let Some((reason, short)) = guard(&session, &payload) {
+            let out = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            });
+            println!("{out}");
+            use std::io::Write;
+            let _ = std::io::stdout().flush();
+            if payload.is_object() {
+                payload["tasktrail_blocked"] = serde_json::Value::String(short);
+            }
+        }
+    }
+    // The opencode plugin checks its subagents' calls too, but only the agent's own are news.
+    if payload["tasktrail_forward"] == serde_json::Value::Bool(false) {
+        return Ok(());
+    }
 
     let rt = crate::runtime()?;
     let result = rt.block_on(async {
@@ -35,6 +60,31 @@ pub fn hook() -> Result<()> {
         eprintln!("tasktrail hook: {e:#}");
     }
     Ok(())
+}
+
+/// Checks a tool call against the agent's rules: `None` when it may run, else what the
+/// agent is told and a short line for the card's timeline.
+fn guard(session: &str, payload: &serde_json::Value) -> Option<(String, String)> {
+    use tasktrail_core::rules::GuardSession;
+    let checked = std::panic::catch_unwind(|| -> Result<Option<(String, String)>> {
+        let guard = GuardSession::read(&tasktrail_core::paths::daemon_dir(), session)?
+            .context("TaskTrail has no rules for this session")?;
+        Ok(guard.check(payload)?.map(|b| (b.reason(guard.role), b.short())))
+    });
+    match checked {
+        Ok(Ok(verdict)) => verdict,
+        Ok(Err(e)) => Some((
+            format!(
+                "Stopped by TaskTrail: it couldn't check this step against the user's rules ({e:#}). \
+                 Nothing runs until the rules can be read again; tell the user."
+            ),
+            format!("rules unreadable: {e:#}"),
+        )),
+        Err(_) => Some((
+            "Stopped by TaskTrail: checking this step against the user's rules failed. Tell the user.".into(),
+            "the rule check failed".into(),
+        )),
+    }
 }
 
 /// git's `prepare-commit-msg` hook: puts the task id in front of the message
@@ -66,6 +116,118 @@ fn tag_commit(args: &[String]) -> Result<()> {
     let message = std::fs::read_to_string(file)?;
     if let Some(tagged) = commit_hook::tag_message(&message, source, &tag) {
         std::fs::write(file, tagged)?;
+    }
+    Ok(())
+}
+
+// --- agent rules (PLAN.md, section 23) -----------------------------------------------------
+
+/// The rules files: all projects', and the current folder's project's.
+fn rules_files() -> Result<(std::path::PathBuf, Option<(String, std::path::PathBuf)>)> {
+    use tasktrail_core::rules;
+    let store = tasktrail_core::store::Store::open_default();
+    let data = store.data_dir().to_path_buf();
+    let project = std::env::current_dir()
+        .ok()
+        .and_then(|here| tasktrail_core::repo::discover(&here).ok())
+        .filter(|r| store.exists(&r.id))
+        .map(|r| (r.id.clone(), rules::project_path(&data, &r.id)));
+    Ok((rules::global_path(&data), project))
+}
+
+pub fn rules_path() -> Result<()> {
+    let (global, project) = rules_files()?;
+    println!("All projects: {}", global.display());
+    match project {
+        Some((id, path)) => println!("This project ({id}): {}{}", path.display(), if path.exists() { "" } else { " (none yet)" }),
+        None => println!("This folder is not in a TaskTrail project."),
+    }
+    Ok(())
+}
+
+pub fn rules_show() -> Result<()> {
+    use tasktrail_core::rules::{self, RulesRole};
+    let (global_path, project) = rules_files()?;
+    let data = tasktrail_core::paths::data_dir();
+    let global = rules::read_global(&data)?;
+    let own = match &project {
+        Some((_, path)) => rules::read(path)?,
+        None => None,
+    };
+    let problems: Vec<String> = global.problems().into_iter().chain(own.iter().flat_map(|r| r.problems())).collect();
+    println!("Rules: {}{}", global_path.display(), project.as_ref().map(|(_, p)| format!(" + {}", p.display())).unwrap_or_default());
+    for role in RulesRole::ALL {
+        let merged = rules::merge(&global, own.as_ref(), role);
+        println!("\n{}", role.name());
+        if !merged.job.trim().is_empty() {
+            println!("  job: {}", merged.job.trim().lines().next().unwrap_or(""));
+        }
+        if merged.rules.is_empty() {
+            println!("  (no rules)");
+        }
+        for r in &merged.rules {
+            let mut what = vec![];
+            if !r.only.is_empty() {
+                what.push(format!("only {}", r.only.join(", ")));
+            }
+            if !r.deny.is_empty() {
+                what.push(format!("deny {}", r.deny.join(", ")));
+            }
+            let what: String = what.join("; ").chars().take(160).collect();
+            println!("  {} [{}]: {what}", r.label(), r.kind.key());
+        }
+    }
+    if !problems.is_empty() {
+        println!("\nProblems (agents don't start until they are fixed):");
+        for p in problems {
+            println!("  {p}");
+        }
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+pub fn rules_test(role: &str, call: &str) -> Result<()> {
+    use tasktrail_core::rules::{self, RulesRole};
+    let role = RulesRole::from_key(role).with_context(|| format!("no agent {role}: planner, worker or reviewer"))?;
+    let (global, project) = rules_files()?;
+    let merged = rules::load(&global, project.as_ref().map(|(_, p)| p.as_path()), role)?;
+    let here = std::env::current_dir()?.display().to_string();
+    let store = tasktrail_core::store::Store::open_default();
+    let card = match &project {
+        Some((id, _)) => store.card_dir(id, "CARD").display().to_string(),
+        None => "CARD".into(),
+    };
+    let places = rules::Places { worktree: here.clone(), repo: here.clone(), card, ..Default::default() }.with_machine();
+    match rules::check(&merged.rules, &places, &here, &rules::test_payload(call)) {
+        None => println!("Allowed: the {}'s rules let it run this.", role.name()),
+        Some(block) => {
+            println!("Stopped by \"{}\". The agent is told:\n{}", block.rule, block.reason(role));
+            std::process::exit(2);
+        }
+    }
+    Ok(())
+}
+
+/// Codex runs hooks only once the user trusts them (with /hooks). This opens Codex with
+/// exactly the hooks TaskTrail gives its Codex agents, so they can be trusted once.
+pub fn codex_hooks() -> Result<()> {
+    use tasktrail_core::agent_cli;
+    let mut argv = agent_cli::argv(tasktrail_core::model::Provider::Codex);
+    for c in agent_cli::codex_hooks(&agent_cli::hook_command()) {
+        argv.push("-c".into());
+        argv.push(c.into());
+    }
+    println!("Codex opens with TaskTrail's hooks. Type /hooks, trust TaskTrail's hooks, then quit Codex (Ctrl+C twice).");
+    println!("Once is enough: Codex agents on the board are then checked against your rules.\n");
+    let status = std::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .env_remove("TASKTRAIL_SESSION")
+        .env_remove("TASKTRAIL_GUARD")
+        .status()
+        .with_context(|| format!("starting {}", argv[0].to_string_lossy()))?;
+    if !status.success() {
+        anyhow::bail!("codex ended with {status}");
     }
     Ok(())
 }

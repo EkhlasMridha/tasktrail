@@ -196,6 +196,11 @@ impl Daemon {
                         Err(e) => notes.push(format!("commit tagging not set up: {e:#}")),
                     }
                 }
+                // Agents under rules never push (PLAN.md, 23.3).
+                match commit_hook::install_pre_push(&ctx.primary) {
+                    Ok(note) => notes.extend(note),
+                    Err(e) => notes.push(format!("the agents' push stop not set up: {e:#}")),
+                }
                 // vivasync tags commits from the branch name, else from the worktree's card.
                 if let Some((viva, code)) = &worktree_card {
                     if !ws.branch.to_uppercase().contains(code.as_str()) {

@@ -264,6 +264,7 @@ impl Daemon {
                     model: Some(model.clone()).filter(|m| !m.is_empty()),
                     add_dir: None,
                     prompt: Some(prompt.clone()),
+                    guard: None,
                 }),
             };
             let id = self.start_session(None, Some(ws.worktree.clone()), format!("{code} Commit & log · {}", meta.title), cols, rows, extra)?;

@@ -93,6 +93,8 @@ pub(crate) struct Session {
     flush_pending: bool,
     last_flush: Instant,
     subscribers: HashSet<ClientId>,
+    /// For an agent under the user's rules: whether the rule check is running.
+    pub(crate) guard: crate::guard::GuardWatch,
 }
 
 pub struct Daemon {
@@ -375,6 +377,7 @@ impl Daemon {
 
         let mut agent_session_id = None;
         let mut provider = None;
+        let guarded = agent.as_ref().is_some_and(|a| a.guard.is_some());
         // A card agent given a prompt is "starting" until its first hook event; resumed
         // without one, it waits for the user. Plain sessions show as working.
         let status = match &agent {
@@ -404,6 +407,7 @@ impl Daemon {
                     model: None,
                     add_dir: None,
                     prompt: None,
+                    guard: None,
                 };
                 let b = crate::providers::command(&launch, &id)?;
                 agent_session_id = Some(launch.session_id);
@@ -450,6 +454,7 @@ impl Daemon {
                 flush_pending: false,
                 last_flush: Instant::now() - FLUSH_DELAY,
                 subscribers: HashSet::new(),
+                guard: crate::guard::GuardWatch::new(guarded),
             },
         );
         self.order.push(id.clone());
@@ -551,6 +556,11 @@ impl Daemon {
         let mut notify_text = None;
         let old = s.info.status.clone();
         s.last_sign = Instant::now();
+        let blocked = payload["tasktrail_blocked"].as_str().map(str::to_string);
+        if let Err(why) = s.guard.on_hook(event, blocked.is_some()) {
+            self.stop_unchecked(session, &why);
+            return;
+        }
         match event {
             "Notification" => {
                 s.info.status = AgentStatus::WaitingForInput;
@@ -560,7 +570,10 @@ impl Daemon {
             }
             "PreToolUse" => {
                 s.info.status = AgentStatus::Working;
-                s.info.last_event = Some(hooks::describe_tool(payload));
+                s.info.last_event = Some(match &blocked {
+                    Some(what) => format!("Stopped by a rule: {what}"),
+                    None => hooks::describe_tool(payload),
+                });
             }
             // Codex asks before a tool runs (it has no Notification event).
             "PermissionRequest" => {
@@ -604,6 +617,9 @@ impl Daemon {
 
         if let Some(text) = notify_text {
             self.toast(crate::watch::Toast::NeedsYou, session, &text);
+        }
+        if let Some(what) = blocked {
+            self.on_blocked(session, &what);
         }
     }
 

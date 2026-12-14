@@ -17,6 +17,7 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
   - [The task workflow](#the-task-workflow)
   - [Preparing a card's prompt](#preparing-a-cards-prompt)
   - [Running agents](#running-agents)
+  - [Agent rules](#agent-rules)
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
   - [Merging](#merging)
@@ -204,7 +205,7 @@ A card is **● ready** once its prompt has been saved with a template and the c
 
 | Role | Runs in | What it does |
 |---|---|---|
-| **Planner** | Planning | Turns the story into a plan (`plan.md`). Changes no code. |
+| **Planner** | Planning | Turns the story into a plan (`plan.md`). Its rules let it write only the plan. |
 | **Worker** | Work in Progress | Does the work in the task's worktree and commits it. |
 
 - **`c`** opens the card's agent if it is running. Otherwise it opens the **Run agent** panel, where you choose the provider, model and prompt. **Enter** or **Ctrl+R** starts the agent.
@@ -237,6 +238,21 @@ With **Commit & log action** set to a Claude skill such as `/commit-log` (`commi
 - **`L`** (card view) runs the same session by hand.
 - Turn **Commit & log after the Worker** (`commit.auto`) off to commit only by hand; the Worker then commits as it goes, as before.
 
+### Agent rules
+
+Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules**.
+
+- **The job** is what the agent should do, in your words. It goes into the agent's first prompt.
+- **The rules** say what the agent may do. They are never sent in a prompt. TaskTrail checks every tool call the agent makes (file edits, commands, git) and stops a call that breaks a rule. Only then is the agent told that rule's message.
+- **Defaults.** The Planner may write only its plan, and may run only commands that read (`ls`, `rg`, `git log`, …). The Worker may write only inside its worktree (and the temp folder), and may not push, merge, rebase, reset `--hard`, clean or switch branches.
+- **Kinds of rule.** `write` and `read` (file paths, `**` for any folders), `shell` (commands, `*` for any text), `git` (the git command after git's own options, so `git -C x push -f` is `push -f`) and `tool` (tool names such as `WebFetch` or `mcp__*`). A rule has `deny` patterns, which are always stopped, and/or `only` patterns, outside which everything is stopped. Command lines are split at `&&`, `||`, `;` and `|`, and each part is checked. `> file` counts as a write.
+- **For all projects, or one.** **`g`** switches between the rules for all projects and this project's own. A project's rules add to the others. A project rule with the same name replaces the global rule, and `off = yes` turns it off.
+- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`t`** test a call, for example `git push` or `write src/main.rs`.
+- **Live.** Changed rules apply at a running agent's next step.
+- **Safe when broken.** If the rules files don't read, agents don't start, and a running agent's calls are stopped until they are fixed. An agent whose calls run without the check (for example, Codex before you trust its hooks) is stopped.
+- **No pushing.** TaskTrail also adds a `pre-push` git hook that refuses any push made from an agent's session. Your own pushes are not affected.
+- The rules are kept in `data\rules.toml` (all projects) and `data\projects\<id>\rules.toml`. You can also edit them by hand; the file explains the format. `tasktrail rules show` checks them.
+
 ### AI providers
 
 TaskTrail runs agents through the CLI of your choice:
@@ -250,7 +266,7 @@ TaskTrail runs agents through the CLI of your choice:
 - **The default provider** is set in **Settings → All projects → Agent provider** (`s`), along with each provider's Planner and Worker models.
 - **A card's provider** is set in the Run agent panel's **Provider** row (**← →**). Each card and role can use a different provider, so one task can run on Claude while another runs on opencode. Changing a card's provider starts a new session; the earlier one stays in the card's timeline.
 - **Installation status** is shown in the panel as ✓ or ✗ for each CLI. A provider that isn't installed can't be started, and the panel says how to install it.
-- **Codex** asks you once to trust the hooks TaskTrail adds (`/hooks` in Codex). TaskTrail doesn't skip that step.
+- **Codex** asks you once to trust the hooks TaskTrail adds. Run `tasktrail codex-hooks`, type `/hooks` and trust them. TaskTrail doesn't skip that step. Without them, a Codex agent's rules can't be checked, so TaskTrail stops it.
 - **Fetcher and resolver:** Fetching VivaOS cards and resolving merge conflicts always use Claude.
 
 ### Branches, worktrees and dev servers
@@ -298,7 +314,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `/` | Filter by title or id. `in:<branch>` / `-in:<branch>` filter by branch. `Esc` clears. |
 | `a` | Agent sessions of the open project |
 | `P` | Projects: switch this window to another project |
-| `s` | Settings: this project, all projects, linked groups |
+| `s` | Settings: this project, all projects, linked groups, agent rules |
 | `?` | Help |
 | `q` | Quit (agents keep running) |
 
@@ -393,6 +409,10 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `tasktrail config profile list` | List profiles. |
 | `tasktrail config profile apply <name>` | Apply a profile's settings and destination columns. |
 | `tasktrail config group …` | Manage linked groups (`list`, `add`, `add-project`, `link`, `ports`, `import`, …). |
+| `tasktrail rules show` | Check the agent rules files and show each agent's rules. |
+| `tasktrail rules path` | Show where the agent rules files are. |
+| `tasktrail rules test [--role planner\|worker] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
+| `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, to trust them with `/hooks`. |
 | `tasktrail daemon status` | Show the daemon, its sessions and memory use. |
 | `tasktrail daemon stop` | Stop the daemon and every session it runs. |
 | `tasktrail --version` | Show the version and build (also `-v`, `-V` or `tasktrail version`). |
@@ -476,11 +496,12 @@ All of TaskTrail's data is kept next to the programs, in `%LOCALAPPDATA%\Program
 | Path | Contents |
 |---|---|
 | `config.json` | Global settings, prompt templates and the list of projects. |
+| `rules.toml` | The agents' jobs and rules for all projects (each project can have its own in `projects\<id>\`). |
 | `projects\<id>\` | Each project's columns, settings and cards. |
 | `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md` and timeline. |
 | `daemon\` | The daemon's process id, session files and logs. |
 
-Updating TaskTrail keeps this folder. Uninstalling asks before deleting it. In your repositories, TaskTrail creates only the branches and worktrees for tasks, plus a `prepare-commit-msg` git hook that adds the task id to commit messages (see `commit.tag`). It doesn't add tracked files.
+Updating TaskTrail keeps this folder. Uninstalling asks before deleting it. In your repositories, TaskTrail creates only the branches and worktrees for tasks, plus a `prepare-commit-msg` git hook that adds the task id to commit messages (see `commit.tag`) and a `pre-push` hook that stops agents from pushing. It doesn't add tracked files.
 
 ## Troubleshooting
 
@@ -490,7 +511,9 @@ Updating TaskTrail keeps this folder. Uninstalling asks before deleting it. In y
 | *"protocol N not supported … restart the daemon"* | A daemon from an older version is still running. Run `tasktrail daemon stop`, then open TaskTrail again. |
 | A provider shows ✗ in the Run agent panel | Its CLI isn't installed or didn't answer `--version`. Install it, check that it runs in a terminal, then open the panel again. |
 | An agent fails to sign in | Sign in to that CLI once in a normal terminal (for example run `claude` or `opencode`). TaskTrail uses the same account. |
-| Codex doesn't report its status | Trust TaskTrail's hooks in Codex once with `/hooks`. |
+| Codex doesn't report its status, or is stopped right after it starts | Run `tasktrail codex-hooks` and trust TaskTrail's hooks with `/hooks`. |
+| An agent won't start: *"the agent rules need fixing first"* | Fix the rule it names under **`s`** → **Agent rules**, or in the file `tasktrail rules path` shows. |
+| An agent keeps being stopped by a rule | Its card's timeline lists each stopped call. Change the rule, or tell the agent another way to do the job. |
 | A card won't go back to Planning | Once a task has its branch, it can only move between Work in Progress, Review and the branch columns. |
 | *"isn't a model name"* | Model names contain no spaces, for example `opus` or `openai/gpt-5`. Clear the Model field to use the default. |
 | The installer can't replace a file | Close TaskTrail and any running agents, then run the installer again. |

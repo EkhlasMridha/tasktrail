@@ -790,6 +790,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             };
             confirm(frame, area, "Linked groups", &text, hits)
         }
+        Dialog::ConfirmRuleRemove { name, .. } => {
+            confirm(frame, area, "Agent rules", &format!("Remove the rule \"{name}\"? The agent may then do what it stopped."), hits)
+        }
         Dialog::Input { title, input, .. } => {
             let rect = centered(area, area.width.saturating_sub(8).clamp(30, 90), 4);
             hits.add(rect, Target::Dialog);
@@ -1618,6 +1621,10 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         return;
     }
 
+    if app.settings.tab == Tab::Rules {
+        return draw_rules(frame, app, body, help_area, hits);
+    }
+
     let tab = app.settings.tab;
     let Some(value) = app.settings_value(tab) else { return frame.render_widget(loading(), body) };
     let fields = App::settings_fields(tab);
@@ -1643,6 +1650,70 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     if let Some(f) = fields.get(app.settings.row) {
         frame.render_widget(Paragraph::new(format!(" {}", f.help)).fg(DIM), help_area);
     }
+}
+
+/// The Agent rules tab: which file and agent, then the agent's job and rules.
+fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &mut Hits) {
+    use tasktrail_client::app::rules_screen::RulesRow;
+    let Some(view) = &app.rules else { return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body) };
+    let [head, _, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
+    let here = app.rules_here();
+    let scope = if here { "this project (adds to the rules for all projects)" } else { "all projects" };
+    let head_line = Line::from(vec![
+        Span::styled(format!(" {} ", app.settings.rules_role.name()), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("  rules for {scope}"), Style::default().fg(DIM)),
+    ]);
+    frame.render_widget(Paragraph::new(head_line), head);
+
+    let rows = app.rules_rows();
+    let label_w = 24;
+    let value_w = (list_area.width as usize).saturating_sub(label_w + 4);
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|r| match r {
+            RulesRow::Job(job) => {
+                let shown = if job.trim().is_empty() { "— (none: the built-in prompt only)".to_string() } else { job.replace('\n', " ") };
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!(" {:<label_w$}", "Job"), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(clip(&shown, value_w), if job.trim().is_empty() { Style::default().fg(DIM) } else { Style::default() }),
+                ]))
+            }
+            RulesRow::Rule(rule) => {
+                let mut what = vec![];
+                if rule.off {
+                    what.push("turns off the rule with this name".to_string());
+                }
+                if !rule.only.is_empty() {
+                    what.push(format!("only {}", rule.only.join(", ")));
+                }
+                if !rule.deny.is_empty() {
+                    what.push(format!("never {}", rule.deny.join(", ")));
+                }
+                ListItem::new(Line::from(vec![
+                    Span::raw(format!(" {:<label_w$}", clip(&format!("{} [{}]", rule.label(), rule.kind.key()), label_w - 1))),
+                    Span::styled(clip(&what.join("; "), value_w), Style::default().fg(DIM)),
+                ]))
+            }
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD)).highlight_symbol("▌");
+    let mut state = ListState::default().with_selected(Some(app.settings.row));
+    frame.render_stateful_widget(list, list_area, &mut state);
+    hits.rows(list_area, state.offset(), rows.len(), Target::Row);
+
+    let path = if here { view.project_path.clone().unwrap_or_default() } else { view.global_path.clone() };
+    let (text, style) = if let Some(e) = &view.error {
+        (format!(" The rules file doesn't read, so agents don't start: {e}"), Style::default().fg(Color::Red))
+    } else if let Some(p) = view.problems.first() {
+        (format!(" Agents don't start until this is fixed: {p}"), Style::default().fg(Color::Red))
+    } else {
+        match rows.get(app.settings.row) {
+            Some(RulesRow::Rule(rule)) if !rule.message.trim().is_empty() => (format!(" Tells the agent: {}", rule.message.trim()), Style::default().fg(DIM)),
+            Some(RulesRow::Rule(rule)) => (format!(" {}", rule.kind.about()), Style::default().fg(DIM)),
+            _ => (format!(" Checked at every step, never sent in a prompt · {path}"), Style::default().fg(DIM)),
+        }
+    };
+    frame.render_widget(Paragraph::new(clip(&text, help_area.width as usize)).style(style), help_area);
 }
 
 /// A yes/no question, with its keys as buttons.

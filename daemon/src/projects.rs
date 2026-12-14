@@ -48,6 +48,12 @@ impl Daemon {
                 self.store.save_global_settings(&settings).and_then(|()| self.send_config(None)).map(|()| self.pump_queue())
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
+            ClientMsg::GetRules { project } => {
+                let view = self.rules_view(project);
+                self.send(client, &DaemonMsg::Rules(Box::new(view)));
+                Ok(())
+            }
+            ClientMsg::SetRules { project, rules } => self.set_rules(project, &rules),
             msg @ (ClientMsg::FinishMerge { .. }
             | ClientMsg::CancelMerge { .. }
             | ClientMsg::OpenMerge { .. }
