@@ -12,6 +12,7 @@ pub type CardId = String;
 pub const PLANNING: &str = "planning";
 pub const WIP: &str = "wip";
 pub const REVIEW: &str = "review";
+pub const READY: &str = "ready";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectMeta {
@@ -47,6 +48,9 @@ pub enum BoardKind {
     /// at it. The card keeps its worktree, port and Worker; it is still being worked on, so
     /// its stage stays Work in Progress.
     Review,
+    /// After Review: the Reviewer approved the work, and it waits for the user to merge it
+    /// (dropped on a destination branch column). The card keeps its worktree.
+    ReadyToMerge,
     /// A column the user named, for their own workflow (Review, QA, ...). Moving a card
     /// here does nothing else: the card keeps its stage, worktree and agents.
     Regular,
@@ -116,9 +120,9 @@ pub struct Board {
 }
 
 impl BoardKind {
-    /// Work in Progress or Review: the task works in its worktree there.
+    /// Work in Progress, Review or Ready to merge: the task works in its worktree there.
     pub fn is_work(&self) -> bool {
-        matches!(self, BoardKind::WorkInProgress | BoardKind::Review)
+        matches!(self, BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge)
     }
 }
 
@@ -153,7 +157,7 @@ impl CardStage {
     pub fn of(kind: &BoardKind) -> Option<CardStage> {
         match kind {
             BoardKind::Planning => Some(CardStage::Planning),
-            BoardKind::WorkInProgress | BoardKind::Review => Some(CardStage::WorkInProgress),
+            BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge => Some(CardStage::WorkInProgress),
             BoardKind::Regular => None,
             BoardKind::Destination { .. } => Some(CardStage::Merged),
         }
@@ -233,6 +237,14 @@ pub struct CardMeta {
     /// allowed to move it on (PLAN.md, 23.4). Cleared when the card moves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits: Option<String>,
+    /// How many times the Reviewer sent the card back to the Worker since it was last
+    /// approved (PLAN.md, 23.1: the rounds are capped).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub review_rounds: u32,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// One run of an agent CLI on a card: started (or resumed) until its process ended.
@@ -649,6 +661,9 @@ pub enum AgentRole {
     Planner,
     /// Does the work in the task's worktree.
     Worker,
+    /// Reviews the Worker's commits against the plan and the story, runs the tests, and
+    /// approves the card or sends it back (PLAN.md, 23.1).
+    Reviewer,
 }
 
 impl AgentRole {
@@ -656,7 +671,13 @@ impl AgentRole {
         match self {
             AgentRole::Planner => "Planner",
             AgentRole::Worker => "Worker",
+            AgentRole::Reviewer => "Reviewer",
         }
+    }
+
+    /// Runs in the task's worktree and takes one of the agent slots (PLAN.md, 23.1).
+    pub fn uses_slot(self) -> bool {
+        matches!(self, AgentRole::Worker | AgentRole::Reviewer)
     }
 
     /// The board the agent works on.
@@ -664,14 +685,16 @@ impl AgentRole {
         match self {
             AgentRole::Planner => PLANNING,
             AgentRole::Worker => WIP,
+            AgentRole::Reviewer => REVIEW,
         }
     }
 
-    /// Where `tasktrail agent done` moves its card.
+    /// Where `tasktrail agent done` (the Reviewer: `approve`) moves its card.
     pub fn next_board(self) -> &'static str {
         match self {
             AgentRole::Planner => WIP,
             AgentRole::Worker => REVIEW,
+            AgentRole::Reviewer => READY,
         }
     }
 
@@ -680,6 +703,7 @@ impl AgentRole {
         match board {
             PLANNING => Some(AgentRole::Planner),
             WIP => Some(AgentRole::Worker),
+            REVIEW => Some(AgentRole::Reviewer),
             _ => None,
         }
     }

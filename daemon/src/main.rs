@@ -25,6 +25,7 @@ mod providers;
 mod watch;
 mod checks;
 mod queue;
+mod review;
 
 use std::time::Duration;
 

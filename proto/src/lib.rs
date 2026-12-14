@@ -17,7 +17,7 @@ pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -212,6 +212,8 @@ pub enum ClientMsg {
 pub enum AgentAction {
     /// Its work is finished: the card moves on to the next board when its turn ends.
     Done,
+    /// The Reviewer approves the work: the card moves on to Ready to merge.
+    Approve,
     /// It needs the user: the card stays and waits, with the reason.
     Stay { reason: String },
     /// The card goes back to an earlier board, with what to fix there.

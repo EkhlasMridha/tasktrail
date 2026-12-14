@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn edits_a_destination_status_rule() {
         let (mut app, _) = vivaos_app();
-        app.col = 3;
+        app.col = 4;
         let effects = app.on_key(Key::plain(KeyCode::Char('S')));
         assert!(matches!(&effects[..], [Effect::Send(ClientMsg::GetStatusRules { .. })]));
         app.on_daemon(DaemonMsg::StatusRules { project: "p".into(), rules: rules() });

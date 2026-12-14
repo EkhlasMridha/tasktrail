@@ -60,7 +60,7 @@ impl Daemon {
         self.agent_links
             .iter()
             .filter(|(id, l)| {
-                l.role == AgentRole::Worker && !self.stopped_agents.contains(*id) && self.sessions.get(*id).is_some_and(|s| s.pty.is_some())
+                l.role.uses_slot() && !self.stopped_agents.contains(*id) && self.sessions.get(*id).is_some_and(|s| s.pty.is_some())
             })
             .count()
     }
@@ -166,7 +166,7 @@ impl Daemon {
         let candidates: Vec<(SessionId, Duration)> = self
             .agent_links
             .iter()
-            .filter(|(id, l)| l.role == AgentRole::Worker && !self.stopped_agents.contains(*id))
+            .filter(|(id, l)| l.role.uses_slot() && !self.stopped_agents.contains(*id))
             .filter_map(|(id, l)| {
                 let s = self.sessions.get(id).filter(|s| s.pty.is_some() && s.info.status == AgentStatus::Idle)?;
                 if self.is_watched(id) {
@@ -190,11 +190,12 @@ impl Daemon {
     fn close_idle_worker(&mut self, for_card: &str) -> bool {
         let Some(id) = self.idle_worker_to_close() else { return false };
         let Some(link) = self.agent_links.get(&id).cloned() else { return false };
-        info!(card = link.card, session = id, for_card, "closing an idle Worker to make room");
-        self.stop_agent(&link.card, AgentRole::Worker);
-        timeline(&self.store, &link.project, &link.card, now(), "agent", &format!("idle Worker closed to make room for {for_card}; c resumes it"));
+        let who = link.role.name();
+        info!(card = link.card, session = id, for_card, role = who, "closing an idle agent to make room");
+        self.stop_agent(&link.card, link.role);
+        timeline(&self.store, &link.project, &link.card, now(), "agent", &format!("idle {who} closed to make room for {for_card}; c resumes it"));
         self.notify(&link.project, &[DaemonMsg::Notice {
-            text: format!("{}'s idle Worker closed to make room for {for_card}; c resumes it", link.card),
+            text: format!("{}'s idle {who} closed to make room for {for_card}; c resumes it", link.card),
         }]);
         true
     }
@@ -214,15 +215,16 @@ impl Daemon {
                 Ok(Started::Session(id)) => {
                     let Some(info) = self.sessions.get(&id).map(|s| s.info.clone()) else { continue };
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
-                    self.notify(&w.project, &[DaemonMsg::Notice { text: format!("{}'s Worker started: a slot came free", w.card) }]);
+                    self.notify(&w.project, &[DaemonMsg::Notice { text: format!("{}'s {} started: a slot came free", w.card, w.role.name()) }]);
                     self.toast(crate::watch::Toast::Finished, &id, "Started: it was waiting for a free slot");
                 }
                 Ok(Started::Queued(_)) => {}
                 Err(e) => {
-                    warn!(card = w.card, "the queued Worker didn't start: {e:#}");
+                    let who = w.role.name();
+                    warn!(card = w.card, "the queued {who} didn't start: {e:#}");
                     self.put_back(&w);
-                    timeline(&self.store, &w.project, &w.card, now(), "agent", &format!("the queued Worker didn't start: {e:#}"));
-                    self.notify(&w.project, &[DaemonMsg::Notice { text: format!("{}'s queued Worker didn't start: {e:#}", w.card) }]);
+                    timeline(&self.store, &w.project, &w.card, now(), "agent", &format!("the queued {who} didn't start: {e:#}"));
+                    self.notify(&w.project, &[DaemonMsg::Notice { text: format!("{}'s queued {who} didn't start: {e:#}", w.card) }]);
                 }
             }
         }

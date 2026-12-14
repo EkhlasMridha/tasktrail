@@ -33,6 +33,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     let block = dialog_block(match f.role {
         AgentRole::Planner => "Run the Planner",
         AgentRole::Worker => "Run the Worker",
+        AgentRole::Reviewer => "Run the Reviewer",
     });
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -86,6 +87,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     let what = match f.role {
         AgentRole::Planner => "turns the story into a plan; changes no code",
         AgentRole::Worker => "does the work in the card's worktree and commits it",
+        AgentRole::Reviewer => "reviews the work against the plan, runs the tests, approves it or sends it back",
     };
     frame.render_widget(
         Paragraph::new(Line::from(vec![label_span(" Agent", false), Span::styled(f.role.name(), Style::default().add_modifier(Modifier::BOLD)), Span::styled(format!("  {what}"), Style::default().fg(DIM))])),

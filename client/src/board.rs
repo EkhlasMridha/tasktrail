@@ -17,8 +17,10 @@ pub struct ProjectModel {
 pub enum ColumnKind {
     Planning,
     WorkInProgress,
-    /// The Worker finished; the work waits for the user.
+    /// The Worker finished; the Reviewer (or the user) reviews the work.
     Review,
+    /// The Reviewer approved it; it waits for the user to merge it.
+    ReadyToMerge,
     /// Named by the user; only holds cards.
     Regular,
     /// A branch cards merge into.
@@ -97,9 +99,9 @@ pub struct CardRow {
 }
 
 impl ColumnKind {
-    /// Work in Progress or Review: its cards work in their worktrees.
+    /// Work in Progress, Review or Ready to merge: its cards work in their worktrees.
     pub fn is_work(self) -> bool {
-        matches!(self, ColumnKind::WorkInProgress | ColumnKind::Review)
+        matches!(self, ColumnKind::WorkInProgress | ColumnKind::Review | ColumnKind::ReadyToMerge)
     }
 }
 
@@ -174,6 +176,7 @@ impl ProjectModel {
                         BoardKind::Planning => ColumnKind::Planning,
                         BoardKind::WorkInProgress => ColumnKind::WorkInProgress,
                         BoardKind::Review => ColumnKind::Review,
+                        BoardKind::ReadyToMerge => ColumnKind::ReadyToMerge,
                         BoardKind::Regular => ColumnKind::Regular,
                         BoardKind::Destination { .. } => ColumnKind::Destination,
                     },
@@ -262,9 +265,9 @@ mod tests {
     fn columns_and_filter() {
         let m = sample(6);
         let cols = m.columns("");
-        assert_eq!(cols.len(), 4);
+        assert_eq!(cols.len(), 5);
         assert_eq!(cols[0].cards.len() + cols[1].cards.len(), 6);
-        assert_eq!((cols[2].kind, cols[3].stage), (ColumnKind::Review, Some("dev")));
+        assert_eq!((cols[2].kind, cols[3].kind, cols[4].stage), (ColumnKind::Review, ColumnKind::ReadyToMerge, Some("dev")));
         let cols = m.columns("NUMBER 4");
         assert_eq!(cols.iter().map(|c| c.cards.len()).sum::<usize>(), 1);
         assert_eq!(cols[0].total, 4);

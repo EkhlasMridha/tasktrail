@@ -101,7 +101,7 @@ impl Daemon {
         if let Some(id) = self.agent_session(card, role) {
             return Ok(Started::Session(id));
         }
-        if role == AgentRole::Worker && !from_queue {
+        if role.uses_slot() && !from_queue {
             if let Some(pos) = self.queue_position(project, card) {
                 return Ok(Started::Queued(pos));
             }
@@ -138,12 +138,23 @@ impl Daemon {
                 let prompt = worker_prompt(&meta, &ws, &brief, &commit);
                 (ws.worktree.clone(), prompt)
             }
+            AgentRole::Reviewer => {
+                let Some(ws) = meta.workspace.clone() else {
+                    bail!("{card} has no workspace: there is nothing to review yet");
+                };
+                if !std::path::Path::new(&ws.worktree).exists() {
+                    bail!("{card}'s worktree folder {} is gone: w makes it again from {}", ws.worktree, ws.branch);
+                }
+                let base = crate::checks::base_of(&ws);
+                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta));
+                (ws.worktree.clone(), prompt)
+            }
         };
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
         let (rules, guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
         // The agent directory is there when it asks (PLAN.md, 23.5): one line, nothing more.
-        let team = tasktrail_core::team::prompt_line(&guard.places.tasktrail.replace('\\', "/"));
+        let team = tasktrail_core::team::prompt_line(&guard.places.tasktrail.replace('\\', "/"), role);
         let prompt = format!("{prompt}\n\n{}\n{team}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
         // [instruction][template][story and the role's job] (PLAN.md, section 20).
         let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
@@ -165,7 +176,7 @@ impl Daemon {
         };
         // Over the Worker limit, or others already waiting: it joins the queue, and the
         // queue starts what it can (closing an idle Worker if that makes room).
-        if role == AgentRole::Worker && !from_queue && self.worker_limit().is_some() {
+        if role.uses_slot() && !from_queue && self.worker_limit().is_some() {
             let full = self.worker_limit().is_some_and(|limit| self.workers_running() >= limit);
             if full || !self.queue.is_empty() {
                 let record = match previous.clone() {
@@ -180,6 +191,13 @@ impl Daemon {
                     None => Started::Queued(self.queue_position(project, card).unwrap_or(pos)),
                 });
             }
+        }
+        // What TaskTrail has to tell it this time (the Reviewer's findings, a new review
+        // round): in the first prompt of a new session, typed in once a resumed one is idle.
+        let followup = self.followups.remove(&(card.to_string(), role));
+        let mut prompt = prompt;
+        if let (Some(text), false) = (&followup, resume) {
+            prompt = format!("{prompt}\n\n{text}");
         }
         let title = format!("{card} {} · {}", role.name(), meta.title);
         let extra = SessionExtra {
@@ -197,7 +215,18 @@ impl Daemon {
                 guard: Some(guard),
             }),
         };
-        let id = self.start_session(None, Some(cwd), title, cols, rows, extra)?;
+        let id = match self.start_session(None, Some(cwd), title, cols, rows, extra) {
+            Ok(id) => id,
+            Err(e) => {
+                if let Some(text) = followup {
+                    self.followups.insert((card.to_string(), role), text);
+                }
+                return Err(e);
+            }
+        };
+        if let (Some(text), true) = (followup, resume) {
+            self.queue_input(&id, text);
+        }
         info!(project, card, role = role.name(), session = id, resume, "agent started");
 
         // As the session says: starting (a prompt was given) or idle (resumed, waiting).
@@ -460,6 +489,9 @@ impl Daemon {
     /// in Progress whose Worker finished its turn moves to Review, and back when the user
     /// prompts the Worker again. Cards the user put anywhere else stay where they are.
     pub(crate) fn on_worker_turn(&mut self, session: &SessionId, turn: Turn) {
+        if turn == Turn::Finished {
+            self.commit_run_ended(session);
+        }
         let Some(link) = self.agent_links.get(session).cloned() else { return };
         // What the agent asked for with `tasktrail agent …` comes first (PLAN.md, 23.4).
         if turn == Turn::Finished && self.carry_out_event(session) {
@@ -473,6 +505,15 @@ impl Daemon {
             let waits = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.waits.is_some());
             if waits && self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.home_board == link.role.board()) {
                 self.set_waits(&link.project, &link.card, None);
+            }
+        }
+        // A Reviewer that ended its turn with no verdict leaves the card for the user.
+        if link.role == AgentRole::Reviewer && turn == Turn::Finished {
+            let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card));
+            if card.is_some_and(|c| c.home_board == REVIEW && c.waits.is_none()) {
+                info!(card = link.card, "the Reviewer stopped without a verdict");
+                self.set_waits(&link.project, &link.card, Some("the Reviewer stopped without approving or sending it back".into()));
+                self.toast(crate::watch::Toast::NeedsYou, session, "The Reviewer stopped without a verdict: it needs you");
             }
         }
         if link.role != AgentRole::Worker {

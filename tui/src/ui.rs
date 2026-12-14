@@ -212,6 +212,7 @@ fn column_color(col: &Column) -> Color {
         (ColumnKind::Planning, _) => Color::Indexed(75),
         (ColumnKind::WorkInProgress, _) => Color::Indexed(214),
         (ColumnKind::Review, _) => Color::Indexed(80),
+        (ColumnKind::ReadyToMerge, _) => Color::Indexed(156),
         (ColumnKind::Regular, _) => Color::Indexed(176),
         (_, Some("dev")) => Color::Indexed(114),
         (_, Some("staging")) => Color::Indexed(221),
@@ -409,6 +410,13 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                     Line::raw(""),
                     Line::styled("Cards land here when", faint),
                     Line::styled("their Worker finishes.", faint),
+                ],
+                ColumnKind::ReadyToMerge => vec![
+                    Line::raw(""),
+                    Line::styled("Nothing approved yet.", dim),
+                    Line::raw(""),
+                    Line::styled("The Reviewer moves cards here;", faint),
+                    Line::styled("move one to a branch to merge it.", faint),
                 ],
                 ColumnKind::Destination => vec![
                     Line::raw(""),
@@ -677,7 +685,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     ]));
     let queued = app.queue_position(&card.id);
     let now_role = app.agent_role(&card.id);
-    for role in [AgentRole::Planner, AgentRole::Worker] {
+    for role in [AgentRole::Planner, AgentRole::Worker, AgentRole::Reviewer] {
         let live = app.agent_sessions(&card.id).into_iter().find(|s| s.role == Some(role)).cloned();
         let record = card.agent(role);
         // What its next start uses: the card's provider and model, else the defaults.
@@ -698,15 +706,20 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
                 }
                 (t, status_style(&s.status))
             }
-            (None, _) if role == AgentRole::Worker && queued.is_some() => {
+            (None, _) if role.uses_slot() && role == now_role && queued.is_some() => {
                 let place = tasktrail_core::model::ordinal(queued.unwrap_or(1));
                 (format!("queued ({place}): waits for a free slot"), status_style(&AgentStatus::Queued))
             }
             (None, Some(r)) => (r.status.label(), status_style(&r.status)),
             (None, None) => ("not started".into(), Style::default().fg(DIM)),
         };
+        let state = if role == AgentRole::Reviewer && card.review_rounds > 0 {
+            format!("{state} · sent back {} time(s)", card.review_rounds)
+        } else {
+            state
+        };
         let hint = match (role == now_role, &live, record) {
-            (true, None, _) if role == AgentRole::Worker && queued.is_some() => "  c leaves the queue",
+            (true, None, _) if role.uses_slot() && queued.is_some() => "  c leaves the queue",
             (false, _, _) if role == AgentRole::Planner => "  (locked)",
             (false, _, _) => "",
             (true, Some(_), _) => "  c opens it",
@@ -2016,14 +2029,14 @@ mod tests {
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        let s = screen(&app, 130, 12);
-        assert!(s.contains("1. Planning") && s.contains("2. Work in Progress") && s.contains("3. Review") && s.contains("4. financfy-dev dev"), "{s}");
+        let s = screen(&app, 160, 12);
+        assert!(s.contains("1. Planning") && s.contains("2. Work in Progress") && s.contains("3. Review") && s.contains("4. Ready to merge") && s.contains("5. financfy-dev dev"), "{s}");
         // A tile: the id on its first line, the title under it.
         let (x, y) = find(&s, &c.id);
         assert_eq!(find(&s, "Login page"), (x, y + 1), "{s}");
 
         // Narrow window: the board scrolls to keep the selected column on screen.
-        for _ in 0..3 {
+        for _ in 0..4 {
             app.on_key(Key::plain(KeyCode::Right));
         }
         let s = screen(&app, 30, 12);
@@ -2039,7 +2052,7 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Esc));
 
         app.on_key(Key::plain(KeyCode::Home));
-        for _ in 0..3 {
+        for _ in 0..4 {
             app.on_key(Key::plain(KeyCode::Left));
         }
         app.on_key(Key::plain(KeyCode::Enter));
@@ -2067,11 +2080,12 @@ mod tests {
         p.create_card("Login page", 0).unwrap();
         p.set_minimized("wip", true).unwrap();
         p.set_minimized("review", true).unwrap();
+        p.set_minimized("ready", true).unwrap();
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        // Four columns at full width don't fit in 60; with two minimized they do.
+        // Five columns at full width don't fit in 60; with three minimized they do.
         let s = screen(&app, 60, 26);
         if std::env::var("SHOW_SCREEN").is_ok() {
             println!("{s}");
@@ -2240,7 +2254,7 @@ mod tests {
         });
         assert!(screen(&app, 100, 40).contains("waiting for you · May I?"));
         app.on_key(Key::plain(KeyCode::Esc));
-        let s = screen(&app, 130, 12);
+        let s = screen(&app, 180, 12);
         assert!(s.contains("◆ Planner needs you") && s.contains("needs your answer · c opens it"), "on the tile itself:\n{s}");
     }
 
@@ -2277,7 +2291,7 @@ mod tests {
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        let s = screen(&app, 170, 12);
+        let s = screen(&app, 200, 12);
         assert!(s.contains("⇡ pushed") && s.contains("⇄2 conflicts"), "{s}");
         app.on_key(Key::plain(KeyCode::Enter));
         let card = p.cards[&c.id].clone();
@@ -2321,7 +2335,7 @@ mod tests {
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        let s = screen(&app, 140, 14);
+        let s = screen(&app, 170, 14);
         assert!(s.contains("⎇ feature/login ← financfy-dev"), "{s}");
     }
 
@@ -2385,9 +2399,9 @@ mod tests {
         app.on_daemon(DaemonMsg::Queue {
             list: vec![tasktrail_proto::QueuedAgent { project: "p".into(), card: c.id.clone(), role: tasktrail_proto::AgentRole::Worker, position: 2 }],
         });
-        let s = screen(&app, 110, 14);
+        let s = screen(&app, 140, 14);
         assert!(s.contains(&format!("{} ▲", c.id)) && s.contains("… W 2nd") && s.contains("waits for a slot · c"), "{s}");
-        let s = screen(&app, 170, 14);
+        let s = screen(&app, 210, 14);
         assert!(s.contains("… Worker queued (2nd)") && s.contains("waits for a slot · c leaves the queue"), "{s}");
 
         app.on_key(Key::plain(KeyCode::Enter));
@@ -2474,7 +2488,7 @@ mod tests {
 
         // A VivaOS card being loaded is a tile of its own.
         app.fetching.push(tasktrail_client::board::PendingTile { code: "ST-0050".into(), title: "GRN filter".into() });
-        let s = screen(&app, 140, 16);
+        let s = screen(&app, 170, 16);
         assert!(s.contains("ST-0050") && s.contains("loading") && s.contains("reading the story from VivaOS"), "{s}");
     }
 
@@ -2570,7 +2584,7 @@ mod tests {
         let s = screen(&app, 120, 20);
         assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
 
-        app.col = 3;
+        app.col = 4;
         app.on_key(Key::plain(KeyCode::Char('S')));
         let mut rules = StatusRules { repo_key: Some("app".into()), projects: vec!["Financfy".into()], ..Default::default() };
         rules.workflow.insert("Financfy".into(), Workflow { task: vec!["Test ready-Dev".into()], issue: vec!["Closed".into()] });

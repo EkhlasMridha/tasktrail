@@ -100,7 +100,7 @@ mod tests {
 
         // It shows on the dev board too, though it lives on Planning.
         let cols = app.columns();
-        assert_eq!(cols.len(), 4);
+        assert_eq!(cols.len(), 5);
         let dev = cols.iter().find(|c| c.name == "dev").unwrap();
         assert!(dev.cards[0].placed_only && matches!(dev.cards[0].placement.as_ref().unwrap().state, PlacementState::Conflicts { count: 2 }));
         assert_eq!(app.progress(&card)[0].branch, "dev");

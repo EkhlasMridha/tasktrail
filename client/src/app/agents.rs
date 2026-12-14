@@ -103,13 +103,15 @@ impl App {
         self.sessions.iter().filter(|s| s.card.as_deref() == Some(card) && s.role.is_some() && s.status.is_running()).collect()
     }
 
-    /// The role a card's agent has now: Planner while planning, Worker after.
+    /// The role a card's agent has now: Planner while planning, Reviewer in Review,
+    /// Worker otherwise.
     pub fn agent_role(&self, card: &str) -> AgentRole {
-        let planning = self.model().and_then(|m| m.cards.get(card)).is_none_or(|c| c.stage == CardStage::Planning);
-        if planning {
-            AgentRole::Planner
-        } else {
-            AgentRole::Worker
+        let meta = self.model().and_then(|m| m.cards.get(card));
+        match meta {
+            None => AgentRole::Planner,
+            Some(c) if c.stage == CardStage::Planning => AgentRole::Planner,
+            Some(c) if c.home_board == tasktrail_core::model::REVIEW => AgentRole::Reviewer,
+            Some(_) => AgentRole::Worker,
         }
     }
 
@@ -120,7 +122,7 @@ impl App {
             return self.open_session(id);
         }
         // Its Worker waits for a slot: `c` offers to take it out of the queue.
-        if let Some(position) = self.queue_position(&card).filter(|_| role == AgentRole::Worker) {
+        if let Some(position) = self.queue_position(&card).filter(|_| role.uses_slot()) {
             self.dialog = Some(Dialog::LeaveQueue { card, position });
             return Vec::new();
         }
@@ -222,7 +224,7 @@ impl App {
         let provider = self.card_provider(&meta, role);
         let model = meta.models.get(&role).cloned().unwrap_or_default();
         let blocked = match role {
-            AgentRole::Worker if meta.workspace.is_none() => Some("no workspace yet: w picks its branch first".to_string()),
+            AgentRole::Worker | AgentRole::Reviewer if meta.workspace.is_none() => Some("no workspace yet: w picks its branch first".to_string()),
             _ => None,
         };
         // The card's template, else the default one for its kind (saving confirms it).

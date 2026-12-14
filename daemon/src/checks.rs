@@ -36,7 +36,7 @@ pub struct CheckDone {
 }
 
 /// Where the task's change starts: its fork point, else its source branch.
-fn base_of(ws: &Workspace) -> String {
+pub(crate) fn base_of(ws: &Workspace) -> String {
     if let Some(f) = &ws.fork_point {
         return f.commit.clone();
     }
@@ -176,12 +176,19 @@ impl Daemon {
         let mut kind = if checks.state == CheckState::Failed { Toast::Problem } else { Toast::Finished };
         if checks.state != CheckState::Failed {
             self.check_retries.remove(&key);
+            // The Reviewer reviews it next (PLAN.md, 23.1), after Commit & log if that runs.
+            let mut review_now = auto;
             // The Worker's turn is done and checked: Commit & log takes its changes.
             if auto && dirty && commit.commits_for_worker() {
                 match self.start_commit_log(&project, &card, 120, 30, "after the Worker") {
                     Ok(_) => {
                         let on = if commit.model.trim().is_empty() { String::new() } else { format!(" on {}", commit.model.trim()) };
                         text = format!("{text} · committing with {}{on}", commit.action().unwrap_or_default());
+                        // A skill commits in its own Claude session: the Reviewer waits for it.
+                        if commit.action().is_some_and(|a| a.starts_with('/')) {
+                            self.review_after_commit.insert(key.clone());
+                            review_now = false;
+                        }
                     }
                     Err(e) => {
                         warn!(card, "commit & log didn't start: {e:#}");
@@ -189,6 +196,9 @@ impl Daemon {
                         kind = Toast::Problem;
                     }
                 }
+            }
+            if review_now {
+                self.start_review(&project, &card);
             }
         } else if auto {
             let tries = self.check_retries.get(&key).copied().unwrap_or(0);

@@ -39,6 +39,7 @@ impl ProjectState {
                 minimized: false,
             },
             Board { id: REVIEW.into(), name: "Review".into(), kind: BoardKind::Review, card_ids: vec![], minimized: false },
+            Board { id: READY.into(), name: "Ready to merge".into(), kind: BoardKind::ReadyToMerge, card_ids: vec![], minimized: false },
         ];
         ProjectState { meta, boards, cards: HashMap::new() }
     }
@@ -99,6 +100,7 @@ impl ProjectState {
             sessions: Vec::new(),
             commits: Vec::new(),
             waits: None,
+            review_rounds: 0,
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());
@@ -262,7 +264,7 @@ impl ProjectState {
     pub fn remove_board(&mut self, id: &str) -> Result<Board> {
         let i = self.board_index(id)?;
         if !matches!(self.boards[i].kind, BoardKind::Destination { .. } | BoardKind::Regular) {
-            bail!("Planning, Work in Progress and Review can't be removed (z minimizes a column)");
+            bail!("Planning, Work in Progress, Review and Ready to merge can't be removed (z minimizes a column)");
         }
         if !self.boards[i].card_ids.is_empty() {
             bail!("{} still has {} card(s); move them first", self.boards[i].name, self.boards[i].card_ids.len());
@@ -270,19 +272,20 @@ impl ProjectState {
         Ok(self.boards.remove(i))
     }
 
-    /// Planning, Work in Progress, Review, regular columns, then destination boards by stage
+    /// Planning, Work in Progress, Review, Ready to merge, regular columns, then destination boards by stage
     /// (PLAN.md, Step 9). Boards of the same kind and stage keep the order they were added in.
     fn sort_boards(&mut self) {
         self.boards.sort_by_key(|b| match &b.kind {
             BoardKind::Planning => 0,
             BoardKind::WorkInProgress => 1,
             BoardKind::Review => 2,
-            BoardKind::Regular => 3,
+            BoardKind::ReadyToMerge => 3,
+            BoardKind::Regular => 4,
             BoardKind::Destination { stage, .. } => match stage {
-                Stage::Dev => 4,
-                Stage::Staging => 5,
-                Stage::Production => 6,
-                Stage::Other => 7,
+                Stage::Dev => 5,
+                Stage::Staging => 6,
+                Stage::Production => 7,
+                Stage::Other => 8,
             },
         });
     }
@@ -299,7 +302,18 @@ impl ProjectState {
                 b.kind = BoardKind::Review;
             }
         }
-        if self.board(PLANNING).is_none() || self.board(WIP).is_none() || self.board(REVIEW).is_none() {
+        // Projects made before the Ready to merge board get it after Review (PLAN.md, 23.7);
+        // a column the user made for it already becomes it.
+        if self.board(READY).is_none() {
+            let named = |n: &str| ["ready to merge", "ready to deploy", "ready"].contains(&n.trim().to_lowercase().as_str());
+            if let Some(b) = self.boards.iter_mut().find(|b| b.kind == BoardKind::Regular && named(&b.name)) {
+                b.id = READY.into();
+                b.name = "Ready to merge".into();
+                b.kind = BoardKind::ReadyToMerge;
+            }
+        }
+        // Projects made before the Ready to merge board get it after Review (PLAN.md, 23.7).
+        if [PLANNING, WIP, REVIEW, READY].iter().any(|id| self.board(id).is_none()) {
             let fresh = ProjectState::new(self.meta.clone());
             for b in fresh.boards {
                 if self.board(&b.id).is_none() {
@@ -420,7 +434,7 @@ mod tests {
         p.add_destination("financfy", Stage::Staging).unwrap();
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
         let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Planning", "Work in Progress", "Review", "financfy-dev", "financfy", "production"]);
+        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge", "financfy-dev", "financfy", "production"]);
         assert!(p.add_destination("financfy", Stage::Staging).is_err());
         assert!(p.remove_board(PLANNING).is_err());
         let c = p.create_card("x", 1).unwrap();
@@ -438,7 +452,7 @@ mod tests {
         assert_eq!(review, "col:code-review");
         p.add_regular("QA").unwrap();
         let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Code review", "QA", "develop"]);
+        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge", "Code review", "QA", "develop"]);
         assert!(p.add_regular("code REVIEW").is_err(), "names are unique, any case");
         assert!(p.add_regular("planning").is_err());
         assert!(p.add_regular("  ").is_err() && p.add_regular("!!").is_err());
@@ -504,7 +518,7 @@ mod tests {
         p.boards.retain(|b| b.id != REVIEW);
         p.reconcile();
         let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Planning", "Work in Progress", "Review"]);
+        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge"]);
 
         // A regular column called review becomes it, with its cards.
         let mut p = project();
@@ -513,9 +527,33 @@ mod tests {
         let c = p.create_card("x", 1).unwrap();
         p.move_card(&c.id, &col, None, 2).unwrap();
         p.reconcile();
-        assert_eq!(p.boards.len(), 3);
+        assert_eq!(p.boards.len(), 4);
         assert_eq!(p.board(REVIEW).unwrap().card_ids, vec![c.id.clone()]);
         assert_eq!(p.cards[&c.id].home_board, REVIEW);
+    }
+
+    #[test]
+    fn older_projects_get_ready_to_merge_after_review() {
+        let mut p = project();
+        p.boards.retain(|b| b.id != READY);
+        p.add_destination("main", Stage::Production).unwrap();
+        p.reconcile();
+        let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge", "main"]);
+        assert!(p.remove_board(READY).is_err());
+
+        // A column the user made for it becomes it, with its cards.
+        let mut p = project();
+        p.boards.retain(|b| b.id != READY);
+        let col = p.add_regular("Ready to deploy").unwrap();
+        let c = p.create_card("x", 1).unwrap();
+        p.move_card(&c.id, WIP, None, 2).unwrap();
+        p.move_card(&c.id, &col, None, 3).unwrap();
+        p.reconcile();
+        assert_eq!(p.board(READY).unwrap().card_ids, vec![c.id.clone()]);
+        assert_eq!((p.cards[&c.id].home_board.as_str(), p.boards.len()), (READY, 4));
+        let (m, _) = p.move_card(&c.id, READY, None, 4).unwrap();
+        assert_eq!(m.stage, CardStage::WorkInProgress);
     }
 
     #[test]

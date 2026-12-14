@@ -250,6 +250,7 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
         match role {
             AgentRole::Planner => "P",
             AgentRole::Worker => "W",
+            AgentRole::Reviewer => "R",
         }
     } else {
         role.name()

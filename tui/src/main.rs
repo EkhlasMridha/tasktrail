@@ -129,6 +129,8 @@ enum ProfileAction {
 enum AgentCmd {
     /// Your work on the card is finished: it moves on to the next board when your turn ends.
     Done,
+    /// The Reviewer approves the work: the card moves on to Ready to merge when your turn ends.
+    Approve,
     /// You need the user: the card stays where it is and waits for them.
     Stay {
         /// Why: the question, or what blocks you.
@@ -265,6 +267,7 @@ fn main() {
         Some(Command::Agent { action }) => (|| {
             let action = match action {
                 AgentCmd::Done => tasktrail_proto::AgentAction::Done,
+                AgentCmd::Approve => tasktrail_proto::AgentAction::Approve,
                 AgentCmd::Stay { reason } => tasktrail_proto::AgentAction::Stay { reason },
                 AgentCmd::SendBack { to, findings } => {
                     let findings = match findings {

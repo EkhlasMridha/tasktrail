@@ -1,0 +1,153 @@
+//! The Reviewer (PLAN.md, 23.1): when the Worker's turn ends and the checks pass, the
+//! Reviewer reviews the card's commits against the plan and the story, runs the tests,
+//! writes `review.md`, and approves the card (on to Ready to merge) or sends it back to
+//! the Worker with its findings, a few rounds at most.
+//!
+//! Also here: what TaskTrail tells an agent that is already running or resumed (a resumed
+//! CLI takes no first prompt), typed into its session once it is idle.
+
+use std::path::Path;
+use std::time::Duration;
+
+use tasktrail_core::model::{now, AgentRole, AgentStatus, CardMeta, CheckState, Workspace, REVIEW};
+use tasktrail_proto::SessionId;
+use tracing::{info, warn};
+
+use crate::projects::timeline;
+use crate::state::{Daemon, Event};
+
+/// How long a resumed agent gets before TaskTrail types into it, and between tries.
+const INPUT_DELAY: Duration = Duration::from_secs(4);
+/// Tries before a waiting text is dropped (the agent stayed busy).
+const INPUT_TRIES: u32 = 30;
+
+fn slashes(p: &Path) -> String {
+    p.display().to_string().replace('\\', "/")
+}
+
+/// What the Reviewer is told at the start of its session.
+pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str) -> String {
+    let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
+    let own = if commits.is_empty() { String::new() } else { format!(" Its own commits: {}.", commits.join(", ")) };
+    let checks = match &card.checks {
+        Some(c) if c.state == CheckState::Passed => format!(" TaskTrail's checks passed after the Worker's turn ({} files, +{} −{}).", c.files, c.added, c.removed),
+        Some(c) if c.state == CheckState::None => " No check command is set for this project, so nothing has been run yet.".to_string(),
+        _ => String::new(),
+    };
+    format!(
+        "You are the Reviewer for task {id} \"{title}\". Review the Worker's work in this worktree (branch {branch}) against \
+         the plan in {plan} and the story in {story}.{tracker} Its changes: `git log --oneline {base}..HEAD` and \
+         `git diff {base}...HEAD`.{own}{checks} Run the project's tests and checks, and follow the review steps in your job, \
+         if it has any. Don't change code. Write your review as Markdown to {review}, replacing the whole file: first a line \
+         `Verdict: approve` or `Verdict: changes needed`, then what you checked, and for changes, each problem with where it \
+         is and what to do.",
+        id = card.code(),
+        title = card.title.replace('"', "'"),
+        branch = ws.branch,
+        plan = slashes(&dir.join("plan.md")),
+        story = slashes(&dir.join("story.md")),
+        review = slashes(&dir.join("review.md")),
+    )
+}
+
+/// The Reviewer's next round, typed into its session (one line).
+pub(crate) fn next_round_prompt(dir: &Path, round: u32) -> String {
+    format!(
+        "The Worker has worked on your findings (review round {round}). Review its new commits, run the tests again, \
+         rewrite {}, then approve the card or send it back.",
+        slashes(&dir.join("review.md"))
+    )
+}
+
+/// The Worker's next prompt when the Reviewer sends the card back (one line).
+pub(crate) fn findings_prompt(code: &str, dir: &Path, round: u32, max: u32, exe: &str) -> String {
+    format!(
+        "The Reviewer sent {code} back to you (review round {round} of {max}). Its findings are in {} (the whole review is \
+         in {}). Fix them in this worktree, commit, and run `{exe} agent done` when you are finished.",
+        slashes(&dir.join("findings.md")),
+        slashes(&dir.join("review.md")),
+    )
+}
+
+impl Daemon {
+    /// The Worker's turn ended and the checks passed (and Commit & log, if it ran, is
+    /// done): the card's Reviewer reviews it, if the card is still in Review.
+    pub(crate) fn start_review(&mut self, project: &str, card: &str) {
+        let Some(meta) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned() else { return };
+        if meta.home_board != REVIEW {
+            return;
+        }
+        // A Reviewer that ran before on this card gets the next round; a new one, its prompt.
+        let followup = (meta.review_rounds > 0 || meta.agent(AgentRole::Reviewer).is_some())
+            .then(|| next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1));
+        info!(project, card, round = meta.review_rounds + 1, "the work is checked: the Reviewer reviews it");
+        self.arrived_with(project, card, REVIEW, followup);
+    }
+
+    /// A Commit & log run ended: a Reviewer waiting for it starts.
+    pub(crate) fn commit_run_ended(&mut self, session: &SessionId) {
+        let Some(key) = self.commit_runs.iter().find(|(_, id)| *id == session).map(|(k, _)| k.clone()) else { return };
+        if !self.review_after_commit.remove(&key) {
+            return;
+        }
+        let Some((project, card)) = key.split_once('/') else { return };
+        let (project, card) = (project.to_string(), card.to_string());
+        self.start_review(&project, &card);
+    }
+
+    /// Tells a running agent something: typed into its session once it is idle.
+    pub(crate) fn queue_input(&mut self, session: &SessionId, text: String) {
+        self.pending_input.insert(session.clone(), (text, 0));
+        self.schedule_input(session);
+    }
+
+    fn schedule_input(&self, session: &SessionId) {
+        let events = self.events.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(INPUT_DELAY).await;
+            let _ = events.send(Event::DeliverInput { session }).await;
+        });
+    }
+
+    pub(crate) fn deliver_input(&mut self, session: &SessionId) {
+        let Some((text, tries)) = self.pending_input.get(session).cloned() else { return };
+        let Some(s) = self.sessions.get(session).filter(|s| s.pty.is_some()) else {
+            self.pending_input.remove(session);
+            return;
+        };
+        if !matches!(s.info.status, AgentStatus::Idle | AgentStatus::Done) {
+            if tries + 1 >= INPUT_TRIES {
+                warn!(session, "the agent stayed busy: what TaskTrail had to tell it was dropped");
+                self.pending_input.remove(session);
+                if let Some(l) = self.agent_links.get(session).cloned() {
+                    timeline(&self.store, &l.project, &l.card, now(), "agent", &format!("the {} stayed busy, so TaskTrail couldn't give it its next step", l.role.name()));
+                }
+                return;
+            }
+            self.pending_input.insert(session.clone(), (text, tries + 1));
+            self.schedule_input(session);
+            return;
+        }
+        self.pending_input.remove(session);
+        if let Some(pty) = self.sessions.get(session).and_then(|s| s.pty.as_ref()) {
+            let _ = pty.input.send(text.into_bytes());
+            let _ = pty.input.send(b"\r".to_vec());
+            info!(session, "typed the agent's next step into its session");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_prompts_name_the_files_and_stay_one_line() {
+        let dir = Path::new("C:\\data\\cards\\TT-1");
+        let w = findings_prompt("TT-1", dir, 2, 3, "tasktrail");
+        assert!(!w.contains('\n') && w.contains("C:/data/cards/TT-1/findings.md") && w.contains("round 2 of 3") && w.contains("tasktrail agent done"), "{w}");
+        let r = next_round_prompt(dir, 2);
+        assert!(!r.contains('\n') && r.contains("C:/data/cards/TT-1/review.md") && r.contains("round 2"), "{r}");
+    }
+}

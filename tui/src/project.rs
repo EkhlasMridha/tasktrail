@@ -90,6 +90,7 @@ pub fn board_list() -> Result<()> {
                 BoardKind::Planning => "planning",
                 BoardKind::WorkInProgress => "work in progress",
                 BoardKind::Review => "review",
+                BoardKind::ReadyToMerge => "ready to merge",
                 BoardKind::Regular => "regular",
             };
             println!("  {}. {:<24} {:<18} {} card(s)", i + 1, b.name, kind, b.card_ids.len());

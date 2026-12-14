@@ -18,9 +18,16 @@ const COMMITS_SHOWN: usize = 15;
 /// The lines an agent is told at the start of its session: how it says it is done or
 /// needs the user (PLAN.md, 23.4), and the directory. Where the card may go is not said:
 /// TaskTrail answers that when the agent asks to move it.
-pub fn prompt_line(exe: &str) -> String {
+pub fn prompt_line(exe: &str, role: AgentRole) -> String {
+    let finished = match role {
+        AgentRole::Reviewer => format!(
+            "When your review is written: if the work is right, run `{exe} agent approve`; if it needs changes, run \
+             `{exe} agent send-back --to wip --findings <your review file>`. Then end your turn."
+        ),
+        _ => format!("When your work on this card is finished, run `{exe} agent done`, then end your turn."),
+    };
     format!(
-        "When your work on this card is finished, run `{exe} agent done`, then end your turn. \
+        "{finished} \
          If you need the user instead (a question, or something blocks you), run `{exe} agent stay --reason \"<why>\"`, then end your turn.\n\
          To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`."
     )
@@ -77,7 +84,7 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
         let agent = match role {
             RulesRole::Planner => Some(AgentRole::Planner),
             RulesRole::Worker => Some(AgentRole::Worker),
-            RulesRole::Reviewer => None,
+            RulesRole::Reviewer => Some(AgentRole::Reviewer),
         };
         if role == RulesRole::Planner {
             let plan = dir.join("plan.md");
@@ -89,6 +96,17 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
             let brief = dir.join("brief.md");
             if brief.is_file() {
                 let _ = writeln!(out, "  Brief: {}", brief.display());
+            }
+        }
+        if role == RulesRole::Reviewer {
+            for (what, file) in [("Review", "review.md"), ("Findings sent back", "findings.md")] {
+                let path = dir.join(file);
+                if path.is_file() {
+                    let _ = writeln!(out, "  {what}: {}", path.display());
+                }
+            }
+            if card.review_rounds > 0 {
+                let _ = writeln!(out, "  Sent back {} time(s) since the last approval.", card.review_rounds);
             }
         }
         let runs: Vec<&SessionRecord> = card.sessions.iter().filter(|s| Some(s.role) == agent).collect();
@@ -122,7 +140,7 @@ fn next_board_of(state: &ProjectState, role: RulesRole) -> Option<&str> {
     let kind = match role {
         RulesRole::Planner => BoardKind::WorkInProgress,
         RulesRole::Worker => BoardKind::Review,
-        RulesRole::Reviewer => return Some("Ready to merge"),
+        RulesRole::Reviewer => BoardKind::ReadyToMerge,
     };
     state.boards.iter().find(|b| b.kind == kind).map(|b| b.name.as_str())
 }
@@ -225,6 +243,11 @@ mod tests {
         assert!(text.contains("moves the card on to Work in Progress when done"), "{text}");
         assert!(text.contains("the user starts it"), "{text}");
         assert!(text.contains("moves the card on to Review when done · sends it back nowhere · starts by itself"), "{text}");
+        assert!(text.contains("moves the card on to Ready to merge when done · may send it back to Work in Progress"), "{text}");
+        assert!(text.contains("review only"), "the Reviewer's rules are named: {text}");
+        let line = prompt_line("tasktrail", AgentRole::Reviewer);
+        assert!(line.contains("tasktrail agent approve") && line.contains("send-back --to wip"), "{line}");
+        assert!(prompt_line("tasktrail", AgentRole::Worker).contains("tasktrail agent done"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -59,6 +59,7 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     f("Commit & log model", "/commit/model", Kind::Text, "the Claude model a skill action runs on, in its own session: sonnet, opus, haiku or a full name"),
     f("Check command", "/checks/command", Kind::OptText, "runs in the worktree when the Worker finishes, e.g. npm run lint && npx tsc --noEmit; {base} is where the task started"),
     f("Check retries", "/checks/retries", Kind::Number, "a failure goes back to the Worker this many times in a row (0: never)"),
+    f("Review rounds", "/review_rounds", Kind::Number, "how many times the Reviewer may send a card back to the Worker; then it waits in Review for you (0: never sent back)"),
     f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "vivaos: fetch cards (i), NV- ids, status rules (v), make it a VivaOS task (T)"),
 ];
 
@@ -66,11 +67,14 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Agent provider", "/provider", Kind::Choice(&Provider::KEYS), "the CLI that runs card agents: claude, opencode or codex; a card can pick its own (c, then Provider)"),
     f("Planner model · Claude", "/models/planner", Kind::Text, "writes the plan: opus, sonnet, haiku or a full model name"),
     f("Worker model · Claude", "/models/worker", Kind::Text, "does the work"),
+    f("Reviewer model · Claude", "/models/reviewer", Kind::Text, "reviews the work and runs the tests"),
     f("Planner model · opencode", "/opencode/planner", Kind::Text, "provider/model, as `opencode models` lists them; empty: opencode's own default"),
     f("Worker model · opencode", "/opencode/worker", Kind::Text, "empty: opencode's own default"),
+    f("Reviewer model · opencode", "/opencode/reviewer", Kind::Text, "empty: opencode's own default"),
     f("Planner model · Codex", "/codex/planner", Kind::Text, "for example gpt-5; empty: Codex's own default"),
     f("Worker model · Codex", "/codex/worker", Kind::Text, "empty: Codex's own default"),
-    f("Workers at once", "/agents/max_workers", Kind::Number, "across all projects; more wait in a queue by card priority (! on a card), then first come; an idle Worker closes to make room; 0: no limit"),
+    f("Reviewer model · Codex", "/codex/reviewer", Kind::Text, "empty: Codex's own default"),
+    f("Workers at once", "/agents/max_workers", Kind::Number, "Workers and Reviewers, across all projects; more wait in a queue by card priority (! on a card), then first come; an idle one closes to make room; 0: no limit"),
     f("Fetcher model · Claude", "/models/fetcher", Kind::Text, "reads a tracker card (always Claude)"),
     f("Resolver model · Claude", "/models/resolver", Kind::Text, "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced"),

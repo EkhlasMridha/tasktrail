@@ -189,6 +189,7 @@ mod tests {
             sessions: Vec::new(),
             commits: Vec::new(),
             waits: None,
+            review_rounds: 0,
         }
     }
 

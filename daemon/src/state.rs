@@ -34,6 +34,8 @@ pub enum Event {
     IdleCheck { generation: u64 },
     /// The watchdog's tick: stalled agents, missing worktrees.
     Watchdog,
+    /// Time to type a waiting text into an agent's session (`pending_input`).
+    DeliverInput { session: SessionId },
     /// The checks after a Worker's turn finished (or ones run by hand).
     Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
@@ -141,6 +143,13 @@ pub struct Daemon {
     pub(crate) check_retries: HashMap<String, u32>,
     /// The Commit & log session per `project/card`, so one runs at a time.
     pub(crate) commit_runs: HashMap<String, SessionId>,
+    /// What to tell an agent when it next starts: the Reviewer's findings for the Worker,
+    /// a new round for the Reviewer (PLAN.md, 23.1). Per card and role.
+    pub(crate) followups: HashMap<(tasktrail_proto::CardId, tasktrail_core::model::AgentRole), String>,
+    /// Text to type into a session once it is idle (a resumed agent takes no prompt).
+    pub(crate) pending_input: HashMap<SessionId, (String, u32)>,
+    /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends.
+    pub(crate) review_after_commit: HashSet<String>,
     /// Workers waiting for a free slot (PLAN.md, section 22), and the last join number.
     pub(crate) queue: Vec<crate::queue::Waiting>,
     pub(crate) queue_seq: u64,
@@ -169,6 +178,9 @@ impl Daemon {
             watch_ticks: 0,
             check_retries: HashMap::new(),
             commit_runs: HashMap::new(),
+            followups: HashMap::new(),
+            pending_input: HashMap::new(),
+            review_after_commit: HashSet::new(),
             queue: Vec::new(),
             queue_seq: 0,
         }
@@ -257,6 +269,7 @@ impl Daemon {
                     self.on_agent_status(&session);
                     self.end_run(&session);
                     self.refresh_commits_of(&session);
+                    self.commit_run_ended(&session);
                     if code != 0 && self.agent_links.contains_key(&session) && !self.stopped_agents.contains(&session) {
                         self.toast(crate::watch::Toast::Problem, &session, &format!("The agent stopped with an error (exit code {code})"));
                     }
@@ -279,6 +292,7 @@ impl Daemon {
             Event::Send { client, msg } => self.send(client, &msg),
             Event::Watchdog => self.on_watchdog(),
             Event::Checked(done) => self.on_checked(done),
+            Event::DeliverInput { session } => self.deliver_input(&session),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");

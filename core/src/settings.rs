@@ -39,6 +39,9 @@ pub struct ProjectSettings {
     /// to Work in Progress by itself (PLAN.md, 23.1). None: the card waits for the user to
     /// make its branch.
     pub default_source: Option<String>,
+    /// How many times the Reviewer may send a card back to the Worker before the card
+    /// waits in Review for the user (PLAN.md, 23.1). 0: the Reviewer never sends it back.
+    pub review_rounds: u32,
 }
 
 /// Checks run when the Worker finishes its turn: lint, type check, tests.
@@ -221,6 +224,7 @@ impl Default for ProjectSettings {
             adapter: Adapter::None,
             checks: CheckSettings::default(),
             default_source: None,
+            review_rounds: 3,
         }
     }
 }
@@ -404,12 +408,13 @@ pub struct Models {
     pub fetcher: String,
     pub planner: String,
     pub worker: String,
+    pub reviewer: String,
     pub resolver: String,
 }
 
 impl Default for Models {
     fn default() -> Self {
-        Models { fetcher: "haiku".into(), planner: "opus".into(), worker: "sonnet".into(), resolver: "opus".into() }
+        Models { fetcher: "haiku".into(), planner: "opus".into(), worker: "sonnet".into(), reviewer: "sonnet".into(), resolver: "opus".into() }
     }
 }
 
@@ -420,6 +425,7 @@ impl Default for Models {
 pub struct ProviderModels {
     pub planner: String,
     pub worker: String,
+    pub reviewer: String,
 }
 
 /// Port layout for groups that don't set their own (PLAN.md, Step 10).
@@ -486,10 +492,13 @@ impl GlobalSettings {
         let m = match (provider, role) {
             (Provider::Claude, AgentRole::Planner) => &self.models.planner,
             (Provider::Claude, AgentRole::Worker) => &self.models.worker,
+            (Provider::Claude, AgentRole::Reviewer) => &self.models.reviewer,
             (Provider::Opencode, AgentRole::Planner) => &self.opencode.planner,
             (Provider::Opencode, AgentRole::Worker) => &self.opencode.worker,
+            (Provider::Opencode, AgentRole::Reviewer) => &self.opencode.reviewer,
             (Provider::Codex, AgentRole::Planner) => &self.codex.planner,
             (Provider::Codex, AgentRole::Worker) => &self.codex.worker,
+            (Provider::Codex, AgentRole::Reviewer) => &self.codex.reviewer,
         };
         Some(m.trim().to_string()).filter(|m| !m.is_empty())
     }
@@ -499,10 +508,13 @@ impl GlobalSettings {
         match (provider, role) {
             (Provider::Claude, AgentRole::Planner) => &mut self.models.planner,
             (Provider::Claude, AgentRole::Worker) => &mut self.models.worker,
+            (Provider::Claude, AgentRole::Reviewer) => &mut self.models.reviewer,
             (Provider::Opencode, AgentRole::Planner) => &mut self.opencode.planner,
             (Provider::Opencode, AgentRole::Worker) => &mut self.opencode.worker,
+            (Provider::Opencode, AgentRole::Reviewer) => &mut self.opencode.reviewer,
             (Provider::Codex, AgentRole::Planner) => &mut self.codex.planner,
             (Provider::Codex, AgentRole::Worker) => &mut self.codex.worker,
+            (Provider::Codex, AgentRole::Reviewer) => &mut self.codex.reviewer,
         }
     }
 

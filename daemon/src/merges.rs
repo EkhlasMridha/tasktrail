@@ -98,6 +98,9 @@ impl Daemon {
         if c.agent(AgentRole::Worker).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(card, AgentRole::Worker).is_some() {
             bail!("the Worker is still working on {card}: wait for it, or stop it (c, then Ctrl+C), then move the card again");
         }
+        if c.agent(AgentRole::Reviewer).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(card, AgentRole::Reviewer).is_some() {
+            bail!("the Reviewer is still reviewing {card}: wait for it, or stop it, then move the card again");
+        }
         let ctx = self.merge_ctx(project)?;
         let tags = c.tags();
         let fork = ws.fork_point.as_ref().map(|f| f.commit.clone());
@@ -122,10 +125,11 @@ impl Daemon {
         if !self.busy.insert(busy_key(project, card)) {
             bail!("{card} is already being merged");
         }
-        // The Worker (idle) and the dev server stop before a merge (rule 2); a queued
-        // one stops waiting.
+        // The Worker and Reviewer (idle) and the dev server stop before a merge (rule 2);
+        // a queued one stops waiting.
         self.dequeue(project, card, true);
         self.stop_agent(card, AgentRole::Worker);
+        self.stop_agent(card, AgentRole::Reviewer);
         let dev_pid = self.dev_pid(card);
         // The first merge removes the worktree TaskTrail made (rule 6, 6.1 #2).
         let first = !c.placements.iter().any(|pl| pl.state.is_in());

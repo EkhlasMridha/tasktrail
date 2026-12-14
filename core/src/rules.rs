@@ -164,9 +164,8 @@ impl Arrival {
 }
 
 impl Moves {
-    /// The defaults: every agent moves its card on; nobody sends cards back yet (the
-    /// Reviewer will, PLAN.md 23.7 phase 4); Planning waits for the user, the other boards
-    /// start their agent.
+    /// The defaults: every agent moves its card on; the Reviewer may send it back to Work
+    /// in Progress; Planning waits for the user, the other boards start their agent.
     pub fn default_for(role: RulesRole) -> Moves {
         match role {
             RulesRole::Planner => Moves { next: true, back: vec![], on_arrival: Arrival::Wait },
@@ -189,8 +188,7 @@ impl Moves {
     }
 }
 
-/// Which agent a section of `rules.toml` is for. The Reviewer's section is read already;
-/// the Review agent itself comes later (PLAN.md, 23.7 phase 4).
+/// Which agent a section of `rules.toml` is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RulesRole {
@@ -229,6 +227,7 @@ impl From<AgentRole> for RulesRole {
         match role {
             AgentRole::Planner => RulesRole::Planner,
             AgentRole::Worker => RulesRole::Worker,
+            AgentRole::Reviewer => RulesRole::Reviewer,
         }
     }
 }
@@ -1176,10 +1175,11 @@ const HEADER: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
 # (plan.md, story.md), {temp} the temp folder, {home} your home folder.
 #
 # Moves (optional, one section per agent, e.g. [worker.moves]): what the agent does with its
-# card. next = true lets `tasktrail agent done` move it on to the next board; back lists the
-# earlier boards ("planning", "wip", "review") `tasktrail agent send-back` may use;
-# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c.
-# Without a section: next = true, no back, Planning waits and the other boards start.
+# card. next = true lets `tasktrail agent done` (the Reviewer: `approve`) move it on to the
+# next board; back lists the earlier boards ("planning", "wip", "review") `tasktrail agent
+# send-back` may use; on_arrival = "start" starts the agent when a card arrives on its board,
+# "wait" waits for c. Without a section: next = true, no back (the Reviewer: "wip"),
+# Planning waits and the other boards start.
 #
 # This file is for all projects; a project can have its own rules.toml (Settings → Rules →
 # This project). Saving rules from the board rewrites the file without other comments.
@@ -1278,9 +1278,50 @@ message = "You are the Worker: stay on your task branch. TaskTrail does the merg
 next = true
 on_arrival = "start"
 
-# The Reviewer's rules: read when the Review agent comes (PLAN.md, 23.7 phase 4).
 [reviewer]
 job = ""
+
+[[reviewer.rule]]
+name = "review only"
+kind = "write"
+only = ["{card}/review.md", "{temp}/**"]
+message = "You are the Reviewer and don't change code: your review ({card}/review.md) is the only file you write. Put what needs changing into the review and send the card back."
+
+[[reviewer.rule]]
+name = "read and test commands"
+kind = "shell"
+only = [
+  "cd *", "pwd", "ls *", "dir *", "tree *", "cat *", "type *", "head *", "tail *", "wc *", "nl *",
+  "sort *", "uniq *", "cut *", "diff *", "file *", "stat *", "du *", "echo *", "printf *",
+  "which *", "where *", "realpath *", "basename *", "dirname *", "true", "sed -n *", "jq *",
+  "rg *", "grep *", "egrep *", "fgrep *", "fd *", "find *", "git *",
+  "Get-ChildItem *", "Get-Content *", "Select-String *", "Get-Location", "Test-Path *", "Resolve-Path *",
+  "cargo test*", "cargo check*", "cargo clippy*", "cargo build*", "cargo fmt --check*", "cargo nextest *",
+  "npm test*", "npm run test*", "npm run lint*", "npm run typecheck*", "npm run type-check*", "npm run check*", "npm run build*",
+  "yarn test*", "yarn lint*", "yarn typecheck*", "yarn build*", "pnpm test*", "pnpm lint*", "pnpm typecheck*", "pnpm build*",
+  "npx tsc *", "npx jest*", "npx vitest*", "npx eslint *", "npx playwright test*",
+  "pytest*", "python -m pytest*", "py -m pytest*", "go test *", "go vet *", "dotnet test*", "dotnet build*",
+  "mvn test*", "gradle test*", "./gradlew test*", "gradlew test*", "make test*", "make check*",
+]
+deny = ["find * -delete*", "find * -exec*", "find * -ok*", "find * -fprint*"]
+message = "You are the Reviewer: only commands that read, and the project's test and check commands, run. If you need another check, say so in your review; the user can allow it in the Reviewer's rules."
+
+[[reviewer.rule]]
+name = "read-only git"
+kind = "git"
+only = [
+  "status *", "log *", "diff *", "show *", "blame *", "grep *", "ls-files *", "ls-tree *",
+  "rev-parse *", "rev-list *", "merge-base *", "describe *", "shortlog *", "cat-file *",
+  "branch", "branch --list *", "branch -a *", "branch -r *", "branch -v *", "branch -vv *",
+  "branch --show-current", "remote -v", "tag -l *", "tag --list *", "stash list *",
+  "config --get *", "config --list *", "reflog show *",
+]
+message = "You are the Reviewer: git only reads here (status, log, diff, show, ...). The Worker makes the commits; send the card back with what needs changing."
+
+[reviewer.moves]
+next = true
+back = ["wip"]
+on_arrival = "start"
 "#;
 
 #[cfg(test)]
@@ -1305,6 +1346,7 @@ mod tests {
         assert!(d.problems().is_empty(), "{:?}", d.problems());
         assert_eq!(d.planner.rules.len(), 3);
         assert_eq!(d.worker.rules.len(), 2);
+        assert_eq!(d.reviewer.rules.len(), 3);
         // Writing them out reads back the same.
         assert_eq!(parse(&d.to_toml().unwrap()).unwrap(), d);
     }
@@ -1369,6 +1411,22 @@ mod tests {
         let mut bad = global.clone();
         bad.worker.moves = Some(Moves { next: true, back: vec![" ".into()], on_arrival: Arrival::Start });
         assert!(!bad.problems().is_empty());
+    }
+
+    #[test]
+    fn the_reviewer_reads_runs_the_tests_and_writes_only_its_review() {
+        let r = rules(RulesRole::Reviewer);
+        let p = places();
+        let w = |path: &str| json!({"tool_name": "Write", "tool_input": {"file_path": path}});
+        assert_eq!(check(&r, &p, "/w/task", &w("/data/cards/TT-1/review.md")), None);
+        assert_eq!(check(&r, &p, "/w/task", &w("src/a.rs")).map(|b| b.rule), Some("review only".to_string()));
+        for ok in ["cargo test", "cargo test -p core --lib", "npm test", "npm run lint && npx tsc --noEmit", "git diff main...HEAD", "pytest -q tests"] {
+            assert_eq!(check(&r, &p, "/w/task", &bash(ok)), None, "{ok}");
+        }
+        for no in ["npm install left-pad", "rm -rf src", "git commit -am fix", "git push", "npm run deploy"] {
+            assert!(check(&r, &p, "/w/task", &bash(no)).is_some(), "{no}");
+        }
+        assert_eq!(RulesFile::defaults().reviewer.moves(RulesRole::Reviewer), Moves::default_for(RulesRole::Reviewer));
     }
 
     #[test]
