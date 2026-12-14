@@ -14,11 +14,11 @@ const EVENTS: &[&str] = &["Notification", "PreToolUse", "PostToolUse", "UserProm
 
 /// `guarded`: the agent works under the user's rules, so a `PreToolUse` hook that fails
 /// stops the call instead of letting it run unchecked (PLAN.md, 23.3).
-pub fn write_settings(session: &str, guarded: bool) -> Result<PathBuf> {
+pub fn write_settings(session: &str, guarded: bool, auto: bool) -> Result<PathBuf> {
     let dir = tasktrail_core::paths::daemon_dir().join("sessions").join(session);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("settings.json");
-    std::fs::write(&path, serde_json::to_vec_pretty(&settings(&hook_command(), guarded))?)
+    std::fs::write(&path, serde_json::to_vec_pretty(&settings(&hook_command(), guarded, auto))?)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
@@ -27,7 +27,7 @@ pub(crate) fn hook_command() -> String {
     tasktrail_core::agent_cli::hook_command()
 }
 
-fn settings(command: &str, guarded: bool) -> Value {
+fn settings(command: &str, guarded: bool, auto: bool) -> Value {
     let mut hooks = serde_json::Map::new();
     for event in EVENTS {
         let mut entry = json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] });
@@ -40,7 +40,13 @@ fn settings(command: &str, guarded: bool) -> Value {
         }
         hooks.insert(event.to_string(), json!([entry]));
     }
-    json!({ "hooks": hooks })
+    let mut v = json!({ "hooks": hooks });
+    if auto {
+        // Auto-approve runs without questions; the guard's deny still holds in this mode.
+        v["permissions"] = json!({ "defaultMode": "bypassPermissions" });
+        v["skipDangerousModePrompt"] = json!(true);
+    }
+    v
 }
 
 /// A short line for the card: "Edit src/main.rs", "Bash: cargo test".
@@ -66,7 +72,7 @@ mod tests {
 
     #[test]
     fn settings_cover_every_event() {
-        let s = settings("\"C:/x/tasktrail.exe\" hook", false);
+        let s = settings("\"C:/x/tasktrail.exe\" hook", false, false);
         for e in EVENTS {
             assert_eq!(s["hooks"][e][0]["hooks"][0]["command"], "\"C:/x/tasktrail.exe\" hook");
         }
@@ -74,9 +80,11 @@ mod tests {
         assert!(s["hooks"]["Stop"][0].get("matcher").is_none());
         assert!(s["hooks"]["PreToolUse"][0]["hooks"][0].get("onFailure").is_none());
         // Under rules, a check that fails stops the call.
-        let g = settings("x", true);
+        let g = settings("x", true, true);
         assert_eq!(g["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
         assert!(g["hooks"]["PostToolUse"][0]["hooks"][0].get("onFailure").is_none());
+        assert_eq!(g["permissions"]["defaultMode"], "bypassPermissions");
+        assert!(settings("x", true, false).get("permissions").is_none());
     }
 
     #[test]

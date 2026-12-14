@@ -191,7 +191,7 @@ fn moving_to_destinations_merges_and_tracks_the_task() {
         .await;
         let DaemonMsg::CardChanged { card, .. } = card else { unreachable!() };
         // main itself wasn't pushed: its merge is still local.
-        assert!(matches!(card.placement("main").unwrap().state, PlacementState::Merged { .. }));
+        assert!(matches!(card.placement("main").unwrap().state, PlacementState::Merged { .. }), "{:?}", card.placement("main"));
 
         // The timeline tells the story.
         c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });

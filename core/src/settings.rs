@@ -313,6 +313,23 @@ pub struct GlobalSettings {
     pub notifications: NotificationSettings,
     /// How many agents run at once (PLAN.md, 6.2 and section 22).
     pub agents: AgentLimits,
+    /// Background git updates (PLAN.md, Step 7).
+    pub git: GitSettings,
+}
+
+/// Background git updates: how often TaskTrail fetches while a window is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GitSettings {
+    /// Minutes between background fetches of each open project; 0: never (the refresh key
+    /// still fetches).
+    pub fetch_minutes: u32,
+}
+
+impl Default for GitSettings {
+    fn default() -> Self {
+        GitSettings { fetch_minutes: 15 }
+    }
 }
 
 /// The "agents at once" limit (PLAN.md, 6.2 and section 22). Only Workers count: each
@@ -469,6 +486,7 @@ impl Default for GlobalSettings {
             default_issue: None,
             notifications: NotificationSettings::default(),
             agents: AgentLimits::default(),
+            git: GitSettings::default(),
         }
     }
 }
@@ -577,6 +595,9 @@ impl GlobalSettings {
         }
         if self.agents.max_workers > 50 {
             out.push("at most 50 Workers at once (0 means no limit)".into());
+        }
+        if self.git.fetch_minutes > 1440 {
+            out.push("fetch at most once a day (1440 minutes; 0 means never)".into());
         }
         out
     }

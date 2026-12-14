@@ -120,7 +120,9 @@ impl Daemon {
                     bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
                 }
                 let story = store.read_story(project, card);
-                (repo, format!("{}\n\n---\n\n{}", story_part(&story, &dir), planner_prompt(&meta, &dir)))
+                // Always in the card's worktree when it has one; before the branch, the checkout.
+                let cwd = meta.workspace.as_ref().filter(|w| std::path::Path::new(&w.worktree).exists()).map(|w| w.worktree.clone()).unwrap_or(repo);
+                (cwd, format!("{}\n\n---\n\n{}", story_part(&story, &dir), planner_prompt(&meta, &dir)))
             }
             AgentRole::Worker => {
                 let Some(ws) = meta.workspace.clone() else {
@@ -247,6 +249,7 @@ impl Daemon {
                 add_dir: Some(dir.clone()),
                 prompt: Some(prompt),
                 guard: Some(guard),
+                workdir: Some(std::path::PathBuf::from(&cwd)),
             }),
         };
         let id = match self.start_session(None, Some(cwd), title, cols, rows, extra) {

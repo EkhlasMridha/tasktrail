@@ -286,6 +286,7 @@ impl Daemon {
         if !self.projects.contains_key(&id) {
             self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new() });
             self.mark_interrupted(&id);
+            self.watch_git(&id);
             // The user's agents have their boards (PLAN.md, 23.7 phase 6).
             self.sync_agent_boards(&id);
         }
@@ -300,6 +301,8 @@ impl Daemon {
             let idle = p.subscribers.is_empty();
             if idle && !self.has_live_agents(project) {
                 self.projects.remove(project);
+                self.git_watchers.remove(project);
+                self.git_fetched.remove(project);
             }
         }
     }

@@ -52,6 +52,12 @@ pub enum Event {
     Providers(Vec<tasktrail_proto::ProviderInfo>),
     /// A card's commits, read off the event loop (PLAN.md, 23.5).
     CardCommits { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, found: Result<Vec<tasktrail_core::model::CommitRecord>, String> },
+    /// A project's git refs changed on disk (not yet settled).
+    GitRefs { project: tasktrail_proto::ProjectId },
+    /// The refs have been quiet for a moment: check the cards' branches.
+    GitSettled { project: tasktrail_proto::ProjectId },
+    /// Once a minute: is a project due for its background fetch?
+    GitTick,
     /// An answer made off the event loop, for one window.
     Send { client: ClientId, msg: Box<DaemonMsg> },
 }
@@ -129,6 +135,12 @@ pub struct Daemon {
     /// The card whose agent started last in each shared worktree (`project/worktree`),
     /// exact where the agents' start times (whole seconds) can tie.
     pub(crate) worktree_last: HashMap<String, String>,
+    /// Watchers on each loaded project's `.git` refs (dropped with the project).
+    pub(crate) git_watchers: HashMap<String, Vec<::notify::RecommendedWatcher>>,
+    /// Projects whose refs changed and wait for things to settle.
+    pub(crate) git_pending: HashSet<String>,
+    /// When each project was last fetched in the background.
+    pub(crate) git_fetched: HashMap<String, std::time::Instant>,
     /// "Resolve with Claude" runs, by project/card/branch.
     pub(crate) resolve_runs: HashMap<String, std::sync::Arc<tasktrail_resolver::claude::Control>>,
     /// The agent CLIs found, once checked.
@@ -171,6 +183,9 @@ impl Daemon {
             plans_seen: HashMap::new(),
             stopped_agents: HashSet::new(),
             worktree_last: HashMap::new(),
+            git_watchers: HashMap::new(),
+            git_pending: HashSet::new(),
+            git_fetched: HashMap::new(),
             resolve_runs: HashMap::new(),
             providers: None,
             providers_waiting: None,
@@ -194,6 +209,7 @@ impl Daemon {
     pub async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
         self.schedule_idle_check();
         self.start_watchdog();
+        self.start_git_timer();
         while let Some(event) = rx.recv().await {
             if self.handle(event).is_break() {
                 break;
@@ -295,6 +311,9 @@ impl Daemon {
             Event::CardCommits { project, card, found } => self.on_card_commits(project, card, found),
             Event::Send { client, msg } => self.send(client, &msg),
             Event::Watchdog => self.on_watchdog(),
+            Event::GitRefs { project } => self.on_git_refs(project),
+            Event::GitSettled { project } => self.on_git_settled(&project),
+            Event::GitTick => self.on_git_tick(),
             Event::Checked(done) => self.on_checked(done),
             Event::DeliverInput { session } => self.deliver_input(&session),
             Event::IdleCheck { generation } => {
@@ -447,6 +466,7 @@ impl Daemon {
                     add_dir: None,
                     prompt: None,
                     guard: None,
+                    workdir: None,
                 };
                 let b = crate::providers::command(&launch, &id)?;
                 agent_session_id = Some(launch.session_id);

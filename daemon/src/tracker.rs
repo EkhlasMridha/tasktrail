@@ -265,6 +265,7 @@ impl Daemon {
                     add_dir: None,
                     prompt: Some(prompt.clone()),
                     guard: None,
+                    workdir: Some(std::path::PathBuf::from(&ws.worktree)),
                 }),
             };
             let id = self.start_session(None, Some(ws.worktree.clone()), format!("{code} Commit & log · {}", meta.title), cols, rows, extra)?;

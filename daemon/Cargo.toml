@@ -17,6 +17,7 @@ tasktrail-resolver.workspace = true
 tasktrail-vivaos.workspace = true
 anyhow.workspace = true
 interprocess.workspace = true
+notify.workspace = true
 portable-pty.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

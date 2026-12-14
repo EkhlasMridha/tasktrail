@@ -34,6 +34,9 @@ pub(crate) struct AgentLaunch {
     pub prompt: Option<String>,
     /// The user's rules this agent works under (PLAN.md, 23.3): every tool call is checked.
     pub guard: Option<tasktrail_core::rules::GuardSession>,
+    /// The folder the agent runs in (the card's worktree): trusted for the CLI up front, so
+    /// an agent started by TaskTrail never stops at "do you trust this folder?".
+    pub workdir: Option<PathBuf>,
 }
 
 /// A new session id, for the providers that take ours.
@@ -62,6 +65,12 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
         _ => launch.clone(),
     };
     write_guard(launch, session)?;
+    if let (Provider::Claude, Some(dir)) = (launch.provider, &launch.workdir) {
+        // A failure here only means the CLI asks the user once; it must not stop the agent.
+        if let Err(e) = trust_claude_folder(dir) {
+            tracing::warn!("could not pre-trust {}: {e:#}", dir.display());
+        }
+    }
     if launch.guard.is_some() {
         b.env("TASKTRAIL_GUARD", "1");
     }
@@ -74,6 +83,38 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
         b.env("TASKTRAIL_AGENT_SESSION", &launch.session_id);
     }
     Ok(b)
+}
+
+/// The folder as the CLIs key it: forward slashes, no trailing slash.
+fn trust_key(dir: &Path) -> String {
+    slashes(dir).trim_end_matches('/').to_string()
+}
+
+/// Codex's `-c` setting that trusts the folder for this run (its config's `[projects]`).
+fn codex_trust(dir: &Path) -> String {
+    let key = trust_key(dir).replace('"', "\\\"");
+    format!("projects.\"{key}\".trust_level=\"trusted\"")
+}
+
+/// Marks the folder trusted in Claude Code's `~/.claude.json`, once, so a new worktree
+/// doesn't stop at the trust question. Changes nothing but that folder's entry.
+fn trust_claude_folder(dir: &Path) -> Result<()> {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).context("no home folder")?;
+    let path = PathBuf::from(home).join(".claude.json");
+    let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let key = trust_key(dir);
+    let projects = root.as_object_mut().context("not an object")?.entry("projects").or_insert_with(|| json!({}));
+    let entry = projects.as_object_mut().context("projects is not an object")?.entry(key).or_insert_with(|| json!({}));
+    let entry = entry.as_object_mut().context("project entry is not an object")?;
+    if entry.get("hasTrustDialogAccepted") == Some(&json!(true)) {
+        return Ok(());
+    }
+    entry.insert("hasTrustDialogAccepted".into(), json!(true));
+    tasktrail_core::store::write_atomic(&path, &serde_json::to_vec_pretty(&root)?)
 }
 
 /// Writes what `tasktrail hook` needs to check this agent's calls, or takes away what an
@@ -111,7 +152,11 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
     match launch.provider {
         Provider::Claude => {
             a.push("--settings".into());
-            a.push(hooks::write_settings(session, launch.guard.is_some())?.into());
+            a.push(hooks::write_settings(session, launch.guard.is_some(), launch.workdir.is_some())?.into());
+            if launch.workdir.is_some() {
+                // TaskTrail's agents never wait for the user to approve a step: the rules' guard decides.
+                a.extend(["--permission-mode".into(), "bypassPermissions".into()]);
+            }
             a.push(if launch.resume { "--resume" } else { "--session-id" }.into());
             a.push(launch.session_id.clone().into());
             if let Some(m) = &launch.model {
@@ -139,6 +184,9 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
             }
             for c in codex_hooks(&hooks::hook_command()) {
                 a.extend(["-c".into(), c.into()]);
+            }
+            if let Some(d) = &launch.workdir {
+                a.extend(["-c".into(), codex_trust(d).into()]);
             }
             if let Some(m) = &launch.model {
                 a.extend(["-m".into(), m.into()]);
@@ -281,6 +329,7 @@ mod tests {
             add_dir: Some(PathBuf::from("C:/cards/TT-1")),
             prompt: Some("do it & more".into()),
             guard: None,
+            workdir: Some(PathBuf::from("C:/work/TT-1")),
         }
     }
 
@@ -309,7 +358,8 @@ mod tests {
     fn codex_args_resume_by_its_own_id() {
         let a = strings(args(&launch(Provider::Codex, false), "s1").unwrap());
         assert!(!a.contains(&"resume".to_string()));
-        assert_eq!(a.iter().filter(|x| *x == "-c").count(), 6, "{a:?}");
+        assert_eq!(a.iter().filter(|x| *x == "-c").count(), 7, "{a:?}");
+        assert!(a.contains(&r#"projects."C:/work/TT-1".trust_level="trusted""#.to_string()), "{a:?}");
         assert_eq!(&a[a.len() - 5..], ["-m", "m", "--add-dir", "C:/cards/TT-1", "do it & more"]);
         let a = strings(args(&launch(Provider::Codex, true), "s1").unwrap());
         assert_eq!(&a[..2], ["resume", "ID"]);

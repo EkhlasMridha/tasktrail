@@ -634,7 +634,8 @@ impl Daemon {
             let Some(c) = p.state.cards.get_mut(&check.card) else { continue };
             let before = c.placements.clone();
             for (branch, count) in &check.conflicts {
-                if let Some(pl) = c.placements.iter_mut().find(|p| p.branch == *branch) {
+                // The check ran off the event loop: the merge may have finished meanwhile.
+                if let Some(pl) = c.placements.iter_mut().find(|p| p.branch == *branch && matches!(p.state, PlacementState::Conflicts { .. })) {
                     pl.state = PlacementState::Conflicts { count: *count };
                 }
             }

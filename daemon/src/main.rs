@@ -23,6 +23,7 @@ mod tracker;
 mod work;
 mod providers;
 mod watch;
+mod gitwatch;
 mod checks;
 mod queue;
 mod review;
