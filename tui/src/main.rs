@@ -13,10 +13,10 @@ mod tui;
 mod ui;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "tasktrail", version, about = "Kanban task tracker for git repos, with live Claude agents")]
+#[command(name = "tasktrail", about = "Kanban task tracker for git repos, with live Claude agents")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -171,7 +171,9 @@ enum DaemonAction {
 }
 
 fn main() {
-    let cli = Cli::parse();
+    // The version names the build the installer stamped (tasktrail_core::version).
+    let version: &'static str = Box::leak(tasktrail_core::version().into_boxed_str());
+    let cli = Cli::from_arg_matches(&Cli::command().version(version).get_matches()).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
         None => tui::run(None),
         Some(Command::Init { profile }) => project::init(profile),

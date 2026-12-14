@@ -80,6 +80,18 @@ function Invoke-Tool([scriptblock]$Block, [switch]$Quiet) {
 
 function Test-Command([string]$Name) { return [bool](Get-Command $Name -ErrorAction SilentlyContinue) }
 
+# Which build this is, for `tasktrail --version`: the git commit (with "+ local changes" when
+# the working tree has uncommitted edits) and when it was built.
+function Get-BuildStamp([string]$Dir) {
+    $when = Get-Date -Format 'yyyy-MM-dd HH:mm'
+    if (-not (Test-Command 'git')) { return "built $when" }
+    $commit = Invoke-Tool { git -C $Dir rev-parse --short HEAD 2>$null }
+    if ($LASTEXITCODE -ne 0 -or -not $commit) { return "built $when" }
+    $changes = Invoke-Tool { git -C $Dir status --porcelain --untracked-files=no 2>$null }
+    $local = if ($changes) { ' + local changes' } else { '' }
+    return "build $commit$local, $when"
+}
+
 function Get-PathEntries {
     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (-not $userPath) { return @() }
@@ -200,12 +212,16 @@ if ($From) {
         throw 'Rust is not installed: install it (winget install Rustlang.Rustup), open a new terminal, and run this script again.'
     }
     Invoke-Tool { rustup toolchain install $Toolchain --profile minimal } -Quiet
-    Write-Note 'compiling (the first build takes a few minutes)...'
+    $stamp = Get-BuildStamp $PSScriptRoot
+    Write-Note "compiling $stamp (the first build takes a few minutes)..."
     Push-Location $PSScriptRoot
+    # The programs read the stamp while they compile (tasktrail_core::version).
+    $env:TASKTRAIL_BUILD = $stamp
     try {
         Invoke-Tool { cargo "+$Toolchain" build --release --locked -p tasktrail-tui -p tasktrail-daemon }
         if ($LASTEXITCODE -ne 0) { throw 'The build failed (see the errors above).' }
     } finally {
+        Remove-Item Env:TASKTRAIL_BUILD -ErrorAction SilentlyContinue
         Pop-Location
     }
     $sourceDir = Join-Path $PSScriptRoot 'target\release'

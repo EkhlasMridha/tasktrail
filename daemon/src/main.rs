@@ -31,6 +31,10 @@ const DEFAULT_SCROLLBACK: usize = 500;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("tasktraild {}", tasktrail_core::version());
+        return;
+    }
     let foreground = args.iter().any(|a| a == "--foreground");
     let idle_exit = flag_value(&args, "--idle-exit")
         .or_else(|| std::env::var("TASKTRAIL_IDLE_EXIT").ok())

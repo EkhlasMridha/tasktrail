@@ -1197,7 +1197,9 @@ fn draw_help(frame: &mut Frame, scroll: u16, area: Rect, hits: &mut Hits) {
     let visible = rect.height.saturating_sub(2);
     let max = (lines.len() as u16).saturating_sub(visible);
     let scroll = scroll.min(max);
-    let block = dialog_block("Keys").title_bottom(Line::styled(" ↑↓ scroll · any other key closes ", Style::default().fg(DIM)).right_aligned());
+    let block = dialog_block("Keys")
+        .title(Line::styled(format!(" TaskTrail {} ", tasktrail_core::version()), Style::default().fg(DIM)).right_aligned())
+        .title_bottom(Line::styled(" ↑↓ scroll · any other key closes ", Style::default().fg(DIM)).right_aligned());
     frame.render_widget(Paragraph::new(lines.clone()).block(block).scroll((scroll, 0)), rect);
     if max > 0 {
         let mut state = ScrollbarState::new(max as usize).position(scroll as usize);
