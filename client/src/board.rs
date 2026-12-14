@@ -63,6 +63,8 @@ pub struct CardRow {
     pub running: bool,
     /// The card's agent to show: live if one runs, else the last one saved.
     pub agent: Option<(tasktrail_proto::AgentRole, tasktrail_proto::AgentStatus)>,
+    /// The CLI of that agent (PLAN.md, section 19).
+    pub provider: Option<tasktrail_proto::Provider>,
     /// On a destination board: the card's placement in that branch.
     pub placement: Option<tasktrail_proto::Placement>,
     /// The card lives on another board and is only placed here.
@@ -130,6 +132,7 @@ impl ProjectModel {
                         port: c.workspace.as_ref().and_then(|w| w.port),
                         running: false,
                         agent: c.agents.last().map(|a| (a.role, a.status.clone())),
+                        provider: c.agents.last().map(|a| a.provider),
                         placement: branch.and_then(|br| c.placement(br).cloned()),
                         placed_only: !b.card_ids.contains(&c.id),
                         branch: c.workspace.as_ref().map(|w| w.branch.clone()),

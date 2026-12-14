@@ -7,16 +7,16 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, Provider, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
-pub use tasktrail_core::settings::{Adapter, BriefTemplate, GlobalSettings, ProjectSettings};
+pub use tasktrail_core::settings::{Adapter, BriefTemplate, GlobalSettings, ProjectSettings, ProviderModels};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Longest line accepted from the other side, so a broken peer can't make us
 /// buffer without limit.
@@ -114,6 +114,12 @@ pub enum ClientMsg {
     SetCardBrief { project: ProjectId, card: CardId, brief: Option<String> },
     /// The card's model for a role (`None`: the default); it also becomes the default.
     SetCardModel { project: ProjectId, card: CardId, role: AgentRole, model: Option<String> },
+    /// The card's provider for a role (`None`: the default one). A change clears the card's
+    /// model for the role; send SetCardModel after it.
+    SetCardProvider { project: ProjectId, card: CardId, role: AgentRole, provider: Option<Provider> },
+    /// Which agent CLIs are installed, and their models (answered with Providers; checked
+    /// once, then cached; `refresh` checks again).
+    ListProviders { refresh: bool },
 
     // --- merges and placements (build step 6) ---
     /// Commit an open merge whose conflicts are resolved (or whose hook passes now).
@@ -202,6 +208,8 @@ pub enum DaemonMsg {
     WorkDone { project: ProjectId, card: CardId, notes: Vec<String> },
     /// Something worth a line in the status bar.
     Notice { text: String },
+    /// The agent CLIs, on ListProviders.
+    Providers { list: Vec<ProviderInfo> },
     /// The Planner wrote a new plan for the card.
     PlanChanged { project: ProjectId, card: CardId, plan: String },
     /// Sent on GetConfig, and to every window when global settings or groups change.
@@ -262,13 +270,36 @@ pub struct SessionInfo {
     pub status: AgentStatus,
     /// Latest thing the agent did ("Edit src/main.rs"), from hooks.
     pub last_event: Option<String>,
-    pub claude_session_id: Option<String>,
+    /// The agent CLI's own session id, when known.
+    #[serde(alias = "claude_session_id")]
+    pub agent_session_id: Option<String>,
+    /// The CLI running it, for agent sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<Provider>,
     /// The card whose dev server or agent this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub card: Option<CardId>,
     /// The card's agent role; `None` for a dev server or a plain session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<AgentRole>,
+}
+
+/// An agent CLI as found on this machine (PLAN.md, section 19).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderInfo {
+    pub provider: Provider,
+    /// Its `--version`, when it runs.
+    pub version: Option<String>,
+    /// Why it can't be used ("not installed: ..."); `None` when it runs.
+    pub problem: Option<String>,
+    /// Models to offer (opencode lists its own; Claude's aliases; empty: type one).
+    pub models: Vec<String>,
+}
+
+impl ProviderInfo {
+    pub fn installed(&self) -> bool {
+        self.problem.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

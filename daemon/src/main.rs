@@ -18,6 +18,7 @@ mod state;
 mod linked;
 mod tracker;
 mod work;
+mod providers;
 
 use std::time::Duration;
 

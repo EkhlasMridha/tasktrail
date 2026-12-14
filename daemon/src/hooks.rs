@@ -23,7 +23,7 @@ pub fn write_settings(session: &str) -> Result<PathBuf> {
 
 /// `"C:/.../tasktrail.exe" hook`: forward slashes and quotes work in both the bash and the
 /// cmd shells Claude Code may run hooks with.
-fn hook_command() -> String {
+pub(crate) fn hook_command() -> String {
     let exe = tasktrail_core::paths::sibling_exe("tasktrail");
     format!("\"{}\" hook", exe.display().to_string().replace('\\', "/"))
 }

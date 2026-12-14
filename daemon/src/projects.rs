@@ -72,7 +72,11 @@ impl Daemon {
                 self.on_tracker_message(client, msg);
                 Ok(())
             }
-            msg @ (ClientMsg::StartAgent { .. } | ClientMsg::SetCardModel { .. } | ClientMsg::SetCardBrief { .. }) => {
+            msg @ (ClientMsg::StartAgent { .. }
+            | ClientMsg::SetCardModel { .. }
+            | ClientMsg::SetCardProvider { .. }
+            | ClientMsg::ListProviders { .. }
+            | ClientMsg::SetCardBrief { .. }) => {
                 self.on_agent_message(client, msg);
                 Ok(())
             }

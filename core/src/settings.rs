@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::{AgentRole, Provider};
+
 // --- per project -----------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,7 +235,14 @@ fn blank(s: &Option<String>) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalSettings {
+    /// The CLI that runs card agents when a card doesn't choose one (PLAN.md, section 19).
+    pub provider: Provider,
+    /// Claude's models (the Fetcher and the resolver always use Claude).
     pub models: Models,
+    /// opencode's models per role, `provider/model`; empty: opencode's own default.
+    pub opencode: ProviderModels,
+    /// Codex's models per role; empty: Codex's own default.
+    pub codex: ProviderModels,
     /// "Open in editor": `{path}` is replaced.
     pub editor: String,
     /// Opens a new terminal window; the command to run is appended.
@@ -274,6 +283,15 @@ impl Default for Models {
     }
 }
 
+/// A provider's default model per card agent role; empty means the CLI's own default
+/// (its own config), so nothing has to be known to start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderModels {
+    pub planner: String,
+    pub worker: String,
+}
+
 /// Port layout for groups that don't set their own (PLAN.md, Step 10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -301,7 +319,10 @@ pub struct Integrations {
 impl Default for GlobalSettings {
     fn default() -> Self {
         GlobalSettings {
+            provider: Provider::default(),
             models: Models::default(),
+            opencode: ProviderModels::default(),
+            codex: ProviderModels::default(),
             editor: "code -n {path}".into(),
             terminal: "wt.exe -w new --".into(),
             ports: PortDefaults::default(),
@@ -314,6 +335,31 @@ impl Default for GlobalSettings {
 }
 
 impl GlobalSettings {
+    /// The default model of a provider's role; `None`: the CLI's own default.
+    pub fn default_model(&self, provider: Provider, role: AgentRole) -> Option<String> {
+        let m = match (provider, role) {
+            (Provider::Claude, AgentRole::Planner) => &self.models.planner,
+            (Provider::Claude, AgentRole::Worker) => &self.models.worker,
+            (Provider::Opencode, AgentRole::Planner) => &self.opencode.planner,
+            (Provider::Opencode, AgentRole::Worker) => &self.opencode.worker,
+            (Provider::Codex, AgentRole::Planner) => &self.codex.planner,
+            (Provider::Codex, AgentRole::Worker) => &self.codex.worker,
+        };
+        Some(m.trim().to_string()).filter(|m| !m.is_empty())
+    }
+
+    /// Where a provider's default model for a role is kept.
+    pub fn default_model_mut(&mut self, provider: Provider, role: AgentRole) -> &mut String {
+        match (provider, role) {
+            (Provider::Claude, AgentRole::Planner) => &mut self.models.planner,
+            (Provider::Claude, AgentRole::Worker) => &mut self.models.worker,
+            (Provider::Opencode, AgentRole::Planner) => &mut self.opencode.planner,
+            (Provider::Opencode, AgentRole::Worker) => &mut self.opencode.worker,
+            (Provider::Codex, AgentRole::Planner) => &mut self.codex.planner,
+            (Provider::Codex, AgentRole::Worker) => &mut self.codex.worker,
+        }
+    }
+
     /// The default brief's text, when one is set and still exists.
     pub fn default_brief_text(&self) -> Option<&str> {
         let name = self.default_brief.as_deref()?;
@@ -388,6 +434,18 @@ mod tests {
         let g: GlobalSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(g, GlobalSettings::default());
         assert!(g.problems().is_empty());
+    }
+
+    #[test]
+    fn provider_defaults() {
+        // Older config.json files have no provider: Claude, as before.
+        let g: GlobalSettings = serde_json::from_str(r#"{"models":{"worker":"opus"}}"#).unwrap();
+        assert_eq!(g.provider, Provider::Claude);
+        assert_eq!(g.default_model(Provider::Claude, AgentRole::Worker).as_deref(), Some("opus"));
+        // Empty: the CLI's own default, so no model flag.
+        assert_eq!(g.default_model(Provider::Opencode, AgentRole::Worker), None);
+        let g: GlobalSettings = serde_json::from_str(r#"{"provider":"codex","codex":{"planner":" gpt-x "}}"#).unwrap();
+        assert_eq!((g.provider, g.default_model(Provider::Codex, AgentRole::Planner).as_deref()), (Provider::Codex, Some("gpt-x")));
     }
 
     #[test]

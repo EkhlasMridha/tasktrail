@@ -14,7 +14,7 @@ use tasktrail_vivaos::{rules, tracker, Fetched, Hit, NewStory, Vivasync, ADAPTER
 use tracing::{info, warn};
 
 use crate::projects::timeline;
-use crate::state::{ClaudeLaunch, ClientId, Daemon, Event, SessionExtra};
+use crate::state::{ClientId, Daemon, Event, SessionExtra};
 
 pub enum TrackerEvent {
     /// A local task's id came back (from vivasync, or made here when it failed).
@@ -209,7 +209,10 @@ impl Daemon {
         let what = format!("Commit & log: {action}");
         timeline(&store, project, card, now(), "commit-log", &what);
         if action.starts_with('/') {
-            if let Some(session) = self.agent_session(card, tasktrail_core::model::AgentRole::Worker) {
+            // A Claude skill: the Worker runs it when it is Claude; else a Claude session does.
+            let worker = self.agent_session(card, tasktrail_core::model::AgentRole::Worker);
+            let worker = worker.filter(|s| self.sessions.get(s).is_some_and(|s| s.info.provider == Some(tasktrail_proto::Provider::Claude)));
+            if let Some(session) = worker {
                 if let Some(pty) = self.sessions.get(&session).and_then(|s| s.pty.as_ref()) {
                     let _ = pty.input.send(action.clone().into_bytes());
                     let _ = pty.input.send(b"\r".to_vec());
@@ -218,12 +221,22 @@ impl Daemon {
                 self.send(client, &DaemonMsg::OpenSession { session });
                 return Ok(());
             }
-            let model = meta.models.get(&tasktrail_core::model::AgentRole::Worker).cloned().unwrap_or_else(|| self.store.global_settings().models.worker);
+            let role = tasktrail_core::model::AgentRole::Worker;
+            let global = self.store.global_settings();
+            let on_claude = meta.providers.get(&role).copied().unwrap_or(global.provider) == tasktrail_proto::Provider::Claude;
+            let model = meta.models.get(&role).cloned().filter(|_| on_claude).unwrap_or(global.models.worker);
             let extra = SessionExtra {
                 env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
                 card: Some(card.to_string()),
                 role: None,
-                claude: Some(ClaudeLaunch { session_id: uuid::Uuid::new_v4().to_string(), resume: false, args: vec!["--model".into(), model, action] }),
+                agent: Some(crate::providers::AgentLaunch {
+                    provider: tasktrail_proto::Provider::Claude,
+                    session_id: crate::providers::new_session_id(tasktrail_proto::Provider::Claude),
+                    resume: false,
+                    model: Some(model),
+                    add_dir: None,
+                    prompt: Some(action),
+                }),
             };
             let id = self.start_session(None, Some(ws.worktree.clone()), format!("{} Commit & log · {}", meta.code(), meta.title), cols, rows, extra)?;
             let info = self.sessions[&id].info.clone();
@@ -231,7 +244,7 @@ impl Daemon {
             return Ok(());
         }
         let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action];
-        let extra = SessionExtra { env: vec![("TASKTRAIL_CARD".into(), meta.code().to_string())], card: Some(card.to_string()), role: None, claude: None };
+        let extra = SessionExtra { env: vec![("TASKTRAIL_CARD".into(), meta.code().to_string())], card: Some(card.to_string()), role: None, agent: None };
         let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{} Commit & log", meta.code()), cols, rows, extra)?;
         let info = self.sessions[&id].info.clone();
         self.send(client, &DaemonMsg::SessionStarted { info });

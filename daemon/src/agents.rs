@@ -3,12 +3,13 @@
 //! card so it shows on the board and can be resumed after the daemon restarts.
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CardStage, REVIEW, WIP};
-use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, SessionId};
+use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CardStage, Provider, REVIEW, WIP};
+use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, ProviderInfo, SessionId};
 use tracing::{info, warn};
 
 use crate::projects::timeline;
-use crate::state::{ClaudeLaunch, ClientId, Daemon, Event, SessionExtra};
+use crate::providers::{self, AgentLaunch};
+use crate::state::{ClientId, Daemon, Event, SessionExtra};
 
 /// Which card agent a session is.
 #[derive(Debug, Clone)]
@@ -42,6 +43,11 @@ impl Daemon {
             }
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
             ClientMsg::SetCardBrief { project, card, brief } => self.set_card_brief(&project, &card, brief),
+            ClientMsg::SetCardProvider { project, card, role, provider } => self.set_card_provider(&project, &card, role, provider),
+            ClientMsg::ListProviders { refresh } => {
+                self.list_providers(client, refresh);
+                Ok(())
+            }
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -96,34 +102,37 @@ impl Daemon {
         };
         // The brief goes first, so the agent reads the story with it in mind.
         let prompt = with_brief(meta.brief.as_deref(), global.default_brief_text(), prompt);
-        let model = meta.models.get(&role).cloned().unwrap_or_else(|| match role {
-            AgentRole::Planner => global.models.planner.clone(),
-            AgentRole::Worker => global.models.worker.clone(),
-        });
+        let provider = meta.providers.get(&role).copied().unwrap_or(global.provider);
+        // The card's model belongs to its provider; else that provider's default.
+        let model = meta.models.get(&role).cloned().or_else(|| global.default_model(provider, role)).unwrap_or_default();
         let previous = meta.agent(role).cloned();
-        let resume = previous.as_ref().is_some_and(|a| a.model == model);
+        // Resume only the same CLI on the same model, and only with a session id to resume.
+        let resume = previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && !a.session_id.is_empty());
         let session_id = match (&previous, resume) {
-            (Some(a), true) => a.claude_session_id.clone(),
-            _ => uuid::Uuid::new_v4().to_string(),
+            (Some(a), true) => a.session_id.clone(),
+            _ => providers::new_session_id(provider),
         };
-        let mut args = vec!["--model".to_string(), model.clone(), "--add-dir".into(), dir.display().to_string()];
-        if !resume {
-            args.push(prompt);
-        }
         let title = format!("{card} {} · {}", role.name(), meta.title);
         let extra = SessionExtra {
             env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
             card: Some(card.to_string()),
             role: Some(role),
-            claude: Some(ClaudeLaunch { session_id: session_id.clone(), resume, args }),
+            agent: Some(AgentLaunch {
+                provider,
+                session_id: session_id.clone(),
+                resume,
+                model: Some(model.clone()).filter(|m| !m.is_empty()),
+                add_dir: Some(dir.clone()),
+                prompt: Some(prompt),
+            }),
         };
         let id = self.start_session(None, Some(cwd), title, cols, rows, extra)?;
         self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role });
         info!(project, card, role = role.name(), session = id, resume, "agent started");
 
-        let record = AgentRecord { role, model, claude_session_id: session_id, status: AgentStatus::Working, started_at: now() };
+        let record = AgentRecord { role, provider, model, session_id, status: AgentStatus::Working, started_at: now() };
         let what = if resume { "resumed" } else { "started" };
-        timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), record.model));
+        timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
         Ok(id)
     }
@@ -198,17 +207,20 @@ impl Daemon {
         self.notify(project, &[DaemonMsg::PlanChanged { project: project.into(), card: card.into(), plan }]);
     }
 
-    /// The card's model for a role; the last model picked becomes the role's default
-    /// (PLAN.md, Step 9). `None` goes back to the default.
+    /// The card's model for a role, for the card's provider of that role; the last model
+    /// picked becomes that provider's default for the role (PLAN.md, Step 9). `None` goes
+    /// back to the default.
     fn set_card_model(&mut self, project: &str, card: &str, role: AgentRole, model: Option<String>) -> Result<()> {
         let model = model.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
         let store = self.store.clone();
+        let mut global = store.global_settings();
+        let provider = {
+            let p = self.project_mut(project)?;
+            let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+            c.providers.get(&role).copied().unwrap_or(global.provider)
+        };
         if let Some(m) = &model {
-            let mut global = store.global_settings();
-            let slot = match role {
-                AgentRole::Planner => &mut global.models.planner,
-                AgentRole::Worker => &mut global.models.worker,
-            };
+            let slot = global.default_model_mut(provider, role);
             if slot != m {
                 *slot = m.clone();
                 store.save_global_settings(&global)?;
@@ -225,6 +237,81 @@ impl Daemon {
         store.save_card(project, &meta)?;
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         Ok(())
+    }
+
+    /// The card's provider for a role (`None`: the default one). The default provider
+    /// changes only in the settings, so one card's choice doesn't move the others. A
+    /// change clears the card's model for the role: model names don't carry over.
+    fn set_card_provider(&mut self, project: &str, card: &str, role: AgentRole, provider: Option<Provider>) -> Result<()> {
+        let store = self.store.clone();
+        let default = store.global_settings().provider;
+        let p = self.project_mut(project)?;
+        let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
+        let before = c.providers.get(&role).copied().unwrap_or(default);
+        let after = provider.unwrap_or(default);
+        let mut changed = c.providers.get(&role).copied() != provider;
+        match provider {
+            Some(p) => c.providers.insert(role, p),
+            None => c.providers.remove(&role),
+        };
+        if before != after {
+            changed |= c.models.remove(&role).is_some();
+        }
+        if !changed {
+            return Ok(());
+        }
+        c.updated_at = now();
+        let meta = c.clone();
+        store.save_card(project, &meta)?;
+        if before != after {
+            timeline(&store, project, card, meta.updated_at, "agent", &format!("{} uses {} from its next start", role.name(), after.name()));
+        }
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        Ok(())
+    }
+
+    /// Which agent CLIs run here: from the cache, else checked off the event loop.
+    fn list_providers(&mut self, client: ClientId, refresh: bool) {
+        if !refresh {
+            if let Some(list) = self.providers.clone() {
+                self.send(client, &DaemonMsg::Providers { list });
+                return;
+            }
+        }
+        if let Some(waiting) = self.providers_waiting.as_mut() {
+            waiting.push(client);
+            return;
+        }
+        self.providers_waiting = Some(vec![client]);
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = events.blocking_send(Event::Providers(providers::detect()));
+        });
+    }
+
+    pub(crate) fn on_providers(&mut self, list: Vec<ProviderInfo>) {
+        info!(found = ?list.iter().map(|p| (p.provider.key(), p.installed())).collect::<Vec<_>>(), "agent providers checked");
+        self.providers = Some(list.clone());
+        let waiting = self.providers_waiting.take().unwrap_or_default();
+        self.send_to(&waiting, &DaemonMsg::Providers { list });
+    }
+
+    /// Codex told its session id (its `SessionStart` hook): the card keeps it, so `c`
+    /// resumes that session after a restart.
+    pub(crate) fn learn_agent_session_id(&mut self, session: &SessionId) {
+        let (Some(link), Some(id)) =
+            (self.agent_links.get(session).cloned(), self.sessions.get(session).and_then(|s| s.info.agent_session_id.clone()))
+        else {
+            return;
+        };
+        let Ok(p) = self.project_mut(&link.project) else { return };
+        let Some(record) = p.state.cards.get(&link.card).and_then(|c| c.agent(link.role)).cloned() else { return };
+        if record.session_id == id {
+            return;
+        }
+        if let Err(e) = self.save_agent(&link.project, &link.card, AgentRecord { session_id: id, ..record }) {
+            warn!(card = link.card, "agent session id not saved: {e:#}");
+        }
     }
 
     /// Stops a card's running agent; its exit then counts as done, not failed.
@@ -323,6 +410,15 @@ impl Daemon {
         self.agent_links
             .iter()
             .any(|(id, l)| l.project == project && self.sessions.get(id).is_some_and(|s| s.pty.is_some()))
+    }
+}
+
+/// "Codex · gpt-5", "Claude · opus", "opencode (its default model)".
+pub(crate) fn describe(provider: Provider, model: &str) -> String {
+    if model.is_empty() {
+        format!("{} (its default model)", provider.name())
+    } else {
+        format!("{} · {model}", provider.name())
     }
 }
 

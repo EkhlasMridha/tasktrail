@@ -189,7 +189,7 @@ async fn claude_runs_in_a_daemon_session() {
     let DaemonMsg::SessionStarted { info } = next(&mut c, "session start", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await else {
         unreachable!()
     };
-    assert!(info.claude_session_id.is_some());
+    assert!(info.agent_session_id.is_some());
     c.link.send(ClientMsg::Attach { session: info.id.clone() });
     let mut view = TermView::default();
     // The first screen is the folder trust question or the prompt box; both say Claude.

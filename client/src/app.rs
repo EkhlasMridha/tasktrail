@@ -102,7 +102,8 @@ pub enum Dialog {
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
     /// Choosing the model of a card's agent.
-    PickModel { card: CardId, role: tasktrail_proto::AgentRole, index: usize },
+    /// `M`: the card's model, among its provider's (0 is the default).
+    PickModel { card: CardId, role: tasktrail_proto::AgentRole, provider: tasktrail_proto::Provider, options: Vec<String>, index: usize },
     /// Open the card's branch in other projects of the linked group (`A`).
     AlsoOpen { card: CardId, group: String, options: Vec<linked::AlsoOption>, index: usize },
     /// What cleaning up a card does (`D`); `blocked` stops it.
@@ -181,6 +182,8 @@ pub struct App {
     pub card: Option<CardView>,
     /// Global settings, groups and profiles, once asked for.
     pub config: Option<ConfigView>,
+    /// The agent CLIs installed here, once asked for (PLAN.md, section 19).
+    pub providers: Option<Vec<tasktrail_proto::ProviderInfo>>,
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
     /// Work in flight per card, shown on its tile.
@@ -242,6 +245,7 @@ impl App {
             if let Some(s) = self.agent_sessions(&row.id).last() {
                 row.agent = Some((s.role.expect("agent"), s.status.clone()));
                 row.activity = s.last_event.clone();
+                row.provider = s.provider.or(row.provider);
             }
             row.busy = self.busy_text(&row.id);
         }
@@ -417,6 +421,7 @@ impl App {
                 self.fix_selection();
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
+            DaemonMsg::Providers { list } => self.providers = Some(list),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
             msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. }) => self.on_tracker_daemon(msg),
             DaemonMsg::FetchFailed { .. } => {}
@@ -773,7 +778,7 @@ impl App {
             KeyCode::Char('M') => {
                 if let Some(view) = &self.card {
                     let id = view.id.clone();
-                    self.pick_model(id);
+                    return self.pick_model(id);
                 }
             }
             KeyCode::Char('L') => {
@@ -1205,7 +1210,8 @@ impl App {
             Some(Dialog::Agent(f)) if f.naming.is_some() => return "type the template's name · Enter save · Esc back",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_BRIEF => return "type the brief · Tab next · Ctrl+R run · Ctrl+S save · Ctrl+T save as template · Esc cancel",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_TEMPLATE => return "←→ choose a saved brief · Ctrl+D default for every card · Del remove · Enter run · Tab brief · Esc cancel",
-            Some(Dialog::Agent(_)) => return "←→ model · ↑↓ field · Enter run · Tab next · Ctrl+S save · Esc cancel",
+            Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROVIDER => return "←→ Claude · opencode · Codex · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
+            Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
                     crate::work::WorkTab::New => "Tab existing branch · ↑↓ field · ←→ choose · Enter create · Esc cancel",
@@ -1274,9 +1280,9 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Branches & agents", &[
         ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment)"),
         ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting it again moves it back. Move cards there by hand too"),
-        ("c", "the card's agent: opens it when it runs, else the Run agent panel (role, model, brief; Enter runs)"),
+        ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; brief; Enter runs)"),
         ("p", "the card's agent brief: guidance the agent starts with, before the story; save it as a template (Ctrl+T), make one the default for every card (Ctrl+D)"),
-        ("M  (card)", "the model of the card's agent; it becomes the role's default"),
+        ("M  (card)", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
         ("r / x  (card)", "run / stop the task's dev server"),
         ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
         ("v  (board)", "open the selected card's worktree in the editor (click ⎇ on a Work in Progress or Review card too)"),
@@ -1338,7 +1344,8 @@ pub(crate) mod tests {
             title: id.into(),
             status: AgentStatus::Working,
             last_event: None,
-            claude_session_id: None,
+            agent_session_id: None,
+            provider: None,
             card: None,
             role: None,
         }

@@ -177,6 +177,10 @@ pub struct CardMeta {
     /// Models this card uses instead of the role defaults (PLAN.md, Step 9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<AgentRole, String>,
+    /// Providers this card uses instead of the default one (PLAN.md, section 19). A
+    /// model in `models` belongs to the role's provider here.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub providers: BTreeMap<AgentRole, Provider>,
     /// The destination branches the task is in, or being merged into (PLAN.md, Step 7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<Placement>,
@@ -373,13 +377,59 @@ impl AgentRole {
     }
 }
 
+/// The AI CLI that runs a card's agent (PLAN.md, section 19).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    /// Claude Code (`claude`).
+    #[default]
+    Claude,
+    /// opencode (`opencode`).
+    Opencode,
+    /// OpenAI Codex CLI (`codex`).
+    Codex,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 3] = [Provider::Claude, Provider::Opencode, Provider::Codex];
+    /// The settings' spelling, for choice fields.
+    pub const KEYS: [&'static str; 3] = ["claude", "opencode", "codex"];
+
+    /// As the user sees it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Provider::Claude => "Claude",
+            Provider::Opencode => "opencode",
+            Provider::Codex => "Codex",
+        }
+    }
+
+    /// The settings' spelling and the default command.
+    pub fn key(self) -> &'static str {
+        Provider::KEYS[self as usize]
+    }
+
+    /// The next one, for ← →.
+    pub fn cycle(self, back: bool) -> Provider {
+        let n = Provider::ALL.len();
+        let i = self as usize;
+        Provider::ALL[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
+
 /// A card's agent, kept so it can be shown and resumed after the daemon restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentRecord {
     pub role: AgentRole,
+    /// Records from before providers were Claude's.
+    #[serde(default)]
+    pub provider: Provider,
+    /// The model asked for; empty: the provider's own default.
     pub model: String,
-    /// Chosen by TaskTrail (`claude --session-id`), so `claude --resume` always works.
-    pub claude_session_id: String,
+    /// The CLI's session id, to resume it. Chosen by TaskTrail for Claude and opencode;
+    /// Codex picks its own, learnt from its `SessionStart` hook (empty until then).
+    #[serde(alias = "claude_session_id")]
+    pub session_id: String,
     pub status: AgentStatus,
     pub started_at: u64,
 }

@@ -5,7 +5,7 @@
 use serde_json::Value;
 use tasktrail_core::groups::{remote_name, GroupRepo, Groups};
 use tasktrail_core::settings::{Adapter, SetupProvider};
-use tasktrail_proto::{GlobalSettings, ProfileInfo, ProjectMeta};
+use tasktrail_proto::{GlobalSettings, ProfileInfo, ProjectMeta, Provider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -58,10 +58,15 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
 ];
 
 pub const GLOBAL_FIELDS: &[FieldDef] = &[
-    f("Fetcher model", "/models/fetcher", Kind::Text, "reads a tracker card"),
-    f("Planner model", "/models/planner", Kind::Text, "writes the plan"),
-    f("Worker model", "/models/worker", Kind::Text, "does the work"),
-    f("Resolver model", "/models/resolver", Kind::Text, "helps with merge conflicts"),
+    f("Agent provider", "/provider", Kind::Choice(&Provider::KEYS), "the CLI that runs card agents: claude, opencode or codex; a card can pick its own (c, then Provider)"),
+    f("Planner model · Claude", "/models/planner", Kind::Text, "writes the plan: opus, sonnet, haiku or a full model name"),
+    f("Worker model · Claude", "/models/worker", Kind::Text, "does the work"),
+    f("Planner model · opencode", "/opencode/planner", Kind::Text, "provider/model, as `opencode models` lists them; empty: opencode's own default"),
+    f("Worker model · opencode", "/opencode/worker", Kind::Text, "empty: opencode's own default"),
+    f("Planner model · Codex", "/codex/planner", Kind::Text, "for example gpt-5; empty: Codex's own default"),
+    f("Worker model · Codex", "/codex/worker", Kind::Text, "empty: Codex's own default"),
+    f("Fetcher model · Claude", "/models/fetcher", Kind::Text, "reads a tracker card (always Claude)"),
+    f("Resolver model · Claude", "/models/resolver", Kind::Text, "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced"),
     f("Terminal", "/terminal", Kind::Text, "opens a new terminal window; the command is appended"),
     f("Port base", "/ports/base", Kind::Number, "first port for groups that don't set their own"),

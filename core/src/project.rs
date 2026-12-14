@@ -85,6 +85,7 @@ impl ProjectState {
             workspace: None,
             agents: Vec::new(),
             models: Default::default(),
+            providers: Default::default(),
             placements: Vec::new(),
             tracker,
             linked: Vec::new(),

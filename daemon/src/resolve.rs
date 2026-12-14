@@ -33,15 +33,10 @@ fn run_key(project: &str, card: &str, branch: &str) -> String {
 
 /// The `claude` program for a resolve run (`TASKTRAIL_CLAUDE` overrides it, as for agents).
 pub(crate) fn claude_process() -> std::process::Command {
-    let program = std::env::var("TASKTRAIL_CLAUDE").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
-    let lower = program.to_lowercase();
-    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        let mut c = tasktrail_core::proc::command("cmd.exe");
-        c.args(["/d", "/c", &program]);
-        c
-    } else {
-        tasktrail_core::proc::command(program)
-    }
+    let argv = crate::providers::argv(tasktrail_proto::Provider::Claude);
+    let mut c = tasktrail_core::proc::command(&argv[0]);
+    c.args(&argv[1..]);
+    c
 }
 
 impl Daemon {

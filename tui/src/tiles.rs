@@ -13,7 +13,7 @@ use tasktrail_client::app::App;
 use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingTile};
 use tasktrail_client::keys::{Key, KeyCode};
 use tasktrail_client::mouse::Target;
-use tasktrail_proto::{AgentRole, AgentStatus, Placement, PlacementState};
+use tasktrail_proto::{AgentRole, AgentStatus, Placement, PlacementState, Provider};
 
 use crate::hits::Hits;
 use crate::ui::{clip, ACCENT, DIM, FAINT, SELECTED_BG};
@@ -204,6 +204,11 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
         AgentStatus::Failed | AgentStatus::Exited { .. } => ("✗", "failed", Style::default().fg(Color::Red)),
         AgentStatus::Interrupted => ("⏸", "stopped", Style::default().fg(Color::Red)),
         AgentStatus::Queued => ("…", "queued", Style::default().fg(DIM)),
+    };
+    // The CLI, when it isn't Claude: cards on different providers tell apart at a glance.
+    let who = match card.provider {
+        Some(p) if p != Provider::Claude && !short => format!("{who} · {}", p.name()),
+        _ => who.to_string(),
     };
     let text = if short || what.is_empty() { format!("{symbol} {who}") } else { format!("{symbol} {who} {what}") };
     let text = if style.bg.is_some() { format!(" {text} ") } else { text };

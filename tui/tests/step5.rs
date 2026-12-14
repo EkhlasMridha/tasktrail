@@ -153,7 +153,7 @@ fn planner_and_worker_run_as_card_agents() {
             unreachable!()
         };
         assert_eq!((info.card.as_deref(), info.role), (Some(id.as_str()), Some(AgentRole::Planner)));
-        let planner_uuid = info.claude_session_id.clone().unwrap();
+        let planner_uuid = info.agent_session_id.clone().unwrap();
         let first = wait_calls(&log, 1).await.remove(0);
         assert!(first.contains("--model opus") && first.contains(&format!("--session-id {planner_uuid}")), "{first}");
         assert!(first.contains("plan.md") && first.contains("Planner"), "{first}");
@@ -217,7 +217,7 @@ fn planner_and_worker_run_as_card_agents() {
         c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
         let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
         assert_eq!(card.home_board, "review");
-        (p, id, worker.claude_session_id.unwrap())
+        (p, id, worker.agent_session_id.unwrap())
     });
 
     // The daemon goes away with the agents running: next time they are Interrupted, and

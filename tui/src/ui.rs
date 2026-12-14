@@ -605,13 +605,16 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     for role in [AgentRole::Planner, AgentRole::Worker] {
         let live = app.agent_sessions(&card.id).into_iter().find(|s| s.role == Some(role)).cloned();
         let record = card.agent(role);
+        // What its next start uses: the card's provider and model, else the defaults.
+        let provider = app.card_provider(card, role);
         let model = card
             .models
             .get(&role)
             .cloned()
-            .or_else(|| record.map(|r| r.model.clone()))
-            .or_else(|| app.default_model(role))
-            .unwrap_or_default();
+            .or_else(|| record.filter(|r| r.provider == provider && !r.model.is_empty()).map(|r| r.model.clone()))
+            .or_else(|| app.default_model(provider, role))
+            .unwrap_or_else(|| "default".into());
+        let model = format!("{} · {model}", provider.name());
         let (state, style) = match (&live, record) {
             (Some(s), _) => {
                 let mut t = s.status.label();
@@ -632,7 +635,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
         };
         lines.push(Line::from(vec![
             Span::styled(format!(" {:<12}", role.name()), Style::default().fg(DIM)),
-            Span::raw(format!("{model:<8} ")),
+            Span::raw(format!("{model:<20} ")),
             Span::styled(clip(&state, 60), style),
             Span::styled(hint, Style::default().fg(DIM)),
         ]));
@@ -843,21 +846,22 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("What should the merge bring?")), rect);
         }
-        Dialog::PickModel { role, index, .. } => {
-            let default = app.default_model(*role).unwrap_or_else(|| "?".into());
-            let mut options = vec![format!("Default ({default})")];
-            options.extend(tasktrail_client::app::MODELS.iter().map(|m| m.to_string()));
-            let rect = centered(area, 44, options.len() as u16 + 2);
+        Dialog::PickModel { role, provider, options, index, .. } => {
+            let default = app.default_model(*provider, *role).unwrap_or_else(|| "its own".into());
+            let mut rows = vec![format!("Default ({default})")];
+            rows.extend(options.iter().cloned());
+            let width = rows.iter().map(|o| o.chars().count()).max().unwrap_or(20).clamp(40, 70) as u16 + 4;
+            let rect = centered(area, width, (rows.len() as u16 + 2).min(area.height.saturating_sub(2)));
             frame.render_widget(Clear, rect);
-            let items: Vec<ListItem> = options.into_iter().map(|o| ListItem::new(format!(" {o}"))).collect();
-            let title = format!("{} model", role.name());
+            let len = rows.len();
+            let items: Vec<ListItem> = rows.into_iter().map(|o| ListItem::new(format!(" {o}"))).collect();
+            let title = format!("{} model · {}", role.name(), provider.name());
             let list = List::new(items)
                 .block(dialog_block(&title))
                 .highlight_style(Style::default().bg(SELECTED_BG))
                 .highlight_symbol("▌");
             let mut state = ListState::default().with_selected(Some(*index));
             hits.add(rect, Target::Dialog);
-            let len = tasktrail_client::app::MODELS.len() + 1;
             frame.render_stateful_widget(list, rect, &mut state);
             hits.rows(rect.inner(Margin { horizontal: 1, vertical: 1 }), state.offset(), len, Target::Row);
         }
@@ -1457,6 +1461,9 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
                 Span::raw(format!(" {:<14}", s.title)),
                 Span::styled(format!(" {:<16}", s.status.label()), badge),
             ];
+            if let Some(p) = s.provider.filter(|_| s.role.is_some()) {
+                spans.push(Span::styled(format!(" {:<9}", p.name()), Style::default().fg(DIM)));
+            }
             if let Some(ev) = &s.last_event {
                 spans.push(Span::styled(format!(" {ev}"), Style::default().fg(DIM)));
             }
@@ -1815,7 +1822,8 @@ mod tests {
                 title: "p".into(),
                 status: AgentStatus::WaitingForInput,
                 last_event: Some("May I?".into()),
-                claude_session_id: None,
+                agent_session_id: None,
+                provider: None,
                 card: Some(c.id.clone()),
                 role: Some(AgentRole::Planner),
             },
@@ -1895,6 +1903,26 @@ mod tests {
         let (x, y) = find(&s, "Save as template");
         assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Key(AgentForm::SAVE_TEMPLATE)), "{s}");
 
+        // The provider row: the choice, and which CLIs are installed.
+        let found = |p: tasktrail_proto::Provider, ok: bool| tasktrail_proto::ProviderInfo {
+            provider: p,
+            version: None,
+            problem: (!ok).then(|| "not installed: the `codex` command was not found".into()),
+            models: vec![],
+        };
+        use tasktrail_proto::Provider;
+        app.on_daemon(DaemonMsg::Providers { list: vec![found(Provider::Claude, true), found(Provider::Opencode, true), found(Provider::Codex, false)] });
+        let s = screen(&app, 110, 30);
+        assert!(s.contains("Provider  ‹ Claude ›  Claude ✓  opencode ✓  Codex ✗"), "{s}");
+        // Clicking › on the provider moves to the next CLI.
+        let (s, hits) = drawn(&app, 110, 30);
+        let (x, y) = find(&s, "‹ Claude ›");
+        app.on_mouse(tasktrail_client::mouse::Mouse::click(hits.at(x + 9, y).map(|(_, t)| t).unwrap()));
+        app.on_mouse(tasktrail_client::mouse::Mouse::click(hits.at(x + 9, y).map(|(_, t)| t).unwrap()));
+        let s = screen(&app, 110, 30);
+        assert!(s.contains("‹ Codex ›") && s.contains("⚠ Codex is not installed"), "{s}");
+        app.on_key(Key::plain(KeyCode::Right)); // back to Claude
+
         // Running: the tile says so; nothing in the status bar.
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 110, 14);
@@ -1905,7 +1933,8 @@ mod tests {
                 title: "p".into(),
                 status: AgentStatus::Working,
                 last_event: Some("Read src/login.rs".into()),
-                claude_session_id: None,
+                agent_session_id: None,
+                provider: None,
                 card: Some(c.id.clone()),
                 role: Some(AgentRole::Planner),
             },
@@ -2106,7 +2135,8 @@ mod tests {
             title: "Claude 1".into(),
             status: AgentStatus::WaitingForInput,
             last_event: Some("Bash: cargo test".into()),
-            claude_session_id: None,
+            agent_session_id: None,
+                provider: None,
             card: None,
             role: None,
         };

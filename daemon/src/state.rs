@@ -42,6 +42,8 @@ pub enum Event {
     Tracker(crate::tracker::TrackerEvent),
     /// Linked repos and cleanup work finished off the event loop.
     Linked(crate::linked::LinkedEvent),
+    /// The agent CLIs were checked (PLAN.md, section 19).
+    Providers(Vec<tasktrail_proto::ProviderInfo>),
 }
 
 pub struct Config {
@@ -67,31 +69,8 @@ pub(crate) struct SessionExtra {
     /// The card whose dev server or agent it is.
     pub card: Option<tasktrail_proto::CardId>,
     pub role: Option<tasktrail_proto::AgentRole>,
-    /// How to start Claude, for an agent session.
-    pub claude: Option<ClaudeLaunch>,
-}
-
-/// A card agent's Claude command line (PLAN.md, Step 3).
-pub(crate) struct ClaudeLaunch {
-    /// The Claude session id: new (`--session-id`) or resumed (`--resume`).
-    pub session_id: String,
-    pub resume: bool,
-    /// `--model`, `--add-dir`, the first prompt, ...
-    pub args: Vec<String>,
-}
-
-/// The Claude command: `claude`, or `TASKTRAIL_CLAUDE` (tests use a fake). A `.cmd` or
-/// `.bat` runs through cmd.exe.
-fn claude_command() -> CommandBuilder {
-    let program = std::env::var("TASKTRAIL_CLAUDE").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "claude".into());
-    let lower = program.to_lowercase();
-    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        let mut b = CommandBuilder::new("cmd.exe");
-        b.args(["/d", "/c", &program]);
-        b
-    } else {
-        CommandBuilder::new(program)
-    }
+    /// How to start the agent CLI, for an agent session.
+    pub agent: Option<crate::providers::AgentLaunch>,
 }
 
 pub(crate) struct Session {
@@ -122,6 +101,10 @@ pub struct Daemon {
     pub(crate) stopped_agents: HashSet<SessionId>,
     /// "Resolve with Claude" runs, by project/card/branch.
     pub(crate) resolve_runs: HashMap<String, std::sync::Arc<tasktrail_resolver::claude::Control>>,
+    /// The agent CLIs found, once checked.
+    pub(crate) providers: Option<Vec<tasktrail_proto::ProviderInfo>>,
+    /// Windows waiting for the check in progress (`Some` while it runs).
+    pub(crate) providers_waiting: Option<Vec<ClientId>>,
     pub(crate) sessions: HashMap<SessionId, Session>,
     /// Session ids in start order, for stable lists.
     order: Vec<SessionId>,
@@ -143,6 +126,8 @@ impl Daemon {
             plans_seen: HashMap::new(),
             stopped_agents: HashSet::new(),
             resolve_runs: HashMap::new(),
+            providers: None,
+            providers_waiting: None,
             sessions: HashMap::new(),
             order: Vec::new(),
             next_session: 1,
@@ -239,6 +224,7 @@ impl Daemon {
             Event::Merge(event) => self.on_merge_event(event),
             Event::Tracker(event) => self.on_tracker_event(event),
             Event::Linked(event) => self.on_linked_event(event),
+            Event::Providers(list) => self.on_providers(list),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");
@@ -348,22 +334,18 @@ impl Daemon {
         rows: u16,
         extra: SessionExtra,
     ) -> Result<SessionId> {
-        let SessionExtra { env, card, role, claude } = extra;
+        let SessionExtra { env, card, role, agent } = extra;
         let id = format!("s{}", self.next_session);
         self.next_session += 1;
         let (rows, cols) = (rows.max(2), cols.max(10));
 
-        let mut claude_session_id = None;
-        let mut builder = match (cmd, claude) {
+        let mut agent_session_id = None;
+        let mut provider = None;
+        let mut builder = match (cmd, agent) {
             (_, Some(launch)) => {
-                let settings = hooks::write_settings(&id)?;
-                let mut b = claude_command();
-                b.arg("--settings");
-                b.arg(settings);
-                b.arg(if launch.resume { "--resume" } else { "--session-id" });
-                b.arg(&launch.session_id);
-                b.args(&launch.args);
-                claude_session_id = Some(launch.session_id);
+                let b = crate::providers::command(&launch, &id)?;
+                agent_session_id = Some(launch.session_id.clone()).filter(|s| !s.is_empty());
+                provider = Some(launch.provider);
                 b
             }
             (Some(argv), None) if !argv.is_empty() => {
@@ -374,14 +356,17 @@ impl Daemon {
             _ => {
                 // Claude with TaskTrail's hooks, and a session id we choose so the
                 // session can always be resumed (PLAN.md, 6.1 #6).
-                let uuid = uuid::Uuid::new_v4().to_string();
-                let settings = hooks::write_settings(&id)?;
-                let mut b = claude_command();
-                b.arg("--settings");
-                b.arg(settings);
-                b.arg("--session-id");
-                b.arg(&uuid);
-                claude_session_id = Some(uuid);
+                let launch = crate::providers::AgentLaunch {
+                    provider: tasktrail_proto::Provider::Claude,
+                    session_id: crate::providers::new_session_id(tasktrail_proto::Provider::Claude),
+                    resume: false,
+                    model: None,
+                    add_dir: None,
+                    prompt: None,
+                };
+                let b = crate::providers::command(&launch, &id)?;
+                agent_session_id = Some(launch.session_id);
+                provider = Some(launch.provider);
                 b
             }
         };
@@ -409,7 +394,8 @@ impl Daemon {
                     title,
                     status: AgentStatus::Working,
                     last_event: None,
-                    claude_session_id,
+                    agent_session_id,
+                    provider,
                     card,
                     role,
                 },
@@ -530,10 +516,28 @@ impl Daemon {
                 s.info.status = AgentStatus::Working;
                 s.info.last_event = Some(hooks::describe_tool(payload));
             }
+            // Codex asks before a tool runs (it has no Notification event).
+            "PermissionRequest" => {
+                s.info.status = AgentStatus::WaitingForInput;
+                let tool = payload["tool_name"].as_str().unwrap_or("a tool");
+                let message = format!("wants to use {tool}: allow it?");
+                s.info.last_event = Some(message.clone());
+                notify_text = Some(message);
+            }
             "PostToolUse" | "UserPromptSubmit" => s.info.status = AgentStatus::Working,
             "Stop" => s.info.status = AgentStatus::Idle,
+            // Codex picks its own session id: keep it to resume the session later.
+            "SessionStart" => {
+                if let Some(id) = payload["session_id"].as_str().filter(|i| !i.is_empty()) {
+                    s.info.agent_session_id = Some(id.to_string());
+                }
+            }
             _ => {}
         }
+        if event == "SessionStart" {
+            self.learn_agent_session_id(session);
+        }
+        let Some(s) = self.sessions.get(session) else { return };
         let info = s.info.clone();
         self.broadcast_ui(&DaemonMsg::SessionChanged { info: info.clone() });
         self.on_agent_status(session);
