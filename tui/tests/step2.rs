@@ -203,7 +203,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
             unreachable!()
         };
         let ids: Vec<&str> = boards.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["planning", "wip", "review", "col:qa", "dest:develop", "dest:main"]);
+        assert_eq!(ids, ["planning", "wip", "review", "ready", "col:qa", "dest:develop", "dest:main"]);
         c.link.send(ClientMsg::MoveCard { project: p.clone(), card: card_id.clone(), board: "col:qa".into(), index: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "moved to QA", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.home_board == "col:qa")).await
         else {
