@@ -18,7 +18,7 @@ use crate::keys::{Key, KeyCode};
 use crate::text::TextArea;
 
 /// Syntax colors, loaded the first time a resolver opens (they take a moment and some memory).
-fn highlighter() -> &'static Highlighter {
+pub(super) fn highlighter() -> &'static Highlighter {
     static HL: OnceLock<Highlighter> = OnceLock::new();
     HL.get_or_init(Highlighter::new)
 }

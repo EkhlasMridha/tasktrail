@@ -20,6 +20,7 @@ pub use agents::MODELS;
 pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
+mod mouse;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
 use crate::columns::{ColumnChoice, ColumnResult};
@@ -172,6 +173,8 @@ pub struct App {
     pub filter: TextInput,
     pub filtering: bool,
     pub moving: Option<Moving>,
+    /// A card held down with the mouse; dropping it on a column moves it there.
+    drag: Option<mouse::Drag>,
     pub card: Option<CardView>,
     /// Global settings, groups and profiles, once asked for.
     pub config: Option<ConfigView>,
@@ -1227,6 +1230,15 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
         ("A  (card)", "also open the branch in other projects of the linked group (same ports)"),
         ("L  (card)", "Commit & log: the project's log action (/commit-log) in the Worker"),
+    ]),
+    ("Mouse", &[
+        ("click", "select a card, column, row, tab or field; key chips in the bars act as their key"),
+        ("double-click", "open the card or the row (in lists, the same as Enter)"),
+        ("drag a card", "onto another column to move it there, onto a card of its column to reorder"),
+        ("wheel", "move the selection, or scroll the card, the help and the resolver's panels"),
+        ("− on a column", "minimize it; click the thin strip to open it again"),
+        ("◆ TaskTrail / waiting", "back to the board / the agent sessions"),
+        ("Shift+drag", "select text to copy (the terminal's own selection)"),
     ]),
     ("Merging", &[
         ("move to a destination", "merges the task branch there (locally, never pushed)"),

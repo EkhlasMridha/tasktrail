@@ -4,7 +4,7 @@ use std::io::stdout;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
@@ -14,7 +14,9 @@ use tasktrail_client::conn::{self, Link};
 use tasktrail_proto::{ClientKind, SessionId};
 use tokio::sync::mpsc;
 
-use crate::{input, ui};
+use crate::hits::Hits;
+use crate::input::{self, Clicks};
+use crate::ui;
 
 /// At most one frame per 16 ms (PLAN.md, section 2: draw only on change, max 60 fps).
 const FRAME: Duration = Duration::from_millis(16);
@@ -43,6 +45,9 @@ fn setup_terminal() -> Result<Term> {
     execute!(stdout(), EnterAlternateScreen)?;
     // Not every Windows console supports it; pasting still works without.
     let _ = execute!(stdout(), EnableBracketedPaste);
+    // Clicks, drags and the wheel. Text is then selected with Shift held (Windows
+    // Terminal, most others), as in any program that takes the mouse.
+    let _ = execute!(stdout(), EnableMouseCapture);
     // Leave the terminal usable even if we panic.
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -53,7 +58,7 @@ fn setup_terminal() -> Result<Term> {
 }
 
 fn restore_terminal() {
-    let _ = execute!(stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+    let _ = execute!(stdout(), DisableMouseCapture, DisableBracketedPaste, LeaveAlternateScreen);
     let _ = disable_raw_mode();
 }
 
@@ -83,9 +88,11 @@ async fn event_loop(
 
     let mut dirty = true;
     let mut last_draw = Instant::now() - FRAME;
+    // What the last frame drew where, for the mouse.
+    let mut pointer = Pointer::default();
     loop {
         if dirty && last_draw.elapsed() >= FRAME {
-            terminal.draw(|f| ui::draw(f, app))?;
+            terminal.draw(|f| pointer.hits = ui::draw(f, app))?;
             last_draw = Instant::now();
             dirty = false;
         }
@@ -94,7 +101,7 @@ async fn event_loop(
         tokio::select! {
             ev = input_rx.recv() => {
                 let Some(ev) = ev else { return Ok(()) };
-                if handle_input(terminal, app, &link, ev)? { return Ok(()) }
+                if handle_input(terminal, app, &link, &mut pointer, ev)? { return Ok(()) }
                 dirty = true;
             }
             msg = inbox.recv() => {
@@ -110,7 +117,7 @@ async fn event_loop(
 
         // Take everything else that is already waiting before drawing once.
         while let Ok(ev) = input_rx.try_recv() {
-            if handle_input(terminal, app, &link, ev)? {
+            if handle_input(terminal, app, &link, &mut pointer, ev)? {
                 return Ok(());
             }
             dirty = true;
@@ -125,9 +132,19 @@ async fn event_loop(
     }
 }
 
+#[derive(Default)]
+struct Pointer {
+    hits: Hits,
+    clicks: Clicks,
+}
+
 /// Returns true when the app should quit.
-fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, ev: Event) -> Result<bool> {
+fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, ev: Event) -> Result<bool> {
     let effects = match ev {
+        Event::Mouse(m) => match pointer.clicks.mouse(m, &pointer.hits, Instant::now()) {
+            Some(mouse) => app.on_mouse(mouse),
+            None => vec![],
+        },
         Event::Key(k) => match input::key(k) {
             Some(key) => app.on_key(key),
             None => vec![],

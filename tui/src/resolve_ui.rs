@@ -11,7 +11,11 @@ use tasktrail_client::app::{gutter_w, is_current, layout, pending_text, App, Are
 use tasktrail_resolver::conflict::{Choice, From as ResFrom, RRow, ResLine};
 use tasktrail_resolver::highlight::Segs;
 use tasktrail_resolver::{Pane, Resolver};
+use tasktrail_client::keys::{Key, KeyCode};
+use tasktrail_client::mouse::{parse_key, Target};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::hits::Hits;
 
 const DIM: Color = Color::DarkGray;
 const ACCENT: Color = Color::Rgb(130, 170, 255);
@@ -116,7 +120,7 @@ fn code_spans(text: &str, segs: &Segs, bg: Option<Color>, skip: usize, width: us
     out
 }
 
-pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect) {
+pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let Some(v) = app.resolver.as_deref() else { return };
     let r = &v.r;
     let s = &r.session;
@@ -130,6 +134,7 @@ pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(format!(" {left} of {} conflicts left ", s.total()), Style::new().fg(Color::Yellow).bold())
     };
     let model = r.claude.model.clone().unwrap_or_else(|| "default".into());
+    let claude_key = Key::plain(KeyCode::Char(if r.claude.running.is_some() { 'K' } else { 'c' }));
     let claude = match r.claude.running {
         Some(start) => Span::styled(format!("  Claude ({model}) working {}s · K stops ", tasktrail_core::model::now().saturating_sub(start)), Style::new().fg(Color::Yellow).bold()),
         None => Span::styled(format!("  c Claude ({model}) "), dim()),
@@ -145,21 +150,29 @@ pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect) {
         progress,
         claude,
     ]);
+    let n = title.spans.len();
+    hits.spans(rect(area, lay.title), title.spans.iter().enumerate().map(|(i, s)| (s.width() as u16, (i == n - 1).then_some(Target::Key(claude_key)))));
     frame.render_widget(Paragraph::new(title), rect(area, lay.title));
 
     // files
     let mut files = vec![Span::styled(" Files ([ ]): ", dim())];
+    let mut file_hits = vec![(files[0].width() as u16, None)];
     for (i, f) in s.files.iter().enumerate() {
         let n = f.unresolved();
         let name = f.path.rsplit('/').next().unwrap_or(&f.path);
         let label = if n == 0 { format!(" ✓ {name} ") } else { format!(" ● {name} ({n}) ") };
         let st = if i == r.file { Style::new().fg(Color::White).bg(Color::Rgb(44, 48, 70)).bold() } else if n == 0 { Style::new().fg(Color::Green) } else { Style::new().fg(Color::Yellow) };
+        file_hits.extend([(label.width() as u16, Some(Target::ResolverFile(i))), (1, None)]);
         files.push(Span::styled(label, st));
         files.push(Span::raw(" "));
     }
+    hits.spans(rect(area, lay.files), file_hits);
     frame.render_widget(Paragraph::new(Line::from(files)), rect(area, lay.files));
 
     let g = gutter_w(r);
+    hits.add(rect(area, lay.left), Target::ResolverPane(Pane::Left));
+    hits.add(rect(area, lay.right), Target::ResolverPane(Pane::Right));
+    hits.add(rect(area, lay.result), Target::ResolverPane(Pane::Result));
     draw_side(frame, v, Pane::Left, rect(area, lay.left), g);
     draw_side(frame, v, Pane::Right, rect(area, lay.right), g);
     draw_result(frame, r, rect(area, lay.result), g);
@@ -199,6 +212,8 @@ pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect) {
     if cf.can_edit() {
         acts.push(on(ch == Choice::Edited, if ch == Choice::Edited { " edited ✎ (e) ".into() } else { " edit (e) ".into() }));
     }
+    // Each action names its key in brackets: "keep left (1)" is a button for 1.
+    hits.spans(rect(area, lay.actions), acts.iter().map(|s| (s.width() as u16, bracket_key(&s.content))));
     frame.render_widget(Paragraph::new(Line::from(acts)), rect(area, lay.actions));
     let foot = match r.note() {
         Some(note) => Line::from(vec![Span::styled(" ✨ Claude: ", Style::new().fg(RIGHT_FG).bold()), Span::raw(note.to_string())]),
@@ -215,8 +230,16 @@ pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(foot), rect(area, lay.foot));
 
     if let Some(p) = &v.popup {
-        draw_popup(frame, v, p, area);
+        hits.add(area, Target::Outside);
+        draw_popup(frame, v, p, area, hits);
     }
+}
+
+/// The key a button's text ends with, in brackets: `" keep left (1) "` → 1.
+fn bracket_key(text: &str) -> Option<Target> {
+    let inner = text.trim().strip_suffix(')')?;
+    let key = &inner[inner.rfind('(')? + 1..];
+    parse_key(key).map(Target::Key)
 }
 
 fn draw_side(frame: &mut Frame, v: &ResolverView, pane: Pane, area: Rect, g: usize) {
@@ -341,7 +364,7 @@ fn popup_block(title: &str, color: Color) -> Block<'static> {
     panel().border_style(Style::new().fg(color)).title(Span::styled(format!(" {title} "), Style::new().bold()))
 }
 
-fn draw_popup(frame: &mut Frame, v: &ResolverView, p: &ResPopup, area: Rect) {
+fn draw_popup(frame: &mut Frame, v: &ResolverView, p: &ResPopup, area: Rect, hits: &mut Hits) {
     let r = &v.r;
     match p {
         ResPopup::Edit { area: text, .. } | ResPopup::Ask(text) => {
@@ -353,6 +376,7 @@ fn draw_popup(frame: &mut Frame, v: &ResolverView, p: &ResPopup, area: Rect) {
                 }
             };
             let rect = centered(area, area.width.saturating_sub(8).clamp(30, 110), area.height.saturating_sub(6).clamp(6, 24));
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
             let block = popup_block(&title, ACCENT);
             let inner = block.inner(rect);
@@ -370,27 +394,33 @@ fn draw_popup(frame: &mut Frame, v: &ResolverView, p: &ResPopup, area: Rect) {
             let mut options = vec!["Default (Claude Code's own)".to_string()];
             options.extend(MODELS.iter().map(|m| m.to_string()));
             let rect = centered(area, 44, options.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
+            let len = options.len();
             let items: Vec<ListItem> = options.into_iter().map(|o| ListItem::new(format!(" {o}"))).collect();
             let list = List::new(items).block(popup_block("Resolver model", ACCENT)).highlight_style(Style::new().bg(Color::Indexed(238))).highlight_symbol("▌");
-            frame.render_stateful_widget(list, rect, &mut ListState::default().with_selected(Some(*index)));
+            let mut state = ListState::default().with_selected(Some(*index));
+            frame.render_stateful_widget(list, rect, &mut state);
+            let inner = Rect { x: rect.x + 1, y: rect.y + 1, width: rect.width.saturating_sub(2), height: rect.height.saturating_sub(2) };
+            hits.rows(inner, state.offset(), len, Target::Row);
         }
         ResPopup::ConfirmCommit => {
             let text = format!(
                 "\nEvery conflict has a choice. Write the files, stage them and\ncommit the merge of {} into {}? Hooks run; nothing is pushed.\n\nEnter commit · Esc back",
                 r.session.task, r.session.into
             );
-            confirm(frame, area, "Commit the merge", &text, Color::Green);
+            confirm(frame, area, "Commit the merge", &text, Color::Green, hits);
         }
         ResPopup::ConfirmClose => {
             let text = "\nKeep your choices to continue later (R on the card picks up\nwhere you left off)? Nothing has been committed.\n\nEnter keep for later · d discard · Esc back";
-            confirm(frame, area, "Close the resolver", text, Color::Yellow);
+            confirm(frame, area, "Close the resolver", text, Color::Yellow, hits);
         }
     }
 }
 
-fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str, color: Color) {
+fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str, color: Color, hits: &mut Hits) {
     let rect = centered(area, 70, 8);
+    hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let p = Paragraph::new(text.to_string()).alignment(ratatui::layout::Alignment::Center).wrap(Wrap { trim: false }).block(popup_block(title, color));
     frame.render_widget(p.add_modifier(Modifier::empty()), rect);

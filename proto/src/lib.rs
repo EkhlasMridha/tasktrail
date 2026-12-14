@@ -278,6 +278,36 @@ pub struct Cursor {
     pub row: u16,
     pub col: u16,
     pub visible: bool,
+    /// The input modes the program set; they travel with the cursor, which every
+    /// screen update carries.
+    #[serde(default)]
+    pub modes: TermModes,
+}
+
+/// How a session's program wants mouse input (set with `CSI ? 1000 h` and friends).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseMode {
+    /// No mouse reports: the wheel scrolls in the alternate screen only, as arrow keys.
+    #[default]
+    Off,
+    /// Button presses.
+    Press,
+    /// Presses and releases.
+    PressRelease,
+    /// Presses, releases and moves while a button is down.
+    Drag,
+    /// Every move, too.
+    Motion,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TermModes {
+    pub mouse: MouseMode,
+    /// Reports in the SGR encoding (`CSI < b ; x ; y M`), else the old byte one.
+    pub sgr_mouse: bool,
+    /// Full-screen programs (an editor, `less`) use the alternate screen.
+    pub alt_screen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

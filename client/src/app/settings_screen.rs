@@ -44,7 +44,7 @@ impl App {
         }
     }
 
-    fn settings_len(&self) -> usize {
+    pub(super) fn settings_len(&self) -> usize {
         match self.settings.tab {
             Tab::Groups => self.group_rows().len(),
             tab => Self::settings_fields(tab).len(),

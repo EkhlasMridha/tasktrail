@@ -1,6 +1,6 @@
 //! Drawing only: turns `tasktrail-client` state into Ratatui widgets.
 
-use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
+use ratatui::layout::{Alignment, Constraint, Flex, Layout, Margin, Position, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
@@ -10,10 +10,13 @@ use ratatui::Frame;
 use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP};
 use tasktrail_client::board::{Column, ColumnKind};
 use tasktrail_client::columns::{AddColumnForm, ColumnType};
+use tasktrail_client::mouse::Target;
 use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
 use tasktrail_client::work::{NewField, WorkForm, WorkTab};
 use tasktrail_proto::{AgentRole, Placement, PlacementState};
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
+
+use crate::hits::Hits;
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
 const MIN_COLUMN: u16 = 24;
@@ -29,7 +32,7 @@ const BAR_BG: Color = Color::Indexed(236);
 const BAR_FG: Color = Color::Indexed(252);
 const FAINT: Color = Color::Indexed(240);
 /// Key chips in the footer and the help.
-const KEY_BG: Color = Color::Indexed(239);
+pub(crate) const KEY_BG: Color = Color::Indexed(239);
 const KEY_FG: Color = Color::Indexed(117);
 
 /// Hint phrases that start with a plain word, not a key.
@@ -44,22 +47,24 @@ fn layout(area: Rect) -> [Rect; 3] {
     Layout::vertical([Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(area)
 }
 
-pub fn draw(frame: &mut Frame, app: &App) {
+/// Draws a frame; returns where it put what can be clicked.
+pub fn draw(frame: &mut Frame, app: &App) -> Hits {
+    let mut hits = Hits::default();
     let [top, main, bottom] = layout(frame.area());
     let bar = Style::default().bg(BAR_BG).fg(BAR_FG);
 
-    frame.render_widget(Paragraph::new(header(app, top.width)).style(bar), top);
+    frame.render_widget(Paragraph::new(header(app, top, &mut hits)).style(bar), top);
 
     if app.attached.is_some() {
-        draw_terminal(frame, app, main);
+        draw_terminal(frame, app, main, &mut hits);
     } else {
         match app.screen {
-            Screen::Sessions => draw_sessions(frame, app, main),
-            Screen::Settings => draw_settings(frame, app, main),
+            Screen::Sessions => draw_sessions(frame, app, main, &mut hits),
+            Screen::Settings => draw_settings(frame, app, main, &mut hits),
             Screen::Card => draw_card(frame, app, main),
-            Screen::Resolver => crate::resolve_ui::draw_resolver(frame, app, main),
+            Screen::Resolver => crate::resolve_ui::draw_resolver(frame, app, main, &mut hits),
             Screen::Board => match &app.project {
-                ProjectStatus::Open(_) => draw_board(frame, app, main),
+                ProjectStatus::Open(_) => draw_board(frame, app, main, &mut hits),
                 ProjectStatus::Loading => {
                     frame.render_widget(Paragraph::new("\n  Opening the project…").fg(DIM), main)
                 }
@@ -67,16 +72,26 @@ pub fn draw(frame: &mut Frame, app: &App) {
             },
         }
         if let Some(dialog) = &app.dialog {
-            draw_dialog(frame, app, dialog, main);
+            hits.add(main, Target::Outside);
+            draw_dialog(frame, app, dialog, main, &mut hits);
         }
     }
 
-    frame.render_widget(Paragraph::new(footer(app, bottom.width)).style(bar), bottom);
+    let foot = footer(app, bottom.width);
+    if app.message.is_some() {
+        hits.add(bottom, Target::Message);
+    } else {
+        hits.chips(bottom, &foot, Alignment::Left, KEY_BG);
+    }
+    frame.render_widget(Paragraph::new(foot).style(bar), bottom);
+    hits
 }
 
 /// The top bar: where you are on the left, what needs you on the right (as k9s does).
-fn header(app: &App, width: u16) -> Line<'static> {
+fn header(app: &App, area: Rect, hits: &mut Hits) -> Line<'static> {
+    let width = area.width;
     let mut left = vec![Span::styled(" ◆ TaskTrail ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))];
+    hits.add(Rect { width: left[0].width() as u16, ..area }, Target::Home);
     let crumbs = title(app);
     if !crumbs.is_empty() {
         left.push(Span::styled("│ ", Style::default().fg(FAINT)));
@@ -103,6 +118,10 @@ fn header(app: &App, width: u16) -> Line<'static> {
         return Line::from(left);
     }
     left.push(Span::raw(" ".repeat(gap)));
+    if waiting > 0 {
+        let x = area.x + used(&left) as u16;
+        hits.add(Rect { x, width: right[0].width() as u16, ..area }, Target::Sessions);
+    }
     left.extend(right);
     Line::from(left)
 }
@@ -195,7 +214,7 @@ fn column_color(col: &Column) -> Color {
     }
 }
 
-fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_board(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let columns = app.columns();
     if columns.is_empty() || area.width < 4 {
         return;
@@ -215,12 +234,14 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect) {
     let areas = Layout::horizontal(constraints).split(area);
     for (i, c) in shown.clone().enumerate() {
         if columns[c].minimized {
+            hits.add(areas[i], Target::Minimize(c));
             draw_minimized_column(frame, app, &columns[c], c, areas[i]);
         } else {
-            draw_column(frame, app, &columns[c], c, areas[i]);
+            draw_column(frame, app, &columns[c], c, areas[i], hits);
         }
     }
     if ghost {
+        hits.add(areas[shown.len()], Target::Key(tasktrail_client::keys::Key::plain(tasktrail_client::keys::KeyCode::Char('b'))));
         draw_add_column(frame, areas[shown.len()]);
     }
 }
@@ -303,7 +324,11 @@ fn draw_add_column(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines).centered().block(block), area);
 }
 
-fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: Rect) {
+fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: Rect, hits: &mut Hits) {
+    hits.add(area, Target::Column(index));
+    // The minimize button, on the top border's right end.
+    let button = Rect { x: area.right().saturating_sub(4), y: area.y, width: 3, height: 1 }.intersection(area);
+    hits.add(button, Target::Minimize(index));
     let selected = index == app.col && app.moving.is_none();
     let target = app.moving.as_ref().is_some_and(|m| m.target == index);
     let color = column_color(col);
@@ -337,7 +362,9 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         .borders(Borders::ALL)
         .border_type(if selected || target { BorderType::Thick } else { BorderType::Rounded })
         .border_style(border)
-        .title(Line::from(title));
+        .title(Line::from(title))
+        .title(Line::styled(" − ", Style::default().fg(if selected { color } else { FAINT })).right_aligned());
+    let inner = block.inner(area);
     if target {
         block = block.title_bottom(Line::styled(" ⏎ move here ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)).centered());
     }
@@ -379,6 +406,9 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                 ],
             }
         };
+        for (i, line) in lines.iter().enumerate() {
+            hits.chips(Rect { y: inner.y + i as u16, height: 1, ..inner }.intersection(inner), line, Alignment::Center, KEY_BG);
+        }
         frame.render_widget(Paragraph::new(lines).centered().wrap(Wrap { trim: true }).block(block), area);
         return;
     }
@@ -432,6 +462,7 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         .highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
         .highlight_symbol("▌");
     frame.render_stateful_widget(list, area, &mut state);
+    hits.rows(inner, state.offset(), col.cards.len(), |row| Target::Card { col: index, row });
 }
 
 /// Shortens text to `max` characters with an ellipsis.
@@ -684,24 +715,25 @@ fn dialog_block(title: &str) -> Block<'_> {
         .title(Span::styled(format!(" {title} "), Style::default().add_modifier(Modifier::BOLD)))
 }
 
-fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
+fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: &mut Hits) {
     match dialog {
-        Dialog::Help { scroll } => draw_help(frame, *scroll, area),
+        Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits),
         Dialog::ConfirmDelete { card, title } => {
-            confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too. (y/n)"))
+            confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too."), hits)
         }
         Dialog::ConfirmRemoveBoard { name, .. } => {
-            confirm(frame, area, "Remove board", &format!("Remove the {name} board? (y/n)"))
+            confirm(frame, area, "Remove board", &format!("Remove the {name} board?"), hits)
         }
         Dialog::ConfirmGroupRemove { group, project } => {
             let text = match project {
-                Some(p) => format!("Take {p} out of {group}? Links to it go too. (y/n)"),
-                None => format!("Remove the group {group} and its project list? (y/n)"),
+                Some(p) => format!("Take {p} out of {group}? Links to it go too."),
+                None => format!("Remove the group {group} and its project list?"),
             };
-            confirm(frame, area, "Linked groups", &text)
+            confirm(frame, area, "Linked groups", &text, hits)
         }
         Dialog::Input { title, input, .. } => {
             let rect = centered(area, area.width.saturating_sub(8).clamp(30, 90), 4);
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
             let block = dialog_block(title);
             let inner = block.inner(rect);
@@ -713,7 +745,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), line);
             set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
         }
-        Dialog::Work(form) => draw_work(frame, form, area),
+        Dialog::Work(form) => draw_work(frame, form, area, hits),
         Dialog::AlsoOpen { card, group, options, index } => {
             let mut lines = vec![Line::raw(format!(" Open {card}'s branch in other projects of {group} (same port block):")), Line::raw("")];
             for (i, o) in options.iter().enumerate() {
@@ -722,6 +754,11 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 lines.push(Line::styled(format!(" {mark:<7}{:<16}{}", o.name, o.path), style));
             }
             let rect = centered(area, 76, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            for i in 0..options.len() {
+                hits.line(inner, 2 + i, Target::Row(i));
+            }
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("Also open in")), rect);
         }
@@ -740,11 +777,13 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 lines.push(Line::styled(" The card stays (with its history); y goes ahead.", Style::default().fg(DIM)));
             }
             let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("Clean up")), rect);
         }
         Dialog::Fetch { code } => {
             let rect = centered(area, 50, 5);
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
             let block = dialog_block("Fetch a VivaOS card");
             let inner = block.inner(rect);
@@ -767,14 +806,18 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 ("Only once pushed", if f.on_push { "yes".into() } else { "no".into() }),
             ];
             let mut lines = vec![Line::raw(format!(" When work lands on {}:", f.branch)), Line::raw("")];
+            let mut choices = Vec::new();
             for (i, (label, value)) in rows.into_iter().enumerate() {
                 let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                choices.push((lines.len(), 19, format!("‹ {value} ›").chars().count() as u16));
                 lines.push(Line::from(vec![Span::styled(format!(" {label:<18}"), Style::default().fg(DIM)), Span::styled(format!("‹ {value} ›"), style)]));
             }
             lines.push(Line::raw(""));
             let key = rules.repo_key.clone().map(|k| format!("mainBranches.{k}.{}", f.branch)).unwrap_or_else(|| "a new repo entry".into());
             lines.push(Line::styled(format!(" Saved in vivasync's config.json ({key}); vivasync moves the cards."), Style::default().fg(DIM)));
             let rect = centered(area, 76, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            choice_hits(hits, rect, &choices);
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("VivaOS status rule")), rect);
         }
@@ -783,13 +826,17 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             let project = rules.projects.get(f.project).cloned().unwrap_or_else(|| "…".into());
             let status = rules.workflow.get(&project).and_then(|w| w.task.get(f.status).cloned()).unwrap_or_else(|| "…".into());
             let mut lines = vec![Line::raw(format!(" Create {} as a story in VivaOS, from its plan or story:", f.card)), Line::raw("")];
+            let mut choices = Vec::new();
             for (i, (label, value)) in [("VivaOS project", project), ("Status", status)].into_iter().enumerate() {
                 let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                choices.push((lines.len(), 17, format!("‹ {value} ›").chars().count() as u16));
                 lines.push(Line::from(vec![Span::styled(format!(" {label:<16}"), Style::default().fg(DIM)), Span::styled(format!("‹ {value} ›"), style)]));
             }
             lines.push(Line::raw(""));
             lines.push(Line::styled(format!(" Its id {} stays: commits already tagged with it still count.", f.card), Style::default().fg(DIM)));
             let rect = centered(area, 72, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            choice_hits(hits, rect, &choices);
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("Make it a VivaOS task")), rect);
         }
@@ -816,10 +863,15 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 lines.push(Line::styled(format!("   … and {} more", other.len() - shown), Style::default().fg(DIM)));
             }
             lines.push(Line::raw(""));
+            let first_option = lines.len();
             lines.push(option(0, format!("Whole branch: the task's {} commit(s) and these {}", own.len(), other.len()), true));
             lines.push(option(1, format!("Only the task's own {} commit(s), cherry-picked onto {branch}", own.len()), !own.is_empty()));
             lines.extend(own.iter().take(shown).map(|c| Line::styled(short(c), Style::default().fg(DIM))));
             let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            hits.line(inner, first_option, Target::Row(0));
+            hits.line(inner, first_option + 1, Target::Row(1));
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("What should the merge bring?")), rect);
         }
@@ -836,12 +888,16 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 .highlight_style(Style::default().bg(SELECTED_BG))
                 .highlight_symbol("▌");
             let mut state = ListState::default().with_selected(Some(*index));
+            hits.add(rect, Target::Dialog);
+            let len = tasktrail_client::app::MODELS.len() + 1;
             frame.render_stateful_widget(list, rect, &mut state);
+            hits.rows(rect.inner(Margin { horizontal: 1, vertical: 1 }), state.offset(), len, Target::Row);
         }
         Dialog::PickProfile { index, for_init } => {
             let title = if *for_init { "Set this repo up from a profile" } else { "Apply a profile (replaces these settings)" };
             let profiles = app.config.as_ref().map(|c| c.profiles.clone()).unwrap_or_default();
             let rect = centered(area, 72, profiles.len().max(1) as u16 + 2);
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
             if profiles.is_empty() {
                 frame.render_widget(Paragraph::new(" Loading…").fg(DIM).block(dialog_block(title)), rect);
@@ -862,9 +918,11 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 .highlight_symbol("▌");
             let mut state = ListState::default().with_selected(Some(*index));
             frame.render_stateful_widget(list, rect, &mut state);
+            hits.rows(rect.inner(Margin { horizontal: 1, vertical: 1 }), state.offset(), profiles.len(), Target::Row);
         }
         Dialog::RenameProject { name } => {
             let rect = centered(area, 60, 5);
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
             let block = dialog_block("Rename the project");
             let inner = block.inner(rect);
@@ -877,11 +935,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), input);
             set_cursor(frame, input, 1 + (name.cursor() - skip) as u16, 0);
         }
-        Dialog::AddColumn(form) => draw_add_column_dialog(frame, form, area),
+        Dialog::AddColumn(form) => draw_add_column_dialog(frame, form, area, hits),
         Dialog::Task(form) => {
             let width = area.width.saturating_sub(8).clamp(30, 100);
             let height = area.height.saturating_sub(4).clamp(10, 30);
             let rect = centered(area, width, height);
+            hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);
             let name = if form.editing.is_some() { "Edit task" } else { "New local task" };
             let block = dialog_block(name);
@@ -899,6 +958,8 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
                 Constraint::Min(1),
             ])
             .areas(inner);
+            hits.add(tl.union(ti), Target::Field { index: 0, step: 0 });
+            hits.add(sl.union(sa), Target::Field { index: 1, step: 0 });
             let label = |f: Field, text: &'static str| {
                 let s = if form.focus == f { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() };
                 Paragraph::new(Span::styled(text, s))
@@ -923,11 +984,12 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect) {
 }
 
 /// Adding a column: a branch of the repo, or a regular column with a name.
-fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect) {
+fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect, hits: &mut Hits) {
     let branch = form.kind == ColumnType::Branch;
     let rows = form.branches.as_ref().map_or(1, |b| b.len().max(1)) as u16;
     let height = if branch { (rows + 11).min(area.height.saturating_sub(2)).clamp(12, 24) } else { 10 };
     let rect = centered(area, area.width.saturating_sub(6).clamp(40, 76), height);
+    hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let block = dialog_block("Add a column");
     let inner = block.inner(rect).inner(Margin { horizontal: 1, vertical: 0 });
@@ -950,11 +1012,13 @@ fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect) {
             Span::styled(format!(" {text} "), Style::default().fg(DIM))
         }
     };
+    let (branch_tab, regular_tab) = (tab(branch, "⎇ Branch column"), tab(!branch, "▤ Regular column"));
+    hits.spans(tabs, [(branch_tab.width() as u16, Some(Target::Tab(0))), (1, None), (regular_tab.width() as u16, Some(Target::Tab(1)))]);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            tab(branch, "⎇ Branch column"),
+            branch_tab,
             Span::raw(" "),
-            tab(!branch, "▤ Regular column"),
+            regular_tab,
             Span::styled("   Tab switches", Style::default().fg(FAINT)),
         ])),
         tabs,
@@ -1005,7 +1069,9 @@ fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect) {
                         .highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
                         .highlight_symbol("▌");
                     let mut state = ListState::default().with_selected(Some(form.selected));
-                    frame.render_stateful_widget(list, body.inner(Margin { horizontal: 0, vertical: 1 }), &mut state);
+                    let rows = body.inner(Margin { horizontal: 0, vertical: 1 });
+                    frame.render_stateful_widget(list, rows, &mut state);
+                    hits.rows(rows, state.offset(), matches.len(), Target::Row);
                 }
             }
         }
@@ -1026,11 +1092,25 @@ fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect) {
         ]);
         Line::from(spans)
     };
+    hits.chips(foot, &foot_line, Alignment::Left, KEY_BG);
     frame.render_widget(Paragraph::new(foot_line), foot);
 }
 
+/// The ‹ › choice rows of a form drawn in `rect`: (line, where the ‹ is, the choice's width).
+fn choice_hits(hits: &mut Hits, rect: Rect, choices: &[(usize, u16, u16)]) {
+    let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+    for (i, &(line, x, w)) in choices.iter().enumerate() {
+        hits.line(inner, line, Target::Field { index: i, step: 0 });
+        let row = Rect { x: inner.x, y: inner.y + line as u16, width: inner.width, height: 1 };
+        if line < inner.height as usize {
+            hits.add(Rect { x: row.x + x, width: 2, ..row }.intersection(row), Target::Field { index: i, step: -1 });
+            hits.add(Rect { x: row.x + x + w.saturating_sub(2), width: 2, ..row }.intersection(row), Target::Field { index: i, step: 1 });
+        }
+    }
+}
+
 /// The keys, grouped, in a scrollable box.
-fn draw_help(frame: &mut Frame, scroll: u16, area: Rect) {
+fn draw_help(frame: &mut Frame, scroll: u16, area: Rect, hits: &mut Hits) {
     let key_w = HELP.iter().flat_map(|(_, keys)| keys.iter()).map(|(k, _)| k.chars().count()).max().unwrap_or(10) + 3;
     let mut lines: Vec<Line> = Vec::new();
     for (group, keys) in HELP {
@@ -1041,6 +1121,7 @@ fn draw_help(frame: &mut Frame, scroll: u16, area: Rect) {
         lines.push(Line::raw(""));
     }
     let rect = centered(area, area.width.saturating_sub(4).min(110), area.height.saturating_sub(2).min(lines.len() as u16 + 2));
+    hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let visible = rect.height.saturating_sub(2);
     let max = (lines.len() as u16).saturating_sub(visible);
@@ -1106,8 +1187,9 @@ fn status_style(status: &AgentStatus) -> Style {
     }
 }
 
-fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect) {
+fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), area.height.saturating_sub(4).clamp(12, 26));
+    hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let title = format!("Where {} works", form.card);
     let block = dialog_block(&title);
@@ -1128,15 +1210,9 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect) {
             Span::styled(format!(" {label} "), Style::default().fg(DIM))
         }
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw(" "),
-            tab(WorkTab::New, "New branch"),
-            Span::raw(" "),
-            tab(WorkTab::Existing, "Existing branch"),
-        ])),
-        tabs,
-    );
+    let (new_tab, existing_tab) = (tab(WorkTab::New, "New branch"), tab(WorkTab::Existing, "Existing branch"));
+    hits.spans(tabs, [(1, None), (new_tab.width() as u16, Some(Target::Tab(0))), (1, None), (existing_tab.width() as u16, Some(Target::Tab(1)))]);
+    frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), new_tab, Span::raw(" "), existing_tab])), tabs);
     let Some(list) = &form.list else {
         frame.render_widget(Paragraph::new(" Reading the branches…").fg(DIM), body);
         return;
@@ -1174,6 +1250,9 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect) {
                 Line::from(vec![Span::styled(" Branch     ", Style::default().fg(DIM)), Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD))]),
                 Line::styled(" The most stable branch the task will reach keeps later merges clean.", Style::default().fg(DIM)),
             ];
+            for i in 0..4 {
+                hits.line(body, i, Target::Field { index: i, step: 0 });
+            }
             frame.render_widget(Paragraph::new(lines), body);
         }
         WorkTab::Existing => {
@@ -1200,7 +1279,9 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect) {
                 .collect();
             let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
             let mut state = ListState::default().with_selected(Some(form.selected));
+            let len = form.existing_matches().len();
             frame.render_stateful_widget(l, rows, &mut state);
+            hits.rows(rows, state.offset(), len, Target::Row);
         }
     }
     let foot_text = if form.confirm_primary {
@@ -1215,7 +1296,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect) {
 
 // --- settings --------------------------------------------------------------------------
 
-fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let [tabs_area, _, body, _, help_area] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -1225,10 +1306,11 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
     ])
     .areas(area);
     let mut tabs = vec![Span::raw(" ")];
-    for tab in Tab::ALL {
-        if tab == Tab::Project && app.model().is_none() {
-            continue;
-        }
+    let mut x = tabs_area.x + 1;
+    for (i, tab) in Tab::ALL.into_iter().filter(|t| *t != Tab::Project || app.model().is_some()).enumerate() {
+        let w = tab.label().chars().count() as u16 + 2;
+        hits.add(Rect { x, width: w, ..tabs_area }.intersection(tabs_area), Target::Tab(i));
+        x += w + 1;
         let style = if tab == app.settings.tab {
             Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
@@ -1277,6 +1359,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
         let mut state = ListState::default().with_selected(Some(app.settings.row));
         frame.render_stateful_widget(list, body, &mut state);
+        hits.rows(body, state.offset(), rows.len(), Target::Row);
         frame.render_widget(Paragraph::new(" ★ mother project: always points at every other project's port").fg(DIM), help_area);
         return;
     }
@@ -1302,15 +1385,31 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_symbol("▌");
     let mut state = ListState::default().with_selected(Some(app.settings.row));
     frame.render_stateful_widget(list, body, &mut state);
+    hits.rows(body, state.offset(), fields.len(), Target::Row);
     if let Some(f) = fields.get(app.settings.row) {
         frame.render_widget(Paragraph::new(format!(" {}", f.help)).fg(DIM), help_area);
     }
 }
 
-fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str) {
-    let rect = centered(area, 60, 5);
+/// A yes/no question, with its keys as buttons.
+fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str, hits: &mut Hits) {
+    let rect = centered(area, 60, 6);
+    hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
-    frame.render_widget(Paragraph::new(format!(" {text}")).wrap(Wrap { trim: false }).block(dialog_block(title)), rect);
+    let block = dialog_block(title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [body, buttons] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    frame.render_widget(Paragraph::new(format!(" {text}")).wrap(Wrap { trim: false }), body);
+    let line = Line::from(vec![
+        Span::raw(" "),
+        key_chip("y"),
+        Span::styled(" yes   ", Style::default().fg(DIM)),
+        key_chip("n"),
+        Span::styled(" no", Style::default().fg(DIM)),
+    ]);
+    hits.chips(buttons, &line, Alignment::Left, KEY_BG);
+    frame.render_widget(Paragraph::new(line), buttons);
 }
 
 fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
@@ -1321,7 +1420,7 @@ fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
 
 // --- agent sessions --------------------------------------------------------------------
 
-fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     if app.sessions.is_empty() {
         let text = "\n  No sessions yet. Press n to start Claude, or t for a shell.";
         frame.render_widget(Paragraph::new(text), area);
@@ -1347,9 +1446,12 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect) {
         .highlight_symbol("▶");
     let mut state = ListState::default().with_selected(Some(app.selected));
     frame.render_stateful_widget(list, area, &mut state);
+    hits.rows(area, state.offset(), app.sessions.len(), Target::Row);
 }
 
-fn draw_terminal(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_terminal(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
+    // The front end turns the pointer into this window's cell.
+    hits.add(area, Target::Terminal { col: 0, row: 0 });
     let lines: Vec<Line> = app
         .term
         .lines
@@ -1405,10 +1507,68 @@ mod tests {
     use tasktrail_proto::{DaemonMsg, ProjectMeta, ProjectView, SessionInfo, Stage};
 
     fn screen(app: &App, w: u16, h: u16) -> String {
+        drawn(app, w, h).0
+    }
+
+    /// The screen as text, and where it put what can be clicked.
+    fn drawn(app: &App, w: u16, h: u16) -> (String, Hits) {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| draw(f, app)).unwrap();
+        let mut hits = Hits::default();
+        term.draw(|f| hits = draw(f, app)).unwrap();
         let buf = term.backend().buffer();
-        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect()
+        ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect(), hits)
+    }
+
+    /// Where `text` is drawn: (column, row) of its first character.
+    fn find(s: &str, text: &str) -> (u16, u16) {
+        for (y, line) in s.lines().enumerate() {
+            if let Some(i) = line.find(text) {
+                return (line[..i].chars().count() as u16, y as u16);
+            }
+        }
+        panic!("{text:?} isn't on the screen:\n{s}");
+    }
+
+    #[test]
+    fn what_is_drawn_can_be_clicked() {
+        use tasktrail_client::mouse::Mouse;
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        p.create_card("Login page", 0).unwrap();
+        p.create_card("Sign up", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let (s, hits) = drawn(&app, 100, 16);
+        let at = |text: &str| {
+            let (x, y) = find(&s, text);
+            hits.at(x, y).map(|(_, t)| t)
+        };
+        let row = app.columns()[0].cards.iter().position(|c| c.title == "Sign up").unwrap();
+        assert_eq!(at("Sign up"), Some(Target::Card { col: 0, row }));
+        assert_eq!(at("Nothing in progress"), Some(Target::Column(1)));
+        assert_eq!(at("TaskTrail"), Some(Target::Home));
+        assert_eq!(at("new task"), None, "a label isn't a key");
+        let (x, y) = find(&s, " new task");
+        assert_eq!(hits.at(x - 2, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('n')))), "the n chip:\n{s}");
+        assert_eq!(at(" − ").map(|t| matches!(t, Target::Minimize(0))), Some(true), "{s}");
+
+        // A dialog: its buttons act, the board behind it doesn't.
+        app.on_mouse(Mouse::click(Target::Card { col: 0, row }));
+        app.on_key(Key::plain(KeyCode::Char('d')));
+        let (s, hits) = drawn(&app, 100, 16);
+        let (x, y) = find(&s, " yes");
+        assert_eq!(hits.at(x - 2, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('y')))), "{s}");
+        assert_eq!(hits.at(1, 3).map(|(_, t)| t), Some(Target::Outside));
     }
 
     #[test]
@@ -1860,7 +2020,7 @@ mod tests {
             cols: 80,
             rows: 4,
             lines: vec![vec![proto::Span { text: "hello agent".into(), style: CellStyle::default() }]],
-            cursor: proto::Cursor { row: 0, col: 11, visible: true },
+            cursor: proto::Cursor { row: 0, col: 11, visible: true, ..Default::default() },
         });
         let text = screen(&app, 80, 6);
         assert!(text.contains("hello agent") && text.contains("Ctrl+]"));

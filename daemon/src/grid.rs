@@ -1,7 +1,7 @@
 //! Turns the daemon's `vt100` screen copy into the UI-free cell grid sent through `proto`
 //! (PLAN.md, section 3: "the agent window's screen comes from the daemon as a cell grid").
 
-use tasktrail_proto::{CellStyle, Color, Cursor, Line, Span};
+use tasktrail_proto::{CellStyle, Color, Cursor, Line, MouseMode, Span, TermModes};
 
 pub fn lines(screen: &vt100::Screen) -> Vec<Line> {
     let (rows, cols) = screen.size();
@@ -10,7 +10,22 @@ pub fn lines(screen: &vt100::Screen) -> Vec<Line> {
 
 pub fn cursor(screen: &vt100::Screen) -> Cursor {
     let (row, col) = screen.cursor_position();
-    Cursor { row, col, visible: !screen.hide_cursor() }
+    Cursor { row, col, visible: !screen.hide_cursor(), modes: modes(screen) }
+}
+
+fn modes(screen: &vt100::Screen) -> TermModes {
+    use vt100::{MouseProtocolEncoding as Enc, MouseProtocolMode as Mode};
+    TermModes {
+        mouse: match screen.mouse_protocol_mode() {
+            Mode::None => MouseMode::Off,
+            Mode::Press => MouseMode::Press,
+            Mode::PressRelease => MouseMode::PressRelease,
+            Mode::ButtonMotion => MouseMode::Drag,
+            Mode::AnyMotion => MouseMode::Motion,
+        },
+        sgr_mouse: screen.mouse_protocol_encoding() == Enc::Sgr,
+        alt_screen: screen.alternate_screen(),
+    }
 }
 
 fn line(screen: &vt100::Screen, row: u16, cols: u16) -> Line {
