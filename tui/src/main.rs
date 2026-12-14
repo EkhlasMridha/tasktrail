@@ -7,6 +7,8 @@ mod input;
 mod project;
 mod resolve_ui;
 mod tools;
+mod agent_panel;
+mod tiles;
 mod tui;
 mod ui;
 

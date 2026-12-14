@@ -118,6 +118,10 @@ impl App {
             }
             Target::Row(i) => {
                 self.select_row(i);
+                // A search result loads with one click.
+                if matches!(&self.dialog, Some(Dialog::Fetch(f)) if f.in_list) {
+                    return self.press(KeyCode::Enter);
+                }
                 if double {
                     let activate = if matches!(self.dialog, Some(Dialog::AlsoOpen { .. })) { KeyCode::Char(' ') } else { KeyCode::Enter };
                     return self.press(activate);
@@ -236,6 +240,12 @@ impl App {
             Some(Dialog::MergeChoice { index, .. }) => *index = i.min(1),
             Some(Dialog::AddColumn(f)) => f.selected = i,
             Some(Dialog::Work(f)) => f.selected = i,
+            Some(Dialog::Fetch(f)) => {
+                if f.hits.as_ref().is_some_and(|h| i < h.len()) {
+                    f.selected = i;
+                    f.in_list = true;
+                }
+            }
             Some(_) => {}
             None => match self.screen {
                 Screen::Settings => self.settings.row = i.min(self.settings_len().saturating_sub(1)),
@@ -279,6 +289,8 @@ impl App {
             }
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
             Some(Dialog::MakeTask(f)) => f.field = i.min(1),
+            Some(Dialog::Fetch(f)) => f.in_list = false,
+            Some(Dialog::Agent(f)) if f.naming.is_none() => f.field = i.min(super::agents::PANEL_BRIEF),
             _ => {}
         }
     }
@@ -315,7 +327,7 @@ impl App {
 
 /// Dialogs a click outside closes; ones with typed text stay, so nothing typed is lost.
 fn closes_on_outside_click(d: &Dialog) -> bool {
-    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch { .. } | Dialog::AddColumn(_) | Dialog::Work(_))
+    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_))
 }
 
 #[cfg(test)]

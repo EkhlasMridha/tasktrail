@@ -25,6 +25,18 @@ pub struct Fetched {
     pub status: String,
 }
 
+/// A search result: only a card's header, so a search stays quick; the card itself is
+/// fetched once the user picks one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Hit {
+    pub code: String,
+    pub title: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub status: String,
+}
+
 /// A local task becoming a VivaOS story.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct NewStory {
@@ -35,6 +47,9 @@ pub struct NewStory {
 }
 
 const FETCH_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"story":{"type":"string"},"kind":{"type":"string","enum":["task","issue"]},"project":{"type":"string"},"status":{"type":"string"}},"required":["code","title","story","kind","project","status"]}"#;
+const SEARCH_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"project":{"type":"string"},"status":{"type":"string"}},"required":["code","title","project","status"]}}},"required":["items"]}"#;
+/// Most search results shown.
+pub const SEARCH_LIMIT: usize = 20;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"}},"required":["code"]}"#;
 
 /// Reads a card from VivaOS.
@@ -60,6 +75,33 @@ pub fn fetch(claude: Command, dir: &Path, code: &str, project: Option<&str>, mod
         bail!("{code} came back without a title");
     }
     Ok(f)
+}
+
+/// Finds VivaOS cards by code or title words: their headers only.
+pub fn search(claude: Command, dir: &Path, query: &str, model: &str) -> Result<Vec<Hit>> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("type a code or some words of the title to search");
+    }
+    let prompt = format!(
+        "Find VivaOS cards whose code or title matches {query:?}. Use vivaos_list_items with project \"all\", \
+         statuses [\"all\"], kind \"all\", search set to the text and limit {SEARCH_LIMIT}. If that finds nothing and the \
+         text looks like a card code, look it up with vivaos_get_item (include [\"none\"]). Change nothing in VivaOS. \
+         Answer with the cards found (at most {SEARCH_LIMIT}), each with only its code, title, project and status; \
+         an empty list when none match."
+    );
+    let data = headless(claude, dir, &prompt, SEARCH_SCHEMA, &["mcp__vivaos__vivaos_list_items", "mcp__vivaos__vivaos_get_item"], model)?;
+    let items = data.get("items").cloned().unwrap_or(Value::Array(vec![]));
+    let mut hits: Vec<Hit> = serde_json::from_value(items).context("Claude's answer was not a list of cards")?;
+    for h in &mut hits {
+        h.code = h.code.trim().to_uppercase();
+        h.title = h.title.trim().to_string();
+    }
+    hits.retain(|h| crate::is_code(&h.code) && !h.title.is_empty());
+    let mut seen = std::collections::HashSet::new();
+    hits.retain(|h| seen.insert(h.code.clone()));
+    hits.truncate(SEARCH_LIMIT);
+    Ok(hits)
 }
 
 /// Creates the story in VivaOS: its new code.
@@ -162,6 +204,11 @@ mod tests {
         assert_eq!((f.code.as_str(), f.title.as_str(), f.kind.as_str()), ("ST-0050", "GRN filter", "task"));
         assert!(fetch(fake(&dir, card), &dir, "ST-0051", None, "").unwrap_err().to_string().contains("asked for ST-0051"));
         assert!(fetch(fake(&dir, card), &dir, "nope", None, "").is_err());
+        let found = r#"{"is_error":false,"result":"","structured_output":{"items":[{"code":"st-0050","title":"GRN filter","project":"Financfy","status":"To Do"},{"code":"ST-0050","title":"dup","project":"","status":""},{"code":"bad","title":"x","project":"","status":""}]}}"#;
+        let hits = search(fake(&dir, found), &dir, "grn", "").unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!((hits[0].code.as_str(), hits[0].title.as_str()), ("ST-0050", "GRN filter"));
+        assert!(search(fake(&dir, found), &dir, "  ", "").is_err());
         let made = r#"{"is_error":false,"result":"{\"code\":\"ST-0099\"}"}"#;
         let story = NewStory { project: "Financfy".into(), status: "To Do".into(), title: "t".into(), story: "s".into() };
         assert_eq!(create(fake(&dir, made), &dir, &story, "").unwrap(), "ST-0099");

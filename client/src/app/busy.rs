@@ -1,0 +1,93 @@
+//! Work in flight for one card, shown on its tile rather than in the status bar: a card
+//! loading from VivaOS, an agent starting, a workspace being made, Commit & log.
+
+use tasktrail_proto::{CardId, CardMeta, DaemonMsg, SessionInfo};
+
+use super::App;
+use crate::board::PendingTile;
+
+/// What ends a card's busy state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Until {
+    /// A session for the card starts (or is opened).
+    Session,
+    /// The card comes back with a tracker reference.
+    Tracker,
+    /// The workspace is ready.
+    WorkDone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Busy {
+    pub text: String,
+    pub until: Until,
+}
+
+impl App {
+    /// Shows `text` on the card's tile until `until` happens (or an error comes).
+    pub(super) fn set_busy(&mut self, card: &CardId, text: impl Into<String>, until: Until) {
+        self.busy.insert(card.clone(), Busy { text: text.into(), until });
+    }
+
+    /// A VivaOS card being loaded: a tile on Planning until it arrives.
+    pub(super) fn add_fetching(&mut self, code: String, title: String) {
+        self.fetching.retain(|t| t.code != code);
+        self.fetching.push(PendingTile { code, title });
+    }
+
+    /// The tile text of a card: its busy state, or its workspace being made.
+    pub fn busy_text(&self, card: &str) -> Option<String> {
+        if let Some(b) = self.busy.get(card) {
+            return Some(b.text.clone());
+        }
+        (self.setting_up.as_deref() == Some(card)).then(|| "setting up the workspace…".to_string())
+    }
+
+    /// Something on the board moves: spinners need frames.
+    pub fn animating(&self) -> bool {
+        !self.busy.is_empty()
+            || !self.fetching.is_empty()
+            || self.setting_up.is_some()
+            || self.sessions.iter().any(|s| s.card.is_some() && s.role.is_some() && s.status == tasktrail_proto::AgentStatus::Working)
+    }
+
+    /// Ends the busy states a daemon message answers.
+    pub(super) fn settle_busy(&mut self, msg: &DaemonMsg) {
+        match msg {
+            DaemonMsg::CardChanged { card, .. } => self.card_arrived(card),
+            DaemonMsg::SessionStarted { info } | DaemonMsg::SessionChanged { info } => self.session_for(info),
+            DaemonMsg::OpenSession { session } => {
+                if let Some(card) = self.sessions.iter().find(|s| s.id == *session).and_then(|s| s.card.clone()) {
+                    self.busy.retain(|c, b| !(*c == card && b.until == Until::Session));
+                }
+            }
+            DaemonMsg::WorkProgress { card, text, .. } => {
+                self.busy.insert(card.clone(), Busy { text: text.clone(), until: Until::WorkDone });
+            }
+            DaemonMsg::WorkDone { card, .. } => {
+                self.busy.retain(|c, b| !(c == card && b.until == Until::WorkDone));
+            }
+            DaemonMsg::FetchFailed { code, message, .. } => {
+                self.fetching.retain(|t| t.code != *code);
+                self.message = Some(format!("{code} couldn't be loaded: {message}"));
+            }
+            // An error can't say which card it was about: nothing waits on.
+            DaemonMsg::Error { .. } => self.busy.clear(),
+            _ => {}
+        }
+    }
+
+    fn card_arrived(&mut self, card: &CardMeta) {
+        let tags = card.tags();
+        self.fetching.retain(|t| !tags.contains(&t.code));
+        if card.tracker.is_some() {
+            self.busy.retain(|c, b| !(*c == card.id && b.until == Until::Tracker));
+        }
+    }
+
+    fn session_for(&mut self, info: &SessionInfo) {
+        if let Some(card) = &info.card {
+            self.busy.retain(|c, b| !(c == card && b.until == Until::Session));
+        }
+    }
+}

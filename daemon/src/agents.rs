@@ -31,6 +31,7 @@ impl Daemon {
                 })
             }
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
+            ClientMsg::SetCardBrief { project, card, brief } => self.set_card_brief(&project, &card, brief),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -83,6 +84,8 @@ impl Daemon {
                 (ws.worktree.clone(), prompt)
             }
         };
+        // The brief goes first, so the agent reads the story with it in mind.
+        let prompt = with_brief(meta.brief.as_deref(), global.default_brief_text(), prompt);
         let model = meta.models.get(&role).cloned().unwrap_or_else(|| match role {
             AgentRole::Planner => global.models.planner.clone(),
             AgentRole::Worker => global.models.worker.clone(),
@@ -113,6 +116,25 @@ impl Daemon {
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), record.model));
         self.save_agent(project, card, record)?;
         Ok(id)
+    }
+
+    /// The card's own brief; an empty one goes back to the default.
+    fn set_card_brief(&mut self, project: &str, card: &str, brief: Option<String>) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
+        let brief = brief.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        if c.brief == brief {
+            return Ok(());
+        }
+        c.brief = brief;
+        c.updated_at = now();
+        let meta = c.clone();
+        store.save_card(project, &meta)?;
+        let what = if meta.brief.is_some() { "agent brief set" } else { "agent brief cleared (the default applies)" };
+        timeline(&store, project, card, meta.updated_at, "brief", what);
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        Ok(())
     }
 
     /// Keeps the card's record for the role (one per role) and tells the windows.
@@ -263,6 +285,14 @@ impl Daemon {
     }
 }
 
+/// The card's brief (else the default one) before the agent's prompt.
+fn with_brief(own: Option<&str>, default: Option<&str>, prompt: String) -> String {
+    match own.filter(|b| !b.trim().is_empty()).or(default) {
+        Some(b) => format!("{}\n\n---\n\n{prompt}", b.trim()),
+        None => prompt,
+    }
+}
+
 fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     let story = dir.join("story.md");
     let plan = dir.join("plan.md");
@@ -293,4 +323,16 @@ fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: 
         brief = brief.display(),
         branch = ws.branch,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_brief;
+
+    #[test]
+    fn the_brief_comes_before_the_prompt() {
+        assert_eq!(with_brief(Some(" Keep the API. "), Some("default"), "Plan it.".into()), "Keep the API.\n\n---\n\nPlan it.");
+        assert_eq!(with_brief(Some("  "), Some("Be brief."), "Plan it.".into()), "Be brief.\n\n---\n\nPlan it.");
+        assert_eq!(with_brief(None, None, "Plan it.".into()), "Plan it.");
+    }
 }

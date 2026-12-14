@@ -25,12 +25,12 @@ const GHOST_COLUMN: u16 = 20;
 /// A minimized column: its borders and one letter per row.
 const MINIMIZED_COLUMN: u16 = 3;
 
-const DIM: Color = Color::Indexed(245);
-const ACCENT: Color = Color::Indexed(75);
-const SELECTED_BG: Color = Color::Indexed(238);
+pub(crate) const DIM: Color = Color::Indexed(245);
+pub(crate) const ACCENT: Color = Color::Indexed(75);
+pub(crate) const SELECTED_BG: Color = Color::Indexed(238);
 const BAR_BG: Color = Color::Indexed(236);
 const BAR_FG: Color = Color::Indexed(252);
-const FAINT: Color = Color::Indexed(240);
+pub(crate) const FAINT: Color = Color::Indexed(240);
 /// Key chips in the footer and the help.
 pub(crate) const KEY_BG: Color = Color::Indexed(239);
 const KEY_FG: Color = Color::Indexed(117);
@@ -99,8 +99,10 @@ fn header(app: &App, area: Rect, hits: &mut Hits) -> Line<'static> {
     }
 
     let mut right: Vec<Span<'static>> = Vec::new();
-    let working = app.sessions.iter().filter(|s| s.status == AgentStatus::Working).count();
-    let waiting = app.sessions.iter().filter(|s| s.status == AgentStatus::WaitingForInput).count();
+    // A card's agents show on its tile; the header counts only sessions of no card.
+    let loose = || app.sessions.iter().filter(|s| s.card.is_none());
+    let working = loose().filter(|s| s.status == AgentStatus::Working).count();
+    let waiting = loose().filter(|s| s.status == AgentStatus::WaitingForInput).count();
     if waiting > 0 {
         right.push(Span::styled(format!(" ? {waiting} waiting for you "), Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)));
         right.push(Span::raw(" "));
@@ -412,61 +414,29 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         frame.render_widget(Paragraph::new(lines).centered().wrap(Wrap { trim: true }).block(block), area);
         return;
     }
-    let width = area.width.saturating_sub(4) as usize;
-    let moving = app.moving.as_ref().map(|m| &m.card);
-    let items: Vec<ListItem> = col
-        .cards
-        .iter()
-        .map(|card| {
-            let id = Span::styled(format!("{} ", card.code), Style::default().fg(DIM));
-            // ▶ dev server running, ⎇ has a workspace; ⋯ being set up.
-            let (mark, mark_style) = if app.setting_up.as_ref() == Some(&card.id) {
-                ("⋯ ", Style::default().fg(Color::Yellow))
-            } else if card.running {
-                ("▶ ", Style::default().fg(Color::Green))
-            } else if card.workspace {
-                ("⎇ ", Style::default().fg(DIM))
-            } else {
-                ("", Style::default())
-            };
-            let port = match (card.running, card.port) {
-                (true, Some(p)) => format!(" :{p}"),
-                _ => String::new(),
-            };
-            // On a destination board the placement says more than the agent.
-            let badge = match &card.placement {
-                Some(p) => Some(placement_badge(p)),
-                None => card.agent.as_ref().map(|(role, status)| agent_badge(*role, status)),
-            };
-            let badge_len = badge.as_ref().map_or(0, |(t, _)| t.chars().count());
-            let used = card.code.chars().count() + 1 + mark.chars().count() + port.len() + badge_len;
-            let mut title = Span::raw(clip(&card.title, width.saturating_sub(used)));
-            if moving == Some(&card.id) {
-                title = title.style(Style::default().fg(Color::Yellow));
-            } else if card.placed_only {
-                title = title.style(Style::default().fg(DIM));
-            }
-            let mut spans = vec![id, Span::styled(mark, mark_style), title, Span::styled(port, Style::default().fg(Color::Green))];
-            if let Some((text, style)) = badge {
-                spans.push(Span::styled(text, style));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-    let mut state = ListState::default();
-    if selected {
-        state.select(Some(app.row(index)));
+    // Tiles: one card each, with its status on it (see tiles.rs).
+    let content = inner;
+    frame.render_widget(block.clone(), area);
+    let ctx = crate::tiles::TileCtx { app, col, index, focused: selected, color };
+    let (above, below) = crate::tiles::draw_tiles(frame, &ctx, content, hits);
+    if above + below > 0 && !target {
+        let mut more = Vec::new();
+        if above > 0 {
+            more.push(format!("↑ {above}"));
+        }
+        if below > 0 {
+            more.push(format!("↓ {below}"));
+        }
+        // On the bottom border, right of center.
+        let note = format!(" {} more ", more.join("  "));
+        let w = (note.chars().count() as u16).min(area.width.saturating_sub(4));
+        let at = Rect { x: area.right().saturating_sub(w + 2), y: area.bottom().saturating_sub(1), width: w, height: 1 };
+        frame.render_widget(Paragraph::new(note).style(Style::default().fg(DIM)), at);
     }
-    let list = List::new(items)
-        .block(block)
-        .highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
-        .highlight_symbol("▌");
-    frame.render_stateful_widget(list, area, &mut state);
-    hits.rows(inner, state.offset(), col.cards.len(), |row| Target::Card { col: index, row });
 }
 
 /// Shortens text to `max` characters with an ellipsis.
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_string();
     }
@@ -701,13 +671,13 @@ fn when(secs: u64) -> String {
 
 // --- dialogs ---------------------------------------------------------------------------
 
-fn centered(area: Rect, width: u16, height: u16) -> Rect {
+pub(crate) fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let [row] = Layout::vertical([Constraint::Length(height.min(area.height))]).flex(Flex::Center).areas(area);
     let [cell] = Layout::horizontal([Constraint::Length(width.min(area.width))]).flex(Flex::Center).areas(row);
     cell
 }
 
-fn dialog_block(title: &str) -> Block<'_> {
+pub(crate) fn dialog_block(title: &str) -> Block<'_> {
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -781,18 +751,8 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("Clean up")), rect);
         }
-        Dialog::Fetch { code } => {
-            let rect = centered(area, 50, 5);
-            hits.add(rect, Target::Dialog);
-            frame.render_widget(Clear, rect);
-            let block = dialog_block("Fetch a VivaOS card");
-            let inner = block.inner(rect);
-            frame.render_widget(block, rect);
-            let [label, line, _] = Layout::vertical([Constraint::Length(1); 3]).areas(inner);
-            frame.render_widget(Paragraph::new(" Code (like ST-0050)"), label);
-            frame.render_widget(Paragraph::new(format!(" {}", code.text())).bg(SELECTED_BG), line);
-            set_cursor(frame, line, 1 + code.cursor() as u16, 0);
-        }
+        Dialog::Fetch(f) => draw_fetch(frame, app, f, area, hits),
+        Dialog::Agent(f) => crate::agent_panel::draw(frame, app, f, area, hits),
         Dialog::StatusRule(f) => {
             let rules = app.status_rules.clone().unwrap_or_default();
             let loading = app.status_rules.is_none();
@@ -1096,8 +1056,80 @@ fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect, h
     frame.render_widget(Paragraph::new(foot_line), foot);
 }
 
+/// Searching VivaOS: the text and a Search button, then the headers found.
+fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::FetchForm, area: Rect, hits: &mut Hits) {
+    use tasktrail_client::app::tracker::FetchForm;
+    const SHOWN: usize = 10;
+    let found = f.hits.as_deref().unwrap_or_default();
+    let list_h = if found.is_empty() { 1 } else { found.len().min(SHOWN) as u16 };
+    let rect = centered(area, area.width.saturating_sub(8).clamp(40, 90), 5 + list_h + 2);
+    hits.add(rect, Target::Dialog);
+    frame.render_widget(Clear, rect);
+    let block = dialog_block("Find a VivaOS card");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [label, line, _, list, _] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(list_h), Constraint::Min(0)]).areas(inner);
+    frame.render_widget(Paragraph::new(" Code (like ST-0050) or words of the title").fg(DIM), label);
+
+    // The text, and the Search button at its end.
+    let button = if f.searching.is_some() { " Searching… " } else { " Search " };
+    let bw = button.chars().count() as u16;
+    let [text, _, btn] = Layout::horizontal([Constraint::Min(1), Constraint::Length(1), Constraint::Length(bw)]).areas(line);
+    hits.add(text, Target::Field { index: 0, step: 0 });
+    let w = text.width.saturating_sub(2) as usize;
+    let skip = f.query.cursor().saturating_sub(w);
+    let shown: String = f.query.text().chars().skip(skip).collect();
+    let text_bg = if f.in_list { Color::Reset } else { SELECTED_BG };
+    frame.render_widget(Paragraph::new(format!(" {shown}")).bg(text_bg), text);
+    let btn_style = if f.searching.is_some() { Style::default().fg(DIM).bg(KEY_BG) } else { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) };
+    frame.render_widget(Paragraph::new(button).style(btn_style), btn);
+    hits.add(btn, Target::Key(FetchForm::SEARCH));
+    if !f.in_list {
+        set_cursor(frame, text, 1 + (f.query.cursor() - skip) as u16, 0);
+    }
+
+    // What the search found: headers only.
+    if let Some(e) = &f.error {
+        frame.render_widget(Paragraph::new(format!(" {}", clip(e, list.width.saturating_sub(2) as usize))).fg(Color::Red), list);
+    } else if f.searching.is_some() && f.hits.is_none() {
+        frame.render_widget(Paragraph::new(" Searching VivaOS…").fg(DIM), list);
+    } else if f.hits.is_none() {
+        frame.render_widget(Paragraph::new(" Enter or Search looks for matching cards; only their titles load.").fg(DIM), list);
+    } else if found.is_empty() {
+        frame.render_widget(Paragraph::new(format!(" Nothing matches \"{}\".", f.searched)).fg(DIM), list);
+    } else {
+        let first = f.selected.saturating_sub(SHOWN - 1).min(found.len().saturating_sub(SHOWN));
+        let on_board = |code: &str| app.model().is_some_and(|m| m.cards.values().any(|c| c.tags().iter().any(|t| t == code)));
+        let width = list.width as usize;
+        let lines: Vec<Line> = found
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(SHOWN)
+            .map(|(i, h)| {
+                let picked = f.in_list && i == f.selected;
+                let base = if picked { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                let tail = if on_board(&h.code) { "on the board".to_string() } else { [h.project.as_str(), h.status.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ") };
+                let head = format!(" {:<9} ", h.code);
+                let room = width.saturating_sub(head.chars().count() + tail.chars().count() + 2);
+                let title = clip(&h.title, room);
+                let pad = room.saturating_sub(title.chars().count());
+                Line::from(vec![
+                    Span::styled(head, base.fg(ACCENT)),
+                    Span::styled(title, if on_board(&h.code) { base.fg(DIM) } else { base }),
+                    Span::styled(format!("{}{tail} ", " ".repeat(pad + 1)), base.fg(DIM)),
+                ])
+            })
+            .collect();
+        for i in 0..lines.len() {
+            hits.add(Rect { y: list.y + i as u16, height: 1, ..list }, Target::Row(first + i));
+        }
+        frame.render_widget(Paragraph::new(lines), list);
+    }
+}
+
 /// The ‹ › choice rows of a form drawn in `rect`: (line, where the ‹ is, the choice's width).
-fn choice_hits(hits: &mut Hits, rect: Rect, choices: &[(usize, u16, u16)]) {
+pub(crate) fn choice_hits(hits: &mut Hits, rect: Rect, choices: &[(usize, u16, u16)]) {
     let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
     for (i, &(line, x, w)) in choices.iter().enumerate() {
         hits.line(inner, line, Target::Field { index: i, step: 0 });
@@ -1151,24 +1183,6 @@ fn placement_badge(p: &Placement) -> (String, Style) {
     };
     let newer = if p.newer_commits { "+" } else { "" };
     (format!(" {text}{newer}"), Style::default().fg(color))
-}
-
-/// A short agent badge for a board row: role letter and status.
-fn agent_badge(role: AgentRole, status: &AgentStatus) -> (String, Style) {
-    let letter = match role {
-        AgentRole::Planner => 'P',
-        AgentRole::Worker => 'W',
-    };
-    let symbol = match status {
-        AgentStatus::Working => "●",
-        AgentStatus::WaitingForInput => "?",
-        AgentStatus::Idle => "○",
-        AgentStatus::Done | AgentStatus::Exited { code: 0 } => "✓",
-        AgentStatus::Failed | AgentStatus::Exited { .. } => "✗",
-        AgentStatus::Interrupted => "⏸",
-        AgentStatus::Queued => "…",
-    };
-    (format!(" {letter}{symbol}"), status_style(status))
 }
 
 fn status_style(status: &AgentStatus) -> Style {
@@ -1412,7 +1426,7 @@ fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str, hits: &mut Hi
     frame.render_widget(Paragraph::new(line), buttons);
 }
 
-fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
+pub(crate) fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
     if x < area.width && y < area.height {
         frame.set_cursor_position(Position { x: area.x + x, y: area.y + y });
     }
@@ -1592,7 +1606,9 @@ mod tests {
         });
         let s = screen(&app, 100, 12);
         assert!(s.contains("1. Planning") && s.contains("2. Work in Progress") && s.contains("3. financfy-dev dev"));
-        assert!(s.contains(&format!("{} Login page", c.id)));
+        // A tile: the id on its first line, the title under it.
+        let (x, y) = find(&s, &c.id);
+        assert_eq!(find(&s, "Login page"), (x, y + 1), "{s}");
 
         // Narrow window: the board scrolls to keep the selected column on screen.
         app.on_key(Key::plain(KeyCode::Right));
@@ -1792,7 +1808,8 @@ mod tests {
         });
         assert!(screen(&app, 100, 40).contains("waiting for you · May I?"));
         app.on_key(Key::plain(KeyCode::Esc));
-        assert!(screen(&app, 100, 12).contains("P?"));
+        let s = screen(&app, 100, 12);
+        assert!(s.contains("◆ Planner needs you") && s.contains("needs your answer · c opens it"), "on the tile itself:\n{s}");
     }
 
     #[test]
@@ -1827,12 +1844,66 @@ mod tests {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
         let s = screen(&app, 140, 12);
-        assert!(s.contains("Login page ⇡") && s.contains("Login page ⇄2"), "{s}");
+        assert!(s.contains("⇡ pushed") && s.contains("⇄2 conflicts"), "{s}");
         app.on_key(Key::plain(KeyCode::Enter));
         let card = p.cards[&c.id].clone();
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
         let s = screen(&app, 120, 40);
         assert!(s.contains("dev ✓ develop → staging ⇄ main") && s.contains("conflicts (2)") && s.contains("R resolve"), "{s}");
+    }
+
+    #[test]
+    fn tiles_show_their_own_status_and_the_run_panel() {
+        use tasktrail_client::app::agents::AgentForm;
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+        });
+        let c = p.create_card("Login page with a remember-me box and a forgotten password link", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default(), profiles: vec![] });
+
+        // c: the Run agent panel, with buttons that act as their keys.
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        let (s, hits) = drawn(&app, 110, 30);
+        assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("guidance the agent reads first"), "{s}");
+        let (x, y) = find(&s, "▶ Run the Planner");
+        assert_eq!(hits.at(x + 1, y).map(|(_, t)| t), Some(Target::Key(AgentForm::RUN)), "{s}");
+        let (x, y) = find(&s, "Save as template");
+        assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Key(AgentForm::SAVE_TEMPLATE)), "{s}");
+
+        // Running: the tile says so; nothing in the status bar.
+        app.on_key(Key::plain(KeyCode::Enter));
+        let s = screen(&app, 110, 14);
+        assert!(s.contains("starting the Planner…") && s.contains("Login page with a"), "{s}");
+        app.on_daemon(DaemonMsg::SessionChanged {
+            info: SessionInfo {
+                id: "s1".into(),
+                title: "p".into(),
+                status: AgentStatus::Working,
+                last_event: Some("Read src/login.rs".into()),
+                claude_session_id: None,
+                card: Some(c.id.clone()),
+                role: Some(AgentRole::Planner),
+            },
+        });
+        assert!(app.animating());
+        let s = screen(&app, 110, 14);
+        assert!(s.contains("↳ Read src/login.rs") && s.contains(" Planner") && !s.contains("starting the"), "{s}");
+
+        // A VivaOS card being loaded is a tile of its own.
+        app.fetching.push(tasktrail_client::board::PendingTile { code: "ST-0050".into(), title: "GRN filter".into() });
+        let s = screen(&app, 110, 16);
+        assert!(s.contains("ST-0050") && s.contains("loading") && s.contains("reading the story from VivaOS"), "{s}");
     }
 
     #[test]
@@ -1857,7 +1928,7 @@ mod tests {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
         let s = screen(&app, 120, 20);
-        assert!(s.contains("ST-0099 Login page") && !s.contains("NV-0A1B2C"), "{s}");
+        assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
 
         app.col = 2;
         app.on_key(Key::plain(KeyCode::Char('v')));
@@ -1868,6 +1939,22 @@ mod tests {
         let s = screen(&app, 120, 24);
         assert!(s.contains("When work lands on dev") && s.contains("‹ Financfy ›") && s.contains("‹ Test ready-Dev ›"), "{s}");
         assert!(s.contains("‹ (leave it) ›") && s.contains("‹ yes ›") && s.contains("mainBranches.app.dev"), "{s}");
+
+        // Finding a card: the Search button, then the headers found, each one a click.
+        app.on_key(Key::plain(KeyCode::Esc));
+        app.on_key(Key::plain(KeyCode::Char('i')));
+        app.on_paste("login".into());
+        let (s, hits) = drawn(&app, 120, 30);
+        let (x, y) = find(&s, " Search ");
+        assert_eq!(hits.at(x + 2, y).map(|(_, t)| t), Some(Target::Key(tasktrail_client::app::tracker::FetchForm::SEARCH)), "{s}");
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert!(screen(&app, 120, 30).contains("Searching…"));
+        let hit = |code: &str, title: &str| tasktrail_proto::CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into() };
+        app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "login".into(), result: Ok(vec![hit("ST-0099", "Login page"), hit("ST-0100", "Login form")]) });
+        let (s, hits) = drawn(&app, 120, 30);
+        assert!(s.contains("on the board") && s.contains("Financfy · To Do"), "{s}");
+        let (x, y) = find(&s, "ST-0100");
+        assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Row(1)), "{s}");
     }
 
     #[test]

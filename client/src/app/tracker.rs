@@ -1,15 +1,36 @@
 //! The VivaOS adapter in the client (build step 9): fetching a card, a destination
 //! branch's status rule, making a local task a VivaOS task, and "Commit & log".
 
-use tasktrail_proto::{Adapter, BoardKind, CardId, ClientMsg, DaemonMsg, StatusRule, StatusRules};
+use tasktrail_proto::{Adapter, BoardKind, CardHit, CardId, ClientMsg, DaemonMsg, StatusRule, StatusRules};
 
 use super::{App, Dialog, Effect};
-use crate::keys::{Key, KeyCode};
+use crate::keys::{Key, KeyCode, Mods};
 use crate::text::TextInput;
 
 /// "Leave it" and "only comment", before a project's statuses.
 pub const NO_MOVE: &str = "(leave it)";
 pub const COMMENT: &str = "comment";
+
+/// Finding a VivaOS card (`i`): a search shows only the cards' headers; the one picked
+/// is then fetched in full.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchForm {
+    pub query: TextInput,
+    /// The search running now, by its text.
+    pub searching: Option<String>,
+    /// The headers found for `searched` (None: no search yet).
+    pub hits: Option<Vec<CardHit>>,
+    pub searched: String,
+    pub error: Option<String>,
+    pub selected: usize,
+    /// The keys go to the result list, not the text.
+    pub in_list: bool,
+}
+
+impl FetchForm {
+    /// The key the Search button presses (Enter searches too while typing).
+    pub const SEARCH: Key = Key { code: KeyCode::Enter, mods: Mods { ctrl: true, alt: false, shift: false } };
+}
 
 /// Editing one destination branch's status rule (`v` on its board).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +81,7 @@ impl App {
     /// `i` on the board: a card from VivaOS.
     pub(super) fn open_fetch(&mut self) {
         if self.vivaos_project() {
-            self.dialog = Some(Dialog::Fetch { code: TextInput::default() });
+            self.dialog = Some(Dialog::Fetch(Box::default()));
         }
     }
 
@@ -108,17 +129,92 @@ impl App {
         }
         let project = m.meta.id.clone();
         let (cols, rows) = self.term_area;
-        self.message = Some(format!("{card}: Commit & log…"));
+        self.set_busy(&card, "Commit & log…", super::busy::Until::Session);
         vec![Effect::Send(ClientMsg::CommitAndLog { project, card, cols, rows })]
     }
 
     pub(super) fn on_tracker_daemon(&mut self, msg: DaemonMsg) {
-        if let DaemonMsg::StatusRules { project, rules } = msg {
-            if self.project_id().as_deref() == Some(project.as_str()) {
+        let open = self.project_id();
+        match msg {
+            DaemonMsg::StatusRules { project, rules } if open.as_deref() == Some(project.as_str()) => {
                 self.status_rules = Some(rules);
                 self.fill_forms();
             }
+            DaemonMsg::SearchResults { project, query, result } if open.as_deref() == Some(project.as_str()) => {
+                let Some(Dialog::Fetch(f)) = &mut self.dialog else { return };
+                // Only the latest search counts.
+                if f.searching.as_deref() != Some(query.as_str()) {
+                    return;
+                }
+                f.searching = None;
+                f.searched = query;
+                f.selected = 0;
+                match result {
+                    Ok(hits) => {
+                        f.in_list = !hits.is_empty();
+                        f.hits = Some(hits);
+                        f.error = None;
+                    }
+                    Err(e) => {
+                        f.in_list = false;
+                        f.hits = None;
+                        f.error = Some(e);
+                    }
+                }
+            }
+            _ => {}
         }
+    }
+
+    fn on_key_fetch(&mut self, key: Key, project: String) -> Vec<Effect> {
+        let Some(Dialog::Fetch(f)) = self.dialog.as_mut() else { return vec![] };
+        let found = f.hits.as_ref().map_or(0, |h| h.len());
+        match key.code {
+            KeyCode::Esc => self.dialog = None,
+            KeyCode::Enter if f.in_list && key != FetchForm::SEARCH => {
+                let Some(hit) = f.hits.as_ref().and_then(|h| h.get(f.selected)).cloned() else { return vec![] };
+                if let Some(c) = self.model().and_then(|m| m.cards.values().find(|c| c.tags().contains(&hit.code))) {
+                    self.message = Some(format!("{} is already on the board ({})", hit.code, c.title));
+                    return vec![];
+                }
+                self.dialog = None;
+                // Its tile on Planning shows it loading.
+                self.add_fetching(hit.code.clone(), hit.title);
+                return vec![Effect::Send(ClientMsg::FetchCard { project, code: hit.code })];
+            }
+            KeyCode::Enter => {
+                let query = f.query.text().trim().to_string();
+                if query.is_empty() || f.searching.is_some() {
+                    return vec![];
+                }
+                f.searching = Some(query.clone());
+                f.error = None;
+                f.in_list = false;
+                return vec![Effect::Send(ClientMsg::SearchCards { project, query })];
+            }
+            KeyCode::Down | KeyCode::Tab if found > 0 => {
+                if f.in_list {
+                    f.selected = (f.selected + 1).min(found - 1);
+                } else {
+                    f.in_list = true;
+                }
+            }
+            KeyCode::Up | KeyCode::BackTab if f.in_list => {
+                if f.selected == 0 {
+                    f.in_list = false;
+                } else {
+                    f.selected -= 1;
+                }
+            }
+            KeyCode::Home if f.in_list => f.selected = 0,
+            KeyCode::End if f.in_list => f.selected = found.saturating_sub(1),
+            _ => {
+                if f.query.on_key(&key) {
+                    f.in_list = false;
+                }
+            }
+        }
+        vec![]
     }
 
     /// Puts the loaded rules into an open form.
@@ -148,21 +244,7 @@ impl App {
         let rules = self.status_rules.clone().unwrap_or_default();
         let Some(project) = self.project_id() else { return vec![] };
         match self.dialog.as_mut() {
-            Some(Dialog::Fetch { code }) => match key.code {
-                KeyCode::Esc => self.dialog = None,
-                KeyCode::Enter => {
-                    let code = code.text().trim().to_uppercase();
-                    if code.is_empty() {
-                        return vec![];
-                    }
-                    self.dialog = None;
-                    self.message = Some(format!("Fetching {code} from VivaOS…"));
-                    return vec![Effect::Send(ClientMsg::FetchCard { project, code })];
-                }
-                _ => {
-                    code.on_key(&key);
-                }
-            },
+            Some(Dialog::Fetch(_)) => return self.on_key_fetch(key, project),
             Some(Dialog::StatusRule(f)) => {
                 let n = rules.projects.len().max(1);
                 let step = |v: &mut usize, len: usize, d: isize| *v = (*v as isize + d).rem_euclid(len.max(1) as isize) as usize;
@@ -229,7 +311,7 @@ impl App {
                         };
                         let card = f.card.clone();
                         self.dialog = None;
-                        self.message = Some(format!("Creating {card} in VivaOS ({tracker_project}, {status})…"));
+                        self.set_busy(&card, format!("creating it in VivaOS ({tracker_project})…"), super::busy::Until::Tracker);
                         return vec![Effect::Send(ClientMsg::MakeTrackerTask { project, card, tracker_project, status })];
                     }
                     _ => {}
@@ -294,9 +376,34 @@ mod tests {
     fn fetches_and_makes_vivaos_tasks() {
         let (mut app, p) = vivaos_app();
         app.on_key(Key::plain(KeyCode::Char('i')));
-        app.on_paste("st-0050".into());
+        app.on_paste("grn".into());
         let effects = app.on_key(Key::plain(KeyCode::Enter));
-        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::FetchCard { code, .. })] if code == "ST-0050"), "{effects:?}");
+        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::SearchCards { query, .. })] if query == "grn"), "{effects:?}");
+        assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty(), "one search at a time");
+        let hit = |code: &str, title: &str| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into() };
+        let hits = vec![hit("ST-0050", "GRN filter"), hit("ST-0051", "GRN export")];
+        app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "old".into(), result: Ok(vec![]) });
+        assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.searching.is_some()), "an older search is ignored");
+        app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "grn".into(), result: Ok(hits) });
+        app.on_key(Key::plain(KeyCode::Down));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::FetchCard { code, .. })] if code == "ST-0051"), "only the picked card loads in full: {effects:?}");
+        assert!(app.dialog.is_none());
+        // It shows as a loading tile on Planning until it arrives or fails.
+        assert_eq!(app.columns()[0].pending.iter().map(|t| t.code.as_str()).collect::<Vec<_>>(), ["ST-0051"]);
+        app.on_daemon(DaemonMsg::FetchFailed { project: "p".into(), code: "ST-0051".into(), message: "signed out".into() });
+        assert!(app.columns()[0].pending.is_empty());
+        assert!(app.message.as_deref().unwrap().contains("signed out"));
+
+        // Typing goes back to the text; the Search button searches from the list too.
+        app.on_key(Key::plain(KeyCode::Char('i')));
+        app.on_paste("x".into());
+        app.on_key(Key::plain(KeyCode::Enter));
+        app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "x".into(), result: Ok(vec![hit("ST-0001", "X")]) });
+        assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.in_list));
+        let effects = app.on_key(FetchForm::SEARCH);
+        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::SearchCards { .. })]), "{effects:?}");
+        app.dialog = None;
 
         let card = p.boards[0].card_ids[0].clone();
         app.card = Some(super::super::CardView { id: card.clone(), ..Default::default() });

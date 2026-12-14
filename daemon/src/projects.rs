@@ -63,7 +63,8 @@ impl Daemon {
                 self.on_linked_message(client, msg);
                 Ok(())
             }
-            msg @ (ClientMsg::FetchCard { .. }
+            msg @ (ClientMsg::SearchCards { .. }
+            | ClientMsg::FetchCard { .. }
             | ClientMsg::MakeTrackerTask { .. }
             | ClientMsg::CommitAndLog { .. }
             | ClientMsg::GetStatusRules { .. }
@@ -71,7 +72,7 @@ impl Daemon {
                 self.on_tracker_message(client, msg);
                 Ok(())
             }
-            msg @ (ClientMsg::StartAgent { .. } | ClientMsg::SetCardModel { .. }) => {
+            msg @ (ClientMsg::StartAgent { .. } | ClientMsg::SetCardModel { .. } | ClientMsg::SetCardBrief { .. }) => {
                 self.on_agent_message(client, msg);
                 Ok(())
             }

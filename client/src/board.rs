@@ -36,6 +36,16 @@ pub struct Column {
     pub total: usize,
     /// Drawn as a thin strip; its cards can't be selected until it opens again.
     pub minimized: bool,
+    /// Cards on their way to this column (VivaOS cards being loaded): drawn as tiles
+    /// after the cards, not selectable.
+    pub pending: Vec<PendingTile>,
+}
+
+/// A card still loading, shown as a tile until it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingTile {
+    pub code: String,
+    pub title: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +65,16 @@ pub struct CardRow {
     pub placement: Option<tasktrail_proto::Placement>,
     /// The card lives on another board and is only placed here.
     pub placed_only: bool,
+    /// The task's branch, once it has a workspace.
+    pub branch: Option<String>,
+    /// It is a tracker issue (not a task).
+    pub issue: bool,
+    /// The card has its own agent brief.
+    pub brief: bool,
+    /// Something the front end is doing for this card right now ("starting the Planner").
+    pub busy: Option<String>,
+    /// What its live agent did last ("Edit src/main.rs").
+    pub activity: Option<String>,
 }
 
 impl ProjectModel {
@@ -103,6 +123,11 @@ impl ProjectModel {
                         agent: c.agents.last().map(|a| (a.role, a.status.clone())),
                         placement: branch.and_then(|br| c.placement(br).cloned()),
                         placed_only: !b.card_ids.contains(&c.id),
+                        branch: c.workspace.as_ref().map(|w| w.branch.clone()),
+                        issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
+                        brief: c.brief.as_deref().is_some_and(|b| !b.trim().is_empty()),
+                        busy: None,
+                        activity: None,
                     })
                     .collect();
                 Column {
@@ -121,6 +146,7 @@ impl ProjectModel {
                     cards,
                     total,
                     minimized: b.minimized,
+                    pending: Vec::new(),
                 }
             })
             .collect()

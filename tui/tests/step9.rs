@@ -167,7 +167,8 @@ fn vivaos_adapter() {
         assert!(calls("viva-calls.txt").contains("classify ST-0050 Financfy"), "{}", calls("viva-calls.txt"));
         assert!(calls("claude-calls.txt").contains("mcp__vivaos__vivaos_get_item"));
         c.link.send(ClientMsg::FetchCard { project: p.clone(), code: "ST-0050".into() });
-        next(&mut c, "error: already there", |m| matches!(m, DaemonMsg::Error { message } if message.contains("already on the board"))).await;
+        // Said for that code, so its loading tile can go.
+        next(&mut c, "already there", |m| matches!(m, DaemonMsg::FetchFailed { code, message, .. } if code == "ST-0050" && message.contains("already on the board"))).await;
 
         // Status rules: saved, then a bad one refused with the old file kept.
         c.link.send(ClientMsg::GetStatusRules { project: p.clone() });

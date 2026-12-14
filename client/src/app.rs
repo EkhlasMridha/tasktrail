@@ -10,7 +10,8 @@ use tasktrail_proto::{
 };
 
 mod settings_screen;
-mod agents;
+pub mod agents;
+pub mod busy;
 mod merges;
 mod filters;
 pub mod linked;
@@ -106,12 +107,14 @@ pub enum Dialog {
     AlsoOpen { card: CardId, group: String, options: Vec<linked::AlsoOption>, index: usize },
     /// What cleaning up a card does (`D`); `blocked` stops it.
     Cleanup { card: CardId, steps: Vec<String>, blocked: Vec<String> },
-    /// A VivaOS card's code to fetch (`i`).
-    Fetch { code: TextInput },
+    /// Searching VivaOS for a card to fetch (`i`).
+    Fetch(Box<tracker::FetchForm>),
     /// A destination branch's VivaOS status rule (`v`).
     StatusRule(Box<tracker::RuleForm>),
     /// Making a local task a VivaOS story (`T`).
     MakeTask(Box<tracker::MakeTaskForm>),
+    /// Running a card's agent: role, model and brief (`c`, `p`).
+    Agent(Box<agents::AgentForm>),
     /// A merge would bring other tasks' commits: the whole branch (0) or only the task's own (1).
     MergeChoice {
         card: CardId,
@@ -180,6 +183,10 @@ pub struct App {
     pub config: Option<ConfigView>,
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
+    /// Work in flight per card, shown on its tile.
+    pub busy: std::collections::HashMap<CardId, busy::Busy>,
+    /// VivaOS cards being loaded onto Planning.
+    pub fetching: Vec<crate::board::PendingTile>,
     pub settings: SettingsView,
     /// The built-in conflict resolver, while it is open.
     pub resolver: Option<Box<ResolverView>>,
@@ -234,7 +241,12 @@ impl App {
             row.running = self.dev_session(&row.id).is_some();
             if let Some(s) = self.agent_sessions(&row.id).last() {
                 row.agent = Some((s.role.expect("agent"), s.status.clone()));
+                row.activity = s.last_event.clone();
             }
+            row.busy = self.busy_text(&row.id);
+        }
+        if let Some(planning) = cols.iter_mut().find(|c| c.kind == ColumnKind::Planning) {
+            planning.pending = self.fetching.clone();
         }
         cols
     }
@@ -270,6 +282,7 @@ impl App {
     /// changed (the front end redraws only then).
     pub fn on_daemon(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
         let mut effects = Vec::new();
+        self.settle_busy(&msg);
         match msg {
             DaemonMsg::Welcome { pid, .. } => self.daemon_pid = Some(pid),
 
@@ -387,7 +400,8 @@ impl App {
                     }
                 }
             }
-            DaemonMsg::WorkProgress { card, text, .. } => self.message = Some(format!("{card}: {text}")),
+            // Shown on the card's tile.
+            DaemonMsg::WorkProgress { .. } => {}
             DaemonMsg::WorkDone { card, notes, .. } => {
                 self.setting_up = None;
                 let ws = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.clone());
@@ -404,7 +418,8 @@ impl App {
             }
             DaemonMsg::Notice { text } => self.message = Some(text),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
-            msg @ DaemonMsg::StatusRules { .. } => self.on_tracker_daemon(msg),
+            msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. }) => self.on_tracker_daemon(msg),
+            DaemonMsg::FetchFailed { .. } => {}
             msg @ DaemonMsg::CleanupPlan { .. } => self.on_linked_daemon(msg),
             DaemonMsg::MergeChoice { project, card, board, branch, own, other } => {
                 if self.project_id().as_deref() == Some(project.as_str()) {
@@ -577,7 +592,12 @@ impl App {
             }
             KeyCode::Char('c') => {
                 if let Some(card) = self.selected_card() {
-                    return self.open_agent(card);
+                    return self.agent_key(card);
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(card) = self.selected_card() {
+                    return self.open_agent_panel(card, agents::PANEL_BRIEF);
                 }
             }
             KeyCode::Char('/') => self.filtering = true,
@@ -737,7 +757,13 @@ impl App {
             KeyCode::Char('c') => {
                 if let Some(view) = &self.card {
                     let id = view.id.clone();
-                    return self.open_agent(id);
+                    return self.agent_key(id);
+                }
+            }
+            KeyCode::Char('p') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_agent_panel(id, agents::PANEL_BRIEF);
                 }
             }
             KeyCode::Char('M') => {
@@ -856,18 +882,21 @@ impl App {
         if matches!(self.dialog, Some(Dialog::PickModel { .. })) {
             return self.on_key_model_dialog(key);
         }
+        if matches!(self.dialog, Some(Dialog::Agent(_))) {
+            return self.on_key_agent_panel(key);
+        }
         if matches!(self.dialog, Some(Dialog::MergeChoice { .. })) {
             return self.on_key_merge_choice(key);
         }
         if matches!(self.dialog, Some(Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. })) {
             return self.on_key_linked_dialog(key);
         }
-        if matches!(self.dialog, Some(Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_))) {
+        if matches!(self.dialog, Some(Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_))) {
             return self.on_key_tracker_dialog(key);
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch { .. } | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -992,7 +1021,18 @@ impl App {
             Some(Dialog::AddColumn(form)) => {
                 form.input_mut().insert_str(&text.replace(['\r', '\n'], " "));
             }
-            Some(Dialog::Fetch { code }) => code.insert_str(text.trim()),
+            Some(Dialog::Fetch(f)) => {
+                f.query.insert_str(text.trim());
+                f.in_list = false;
+            }
+            Some(Dialog::Agent(f)) => match &mut f.naming {
+                Some(name) => name.insert_str(&text.replace(['\r', '\n'], " ")),
+                None => {
+                    f.field = agents::PANEL_BRIEF;
+                    f.brief.insert_str(&text);
+                    f.template = None;
+                }
+            },
             Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
             _ if self.filtering => {
                 self.filter.insert_str(&text);
@@ -1154,9 +1194,14 @@ impl App {
             Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
             Some(Dialog::Cleanup { blocked, .. }) if blocked.is_empty() => return "y clean up · any other key cancels",
             Some(Dialog::Cleanup { .. }) => return "fix what stops it first · any key closes",
-            Some(Dialog::Fetch { .. }) => return "type the VivaOS code (ST-0050) · Enter fetch · Esc cancel",
+            Some(Dialog::Fetch(f)) if f.in_list => return "↑↓ choose · Enter or click load the card · type to change the search · Esc cancel",
+            Some(Dialog::Fetch(_)) => return "type a code (ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
+            Some(Dialog::Agent(f)) if f.naming.is_some() => return "type the template's name · Enter save · Esc back",
+            Some(Dialog::Agent(f)) if f.field == agents::PANEL_BRIEF => return "type the brief · Tab next · Ctrl+R run · Ctrl+S save · Ctrl+T save as template · Esc cancel",
+            Some(Dialog::Agent(f)) if f.field == agents::PANEL_TEMPLATE => return "←→ choose a saved brief · Ctrl+D default for every card · Del remove · Enter run · Tab brief · Esc cancel",
+            Some(Dialog::Agent(_)) => return "←→ model · ↑↓ field · Enter run · Tab next · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
                     crate::work::WorkTab::New => "Tab existing branch · ↑↓ field · ←→ choose · Enter create · Esc cancel",
@@ -1174,7 +1219,7 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · Esc board · q quit",
-            Screen::Card => "c agent · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R resolve · E editor · C commit · X cancel merge · Esc back",
+            Screen::Card => "c agent · p brief · M model · e edit · m move · w branch · r run · x stop · o browser · v editor · l dev output · R resolve · E editor · C commit · X cancel merge · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1182,7 +1227,7 @@ impl App {
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move · Enter open · n new task · e edit · m move card · b add column · z minimize · / filter · c agent · s settings · ? help · q quit"
+                    "←→↑↓ move · Enter open · n new task · c agent · p brief · e edit · m move card · b add column · z minimize · / filter · s settings · ? help · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
                     "i set up this repo · s settings · a agent sessions · q quit"
@@ -1224,7 +1269,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Branches & agents", &[
         ("w", "the card's branch and worktree (moving to Work in Progress asks too)"),
-        ("c", "the card's agent: Planner on Planning, Worker after (starts, resumes or opens it)"),
+        ("c", "the card's agent: opens it when it runs, else the Run agent panel (role, model, brief; Enter runs)"),
+        ("p", "the card's agent brief: guidance the agent starts with, before the story; save it as a template (Ctrl+T), make one the default for every card (Ctrl+D)"),
         ("M  (card)", "the model of the card's agent; it becomes the role's default"),
         ("r / x  (card)", "run / stop the task's dev server"),
         ("o / v / l  (card)", "open it in the browser / the editor / show the dev server's output"),
@@ -1248,7 +1294,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("F", "fetch, then check which branches each task is in (pushed, found)"),
     ]),
     ("VivaOS", &[
-        ("i", "fetch a card by its code onto Planning"),
+        ("i", "search VivaOS by code or title, then load the card you pick onto Planning"),
         ("v  (destination column)", "the status cards move to when work lands here"),
         ("T  (card)", "make the local task a VivaOS story"),
     ]),

@@ -1,0 +1,287 @@
+//! Card tiles on the board: a few lines per card, each saying what the card is and what
+//! is happening to it right now (loading, an agent at work, waiting for you, merged),
+//! so nothing about one card has to be read from the status bar.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use ratatui::Frame;
+use tasktrail_client::app::App;
+use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingTile};
+use tasktrail_client::mouse::Target;
+use tasktrail_proto::{AgentRole, AgentStatus, Placement, PlacementState};
+
+use crate::hits::Hits;
+use crate::ui::{clip, ACCENT, DIM, FAINT, SELECTED_BG};
+
+/// Braille spinner, one frame per 100 ms.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// Title lines a tile shows before it clips.
+const TITLE_LINES: usize = 2;
+
+pub fn spinner() -> &'static str {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    SPINNER[(ms / 100) as usize % SPINNER.len()]
+}
+
+/// What the tiles of a column need from the board.
+pub struct TileCtx<'a> {
+    pub app: &'a App,
+    pub col: &'a Column,
+    pub index: usize,
+    /// The column has the keyboard (its selected tile is highlighted).
+    pub focused: bool,
+    pub color: Color,
+}
+
+/// Draws the column's tiles in `inner`, keeping the selected one in view. Returns how many
+/// tiles are hidden above and below.
+pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits) -> (usize, usize) {
+    let width = inner.width as usize;
+    let selected = ctx.app.row(ctx.index).min(ctx.col.cards.len().saturating_sub(1));
+    let mut tiles: Vec<Vec<Line>> = ctx.col.cards.iter().enumerate().map(|(i, c)| card_tile(ctx, c, width, ctx.focused && i == selected)).collect();
+    let cards = tiles.len();
+    tiles.extend(ctx.col.pending.iter().map(|p| pending_tile(p, width)));
+    // Each tile, then a blank line between tiles.
+    let height = |i: usize| tiles[i].len() + usize::from(i + 1 < tiles.len());
+    let room = inner.height as usize;
+    let mut first = 0;
+    while first < selected && (first..=selected).map(height).sum::<usize>() > room {
+        first += 1;
+    }
+    let mut y = 0usize;
+    let mut last = first;
+    for (i, lines) in tiles.iter().enumerate().skip(first) {
+        if y >= room {
+            break;
+        }
+        let shown = lines.len().min(room - y);
+        let rect = Rect { x: inner.x, y: inner.y + y as u16, width: inner.width, height: shown as u16 };
+        frame.render_widget(Paragraph::new(lines[..shown].to_vec()), rect);
+        if i < cards {
+            hits.add(rect, Target::Card { col: ctx.index, row: i });
+        }
+        y += height(i);
+        last = i + 1;
+    }
+    (first, tiles.len() - last)
+}
+
+fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> Vec<Line<'static>> {
+    let moving = ctx.app.moving.as_ref().is_some_and(|m| m.card == card.id);
+    let bg = if selected { Style::default().bg(SELECTED_BG) } else { Style::default() };
+    let bar = Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color));
+    // The bar and a space on the left, a margin on the right.
+    let inner = width.saturating_sub(3);
+
+    // 1: the code (and issue), the status on the right.
+    let (status, status_style) = status_chip(card, inner.saturating_sub(card.code.chars().count() + 2));
+    let code_style = if card.placed_only { bg.fg(DIM) } else { bg.fg(ACCENT).add_modifier(Modifier::BOLD) };
+    let mut left = vec![Span::styled(card.code.clone(), code_style)];
+    if card.issue {
+        left.push(Span::styled(" issue", bg.fg(Color::LightRed)));
+    }
+    let mut lines = vec![row(bar.clone(), left, Some((status, status_style.patch(bg))), inner, bg)];
+
+    // 2-3: the title, wrapped.
+    let title_style = if moving {
+        bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)
+    } else if card.placed_only {
+        bg.fg(DIM)
+    } else if selected {
+        bg.fg(Color::White).add_modifier(Modifier::BOLD)
+    } else {
+        bg.fg(Color::Indexed(252))
+    };
+    for text in wrap(&card.title, inner, TITLE_LINES) {
+        lines.push(row(bar.clone(), vec![Span::styled(text, title_style)], None, inner, bg));
+    }
+
+    // 4: what is going on, or where the work is.
+    if let Some(context) = context_line(ctx, card, selected, bg) {
+        lines.push(row(bar, context, None, inner, bg));
+    }
+    lines
+}
+
+/// The tile's last line: work in flight, the agent's latest step, or the workspace.
+fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Option<Vec<Span<'static>>> {
+    let dim = bg.fg(DIM);
+    if let Some(busy) = &card.busy {
+        return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled(busy.clone(), bg.fg(Color::Yellow))]);
+    }
+    match &card.agent {
+        Some((_, AgentStatus::WaitingForInput)) => {
+            return Some(vec![Span::styled("needs your answer · ", bg.fg(Color::Yellow)), Span::styled("c", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
+        }
+        Some((_, AgentStatus::Working)) => {
+            if let Some(a) = &card.activity {
+                return Some(vec![Span::styled("↳ ", dim), Span::styled(a.clone(), dim)]);
+            }
+        }
+        _ => {}
+    }
+    let mut parts: Vec<Span> = Vec::new();
+    let mut push = |s: Span<'static>| {
+        if !parts.is_empty() {
+            parts.push(Span::styled(" · ", bg.fg(FAINT)));
+        }
+        parts.push(s);
+    };
+    if let Some(b) = &card.branch {
+        push(Span::styled(format!("⎇ {b}"), dim));
+    }
+    if card.running {
+        push(Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green)));
+    }
+    if card.brief {
+        push(Span::styled("✎ brief", dim));
+    }
+    // The next step, on the selected card that has no agent yet.
+    if parts.is_empty() && selected && card.agent.is_none() && ctx.col.kind == ColumnKind::Planning {
+        let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
+        return Some(vec![Span::styled("c", key), Span::styled(" run Planner · ", bg.fg(FAINT)), Span::styled("p", key), Span::styled(" brief", bg.fg(FAINT))]);
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// The status at the right of the first line: a merge, else work in flight, else the agent.
+/// `room` is what the line has left after the code; short forms when the words don't fit.
+fn status_chip(card: &CardRow, room: usize) -> (String, Style) {
+    let full = chip(card, false);
+    if full.0.chars().count() <= room {
+        full
+    } else {
+        chip(card, true)
+    }
+}
+
+fn chip(card: &CardRow, short: bool) -> (String, Style) {
+    if let Some(p) = &card.placement {
+        return placement_chip(p, short);
+    }
+    if card.busy.is_some() {
+        return (spinner().to_string(), Style::default().fg(Color::Yellow));
+    }
+    let Some((role, status)) = &card.agent else { return (String::new(), Style::default()) };
+    let who = if short {
+        match role {
+            AgentRole::Planner => "P",
+            AgentRole::Worker => "W",
+        }
+    } else {
+        role.name()
+    };
+    let (symbol, what, style) = match status {
+        AgentStatus::Working => (spinner(), "", Style::default().fg(Color::Green)),
+        AgentStatus::WaitingForInput => ("◆", "needs you", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        AgentStatus::Idle => ("○", "idle", Style::default().fg(DIM)),
+        AgentStatus::Done | AgentStatus::Exited { code: 0 } => ("✓", "done", Style::default().fg(Color::Cyan)),
+        AgentStatus::Failed | AgentStatus::Exited { .. } => ("✗", "failed", Style::default().fg(Color::Red)),
+        AgentStatus::Interrupted => ("⏸", "stopped", Style::default().fg(Color::Red)),
+        AgentStatus::Queued => ("…", "queued", Style::default().fg(DIM)),
+    };
+    let text = if short || what.is_empty() { format!("{symbol} {who}") } else { format!("{symbol} {who} {what}") };
+    let text = if style.bg.is_some() { format!(" {text} ") } else { text };
+    (text, style)
+}
+
+fn placement_chip(p: &Placement, short: bool) -> (String, Style) {
+    let (symbol, what, color) = match &p.state {
+        PlacementState::Merging => ("⋯".to_string(), "merging".to_string(), Color::Yellow),
+        PlacementState::Conflicts { count } => (format!("⇄{count}"), "conflicts".into(), Color::Red),
+        PlacementState::HookFailed { .. } => ("✗".into(), "hook failed".into(), Color::Red),
+        PlacementState::Blocked { .. } => ("⏸".into(), "blocked".into(), Color::Yellow),
+        PlacementState::Merged { .. } => ("✓".into(), "merged".into(), Color::Cyan),
+        PlacementState::Pushed { .. } => ("⇡".into(), "pushed".into(), Color::Green),
+        PlacementState::Found => ("≈".into(), "found".into(), Color::Green),
+    };
+    let newer = if p.newer_commits { " +new" } else { "" };
+    let text = if short { format!("{symbol}{}", if p.newer_commits { "+" } else { "" }) } else { format!("{symbol} {what}{newer}") };
+    (text, Style::default().fg(color))
+}
+
+/// A VivaOS card on its way: its header, and a spinner.
+fn pending_tile(p: &PendingTile, width: usize) -> Vec<Line<'static>> {
+    let inner = width.saturating_sub(3);
+    let bar = Span::raw(" ");
+    let chip = (format!("{} loading", spinner()), Style::default().fg(Color::Yellow));
+    let mut lines = vec![row(bar.clone(), vec![Span::styled(p.code.clone(), Style::default().fg(DIM).add_modifier(Modifier::BOLD))], Some(chip), inner, Style::default())];
+    for text in wrap(&p.title, inner, TITLE_LINES) {
+        lines.push(row(bar.clone(), vec![Span::styled(text, Style::default().fg(DIM).add_modifier(Modifier::ITALIC))], None, inner, Style::default()));
+    }
+    lines.push(row(bar, vec![Span::styled("reading the story from VivaOS…", Style::default().fg(FAINT))], None, inner, Style::default()));
+    lines
+}
+
+/// One tile line: the bar, the left spans clipped to fit, the right chip, padded so the
+/// highlight spans the whole tile.
+fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Option<(String, Style)>, inner: usize, bg: Style) -> Line<'static> {
+    let right_w = right.as_ref().map_or(0, |(t, _)| t.chars().count());
+    let mut room = inner.saturating_sub(if right_w > 0 { right_w + 1 } else { 0 });
+    let mut spans = vec![bar, Span::styled(" ", bg)];
+    let mut used = 0;
+    for s in left {
+        if room == 0 {
+            break;
+        }
+        let text = clip(&s.content, room);
+        let n = text.chars().count();
+        room -= n;
+        used += n;
+        spans.push(Span::styled(text, s.style));
+    }
+    let pad = inner.saturating_sub(used + right_w);
+    spans.push(Span::styled(" ".repeat(pad), bg));
+    if let Some((text, style)) = right {
+        spans.push(Span::styled(text, style));
+    }
+    spans.push(Span::styled(" ", bg));
+    Line::from(spans)
+}
+
+/// Word-wraps `text` into at most `max` lines of `width`, the last clipped with "…".
+fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let need = if cur.is_empty() { word.chars().count() } else { cur.chars().count() + 1 + word.chars().count() };
+        if need <= width {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(word);
+            continue;
+        }
+        if !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+        }
+        cur = word.to_string();
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    if lines.len() > max {
+        let rest = lines[max - 1..].join(" ");
+        lines.truncate(max - 1);
+        lines.push(clip(&rest, width));
+    }
+    lines.into_iter().map(|l| clip(&l, width)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap;
+
+    #[test]
+    fn titles_wrap_on_words_and_clip() {
+        assert_eq!(wrap("GRN filter on the purchase list", 12, 2), ["GRN filter", "on the purc…"]);
+        assert_eq!(wrap("short", 12, 2), ["short"]);
+        assert_eq!(wrap("", 12, 2), [""]);
+        assert_eq!(wrap("averyveryverylongword", 8, 2), ["averyve…"]);
+    }
+}

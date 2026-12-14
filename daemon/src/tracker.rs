@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use tasktrail_core::model::{now, TaskKind, Tracker};
 use tasktrail_core::settings::Adapter;
 use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, StatusRule};
-use tasktrail_vivaos::{rules, tracker, Fetched, NewStory, Vivasync, ADAPTER};
+use tasktrail_vivaos::{rules, tracker, Fetched, Hit, NewStory, Vivasync, ADAPTER};
 use tracing::{info, warn};
 
 use crate::projects::timeline;
@@ -19,7 +19,9 @@ use crate::state::{ClaudeLaunch, ClientId, Daemon, Event, SessionExtra};
 pub enum TrackerEvent {
     /// A local task's id came back (from vivasync, or made here when it failed).
     LocalId { client: ClientId, project: ProjectId, title: String, story: String, id: String, note: Option<String> },
-    Fetched { client: ClientId, project: ProjectId, result: Result<(Fetched, Vec<String>), String> },
+    /// Headers of the cards a search found.
+    Found { client: ClientId, project: ProjectId, query: String, result: Result<Vec<Hit>, String> },
+    Fetched { client: ClientId, project: ProjectId, code: String, result: Result<(Fetched, Vec<String>), String> },
     /// A local task is now a VivaOS story with this code.
     Made { client: ClientId, project: ProjectId, card: CardId, tracker_project: String, result: Result<(String, Vec<String>), String> },
     /// The status rules were saved (notes), or refused.
@@ -36,8 +38,16 @@ fn local_task_id() -> String {
 
 impl Daemon {
     pub(crate) fn on_tracker_message(&mut self, client: ClientId, msg: ClientMsg) {
+        // A fetch that can't start still ends its tile on the board.
+        if let ClientMsg::FetchCard { project, code } = &msg {
+            if let Err(e) = self.fetch_card(client, project, code) {
+                let code = code.trim().to_uppercase();
+                self.send(client, &DaemonMsg::FetchFailed { project: project.clone(), code, message: format!("{e:#}") });
+            }
+            return;
+        }
         let result = match msg {
-            ClientMsg::FetchCard { project, code } => self.fetch_card(client, &project, &code),
+            ClientMsg::SearchCards { project, query } => self.search_cards(client, &project, query),
             ClientMsg::MakeTrackerTask { project, card, tracker_project, status } => self.make_tracker_task(client, &project, &card, tracker_project, status),
             ClientMsg::CommitAndLog { project, card, cols, rows } => self.commit_and_log(client, &project, &card, cols, rows),
             ClientMsg::GetStatusRules { project } => self.send_status_rules(client, &project),
@@ -94,6 +104,20 @@ impl Daemon {
         Ok(())
     }
 
+    /// Only the cards' headers: the user picks one, and only that one is fetched in full.
+    fn search_cards(&mut self, client: ClientId, project: &str, query: String) -> Result<()> {
+        self.need_vivaos(project)?;
+        let repo = self.repo_of(project)?;
+        let model = self.store.global_settings().models.fetcher;
+        let events = self.events.clone();
+        let project = project.to_string();
+        tokio::task::spawn_blocking(move || {
+            let result = tracker::search(crate::resolve::claude_process(), &repo, &query, &model).map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Found { client, project, query, result }));
+        });
+        Ok(())
+    }
+
     fn fetch_card(&mut self, client: ClientId, project: &str, code: &str) -> Result<()> {
         self.need_vivaos(project)?;
         let code = code.trim().to_uppercase();
@@ -108,7 +132,6 @@ impl Daemon {
         let viva = self.vivasync();
         let events = self.events.clone();
         let project = project.to_string();
-        self.send(client, &DaemonMsg::Notice { text: format!("Fetching {code} from VivaOS…") });
         tokio::task::spawn_blocking(move || {
             let result = tracker::fetch(crate::resolve::claude_process(), &repo, &code, None, &model)
                 .map(|f| {
@@ -121,7 +144,7 @@ impl Daemon {
                     (f, notes)
                 })
                 .map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project, result }));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project, code, result }));
         });
         Ok(())
     }
@@ -282,11 +305,15 @@ impl Daemon {
 
     pub(crate) fn on_tracker_event(&mut self, event: TrackerEvent) {
         let (client, result) = match event {
+            TrackerEvent::Found { client, project, query, result } => {
+                self.send(client, &DaemonMsg::SearchResults { project, query, result });
+                return;
+            }
             TrackerEvent::LocalId { client, project, title, story, id, note } => {
                 let r = self.add_card(&project, &id, &title, &story, None, "local task").map(|()| note.into_iter().collect());
                 (Some(client), r)
             }
-            TrackerEvent::Fetched { client, project, result } => {
+            TrackerEvent::Fetched { client, project, code, result } => {
                 let r = result.map_err(anyhow::Error::msg).and_then(|(f, notes)| {
                     let kind = if f.kind.eq_ignore_ascii_case("issue") { TaskKind::Issue } else { TaskKind::Task };
                     let t = Tracker { adapter: ADAPTER.into(), code: f.code.clone(), project: f.project.clone(), kind };
@@ -294,6 +321,12 @@ impl Daemon {
                     self.add_card(&project, &f.code, &f.title, &f.story, Some(t), &what)?;
                     Ok(notes)
                 });
+                if let Err(e) = &r {
+                    // Said on the card's tile, which then goes.
+                    warn!("tracker: {e:#}");
+                    self.send(client, &DaemonMsg::FetchFailed { project, code, message: format!("{e:#}") });
+                    return;
+                }
                 (Some(client), r)
             }
             TrackerEvent::Made { client, project, card, tracker_project, result } => {

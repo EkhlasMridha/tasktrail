@@ -175,6 +175,10 @@ pub struct CardMeta {
     /// PLAN.md 6.1 #3): same branch, same port block, merged along with this repo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked: Vec<Linked>,
+    /// The card's agent brief: guidance its agents start with, before the story. `None`
+    /// uses the default brief of the global settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
 }
 
 /// The task's branch in another repo of the linked group.

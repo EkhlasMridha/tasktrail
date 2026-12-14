@@ -39,7 +39,6 @@ impl App {
                 self.dialog = None;
                 let Some(project) = self.project_id() else { return vec![] };
                 self.setting_up = Some(card.clone());
-                self.message = Some(format!("{card}: setting up the workspace…"));
                 vec![Effect::Send(ClientMsg::StartWork { project, card, choice })]
             }
         }

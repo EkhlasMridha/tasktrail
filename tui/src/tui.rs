@@ -20,6 +20,8 @@ use crate::ui;
 
 /// At most one frame per 16 ms (PLAN.md, section 2: draw only on change, max 60 fps).
 const FRAME: Duration = Duration::from_millis(16);
+/// A spinner frame (see tiles.rs).
+const SPIN: Duration = Duration::from_millis(100);
 
 pub fn run(open: Option<SessionId>) -> Result<()> {
     let rt = crate::runtime()?;
@@ -113,6 +115,8 @@ async fn event_loop(
                 if apply(&link, effects) { return Ok(()) }
             }
             _ = tokio::time::sleep_until(next_frame), if dirty => {}
+            // Spinners on the board move while something is in flight.
+            _ = tokio::time::sleep(SPIN), if !dirty && app.animating() => dirty = true,
         }
 
         // Take everything else that is already waiting before drawing once.

@@ -243,6 +243,19 @@ pub struct GlobalSettings {
     /// `%APPDATA%\worktrunk\port-blocks.txt`.
     pub port_registry: Option<String>,
     pub integrations: Integrations,
+    /// Saved agent briefs, to start any card's agent with (by name).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub briefs: Vec<BriefTemplate>,
+    /// The brief every card's agent starts with when the card has none of its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_brief: Option<String>,
+}
+
+/// A named agent brief: guidance put before the story when a card's agent starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BriefTemplate {
+    pub name: String,
+    pub text: String,
 }
 
 /// Default model per agent role (PLAN.md, Step 9). Any name `claude --model` accepts.
@@ -294,11 +307,19 @@ impl Default for GlobalSettings {
             ports: PortDefaults::default(),
             port_registry: None,
             integrations: Integrations::default(),
+            briefs: Vec::new(),
+            default_brief: None,
         }
     }
 }
 
 impl GlobalSettings {
+    /// The default brief's text, when one is set and still exists.
+    pub fn default_brief_text(&self) -> Option<&str> {
+        let name = self.default_brief.as_deref()?;
+        self.briefs.iter().find(|b| b.name == name).map(|b| b.text.as_str()).filter(|t| !t.trim().is_empty())
+    }
+
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (role, m) in [
@@ -309,6 +330,14 @@ impl GlobalSettings {
         ] {
             if m.trim().is_empty() {
                 out.push(format!("the {role} model can't be empty"));
+            }
+        }
+        let mut names = std::collections::HashSet::new();
+        for b in &self.briefs {
+            if b.name.trim().is_empty() {
+                out.push("a saved brief needs a name".into());
+            } else if !names.insert(b.name.trim().to_lowercase()) {
+                out.push(format!("two saved briefs are named \"{}\"", b.name));
             }
         }
         if !self.editor.contains("{path}") {

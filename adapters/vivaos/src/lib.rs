@@ -10,7 +10,7 @@ pub mod tracker;
 pub mod vivasync;
 
 pub use rules::{Rules, StatusRule, Workflow};
-pub use tracker::{Fetched, NewStory};
+pub use tracker::{Fetched, Hit, NewStory};
 pub use vivasync::Vivasync;
 
 /// The adapter's name in a card's tracker reference.

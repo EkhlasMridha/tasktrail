@@ -122,6 +122,7 @@ mod tests {
             placements: vec![],
             tracker: None,
             linked: vec![],
+            brief: None,
         }
     }
 

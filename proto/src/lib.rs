@@ -10,10 +10,10 @@ pub use tasktrail_core::model::{
     AgentRecord, AgentRole, AgentStatus, CommitLine, Linked, MergeMode, Picked, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
-pub use tasktrail_core::settings::{Adapter, GlobalSettings, ProjectSettings};
+pub use tasktrail_core::settings::{Adapter, BriefTemplate, GlobalSettings, ProjectSettings};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
-pub use tasktrail_vivaos::{Rules as StatusRules, StatusRule, Workflow};
+pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -110,6 +110,8 @@ pub enum ClientMsg {
     /// Start the card's agent for the role, resume it, or return the running one
     /// (answered with SessionStarted, which opens it).
     StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
+    /// The card's agent brief (`None`: the default brief), used from its agent's next start.
+    SetCardBrief { project: ProjectId, card: CardId, brief: Option<String> },
     /// The card's model for a role (`None`: the default); it also becomes the default.
     SetCardModel { project: ProjectId, card: CardId, role: AgentRole, model: Option<String> },
 
@@ -126,6 +128,8 @@ pub enum ClientMsg {
     OpenAlso { project: ProjectId, card: CardId, repos: Vec<String> },
     /// Clean up a finished card: without `confirm` the daemon answers with a CleanupPlan.
     CleanUpCard { project: ProjectId, card: CardId, confirm: bool },
+    /// Search VivaOS by code or title: headers only (answered with SearchResults).
+    SearchCards { project: ProjectId, query: String },
     /// VivaOS adapter (build step 9): a card from VivaOS on the Planning board.
     FetchCard { project: ProjectId, code: String },
     /// Make a local task a VivaOS story in that project, at that status.
@@ -207,6 +211,10 @@ pub enum DaemonMsg {
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
     /// What cleaning up the card would do, and what stops it.
     CleanupPlan { project: ProjectId, card: CardId, steps: Vec<String>, blocked: Vec<String> },
+    /// A VivaOS card could not be loaded: its tile goes from the board.
+    FetchFailed { project: ProjectId, code: String, message: String },
+    /// VivaOS cards matching a search (headers only), or why the search failed.
+    SearchResults { project: ProjectId, query: String, result: Result<Vec<CardHit>, String> },
     /// The VivaOS status rules (answer to GetStatusRules, and after a save).
     StatusRules { project: ProjectId, rules: StatusRules },
     /// A move to a destination would bring other tasks' commits too: choose the whole
