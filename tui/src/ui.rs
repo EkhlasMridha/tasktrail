@@ -745,6 +745,10 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             Span::styled(hint, Style::default().fg(DIM)),
         ]));
     }
+    lines.push(Line::from(vec![
+        Span::styled(format!(" {:<12}", "Shell log"), Style::default().fg(DIM)),
+        Span::styled("$ shows what TaskTrail ran for it: git, merges, worktrees", Style::default().fg(DIM)),
+    ]));
     if !card.sessions.is_empty() {
         // Every run of its agents is kept (PLAN.md, 23.5): the latest few, H lists them all.
         lines.push(Line::from(vec![

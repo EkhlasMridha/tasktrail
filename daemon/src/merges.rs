@@ -199,7 +199,9 @@ impl Daemon {
 
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
+        let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             if let Some(pid) = dev_pid {
                 dev::kill_tree(pid);
             }
@@ -298,7 +300,9 @@ impl Daemon {
         let ctx = self.merge_ctx(&project)?;
         let events = self.events.clone();
         let store = self.store.clone();
+        let shell = store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let worktree = PathBuf::from(pl.merge_worktree.as_deref().unwrap_or_default());
             let what = if pl.picked.as_ref().is_some_and(|k| k.picking.is_some()) { "picking its commits for" } else { "merging into" };
             if let Some(progress) = resolved {

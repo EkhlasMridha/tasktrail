@@ -202,6 +202,14 @@ fn moving_to_destinations_merges_and_tracks_the_task() {
         for k in ["workspace", "merge", "merged", "conflicts", "pushed", "found"] {
             assert!(kinds.contains(&k), "{kinds:?}");
         }
+
+        // The card's shell log (session 0) shows the git commands TaskTrail ran for it.
+        c.link.send(ClientMsg::GetSessionLog { project: p.clone(), card: id.clone(), n: 0 });
+        let DaemonMsg::SessionLog { text, .. } = next(&mut c, "shell log", |m| matches!(m, DaemonMsg::SessionLog { n: 0, .. })).await else {
+            unreachable!()
+        };
+        let text = text.expect("the shell log reads");
+        assert!(text.contains("$ git -C") && text.contains("merge") && text.contains("exit 0"), "{text}");
     });
     drop(rt);
     let _ = std::fs::remove_dir_all(&root);

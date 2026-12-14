@@ -185,7 +185,9 @@ impl Daemon {
         let events = self.events.clone();
         let tasktrail_exe = tasktrail_core::paths::sibling_exe("tasktrail");
         let worktree_card = self.worktree_card_job(&project, &card);
+        let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let mut progress = |text: &str| {
                 let _ = events.blocking_send(Event::Work(WorkEvent::Progress {
                     client,
@@ -254,7 +256,9 @@ impl Daemon {
         };
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
+        let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let mut progress = |text: &str| {
                 let _ = events.blocking_send(Event::Work(WorkEvent::Progress { client, project: project.clone(), card: card.clone(), text: text.to_string() }));
             };

@@ -24,6 +24,14 @@ impl App {
         vec![]
     }
 
+    /// `$` in the card view: what TaskTrail itself ran for the card (the shell log).
+    pub(super) fn open_shell_log(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        let title = format!("{card}: shell log (git, merges, worktrees run by TaskTrail)");
+        self.dialog = Some(Dialog::SessionLog { card: card.clone(), n: 0, title, text: None, scroll: 0 });
+        vec![Effect::Send(ClientMsg::GetSessionLog { project, card, n: 0 })]
+    }
+
     pub(super) fn on_key_card_history(&mut self, key: Key) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
         match self.dialog.clone() {
@@ -70,6 +78,11 @@ impl App {
                     KeyCode::Char('r') => {
                         self.dialog = Some(Dialog::SessionLog { card: card.clone(), n, title, text: None, scroll });
                         return vec![Effect::Send(ClientMsg::GetSessionLog { project, card, n })];
+                    }
+                    _ if n == 0 => {
+                        // The shell log has no list behind it.
+                        self.dialog = None;
+                        return vec![];
                     }
                     _ => {
                         // Back to the list, on this session.
@@ -133,6 +146,18 @@ mod tests {
             moves: vec![],
             transcript: None,
         }
+    }
+
+    #[test]
+    fn the_shell_log_opens_as_session_zero_and_closes_on_any_key() {
+        let (mut app, card) = app_with_card(|_| {});
+        let effects = app.open_shell_log(card.clone());
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetSessionLog { n: 0, .. }]), "{effects:?}");
+        app.on_session_log(card, 0, Ok("2026-12-14 21:00:00 UTC  $ git status
+".into()));
+        assert!(matches!(&app.dialog, Some(Dialog::SessionLog { n: 0, text: Some(Ok(_)), .. })));
+        app.on_key_card_history(Key::plain(KeyCode::Esc));
+        assert!(app.dialog.is_none());
     }
 
     #[test]

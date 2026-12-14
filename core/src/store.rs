@@ -78,6 +78,11 @@ impl Store {
         self.project_dir(project).join("cards").join(card)
     }
 
+    /// Every command TaskTrail itself ran for the card (git, merges, worktrees): `shell.log`.
+    pub fn shell_log(&self, project: &str, card: &str) -> PathBuf {
+        self.card_dir(project, card).join("shell.log")
+    }
+
     /// Where a card's agent sessions keep their output (PLAN.md, 23.5).
     pub fn sessions_dir(&self, project: &str, card: &str) -> PathBuf {
         self.card_dir(project, card).join("sessions")

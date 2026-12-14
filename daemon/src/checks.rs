@@ -136,7 +136,9 @@ impl Daemon {
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
         info!(project, card, ?command, auto, "running the checks");
+        let shell = store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let checks = run(Path::new(&ws.worktree), &base, command.as_deref(), &log);
             let dirty = proc::git(Path::new(&ws.worktree), &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
             let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks, dirty }));

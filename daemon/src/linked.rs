@@ -103,7 +103,9 @@ impl Daemon {
         let store = self.store.clone();
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
+        let shell = store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let mut made = Vec::new();
             for (name, repo) in jobs {
                 let ctx = ctx_for(&store, &base, &repo);
@@ -140,7 +142,9 @@ impl Daemon {
         let merges = self.store.data_dir().join("merges").join(project);
         let events = self.events.clone();
         let (project, card, into) = (project.to_string(), card.to_string(), into.to_string());
+        let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let mut placements = Vec::new();
             let mut notes = Vec::new();
             for l in &c.linked {
@@ -273,7 +277,9 @@ impl Daemon {
         let registry = self.store.global_settings().port_registry_path();
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
+        let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let mut plan = cleanup::Plan::default();
             for t in &targets {
                 let p = cleanup::plan(t);

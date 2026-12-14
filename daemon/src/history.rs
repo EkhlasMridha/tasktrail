@@ -279,6 +279,21 @@ impl Daemon {
     /// its log. Read off the event loop.
     pub(crate) fn send_session_log(&mut self, client: ClientId, project: &str, card: &str, n: u32) -> Result<()> {
         let c = self.projects.get(project).and_then(|p| p.state.cards.get(card)).with_context(|| format!("no card {card}"))?;
+        if n == 0 {
+            // Session 0 is the card's shell log: what TaskTrail itself ran (git, merges, worktrees).
+            let path = self.store.shell_log(project, card);
+            let events = self.events.clone();
+            let (project, card) = (project.to_string(), card.to_string());
+            tokio::task::spawn_blocking(move || {
+                let text = match std::fs::read_to_string(&path) {
+                    Ok(t) => Ok(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("Nothing yet: TaskTrail hasn't run a command for this card.".to_string()),
+                    Err(e) => Err(format!("reading {}: {e}", path.display())),
+                };
+                let _ = events.blocking_send(Event::Send { client, msg: Box::new(DaemonMsg::SessionLog { project, card, n: 0, text }) });
+            });
+            return Ok(());
+        }
         if c.session(n).is_none() {
             bail!("{card} has no agent session {n}");
         }

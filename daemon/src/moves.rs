@@ -522,7 +522,9 @@ impl Daemon {
         let exe = tasktrail_core::paths::sibling_exe("tasktrail");
         let worktree_card = self.worktree_card_job(project, card);
         let (project, card) = (project.to_string(), card.to_string());
+        let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let result = (|| -> Result<_> {
                 let list = tasktrail_setup::branch_list(&ctx, &linked, &destinations)?;
                 let branch = default_branch(&list, &source, &prefix, env.as_deref(), &code, &pattern)?;

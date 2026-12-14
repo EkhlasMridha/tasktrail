@@ -865,6 +865,12 @@ impl App {
                 }
             }
             KeyCode::Char('F') => return self.refresh(),
+            KeyCode::Char('$') => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_shell_log(id);
+                }
+            }
             KeyCode::Char('L') => {
                 if let Some(view) = &self.card {
                     let id = view.id.clone();
@@ -1286,6 +1292,7 @@ impl App {
             }
             Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
             Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
+            Some(Dialog::SessionLog { n: 0, .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc close",
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
@@ -1375,6 +1382,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("D", "clean up a finished task: worktrees, local branches, port block"),
     ]),
     ("Agents", &[
+        ("$", "the card's shell log: every git, merge and worktree command TaskTrail ran for it, with its output"),
         ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
         ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; prompt; Enter runs)"),
         ("M", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
