@@ -69,6 +69,8 @@ pub struct CardRow {
     pub agent: Option<(tasktrail_proto::AgentRole, tasktrail_proto::AgentStatus)>,
     /// The CLI of that agent (PLAN.md, section 19).
     pub provider: Option<tasktrail_proto::Provider>,
+    /// One of its agents runs now: the tile offers to stop it (filled in by the app).
+    pub live: bool,
     /// On a destination board: the card's placement in that branch.
     pub placement: Option<tasktrail_proto::Placement>,
     /// The card lives on another board and is only placed here.
@@ -79,6 +81,8 @@ pub struct CardRow {
     pub source: Option<String>,
     /// It is a tracker issue (not a task).
     pub issue: bool,
+    /// It is a clone of this card (its code): the same task on another branch.
+    pub clone_of: Option<String>,
     /// The card has a saved prompt (instruction or template).
     pub prompt: bool,
     /// Its prompt is ready: saved with a template, and the card has a story (PLAN.md,
@@ -152,6 +156,7 @@ impl ProjectModel {
                         running: false,
                         agent: c.agents.last().map(|a| (a.role, a.status.clone())),
                         provider: c.agents.last().map(|a| a.provider),
+                        live: false,
                         placement: branch.and_then(|br| c.placement(br).cloned()),
                         placed_only: !b.card_ids.contains(&c.id),
                         branch: c.workspace.as_ref().map(|w| w.branch.clone()),
@@ -160,6 +165,7 @@ impl ProjectModel {
                             tasktrail_proto::WorkspaceOrigin::Existing => w.fork_point.as_ref().map(|f| f.branch.clone()),
                         }),
                         issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
+                        clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
                         prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
                         ready: c.prompt_ready,
                         busy: None,

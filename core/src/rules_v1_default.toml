@@ -1,0 +1,137 @@
+# TaskTrail agent rules (PLAN.md, section 23).
+#
+# Each agent has a job and rules:
+# - job: what the agent should do, in your words. It goes into the agent's first prompt.
+# - rules: what it may do. Never sent in a prompt: TaskTrail checks every tool call against
+#   them and stops one that breaks a rule. Only then is the agent told the rule's message.
+#
+# A rule:
+#   name    = a short name, shown when it stops something; a project rule with the same
+#             name replaces this one (off = true in the project's file turns it off)
+#   kind    = "write" | "shell" | "git" | "read" | "tool"
+#   deny    = patterns that are always stopped
+#   only    = when set, everything that matches none of these is stopped
+#   message = what the agent is told when the rule stops it
+#
+# Patterns: * is any text, ? one character, case doesn't matter; "git push *" also matches
+# "git push". Shell commands are split at && || ; | and each part is checked; git rules see
+# the command after git's options ("git -C x push -f" is "push -f"); "> file" is a write.
+# Paths: ** is any folders, * any text inside one folder; a path that doesn't start with /,
+# a drive or a placeholder is inside the agent's working folder.
+# Placeholders: {worktree} the agent's working folder (the task's worktree; the project's
+# checkout for the Planner), {repo} the project's checkout, {card} the card's folder
+# (plan.md, story.md), {temp} the temp folder, {home} your home folder.
+#
+# Moves (optional, one section per agent, e.g. [worker.moves]): what the agent does with its
+# card. next = true lets `tasktrail agent done` move it on to the next board; back lists the
+# earlier boards ("planning", "wip", "review") `tasktrail agent send-back` may use;
+# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c.
+# Without a section: next = true, no back, Planning waits and the other boards start.
+#
+# This file is for all projects; a project can have its own rules.toml (Settings → Rules →
+# This project). Saving rules from the board rewrites the file without other comments.
+
+[planner]
+job = ""
+
+[[planner.rule]]
+name = "plan only"
+kind = "write"
+only = ["{card}/plan.md"]
+message = "You are the Planner and don't change code: the plan ({card}/plan.md) is the only file you write. Put the change you would make into the plan."
+
+[[planner.rule]]
+name = "read-only commands"
+kind = "shell"
+only = [
+  "cd *", "pwd", "ls *", "dir *", "tree *", "cat *", "type *", "head *", "tail *", "wc *", "nl *",
+  "sort *", "uniq *", "cut *", "diff *", "file *", "stat *", "du *", "echo *", "printf *",
+  "which *", "where *", "realpath *", "basename *", "dirname *", "true", "sed -n *", "jq *",
+  "rg *", "grep *", "egrep *", "fgrep *", "fd *", "find *", "git *",
+  "Get-ChildItem *", "Get-Content *", "Select-String *", "Get-Location", "Test-Path *", "Resolve-Path *",
+]
+deny = ["find * -delete*", "find * -exec*", "find * -ok*", "find * -fprint*"]
+message = "You are the Planner: only commands that read run. Put anything that needs changing or running into the plan."
+
+[[planner.rule]]
+name = "read-only git"
+kind = "git"
+only = [
+  "status *", "log *", "diff *", "show *", "blame *", "grep *", "ls-files *", "ls-tree *",
+  "rev-parse *", "rev-list *", "merge-base *", "describe *", "shortlog *", "cat-file *",
+  "branch", "branch --list *", "branch -a *", "branch -r *", "branch -v *", "branch -vv *",
+  "branch --show-current", "remote -v", "tag -l *", "tag --list *", "stash list *",
+  "config --get *", "config --list *", "reflog show *",
+]
+message = "You are the Planner: git only reads here (status, log, diff, show, blame, ...). No commits, branches or other changes."
+
+[planner.moves]
+next = true
+on_arrival = "wait"
+
+[worker]
+job = ""
+
+[[worker.rule]]
+name = "stay in the worktree"
+kind = "write"
+only = ["{worktree}/**", "{temp}/**"]
+message = "You are the Worker: write only inside your worktree ({worktree})."
+
+[[worker.rule]]
+name = "no pushing or merging"
+kind = "git"
+deny = [
+  "push *", "merge *", "rebase *", "reset --hard *", "switch *", "checkout -b *", "checkout -B *",
+  "branch -d *", "branch -D *", "branch -m *", "branch -M *", "worktree *", "clean *",
+]
+message = "You are the Worker: stay on your task branch. TaskTrail does the merging and the user pushes, so don't push, merge, rebase, reset --hard, clean or switch branches."
+
+[worker.moves]
+next = true
+on_arrival = "start"
+
+[reviewer]
+job = ""
+
+[[reviewer.rule]]
+name = "review only"
+kind = "write"
+only = ["{card}/review.md", "{temp}/**"]
+message = "You are the Reviewer and don't change code: your review ({card}/review.md) is the only file you write. Put what needs changing into the review and send the card back."
+
+[[reviewer.rule]]
+name = "read and test commands"
+kind = "shell"
+only = [
+  "cd *", "pwd", "ls *", "dir *", "tree *", "cat *", "type *", "head *", "tail *", "wc *", "nl *",
+  "sort *", "uniq *", "cut *", "diff *", "file *", "stat *", "du *", "echo *", "printf *",
+  "which *", "where *", "realpath *", "basename *", "dirname *", "true", "sed -n *", "jq *",
+  "rg *", "grep *", "egrep *", "fgrep *", "fd *", "find *", "git *",
+  "Get-ChildItem *", "Get-Content *", "Select-String *", "Get-Location", "Test-Path *", "Resolve-Path *",
+  "cargo test*", "cargo check*", "cargo clippy*", "cargo build*", "cargo fmt --check*", "cargo nextest *",
+  "npm test*", "npm run test*", "npm run lint*", "npm run typecheck*", "npm run type-check*", "npm run check*", "npm run build*",
+  "yarn test*", "yarn lint*", "yarn typecheck*", "yarn build*", "pnpm test*", "pnpm lint*", "pnpm typecheck*", "pnpm build*",
+  "npx tsc *", "npx jest*", "npx vitest*", "npx eslint *", "npx playwright test*",
+  "pytest*", "python -m pytest*", "py -m pytest*", "go test *", "go vet *", "dotnet test*", "dotnet build*",
+  "mvn test*", "gradle test*", "./gradlew test*", "gradlew test*", "make test*", "make check*",
+]
+deny = ["find * -delete*", "find * -exec*", "find * -ok*", "find * -fprint*"]
+message = "You are the Reviewer: only commands that read, and the project's test and check commands, run. If you need another check, say so in your review; the user can allow it in the Reviewer's rules."
+
+[[reviewer.rule]]
+name = "read-only git"
+kind = "git"
+only = [
+  "status *", "log *", "diff *", "show *", "blame *", "grep *", "ls-files *", "ls-tree *",
+  "rev-parse *", "rev-list *", "merge-base *", "describe *", "shortlog *", "cat-file *",
+  "branch", "branch --list *", "branch -a *", "branch -r *", "branch -v *", "branch -vv *",
+  "branch --show-current", "remote -v", "tag -l *", "tag --list *", "stash list *",
+  "config --get *", "config --list *", "reflog show *",
+]
+message = "You are the Reviewer: git only reads here (status, log, diff, show, ...). The Worker makes the commits; send the card back with what needs changing."
+
+[reviewer.moves]
+next = true
+back = ["wip"]
+on_arrival = "start"

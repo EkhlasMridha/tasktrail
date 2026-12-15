@@ -25,6 +25,19 @@ impl App {
         self.open_work_as(card, true)
     }
 
+    /// `Y`: clone the card onto Planning, to do the same task again on another source
+    /// branch (another client's version). The dialog picks the clone's branch and
+    /// environment as for any card; its worktree is made at once, so moving it to Work in
+    /// Progress later makes nothing new.
+    pub(super) fn open_clone(&mut self, card: CardId) -> Vec<Effect> {
+        let out = self.open_work_as(card, false);
+        if let Some(Dialog::Work(f)) = &mut self.dialog {
+            f.clone = true;
+            f.shares.clear();
+        }
+        out
+    }
+
     fn open_work_as(&mut self, card: CardId, quick: bool) -> Vec<Effect> {
         let (Some(project), Some(m)) = (self.project_id(), self.model()) else { return vec![] };
         if self.setting_up.as_ref() == Some(&card) {
@@ -84,9 +97,13 @@ impl App {
                 vec![]
             }
             FormResult::Submit(choice) => {
-                let card = form.card.clone();
+                let (card, clone) = (form.card.clone(), form.clone);
                 self.dialog = None;
                 let Some(project) = self.project_id() else { return vec![] };
+                if clone {
+                    self.message = Some(format!("Cloning {card} onto Planning…"));
+                    return vec![Effect::Send(ClientMsg::CloneCard { project, card, choice })];
+                }
                 self.setting_up = Some(card.clone());
                 vec![Effect::Send(ClientMsg::StartWork { project, card, choice })]
             }
@@ -243,6 +260,51 @@ mod tests {
             destinations: vec!["develop".into()],
         };
         app.on_daemon(DaemonMsg::Branches { project: "p".into(), card: card.into(), list }).0
+    }
+
+    #[test]
+    fn y_clones_the_card_onto_planning_with_a_branch_of_its_own() {
+        let (mut app, mut p) = open_app(&["Invoice export"]);
+        let card = app.selected_card().unwrap();
+        let effects = app.on_key(Key::plain(KeyCode::Char('Y')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetBranches { .. }]), "{effects:?}");
+        let Some(Dialog::Work(form)) = &app.dialog else { panic!("{:?}", app.dialog) };
+        assert!(form.clone && form.shares.is_empty(), "a clone works on a branch of its own");
+        branches(&mut app, &card);
+        // The source: main (typed to filter), then the prefix, then the environment.
+        for ch in "main".chars() {
+            app.on_key(Key::plain(KeyCode::Char(ch)));
+        }
+        app.on_key(Key::plain(KeyCode::Enter));
+        app.on_key(Key::plain(KeyCode::Enter));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let [ClientMsg::CloneCard { card: from, choice: WorkChoice::New { source, .. }, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.dialog) };
+        assert_eq!((from, source.as_str()), (&card, "main"));
+        assert!(app.setting_up.is_none(), "the original isn't getting a workspace");
+
+        // The clone comes, on Planning with its worktree: the message says so.
+        let mut clone = p.clone_card(&card, 2).unwrap();
+        clone.workspace = Some(tasktrail_proto::Workspace {
+            branch: "feature/dev@x".into(),
+            worktree: "/w".into(),
+            origin: tasktrail_proto::WorkspaceOrigin::NewFromSource { source: "main".into() },
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+        });
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: clone.clone() });
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        app.on_daemon(DaemonMsg::WorkDone { project: "p".into(), card: clone.id.clone(), notes: vec![] });
+        let m = app.message.clone().unwrap();
+        assert!(m.contains(&format!("the clone of {card}")) && m.contains("on Planning"), "{m}");
+        let row = app.columns()[0].cards.iter().find(|c| c.id == clone.id).cloned().unwrap();
+        assert_eq!(row.clone_of.as_deref(), Some(card.as_str()));
     }
 
     #[test]

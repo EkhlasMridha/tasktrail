@@ -120,20 +120,6 @@ impl App {
         }
     }
 
-    /// `c`: the card's running agent, else the Run agent panel.
-    pub(super) fn agent_key(&mut self, card: CardId) -> Vec<Effect> {
-        let role = self.agent_role(&card);
-        if let Some(id) = self.agent_sessions(&card).into_iter().find(|s| s.role == Some(role)).map(|s| s.id.clone()) {
-            return self.open_session(id);
-        }
-        // Its Worker waits for a slot: `c` offers to take it out of the queue.
-        if let Some(position) = self.queue_position(&card).filter(|_| role.uses_slot()) {
-            self.dialog = Some(Dialog::LeaveQueue { card, position });
-            return Vec::new();
-        }
-        self.open_agent_panel(card, PANEL_PROVIDER)
-    }
-
     /// The place of the card's Worker in the queue (1: next), in the open project.
     pub fn queue_position(&self, card: &str) -> Option<u32> {
         let project = self.model()?.meta.id.as_str();
@@ -616,15 +602,17 @@ mod tests {
     fn c_starts_the_planner_then_opens_it() {
         let (mut app, _) = open_app(&["a"]);
         let card = app.selected_card().unwrap();
-        // c opens the Run agent panel; Enter runs it.
+        // c lists the card's agents: none yet, so n opens the Run agent panel; Enter runs it.
         app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(&app.dialog, Some(Dialog::CardAgents { .. })), "{:?}", app.dialog);
+        app.on_key(Key::plain(KeyCode::Char('n')));
         assert!(matches!(&app.dialog, Some(Dialog::Agent(f)) if f.role == AgentRole::Planner));
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: AgentRole::Planner, .. }]), "{effects:?}");
         assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("starting the Planner…"), "on the tile, not the status bar");
         assert!(app.message.is_none());
 
-        // Running now: c opens it instead of starting another.
+        // Running now: c lists it first, and Enter opens it.
         app.on_daemon(tasktrail_proto::DaemonMsg::SessionChanged {
             info: SessionInfo {
                 id: "s1".into(),
@@ -640,7 +628,8 @@ mod tests {
         });
         assert_eq!(app.columns()[0].cards[0].agent, Some((AgentRole::Planner, tasktrail_proto::AgentStatus::Working)));
         assert!(app.columns()[0].cards[0].busy.is_none(), "started: the tile shows the agent now");
-        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(sent(&effects)[..], [ClientMsg::Attach { .. }, ..]), "{effects:?}");
     }
 
@@ -760,6 +749,7 @@ mod tests {
         let (mut app, _) = open_app(&["a"]);
         config(&mut app, &[], None);
         app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Char('n')));
         app.on_key(Key::plain(KeyCode::Down)); // model
         for ch in "Keep the API".chars() {
             app.on_key(Key::plain(KeyCode::Char(ch)));
@@ -792,6 +782,7 @@ mod tests {
         p.cards.get_mut(&card).unwrap().stage = CardStage::WorkInProgress;
         app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
         app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Char('n')));
         assert_eq!(panel(&app).role, AgentRole::Worker);
         assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty());
         assert!(app.message.as_deref().unwrap().contains("no workspace"));
@@ -827,7 +818,8 @@ mod tests {
     #[test]
     fn the_panel_picks_a_provider_and_searches_its_models() {
         let (mut app, _) = open_app(&["a"]);
-        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        let effects = app.on_key(Key::plain(KeyCode::Char('n')));
         assert!(sent(&effects).iter().any(|m| matches!(m, ClientMsg::ListProviders { refresh: false })), "asks once what is installed");
         providers(&mut app, false);
         assert_eq!((panel(&app).field, panel(&app).provider), (PANEL_PROVIDER, Provider::Claude));
@@ -851,6 +843,7 @@ mod tests {
     fn a_missing_cli_cant_run_and_codex_takes_a_typed_model() {
         let (mut app, _) = open_app(&["a"]);
         app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Char('n')));
         providers(&mut app, true);
         app.on_key(Key::plain(KeyCode::Left)); // Codex (← from Claude wraps)
         assert_eq!(panel(&app).provider, Provider::Codex);
@@ -875,6 +868,7 @@ mod tests {
         p.cards.get_mut(&card).unwrap().providers.insert(AgentRole::Planner, Provider::Opencode);
         app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
         app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Char('n')));
         assert_eq!(panel(&app).provider, Provider::Opencode, "the card's own");
         app.on_key(Key::plain(KeyCode::Left)); // Claude, the default
         let effects = app.on_key(AgentForm::SAVE);
@@ -900,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn a_queued_worker_shows_its_place_and_c_takes_it_out() {
+    fn a_queued_worker_shows_its_place_and_c_enter_takes_it_out() {
         let (mut app, mut p) = open_app(&["a"]);
         let card = app.selected_card().unwrap();
         p.cards.get_mut(&card).unwrap().stage = CardStage::WorkInProgress;
@@ -921,14 +915,17 @@ mod tests {
         assert_eq!(app.columns()[0].cards[0].queued, None);
         app.on_daemon(queued(1));
 
-        // c on a queued card asks to take it out of the queue; y does.
-        assert!(app.on_key(Key::plain(KeyCode::Char('c'))).is_empty());
+        // c lists the queued Worker; Enter asks to take it out of the queue; y does.
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty());
         assert!(matches!(&app.dialog, Some(Dialog::LeaveQueue { position: 1, .. })), "{:?}", app.dialog);
         let effects = app.on_key(Key::plain(KeyCode::Char('y')));
         assert!(matches!(sent(&effects)[..], [ClientMsg::LeaveQueue { .. }]), "{effects:?}");
         app.on_daemon(tasktrail_proto::DaemonMsg::Queue { list: vec![] });
         app.on_key(Key::plain(KeyCode::Char('c')));
-        assert!(matches!(&app.dialog, Some(Dialog::Agent(_))), "out of the queue: c opens the Run agent panel again");
+        assert!(app.card_agents(&card).is_empty(), "out of the queue: no agent left");
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(&app.dialog, Some(Dialog::Agent(_))), "Enter on the empty list opens the Run agent panel");
     }
 
     #[test]

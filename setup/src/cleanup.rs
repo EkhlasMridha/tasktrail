@@ -134,6 +134,98 @@ pub fn run(t: &Target, registry: Option<&Path>) -> Result<Vec<String>> {
     Ok(notes)
 }
 
+/// What a board event did to one repo's part of a task (PLAN.md 26).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Removed {
+    /// The worktree is gone (removed now, or it was gone already).
+    pub worktree: bool,
+    /// The local branch is gone.
+    pub branch: bool,
+    /// What happened, and what was kept and why.
+    pub notes: Vec<String>,
+}
+
+/// Whether the branch's tip is on origin (pushed): its work isn't only here.
+fn pushed(t: &Target) -> bool {
+    let Ok(tip) = g::commit_of(&t.repo, &format!("refs/heads/{}", t.branch)) else { return false };
+    let remote = format!("refs/remotes/origin/{}", t.branch);
+    g::exists(&t.repo, &remote) && git(&t.repo, &["merge-base", "--is-ancestor", &tip, &remote]).is_ok()
+}
+
+/// A board event (PLAN.md 26): removes the task's worktree, and its local branch too when
+/// `branch` is set (with no worktree, only the branch). Nothing that would lose work goes:
+/// a worktree with uncommitted changes, one TaskTrail didn't make, the primary checkout, a
+/// worktree other cards still work in; a branch whose work is in no destination and not on
+/// origin only with `force`. `origin` is never touched.
+pub fn remove(t: &Target, branch: bool, force: bool, registry: Option<&Path>) -> Removed {
+    let mut r = Removed::default();
+    let name = t.repo.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    if !t.shared_with.is_empty() {
+        r.notes.push(format!("{name}: kept the worktree and {} ({} still work there)", t.branch, t.shared_with.join(", ")));
+        return r;
+    }
+    match t.worktree.as_ref().filter(|w| w.exists()) {
+        None => r.worktree = true,
+        Some(_) if t.in_primary => r.notes.push(format!("{name}: kept the primary checkout (the task works in it)")),
+        Some(tree) if !t.created => r.notes.push(format!("{name}: kept {} (TaskTrail didn't make it)", tree.display())),
+        Some(tree) if has_changes(tree) => r.notes.push(format!("{name}: kept {} (it has uncommitted changes)", tree.display())),
+        Some(tree) => {
+            let s = tree.display().to_string();
+            match git(&t.repo, &["worktree", "remove", &s]) {
+                Ok(_) => {
+                    r.worktree = true;
+                    r.notes.push(format!("{name}: removed the worktree {s}"));
+                }
+                Err(e) => r.notes.push(format!("{name}: couldn't remove {s}: {e:#}")),
+            }
+        }
+    }
+    let _ = git(&t.repo, &["worktree", "prune"]);
+    if !branch {
+        return r;
+    }
+    if !g::exists(&t.repo, &format!("refs/heads/{}", t.branch)) {
+        r.branch = true;
+        return r;
+    }
+    if !r.worktree || t.in_primary {
+        r.notes.push(format!("{name}: kept {} (it is still checked out)", t.branch));
+        return r;
+    }
+    let safe = landed_in(t).is_some() || t.landed_as_copies || pushed(t);
+    if !safe && !force {
+        r.notes.push(format!(
+            "{name}: kept {} (its work isn't in a destination or on origin; the event's \"even if not merged\" removes it anyway)",
+            t.branch
+        ));
+        return r;
+    }
+    match git(&t.repo, &["branch", "-D", &t.branch]) {
+        Ok(_) => {
+            r.branch = true;
+            r.notes.push(format!("{name}: deleted the local branch {}{}", t.branch, if safe { "" } else { " (not merged)" }));
+        }
+        Err(e) => {
+            r.notes.push(format!("{name}: couldn't delete {}: {e:#}", t.branch));
+            return r;
+        }
+    }
+    for h in t.helpers.iter().filter(|h| g::exists(&t.repo, &format!("refs/heads/{h}"))) {
+        if git(&t.repo, &["branch", "-D", h]).is_ok() {
+            r.notes.push(format!("{name}: deleted the helper branch {h}"));
+        }
+    }
+    if let Some(path) = registry {
+        if Registry::load(path).and_then(|mut reg| reg.remove(&t.branch)).unwrap_or(false) {
+            r.notes.push(format!("{name}: freed the port block of {}", t.branch));
+        }
+    }
+    if g::exists(&t.repo, &format!("refs/remotes/origin/{}", t.branch)) {
+        r.notes.push(format!("{name}: origin/{} stays", t.branch));
+    }
+    r
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +290,68 @@ mod tests {
         let y = Target { branch: "feature/y".into(), worktree: Some(mine.clone()), created: false, helpers: vec![], ..t };
         let p = plan(&y);
         assert!(p.steps[0].contains("keep") && p.blocked[0].contains("didn't make"), "{p:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn board_events_remove_only_what_loses_nothing() {
+        let root = std::env::temp_dir().join(format!("tt-board-event-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("app");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "t@example.com"]);
+        run_git(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-qm", "first"]);
+        let tree = root.join("app.task");
+        run_git(&repo, &["worktree", "add", "-q", "-b", "feature/x", &tree.display().to_string()]);
+        std::fs::write(tree.join("b.txt"), "b").unwrap();
+        run_git(&tree, &["add", "."]);
+        run_git(&tree, &["commit", "-qm", "task"]);
+        let t = Target {
+            repo: repo.clone(),
+            branch: "feature/x".into(),
+            worktree: Some(tree.clone()),
+            created: true,
+            in_primary: false,
+            helpers: vec![],
+            destinations: vec!["main".into()],
+            landed_as_copies: false,
+            shared_with: vec![],
+        };
+        let has_branch = || g::exists(&repo, "refs/heads/feature/x");
+
+        // Uncommitted changes: nothing goes.
+        std::fs::write(tree.join("c.txt"), "dirty").unwrap();
+        let r = remove(&t, true, true, None);
+        assert!(!r.worktree && !r.branch && tree.exists() && has_branch(), "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("uncommitted")), "{r:?}");
+        std::fs::remove_file(tree.join("c.txt")).unwrap();
+
+        // The worktree goes; the unmerged branch stays without "even if not merged".
+        let r = remove(&t, true, false, None);
+        assert!(r.worktree && !r.branch && !tree.exists() && has_branch(), "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("even if not merged")), "{r:?}");
+
+        // No worktree any more: only the branch goes, once it is merged.
+        run_git(&repo, &["merge", "-q", "--no-ff", "-m", "merge", "feature/x"]);
+        let r = remove(&t, true, false, None);
+        assert!(r.worktree && r.branch && !has_branch(), "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("deleted the local branch feature/x")), "{r:?}");
+
+        // "Even if not merged" deletes an unmerged branch; remove worktree alone keeps it.
+        run_git(&repo, &["worktree", "add", "-q", "-b", "feature/y", &tree.display().to_string()]);
+        std::fs::write(tree.join("y.txt"), "y").unwrap();
+        run_git(&tree, &["add", "."]);
+        run_git(&tree, &["commit", "-qm", "y"]);
+        let y = Target { branch: "feature/y".into(), ..t };
+        let r = remove(&y, false, false, None);
+        assert!(r.worktree && !r.branch && g::exists(&repo, "refs/heads/feature/y"), "{r:?}");
+        let r = remove(&y, true, true, None);
+        assert!(r.branch && !g::exists(&repo, "refs/heads/feature/y"), "{r:?}");
+        assert!(r.notes.iter().any(|n| n.contains("(not merged)")), "{r:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

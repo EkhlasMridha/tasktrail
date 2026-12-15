@@ -48,6 +48,8 @@ pub enum Event {
     Tracker(crate::tracker::TrackerEvent),
     /// Linked repos and cleanup work finished off the event loop.
     Linked(crate::linked::LinkedEvent),
+    /// A board event's git work finished off the event loop (PLAN.md 26).
+    BoardMoved(crate::board_events::BoardEventDone),
     /// The agent CLIs were checked (PLAN.md, section 19).
     Providers(Vec<tasktrail_proto::ProviderInfo>),
     /// A card's commits, read off the event loop (PLAN.md, 23.5).
@@ -307,6 +309,7 @@ impl Daemon {
             Event::Merge(event) => self.on_merge_event(event),
             Event::Tracker(event) => self.on_tracker_event(event),
             Event::Linked(event) => self.on_linked_event(event),
+            Event::BoardMoved(done) => self.on_board_event_done(done),
             Event::Providers(list) => self.on_providers(list),
             Event::CardCommits { project, card, found } => self.on_card_commits(project, card, found),
             Event::Send { client, msg } => self.send(client, &msg),

@@ -24,7 +24,7 @@ impl App {
         match tab {
             Tab::Project => PROJECT_FIELDS,
             Tab::Global => GLOBAL_FIELDS,
-            Tab::Groups | Tab::Rules => &[],
+            Tab::Groups | Tab::Rules | Tab::Events => &[],
         }
     }
 
@@ -33,7 +33,7 @@ impl App {
         match tab {
             Tab::Project => self.model().and_then(|m| serde_json::to_value(&m.meta.settings).ok()),
             Tab::Global => self.config.as_ref().and_then(|c| serde_json::to_value(&c.settings).ok()),
-            Tab::Groups | Tab::Rules => None,
+            Tab::Groups | Tab::Rules | Tab::Events => None,
         }
     }
 
@@ -48,26 +48,37 @@ impl App {
         match self.settings.tab {
             Tab::Groups => self.group_rows().len(),
             Tab::Rules => self.rules_rows().len(),
+            Tab::Events => self.event_rows().len(),
             tab => Self::settings_fields(tab).len(),
         }
     }
 
     pub(super) fn clamp_settings_row(&mut self) {
         self.settings.row = self.settings.row.min(self.settings_len().saturating_sub(1));
+        if self.settings.tab == Tab::Rules {
+            self.settle_rules_row();
+        }
     }
 
     pub(super) fn on_key_settings(&mut self, key: Key) -> Vec<Effect> {
-        let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| *t != Tab::Project || self.model().is_some()).collect();
+        let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| !matches!(t, Tab::Project | Tab::Events) || self.model().is_some()).collect();
         let at = tabs.iter().position(|t| *t == self.settings.tab).unwrap_or(0);
+        if self.settings.tab == Tab::Rules {
+            if let Some(effects) = self.on_key_rules_nav(key) {
+                return effects;
+            }
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Board,
             KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
                 self.settings.tab = tabs[(at + tabs.len() - 1) % tabs.len()];
                 self.settings.row = 0;
+                self.clamp_settings_row();
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
                 self.settings.tab = tabs[(at + 1) % tabs.len()];
                 self.settings.row = 0;
+                self.clamp_settings_row();
             }
             KeyCode::Up | KeyCode::Char('k') => self.settings.row = self.settings.row.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -78,6 +89,7 @@ impl App {
                 return match self.settings.tab {
                     Tab::Groups => self.on_key_groups(key),
                     Tab::Rules => self.on_key_rules(key),
+                    Tab::Events => self.on_key_events(key),
                     tab => self.on_key_fields(tab, key),
                 }
             }
@@ -121,7 +133,7 @@ impl App {
                 Ok(s) => return self.problem(s.problems().join("; ")),
                 Err(e) => return self.problem(e.to_string()),
             },
-            Tab::Groups | Tab::Rules => None,
+            Tab::Groups | Tab::Rules | Tab::Events => None,
         };
         msg.map(|m| vec![Effect::Send(m)]).unwrap_or_default()
     }
@@ -290,7 +302,7 @@ impl App {
                 let name = text.trim().to_string();
                 self.change_groups(|g, defaults| g.add_project(&group, &name, repo, defaults))
             }
-            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::RuleMoves | InputPurpose::NewAgent | InputPurpose::AgentBoard) => {
+            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::NewAgent | InputPurpose::AgentBoard) => {
                 self.finish_rules_input(purpose, text)
             }
         }

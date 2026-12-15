@@ -12,6 +12,8 @@ use tasktrail_proto::{
 mod settings_screen;
 pub mod rules_screen;
 pub mod agents;
+pub mod board_events;
+pub mod card_agents;
 pub mod busy;
 mod merges;
 mod filters;
@@ -144,6 +146,14 @@ pub enum Dialog {
     Help { scroll: u16 },
     /// `c` on a card whose Worker waits for a slot: take it out of the queue?
     LeaveQueue { card: CardId, position: u32 },
+    /// The card's agents (`c`): the running ones first; empty says none ran yet.
+    CardAgents { card: CardId, index: usize },
+    /// Stop the card's running agent (`Q`, ■ on its tile, `x` in its agents)?
+    StopAgent { card: CardId, role: tasktrail_proto::AgentRole, session: SessionId },
+    /// A board event, new or changed (Settings → Board events, PLAN.md 26).
+    MoveEvent(Box<board_events::MoveEventForm>),
+    /// Removing a board event: asks first.
+    ConfirmMoveEventRemove { index: usize, line: String },
     /// The card's agent sessions, newest first (`H` in the card view).
     Sessions { card: CardId, index: usize },
     /// One session's output; `None` until it arrives.
@@ -163,11 +173,9 @@ pub enum InputPurpose {
     RuleEdit(Option<usize>),
     /// A call to check against the shown agent's rules.
     RuleTest,
-    /// The shown agent's moves, as one line.
-    RuleMoves,
     /// The name of a new agent with a board of its own.
     NewAgent,
-    /// The shown agent's board, as one line (`column = .. | after = review`).
+    /// The name of the shown agent's own column.
     AgentBoard,
 }
 
@@ -288,6 +296,7 @@ impl App {
             // Ready only while its template still exists.
             row.ready = row.ready && self.model().and_then(|m| m.cards.get(&row.id)).is_some_and(|c| self.prompt_ready(c));
             if let Some(s) = self.agent_sessions(&row.id).last() {
+                row.live = true;
                 row.agent = Some((s.role.expect("agent"), s.status.clone()));
                 row.activity = s.last_event.clone();
                 row.provider = s.provider.or(row.provider);
@@ -462,9 +471,17 @@ impl App {
                     Some(tasktrail_proto::AgentStatus::Starting | tasktrail_proto::AgentStatus::Working | tasktrail_proto::AgentStatus::Idle) => "its Worker started",
                     _ => "c starts its Worker",
                 };
-                let mut text = match ws {
-                    Some(w) => format!("{card} works on {}{} · {next}", w.branch, w.port.map(|p| format!(" · port {p}")).unwrap_or_default()),
-                    None => format!("{card}'s workspace is ready"),
+                let meta = self.model().and_then(|m| m.cards.get(&card));
+                let clone_of = meta.filter(|c| c.stage == tasktrail_proto::CardStage::Planning).and_then(|c| c.cloned_from.clone());
+                let mut text = match (ws, clone_of) {
+                    // A clone stays on Planning with its worktree ready.
+                    (Some(w), Some(from)) => format!(
+                        "{card}, the clone of {from}, works on {}{} · on Planning: c runs its Planner, or move it to Work in Progress (its worktree is made)",
+                        w.branch,
+                        w.port.map(|p| format!(" · port {p}")).unwrap_or_default()
+                    ),
+                    (Some(w), None) => format!("{card} works on {}{} · {next}", w.branch, w.port.map(|p| format!(" · port {p}")).unwrap_or_default()),
+                    (None, _) => format!("{card}'s workspace is ready"),
                 };
                 if !notes.is_empty() {
                     text = format!("{text} · {}", notes.join(" · "));
@@ -820,12 +837,14 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpMwWrxovVREXCADTU!".contains(c) {
+        if !"cpMwWrxovVREXCADTU!QY".contains(c) {
             return None;
         }
         let card = self.current_card()?;
         Some(match c {
-            'c' => self.agent_key(card),
+            'c' => self.open_card_agents(card),
+            'Q' => self.stop_key(card),
+            'Y' => self.open_clone(card),
             'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
             'M' => self.pick_model(card),
             'w' | 'W' | 'r' | 'x' | 'o' | 'v' | 'V' => self.on_key_workspace(key),
@@ -978,6 +997,18 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Sessions { .. } | Dialog::SessionLog { .. })) {
             return self.on_key_card_history(key);
         }
+        if matches!(self.dialog, Some(Dialog::CardAgents { .. })) {
+            return self.on_key_card_agents(key);
+        }
+        if matches!(self.dialog, Some(Dialog::StopAgent { .. })) {
+            return self.on_key_stop_agent(key);
+        }
+        if matches!(self.dialog, Some(Dialog::MoveEvent(_))) {
+            return self.on_key_move_event(key);
+        }
+        if matches!(self.dialog, Some(Dialog::ConfirmMoveEventRemove { .. })) {
+            return self.on_key_move_event_remove(key);
+        }
         if matches!(self.dialog, Some(Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. })) {
             return self.on_key_linked_dialog(key);
         }
@@ -986,7 +1017,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1292,6 +1323,10 @@ impl App {
             }
             Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
             Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
+            Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · x stop it · H every session · Esc close",
+            Some(Dialog::StopAgent { .. }) => return "y yes · any other key no",
+            Some(Dialog::ConfirmMoveEventRemove { .. }) => return "y remove · any other key keeps it",
+            Some(Dialog::MoveEvent(_)) => return "↑↓ field · ←→ choose (Space too) · Enter save · Esc cancel",
             Some(Dialog::SessionLog { n: 0, .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc close",
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
@@ -1319,8 +1354,10 @@ impl App {
                 return match f.tab {
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter next · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New if f.clone => "←→ env · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::New => "←→ env · Enter create the worktree (c then starts the Worker) · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::Existing if !f.shares.is_empty() => "Tab share a worktree · type to filter · ↑↓ select · Enter use it · Esc cancel",
+                    crate::work::WorkTab::Existing if f.clone => "Tab new branch · type to filter · ↑↓ select · Enter clone onto Planning on it · Esc cancel",
                     crate::work::WorkTab::Existing => "Tab new branch · type to filter · ↑↓ select · Enter use it · Esc cancel",
                     crate::work::WorkTab::Share => "↑↓ select · Enter share its worktree (one agent works there at a time) · Tab new branch · Esc cancel",
                 }
@@ -1341,7 +1378,8 @@ impl App {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
-                Tab::Rules => "←→ tab · ↑↓ select · r agent · g this project/all · Enter change · n new rule · d remove · t test a call · a add an agent board · x remove it · Esc back",
+                Tab::Rules => self.rules_hints(),
+                Tab::Events => "↑↓ select · n new event · Enter change · Space on/off · d remove · ←→ tab · Esc back",
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) if self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos) => {
@@ -1368,7 +1406,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
         ("a", "agent sessions of this project, live (the others are a P away)"),
         ("P", "projects: switch this window to another project; agents everywhere keep running"),
-        ("s", "settings: this project, all projects, linked groups, agent rules"),
+        ("s", "settings: this project, all projects, linked groups, agent rules (per agent: its board, job, permissions as checkboxes, card moves), board events (remove a card's worktree or branch when it moves between boards; ⚡ on a column)"),
         ("?", "this help"),
         ("q", "quit (agents keep running)"),
     ]),
@@ -1380,14 +1418,16 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Shift+↑ ↓ / K J", "move the card up / down in its column"),
         ("d", "delete the card"),
         ("D", "clean up a finished task: worktrees, local branches, port block"),
+        ("Y", "clone the task onto Planning, to do it again on another source branch (another client's version): pick the clone's source branch and environment as usual; its worktree is made at once, and its agents read how the original was done (its commits, plan and agent sessions)"),
     ]),
     ("Agents", &[
         ("$", "the card's shell log: every git, merge and worktree command TaskTrail ran for it, with its output"),
         ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
-        ("c", "the card's agent: opens it when it runs, else the Run agent panel (provider: Claude, opencode or Codex; model; prompt; Enter runs)"),
+        ("c", "the card's agents, running ones first: Enter opens one (a stopped one resumes its session), n runs one from the Run agent panel (provider: Claude, opencode or Codex; model; prompt), x stops one"),
+        ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
         ("M", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
         ("!", "the card's priority: normal → high (▲) → low (▼); Workers waiting for a slot start by priority, then first come"),
-        ("Workers at once", "Settings (all projects) sets how many Workers run at once (default 3); another waits on its card as queued, and an idle Worker nobody looks at closes after a minute to make room (c resumes it); c on a queued card takes it out of the queue"),
+        ("Workers at once", "Settings (all projects) sets how many Workers run at once (default 3); another waits on its card as queued, and an idle Worker nobody looks at closes after a minute to make room (c then Enter resumes it); Enter on a queued Worker in c takes it out of the queue"),
         ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting or starting it again moves it back"),
         ("◌ / ⚠ on a card", "starting: the agent runs but hasn't shown work yet; no activity: it didn't start or went quiet (c opens it)"),
         ("V", "run the project's checks in the worktree (they also run when the Worker finishes; a failure goes back to it)"),
@@ -1432,6 +1472,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("drag a card", "onto another column to move it there, onto a card of its column to reorder"),
         ("wheel", "move the selection, or scroll the card, the help and the resolver's panels"),
         ("− on a column", "minimize it; click the thin strip to open it again"),
+        ("agent on a tile", "click it for the card's agents (c); ■ beside it stops the running agent (Q)"),
         ("◆ TaskTrail / waiting", "back to the board / the agent sessions"),
         ("Shift+drag", "select text to copy (the terminal's own selection)"),
     ]),

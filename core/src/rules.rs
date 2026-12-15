@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::model::{AgentRole, Board};
+pub use crate::permissions::{GitLevel, Permissions, ReadLevel, Resolved, ShellLevel, WriteLevel};
 
 /// What a rule looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +112,10 @@ pub struct RoleRules {
     /// What the agent should do, in the user's words; it goes into the first prompt.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub job: String,
+    /// The basic permissions, as choices (PLAN.md, section 25); TaskTrail makes them into
+    /// rules. `rules` are the ones written by hand (the board's "advanced rules").
+    #[serde(skip_serializing_if = "Permissions::is_empty")]
+    pub permissions: Permissions,
     #[serde(rename = "rule", skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     /// Where the agent may move its card (PLAN.md, 23.4); `None`: the defaults (or, in a
@@ -221,6 +226,8 @@ struct AgentEntry {
     off: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     job: String,
+    #[serde(default, skip_serializing_if = "Permissions::is_empty")]
+    permissions: Permissions,
     #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
     rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -229,13 +236,13 @@ struct AgentEntry {
 
 impl From<AgentEntry> for CustomAgent {
     fn from(e: AgentEntry) -> CustomAgent {
-        CustomAgent { name: e.name, column: e.column, after: e.after, off: e.off, rules: RoleRules { job: e.job, rules: e.rules, moves: e.moves } }
+        CustomAgent { name: e.name, column: e.column, after: e.after, off: e.off, rules: RoleRules { job: e.job, permissions: e.permissions, rules: e.rules, moves: e.moves } }
     }
 }
 
 impl From<CustomAgent> for AgentEntry {
     fn from(a: CustomAgent) -> AgentEntry {
-        AgentEntry { name: a.name, column: a.column, after: a.after, off: a.off, job: a.rules.job, rules: a.rules.rules, moves: a.rules.moves }
+        AgentEntry { name: a.name, column: a.column, after: a.after, off: a.off, job: a.rules.job, permissions: a.rules.permissions, rules: a.rules.rules, moves: a.rules.moves }
     }
 }
 
@@ -248,32 +255,16 @@ fn is_after_review(after: &String) -> bool {
 }
 
 impl CustomAgent {
-    /// A new agent with rules to start from: it reads, runs read and test commands, uses git
-    /// to read, and writes only to the temp folder (its findings go back with send-back).
+    /// A new agent with permissions to start from: it reads, runs read and test commands,
+    /// uses git to read, and writes only to the temp folder (its findings go back with
+    /// send-back).
     pub fn new(name: &str, after: &str) -> CustomAgent {
-        let mut rules = RulesFile::defaults().reviewer.rules;
-        rules.retain(|r| r.kind != RuleKind::Write);
-        let who = name.trim();
-        for r in &mut rules {
-            r.message = r
-                .message
-                .replace("You are the Reviewer", &format!("You are the {who}"))
-                .replace("say so in your review; the user can allow it in the Reviewer's rules", &format!("say so in your findings; the user can allow it in the {who}'s rules"))
-                .replace("say so in your review", "say so in your findings");
-        }
-        rules.insert(0, Rule {
-            name: "no changes".into(),
-            kind: RuleKind::Write,
-            only: vec!["{temp}/**".into()],
-            message: format!("You are the {who} and don't change code: write your findings to a file in {{temp}} and send the card back with them."),
-            ..Rule::new(RuleKind::Write)
-        });
         CustomAgent {
-            name: who.to_string(),
+            name: name.trim().to_string(),
             column: String::new(),
             after: if after.trim() == "wip" { "wip".into() } else { "review".into() },
             off: false,
-            rules: RoleRules { job: String::new(), rules, moves: None },
+            rules: RoleRules { permissions: Permissions::for_new_agent(), ..Default::default() },
         }
     }
 
@@ -303,7 +294,12 @@ pub struct RulesFile {
     pub agents: Vec<CustomAgent>,
 }
 
-static NO_RULES: RoleRules = RoleRules { job: String::new(), rules: Vec::new(), moves: None };
+static NO_RULES: RoleRules = RoleRules {
+    job: String::new(),
+    permissions: Permissions { write: None, read: None, secrets: None, shell: None, git: None, web: None },
+    rules: Vec::new(),
+    moves: None,
+};
 
 impl RulesFile {
     pub fn role(&self, role: RulesRole) -> &RoleRules {
@@ -412,6 +408,15 @@ impl RulesFile {
         out
     }
 
+    /// Rules written out by hand that are exactly what a permission makes become that
+    /// permission (files from before section 25, or edited by hand).
+    pub fn recognize(&mut self) {
+        for role in self.roles() {
+            let r = self.role_mut(role);
+            crate::permissions::recognize(role, &mut r.permissions, &mut r.rules);
+        }
+    }
+
     /// The file's text: the header, then the rules.
     pub fn to_toml(&self) -> Result<String> {
         let body = toml::to_string_pretty(self).context("writing the rules")?;
@@ -421,7 +426,8 @@ impl RulesFile {
 
 /// Reads a `rules.toml`'s text.
 pub fn parse(text: &str) -> Result<RulesFile> {
-    let rules: RulesFile = toml::from_str(text).map_err(|e| anyhow::anyhow!("{}", e.to_string().trim()))?;
+    let mut rules: RulesFile = toml::from_str(text).map_err(|e| anyhow::anyhow!("{}", e.to_string().trim()))?;
+    rules.recognize();
     Ok(rules)
 }
 
@@ -475,9 +481,10 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
     let mut out = if global.agent(role).is_some_and(|a| a.off) { RoleRules::default() } else { global.role(role).clone() };
     let Some(project) = project else {
         out.rules.retain(|r| !r.off);
-        return out;
+        return with_permissions(out, role, &[]);
     };
     let own = project.role(role);
+    out.permissions = own.permissions.over(&out.permissions);
     if !own.job.trim().is_empty() {
         out.job = own.job.clone();
     }
@@ -494,7 +501,22 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
         }
         out.rules.push(rule.clone());
     }
+    // A rule turned off by name may be one the permissions make.
+    let off: Vec<String> = own.rules.iter().filter(|r| r.off).map(|r| r.name.trim().to_lowercase()).collect();
     out.rules.retain(|r| !r.off);
+    with_permissions(out, role, &off)
+}
+
+/// The rules the permissions make go first; a rule written by hand with the same name
+/// takes its place.
+fn with_permissions(mut out: RoleRules, role: RulesRole, off: &[String]) -> RoleRules {
+    let mut rules: Vec<Rule> = crate::permissions::generated(role, &out.permissions.resolve())
+        .into_iter()
+        .filter(|g| !off.contains(&g.name.trim().to_lowercase()))
+        .filter(|g| !out.rules.iter().any(|r| r.name.trim().eq_ignore_ascii_case(g.name.trim())))
+        .collect();
+    rules.append(&mut out.rules);
+    out.rules = rules;
     out
 }
 
@@ -1339,14 +1361,21 @@ const HEADER: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
 # This project). Saving rules from the board rewrites the file without other comments.
 "#;
 
-const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
+const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, sections 23 and 25).
 #
-# Each agent has a job and rules:
+# Each agent has a job, permissions, advanced rules and moves. Settings → Agent rules edits
+# all of them; this file is what it saves.
 # - job: what the agent should do, in your words. It goes into the agent's first prompt.
-# - rules: what it may do. Never sent in a prompt: TaskTrail checks every tool call against
-#   them and stops one that breaks a rule. Only then is the agent told the rule's message.
-#
-# A rule:
+# - permissions: what it may do, as choices. TaskTrail checks every tool call against them
+#   and stops one that breaks them; only then is the agent told why. Never in a prompt.
+#     write   = "notes" (its plan or review only) | "worktree" | "anywhere"
+#     read    = "project" | "anywhere"
+#     secrets = true | false   (may read .env and key files)
+#     shell   = "read" (read-only commands) | "test" (also tests, lint, builds) | "any"
+#     git     = "read" | "commit" | "merge" (also merge and rebase) | "any" (never push)
+#     web     = true | false   (may fetch and search the web)
+#   One left out: no limit here; in a project's file, as for all projects.
+# - rules: advanced rules, for what the permissions can't say:
 #   name    = a short name, shown when it stops something; a project rule with the same
 #             name replaces this one (off = true in the project's file turns it off)
 #   kind    = "write" | "shell" | "git" | "read" | "tool"
@@ -1375,36 +1404,10 @@ const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
 [planner]
 job = ""
 
-[[planner.rule]]
-name = "plan only"
-kind = "write"
-only = ["{card}/plan.md"]
-message = "You are the Planner and don't change code: the plan ({card}/plan.md) is the only file you write. Put the change you would make into the plan."
-
-[[planner.rule]]
-name = "read-only commands"
-kind = "shell"
-only = [
-  "cd *", "pwd", "ls *", "dir *", "tree *", "cat *", "type *", "head *", "tail *", "wc *", "nl *",
-  "sort *", "uniq *", "cut *", "diff *", "file *", "stat *", "du *", "echo *", "printf *",
-  "which *", "where *", "realpath *", "basename *", "dirname *", "true", "sed -n *", "jq *",
-  "rg *", "grep *", "egrep *", "fgrep *", "fd *", "find *", "git *",
-  "Get-ChildItem *", "Get-Content *", "Select-String *", "Get-Location", "Test-Path *", "Resolve-Path *",
-]
-deny = ["find * -delete*", "find * -exec*", "find * -ok*", "find * -fprint*"]
-message = "You are the Planner: only commands that read run. Put anything that needs changing or running into the plan."
-
-[[planner.rule]]
-name = "read-only git"
-kind = "git"
-only = [
-  "status *", "log *", "diff *", "show *", "blame *", "grep *", "ls-files *", "ls-tree *",
-  "rev-parse *", "rev-list *", "merge-base *", "describe *", "shortlog *", "cat-file *",
-  "branch", "branch --list *", "branch -a *", "branch -r *", "branch -v *", "branch -vv *",
-  "branch --show-current", "remote -v", "tag -l *", "tag --list *", "stash list *",
-  "config --get *", "config --list *", "reflog show *",
-]
-message = "You are the Planner: git only reads here (status, log, diff, show, blame, ...). No commits, branches or other changes."
+[planner.permissions]
+write = "notes"
+shell = "read"
+git = "read"
 
 [planner.moves]
 next = true
@@ -1413,20 +1416,9 @@ on_arrival = "wait"
 [worker]
 job = ""
 
-[[worker.rule]]
-name = "stay in the worktree"
-kind = "write"
-only = ["{worktree}/**", "{temp}/**"]
-message = "You are the Worker: write only inside your worktree ({worktree})."
-
-[[worker.rule]]
-name = "no pushing or merging"
-kind = "git"
-deny = [
-  "push *", "merge *", "rebase *", "reset --hard *", "switch *", "checkout -b *", "checkout -B *",
-  "branch -d *", "branch -D *", "branch -m *", "branch -M *", "worktree *", "clean *",
-]
-message = "You are the Worker: stay on your task branch. TaskTrail does the merging and the user pushes, so don't push, merge, rebase, reset --hard, clean or switch branches."
+[worker.permissions]
+write = "worktree"
+git = "commit"
 
 [worker.moves]
 next = true
@@ -1435,42 +1427,10 @@ on_arrival = "start"
 [reviewer]
 job = ""
 
-[[reviewer.rule]]
-name = "review only"
-kind = "write"
-only = ["{card}/review.md", "{temp}/**"]
-message = "You are the Reviewer and don't change code: your review ({card}/review.md) is the only file you write. Put what needs changing into the review and send the card back."
-
-[[reviewer.rule]]
-name = "read and test commands"
-kind = "shell"
-only = [
-  "cd *", "pwd", "ls *", "dir *", "tree *", "cat *", "type *", "head *", "tail *", "wc *", "nl *",
-  "sort *", "uniq *", "cut *", "diff *", "file *", "stat *", "du *", "echo *", "printf *",
-  "which *", "where *", "realpath *", "basename *", "dirname *", "true", "sed -n *", "jq *",
-  "rg *", "grep *", "egrep *", "fgrep *", "fd *", "find *", "git *",
-  "Get-ChildItem *", "Get-Content *", "Select-String *", "Get-Location", "Test-Path *", "Resolve-Path *",
-  "cargo test*", "cargo check*", "cargo clippy*", "cargo build*", "cargo fmt --check*", "cargo nextest *",
-  "npm test*", "npm run test*", "npm run lint*", "npm run typecheck*", "npm run type-check*", "npm run check*", "npm run build*",
-  "yarn test*", "yarn lint*", "yarn typecheck*", "yarn build*", "pnpm test*", "pnpm lint*", "pnpm typecheck*", "pnpm build*",
-  "npx tsc *", "npx jest*", "npx vitest*", "npx eslint *", "npx playwright test*",
-  "pytest*", "python -m pytest*", "py -m pytest*", "go test *", "go vet *", "dotnet test*", "dotnet build*",
-  "mvn test*", "gradle test*", "./gradlew test*", "gradlew test*", "make test*", "make check*",
-]
-deny = ["find * -delete*", "find * -exec*", "find * -ok*", "find * -fprint*"]
-message = "You are the Reviewer: only commands that read, and the project's test and check commands, run. If you need another check, say so in your review; the user can allow it in the Reviewer's rules."
-
-[[reviewer.rule]]
-name = "read-only git"
-kind = "git"
-only = [
-  "status *", "log *", "diff *", "show *", "blame *", "grep *", "ls-files *", "ls-tree *",
-  "rev-parse *", "rev-list *", "merge-base *", "describe *", "shortlog *", "cat-file *",
-  "branch", "branch --list *", "branch -a *", "branch -r *", "branch -v *", "branch -vv *",
-  "branch --show-current", "remote -v", "tag -l *", "tag --list *", "stash list *",
-  "config --get *", "config --list *", "reflog show *",
-]
-message = "You are the Reviewer: git only reads here (status, log, diff, show, ...). The Worker makes the commits; send the card back with what needs changing."
+[reviewer.permissions]
+write = "notes"
+shell = "test"
+git = "read"
 
 [reviewer.moves]
 next = true
@@ -1491,18 +1451,33 @@ mod tests {
     }
 
     fn rules(role: RulesRole) -> Vec<Rule> {
-        RulesFile::defaults().role(role).rules.clone()
+        merge(&RulesFile::defaults(), None, role).rules
     }
 
     #[test]
     fn the_defaults_parse_and_have_no_problems() {
         let d = RulesFile::defaults();
         assert!(d.problems().is_empty(), "{:?}", d.problems());
-        assert_eq!(d.planner.rules.len(), 3);
-        assert_eq!(d.worker.rules.len(), 2);
-        assert_eq!(d.reviewer.rules.len(), 3);
+        // Permissions, no rules written by hand; they make the named rules.
+        assert!(d.planner.rules.is_empty() && d.worker.rules.is_empty() && d.reviewer.rules.is_empty());
+        assert_eq!(rules(RulesRole::Planner).len(), 3);
+        assert_eq!(rules(RulesRole::Worker).len(), 2);
+        assert_eq!(rules(RulesRole::Reviewer).len(), 3);
         // Writing them out reads back the same.
         assert_eq!(parse(&d.to_toml().unwrap()).unwrap(), d);
+    }
+
+    #[test]
+    fn the_rules_file_from_before_permissions_reads_as_the_new_defaults() {
+        // The file TaskTrail wrote before section 25 (its default, spelled out as rules).
+        let old = parse(include_str!("rules_v1_default.toml")).unwrap();
+        assert_eq!(old, RulesFile::defaults());
+        // A rule the user changed by hand stays a rule; the rest become permissions.
+        let text = include_str!("rules_v1_default.toml").replace("\"push *\", \"merge *\"", "\"push *\"");
+        let changed = parse(&text).unwrap();
+        assert_eq!(changed.worker.permissions.git, None);
+        assert_eq!(changed.worker.rules.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["no pushing or merging"]);
+        assert_eq!(changed.worker.permissions.write, Some(WriteLevel::Worktree));
     }
 
     #[test]
@@ -1762,8 +1737,9 @@ deny = ["curl *"]
         assert!(parse("[[agent]]\nname = \"x\"\ncolour = \"red\"\n").is_err(), "unknown keys are refused");
         // A new agent starts with rules that change nothing.
         let fresh = CustomAgent::new("Security", "review");
-        assert!(fresh.rules.rules.iter().any(|r| r.kind == RuleKind::Write && r.only == ["{temp}/**"]));
-        assert!(fresh.rules.rules.iter().all(|r| !r.message.contains("Reviewer")));
+        let made = crate::permissions::generated(fresh.role(), &fresh.rules.permissions.resolve());
+        assert!(made.iter().any(|r| r.kind == RuleKind::Write && r.only == ["{temp}/**"]));
+        assert!(made.iter().all(|r| !r.message.contains("Reviewer")));
         // Roles read and write as their names.
         assert_eq!(serde_json::to_string(&sec).unwrap(), "\"Security\"");
         assert_eq!(serde_json::from_str::<AgentRole>("\"worker\"").unwrap(), AgentRole::Worker);

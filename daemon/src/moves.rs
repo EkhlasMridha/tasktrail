@@ -544,7 +544,7 @@ impl Daemon {
         match result {
             Ok((ws, notes)) if still_planning => {
                 let branch = ws.branch.clone();
-                if let Err(e) = self.adopt_workspace(&project, &card, ws, Some(prefix), Some(source), None) {
+                if let Err(e) = self.adopt_workspace(&project, &card, ws, Some(prefix), Some(source), None, false) {
                     self.workspace_failed(&project, &card, &format!("{e:#}"));
                     return;
                 }

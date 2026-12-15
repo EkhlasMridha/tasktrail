@@ -133,6 +133,16 @@ impl App {
                 }
             }
             Target::Tab(i) => self.select_tab(i),
+            Target::Agent(i) => self.pick_rules_agent(i),
+            Target::Field { index, step } if self.dialog.is_none() && self.screen == Screen::Settings => {
+                self.settings.row = index.min(self.settings_len().saturating_sub(1));
+                self.clamp_settings_row();
+                match step {
+                    s if s < 0 => return self.press(KeyCode::Left),
+                    s if s > 0 => return self.press(KeyCode::Right),
+                    _ => return self.press(KeyCode::Char(' ')),
+                }
+            }
             Target::Field { index, step } => {
                 self.select_field(index);
                 match step {
@@ -240,6 +250,13 @@ impl App {
                 return;
             }
         }
+        if let Some(Dialog::CardAgents { card, .. }) = &self.dialog {
+            let last = self.card_agents(card).len().saturating_sub(1);
+            if let Some(Dialog::CardAgents { index, .. }) = &mut self.dialog {
+                *index = i.min(last);
+            }
+            return;
+        }
         match &mut self.dialog {
             Some(Dialog::PickModel { index, .. } | Dialog::PickProfile { index, .. } | Dialog::AlsoOpen { index, .. }) => *index = i,
             Some(Dialog::MergeChoice { index, needs, .. }) => *index = i.min(if needs.is_empty() { 1 } else { 2 }),
@@ -259,7 +276,10 @@ impl App {
             }
             Some(_) => {}
             None => match self.screen {
-                Screen::Settings => self.settings.row = i.min(self.settings_len().saturating_sub(1)),
+                Screen::Settings => {
+                    self.settings.row = i.min(self.settings_len().saturating_sub(1));
+                    self.clamp_settings_row();
+                }
                 Screen::Sessions => self.selected = i.min(self.project_sessions().len().saturating_sub(1)),
                 _ => {}
             },
@@ -283,10 +303,11 @@ impl App {
             }
             Some(_) => {}
             None if self.screen == Screen::Settings => {
-                let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| *t != Tab::Project || self.model().is_some()).collect();
+                let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| !matches!(t, Tab::Project | Tab::Events) || self.model().is_some()).collect();
                 if let Some(tab) = tabs.get(i).filter(|t| **t != self.settings.tab) {
                     self.settings.tab = *tab;
                     self.settings.row = 0;
+                    self.clamp_settings_row();
                 }
             }
             None => {}
@@ -300,6 +321,7 @@ impl App {
                 f.field = [NewField::Source, NewField::Prefix, NewField::Env][i.min(2)];
             }
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
+            Some(Dialog::MoveEvent(f)) => f.field = i.min(f.fields() - 1),
             Some(Dialog::MakeTask(f)) => f.field = i.min(1),
             Some(Dialog::LogWork(f)) => f.field = i.min(1),
             Some(Dialog::Fetch(f)) => f.in_list = false,

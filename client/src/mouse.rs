@@ -64,8 +64,11 @@ pub enum Target {
     Row(usize),
     /// A tab of the screen or the dialog.
     Tab(usize),
-    /// A field of a form; `step` is -1 or 1 on its ‹ › arrows.
+    /// A field of a form; `step` is -1 or 1 on its ‹ › arrows. On the settings screen's
+    /// Rules tab, a row's choice; `step` 0 there is its checkbox.
     Field { index: usize, step: i8 },
+    /// One of the agents on the Rules tab, by its place in the row of chips.
+    Agent(usize),
     /// Inside a dialog, on nothing that acts.
     Dialog,
     /// Outside the open dialog: closes it when it holds no typed text.

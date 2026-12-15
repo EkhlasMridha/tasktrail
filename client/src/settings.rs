@@ -186,10 +186,12 @@ pub enum Tab {
     Groups,
     /// The agents' jobs and permissions (PLAN.md, section 23).
     Rules,
+    /// What TaskTrail does when a card moves between boards (PLAN.md 26).
+    Events,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 4] = [Tab::Project, Tab::Global, Tab::Groups, Tab::Rules];
+    pub const ALL: [Tab; 5] = [Tab::Project, Tab::Global, Tab::Groups, Tab::Rules, Tab::Events];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -197,6 +199,7 @@ impl Tab {
             Tab::Global => "All projects",
             Tab::Groups => "Linked groups",
             Tab::Rules => "Agent rules",
+            Tab::Events => "Board events",
         }
     }
 }

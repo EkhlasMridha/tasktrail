@@ -101,10 +101,37 @@ impl ProjectState {
             commits: Vec::new(),
             waits: None,
             review_rounds: 0,
+            cloned_from: None,
         };
         let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());
         self.cards.insert(id, card.clone());
+        Ok(card)
+    }
+
+    /// A clone of a card on Planning: the same task, to be done again on another source
+    /// branch. It takes the original's title, prompt, models, providers and priority; its
+    /// own branch, agents, sessions, commits and tracker link start empty (one tracker
+    /// task stays on one card). The story and plan files are the caller's to copy.
+    pub fn clone_card(&mut self, from: &str, at: u64) -> Result<CardMeta> {
+        let original = self.cards.get(from).with_context(|| format!("no card {from}"))?.clone();
+        let mut card = self.create_card(&original.title, at)?;
+        card.cloned_from = Some(original.id.clone());
+        card.instruction = original.instruction.clone();
+        card.template = original.template.clone();
+        card.prompt_ready = original.prompt_ready;
+        card.models = original.models.clone();
+        card.providers = original.providers.clone();
+        card.priority = original.priority;
+        self.cards.insert(card.id.clone(), card.clone());
+        // Right below the original when it is on Planning, so the two are seen together.
+        if let Some(i) = self.boards.iter().position(|b| b.id == PLANNING) {
+            let ids = &mut self.boards[i].card_ids;
+            if let Some(at) = ids.iter().position(|c| *c == original.id) {
+                ids.retain(|c| *c != card.id);
+                ids.insert(at + 1, card.id.clone());
+            }
+        }
         Ok(card)
     }
 
@@ -180,7 +207,10 @@ impl ProjectState {
     /// Takes a profile's settings and adds the destination boards it names that are
     /// missing. Boards already there, and their cards, are kept.
     pub fn apply_profile(&mut self, profile: &crate::profiles::Profile) -> Result<Vec<BoardId>> {
-        self.set_settings(profile.settings.clone())?;
+        // The board events stay: they name this project's boards (PLAN.md 26).
+        let mut settings = profile.settings.clone();
+        settings.move_events = self.meta.settings.move_events.clone();
+        self.set_settings(settings)?;
         self.meta.profile = Some(profile.name.clone());
         let mut added = Vec::new();
         for d in &profile.destinations {
@@ -311,6 +341,14 @@ impl ProjectState {
             let after = if after == WIP { WIP } else { REVIEW };
             let kind = BoardKind::Agent { role: name.clone(), after: after.to_string() };
             let column = if column.trim().is_empty() { name.trim() } else { column.trim() };
+            // A regular column with the agent's column name is taken over, cards and all
+            // (PLAN.md 25): its id becomes the agent's.
+            let taken = (!self.boards.iter().any(|b| b.id == id))
+                .then(|| self.boards.iter().position(|b| b.kind == BoardKind::Regular && b.name.trim().eq_ignore_ascii_case(column)))
+                .flatten();
+            if let Some(at) = taken {
+                self.boards[at].id = id.clone();
+            }
             match self.boards.iter_mut().find(|b| b.id == id) {
                 Some(b) => {
                     b.kind = kind;
@@ -474,6 +512,29 @@ mod tests {
         let (m, _) = p.move_card(&a.id, PLANNING, None, 6).unwrap();
         assert_eq!(m.stage, CardStage::Planning);
         assert!(p.create_card("   ", 7).is_err());
+    }
+
+    #[test]
+    fn a_clone_takes_the_prompt_but_not_the_work() {
+        let mut p = project();
+        let a = p.create_card("Invoice export", 1).unwrap();
+        let b = p.create_card("other", 1).unwrap();
+        let o = p.card_mut(&a.id).unwrap();
+        o.instruction = Some("Keep the API.".into());
+        o.template = Some("Story plan".into());
+        o.prompt_ready = true;
+        o.models.insert(crate::model::AgentRole::Worker, "opus".into());
+        o.review_rounds = 2;
+        o.tracker = Some(crate::model::Tracker { adapter: "vivaos".into(), code: "ST-1".into(), project: "p".into(), kind: Default::default() });
+        let c = p.clone_card(&a.id, 5).unwrap();
+        assert_ne!(c.id, a.id);
+        assert_eq!((c.title.as_str(), c.cloned_from.as_deref(), c.stage), ("Invoice export", Some(a.id.as_str()), crate::model::CardStage::Planning));
+        assert_eq!((c.instruction.as_deref(), c.template.as_deref(), c.prompt_ready), (Some("Keep the API."), Some("Story plan"), true));
+        assert_eq!(c.models.get(&crate::model::AgentRole::Worker).map(String::as_str), Some("opus"));
+        assert!(c.tracker.is_none() && c.workspace.is_none() && c.agents.is_empty() && c.review_rounds == 0);
+        assert_eq!(p.cards[&c.id], c);
+        assert_eq!(p.boards[0].card_ids, vec![a.id.clone(), c.id.clone(), b.id], "right below the original");
+        assert!(p.clone_card("TT-NONE", 6).is_err());
     }
 
     #[test]
@@ -665,5 +726,20 @@ mod tests {
         assert_eq!(p.board("agent:security").unwrap().card_ids, vec![c.id.clone()]);
         assert_eq!(p.flow(), ["planning", "wip", "agent:docs", "review", "ready"]);
         assert!(p.remove_board("agent:docs").unwrap_err().to_string().contains("belongs to an agent"));
+    }
+
+    #[test]
+    fn an_agent_takes_over_a_column_with_its_name() {
+        let mut p = project();
+        let qa = p.add_regular("QA").unwrap();
+        let c = p.create_card("t", 1).unwrap();
+        p.move_card(&c.id, WIP, None, 2).unwrap();
+        p.move_card(&c.id, &qa, None, 3).unwrap();
+        assert!(p.sync_agent_boards(&[("Tester".to_string(), "qa".to_string(), "wip".to_string())]));
+        let b = p.board("agent:tester").unwrap();
+        assert_eq!((b.name.as_str(), b.card_ids.clone()), ("qa", vec![c.id.clone()]));
+        assert!(p.board(&qa).is_none(), "the column became the agent's");
+        assert_eq!(p.cards[&c.id].home_board, "agent:tester");
+        assert_eq!(p.flow(), ["planning", "wip", "agent:tester", "review", "ready"]);
     }
 }

@@ -43,7 +43,7 @@ pub struct TileCtx<'a> {
 pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits) -> (usize, usize) {
     let width = inner.width as usize;
     let selected = ctx.app.row(ctx.index).min(ctx.col.cards.len().saturating_sub(1));
-    let mut tiles: Vec<Vec<Line>> = ctx.col.cards.iter().enumerate().map(|(i, c)| card_tile(ctx, c, width, ctx.focused && i == selected)).collect();
+    let (mut tiles, rights): (Vec<Vec<Line>>, Vec<Right>) = ctx.col.cards.iter().enumerate().map(|(i, c)| card_tile(ctx, c, width, ctx.focused && i == selected)).unzip();
     // On Work in Progress and Review, the ⎇ line of a card with a worktree opens it in the
     // editor; it is the tile's last line.
     let opens = |i: usize| ctx.col.kind.is_work() && context_shows_branch(&ctx.col.cards[i]);
@@ -67,6 +67,16 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
         frame.render_widget(Paragraph::new(lines[..shown].to_vec()), rect);
         if i < cards {
             hits.add(rect, Target::Card { col: ctx.index, row: i });
+            // The agent on the first line opens the card's agents; ■ beside it stops it.
+            let end = rect.right().saturating_sub(1);
+            let r = rights[i];
+            if r.chip > 0 {
+                let x = end.saturating_sub(r.chip + r.stop);
+                hits.add(Rect { x, y: rect.y, width: r.chip, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('c')) });
+            }
+            if r.stop > 0 {
+                hits.add(Rect { x: end - 1, y: rect.y, width: 1, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('Q')) });
+            }
             if opens(i) && shown == lines.len() {
                 let editor = KeyCode::Char('v');
                 hits.add(Rect { y: rect.bottom() - 1, height: 1, ..rect }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(editor) });
@@ -78,7 +88,17 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
     (first, tiles.len() - last)
 }
 
-fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> Vec<Line<'static>> {
+/// How wide a tile's first line is on the right: the agent chip, then the stop button.
+#[derive(Debug, Clone, Copy, Default)]
+struct Right {
+    chip: u16,
+    stop: u16,
+}
+
+/// The stop button after the agent chip on a tile whose agent runs.
+const STOP: &str = " ■";
+
+fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Vec<Line<'static>>, Right) {
     let moving = ctx.app.moving.as_ref().is_some_and(|m| m.card == card.id);
     let bg = if selected { Style::default().bg(SELECTED_BG) } else { Style::default() };
     let bar = Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color));
@@ -87,7 +107,8 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> Vec
 
     // 1: the code (and issue), the status on the right.
     let marker = if card.priority == tasktrail_proto::Priority::Normal { 0 } else { 2 };
-    let (status, status_style) = status_chip(card, inner.saturating_sub(card.code.chars().count() + marker + 2));
+    let stop_w = if card.live { STOP.chars().count() } else { 0 };
+    let (status, status_style) = status_chip(card, inner.saturating_sub(card.code.chars().count() + marker + 2 + stop_w));
     let code_style = if card.placed_only { bg.fg(DIM) } else { bg.fg(ACCENT).add_modifier(Modifier::BOLD) };
     let mut left = vec![Span::styled(card.code.clone(), code_style)];
     // Priority, when it isn't normal: which waiting Worker starts first.
@@ -99,7 +120,16 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> Vec
     if card.issue {
         left.push(Span::styled(" issue", bg.fg(Color::LightRed)));
     }
-    let mut lines = vec![row(bar.clone(), left, Some((status, status_style.patch(bg))), inner, bg)];
+    // A clone: the card it was cloned from.
+    if let Some(from) = &card.clone_of {
+        left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(Color::Indexed(141))));
+    }
+    let right = Right { chip: status.chars().count() as u16, stop: stop_w as u16 };
+    let mut chip = vec![Span::styled(status, status_style.patch(bg))];
+    if card.live {
+        chip.push(Span::styled(STOP, bg.fg(Color::LightRed).add_modifier(Modifier::BOLD)));
+    }
+    let mut lines = vec![row(bar.clone(), left, chip, inner, bg)];
 
     // 2-3: the title, wrapped.
     let title_style = if moving {
@@ -112,14 +142,14 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> Vec
         bg.fg(Color::Indexed(252))
     };
     for text in wrap(&card.title, inner, TITLE_LINES) {
-        lines.push(row(bar.clone(), vec![Span::styled(text, title_style)], None, inner, bg));
+        lines.push(row(bar.clone(), vec![Span::styled(text, title_style)], vec![], inner, bg));
     }
 
     // 4: what is going on, or where the work is.
     if let Some(context) = context_line(ctx, card, selected, bg) {
-        lines.push(row(bar, context, None, inner, bg));
+        lines.push(row(bar, context, vec![], inner, bg));
     }
-    lines
+    (lines, right)
 }
 
 /// The tile's last line: work in flight, the agent's latest step, or the workspace.
@@ -130,18 +160,18 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
     }
     match &card.agent {
         Some((_, AgentStatus::WaitingForInput)) => {
-            return Some(vec![Span::styled("needs your answer · ", bg.fg(Color::Yellow)), Span::styled("c", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
+            return Some(vec![Span::styled("needs your answer · ", bg.fg(Color::Yellow)), Span::styled("c ↵", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
         }
         Some((_, AgentStatus::Stalled)) => {
             let why = card.activity.clone().unwrap_or_else(|| "no sign of work for a while".into());
-            return Some(vec![Span::styled(format!("{why} · "), bg.fg(Color::Yellow)), Span::styled("c", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
+            return Some(vec![Span::styled(format!("{why} · "), bg.fg(Color::Yellow)), Span::styled("c ↵", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
         }
         Some((_, AgentStatus::Starting)) => {
             return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled("starting the agent…", bg.fg(Color::Yellow))]);
         }
         _ if card.queued.is_some() => {
             let warn = bg.fg(Color::Yellow);
-            return Some(vec![Span::styled("waits for a slot · ", warn), Span::styled("c", warn.add_modifier(Modifier::BOLD)), Span::styled(" leaves the queue", warn)]);
+            return Some(vec![Span::styled("waits for a slot · ", warn), Span::styled("c ↵", warn.add_modifier(Modifier::BOLD)), Span::styled(" leaves the queue", warn)]);
         }
         Some((_, AgentStatus::Working)) => {
             if let Some(a) = &card.activity {
@@ -195,12 +225,12 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
     let no_worker = !matches!(card.agent, Some((AgentRole::Worker, _)));
     if selected && no_worker && ctx.col.kind == ColumnKind::WorkInProgress && card.busy.is_none() {
         let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
-        push_all(vec![Span::styled("c", key), Span::styled(" run Worker", bg.fg(FAINT))]);
+        push_all(vec![Span::styled("c n", key), Span::styled(" run Worker", bg.fg(FAINT))]);
     }
     // The next step, on the selected card that has no agent yet.
     if parts.is_empty() && selected && card.agent.is_none() && ctx.col.kind == ColumnKind::Planning {
         let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
-        return Some(vec![Span::styled("c", key), Span::styled(" run Planner · ", bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
+        return Some(vec![Span::styled("c n", key), Span::styled(" run Planner · ", bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
     }
     (!parts.is_empty()).then_some(parts)
 }
@@ -288,19 +318,19 @@ fn placement_chip(p: &Placement, short: bool) -> (String, Style) {
 fn pending_tile(p: &PendingTile, width: usize) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(3);
     let bar = Span::raw(" ");
-    let chip = (format!("{} loading", spinner()), Style::default().fg(Color::Yellow));
-    let mut lines = vec![row(bar.clone(), vec![Span::styled(p.code.clone(), Style::default().fg(DIM).add_modifier(Modifier::BOLD))], Some(chip), inner, Style::default())];
+    let chip = vec![Span::styled(format!("{} loading", spinner()), Style::default().fg(Color::Yellow))];
+    let mut lines = vec![row(bar.clone(), vec![Span::styled(p.code.clone(), Style::default().fg(DIM).add_modifier(Modifier::BOLD))], chip, inner, Style::default())];
     for text in wrap(&p.title, inner, TITLE_LINES) {
-        lines.push(row(bar.clone(), vec![Span::styled(text, Style::default().fg(DIM).add_modifier(Modifier::ITALIC))], None, inner, Style::default()));
+        lines.push(row(bar.clone(), vec![Span::styled(text, Style::default().fg(DIM).add_modifier(Modifier::ITALIC))], vec![], inner, Style::default()));
     }
-    lines.push(row(bar, vec![Span::styled("reading the story from VivaOS…", Style::default().fg(FAINT))], None, inner, Style::default()));
+    lines.push(row(bar, vec![Span::styled("reading the story from VivaOS…", Style::default().fg(FAINT))], vec![], inner, Style::default()));
     lines
 }
 
-/// One tile line: the bar, the left spans clipped to fit, the right chip, padded so the
+/// One tile line: the bar, the left spans clipped to fit, the right spans, padded so the
 /// highlight spans the whole tile.
-fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Option<(String, Style)>, inner: usize, bg: Style) -> Line<'static> {
-    let right_w = right.as_ref().map_or(0, |(t, _)| t.chars().count());
+fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Vec<Span<'static>>, inner: usize, bg: Style) -> Line<'static> {
+    let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();
     let mut room = inner.saturating_sub(if right_w > 0 { right_w + 1 } else { 0 });
     let mut spans = vec![bar, Span::styled(" ", bg)];
     let mut used = 0;
@@ -316,9 +346,7 @@ fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Option<(String, Styl
     }
     let pad = inner.saturating_sub(used + right_w);
     spans.push(Span::styled(" ".repeat(pad), bg));
-    if let Some((text, style)) = right {
-        spans.push(Span::styled(text, style));
-    }
+    spans.extend(right);
     spans.push(Span::styled(" ", bg));
     Line::from(spans)
 }

@@ -117,6 +117,10 @@ pub enum ClientMsg {
     GetBranches { project: ProjectId, card: CardId },
     /// Make the card's workspace; a card in Planning then moves to Work in Progress.
     StartWork { project: ProjectId, card: CardId, choice: WorkChoice },
+    /// Clone the card onto Planning, to do the same task again on another branch (another
+    /// client's version of the project): the clone's worktree is made now, from `choice`,
+    /// and it stays on Planning. Its agents get the original's work as context.
+    CloneCard { project: ProjectId, card: CardId, choice: WorkChoice },
     /// Start the card's dev server (or open it if its port already answers).
     RunDev { project: ProjectId, card: CardId },
     StopDev { project: ProjectId, card: CardId },

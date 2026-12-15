@@ -61,7 +61,7 @@ impl Daemon {
         }
     }
 
-    fn destinations(&mut self, project: &str) -> Result<Vec<String>> {
+    pub(crate) fn destinations(&mut self, project: &str) -> Result<Vec<String>> {
         Ok(self
             .project_mut(project)?
             .state

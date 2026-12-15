@@ -95,6 +95,7 @@ impl Daemon {
             msg @ (ClientMsg::GetBranches { .. }
             | ClientMsg::ListBranches { .. }
             | ClientMsg::StartWork { .. }
+            | ClientMsg::CloneCard { .. }
             | ClientMsg::RunDev { .. }
             | ClientMsg::StopDev { .. }
             | ClientMsg::OpenWorkspace { .. }
@@ -385,6 +386,7 @@ impl Daemon {
         // The board decides, not the stage: on a regular column a card keeps its stage,
         // and its agents carry on as they were.
         let kind = p.state.board(&meta.home_board).map(|b| b.kind.clone());
+        let home = meta.home_board.clone();
         let to_wip = kind == Some(BoardKind::WorkInProgress);
         if to_wip && was_merged {
             timeline(&store, project, card, at, "reopened", "back to Work in Progress in its worktree");
@@ -402,6 +404,9 @@ impl Daemon {
             // waiting for a slot.
             self.dequeue(project, card, true);
             self.stop_agent(card, tasktrail_core::model::AgentRole::Worker);
+        }
+        if from != home {
+            self.on_moved(project, card, &from, &home);
         }
         Ok(())
     }

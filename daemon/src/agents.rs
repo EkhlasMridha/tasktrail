@@ -171,6 +171,15 @@ impl Daemon {
                 (ws.worktree.clone(), prompt)
             }
         };
+        // A clone: what the original's agents did, to do the same here.
+        let prompt = match meta.cloned_from.as_deref() {
+            Some(from) => {
+                let original = self.projects.get(project).and_then(|p| p.state.cards.get(from)).cloned();
+                let part = clone_part(from, original.as_ref(), meta.workspace.as_ref(), &store.card_dir(project, from), &store.sessions_dir(project, from));
+                format!("{prompt}\n\n{part}")
+            }
+            None => prompt,
+        };
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
         let (rules, guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
@@ -652,6 +661,79 @@ pub(crate) fn describe(provider: Provider, model: &str) -> String {
     }
 }
 
+/// Where a branch came from: its source branch, else its fork point's.
+fn source_of(ws: &tasktrail_core::model::Workspace) -> Option<&str> {
+    match &ws.origin {
+        tasktrail_core::model::WorkspaceOrigin::NewFromSource { source } => Some(source),
+        tasktrail_core::model::WorkspaceOrigin::Existing => ws.fork_point.as_ref().map(|f| f.branch.as_str()),
+    }
+}
+
+/// A clone's agents learn how the original was done (PLAN.md, section 24): its branch and
+/// commits, its plan, and its agents' sessions, to do the same change on this branch.
+fn clone_part(
+    from: &str,
+    original: Option<&CardMeta>,
+    here: Option<&tasktrail_core::model::Workspace>,
+    dir: &std::path::Path,
+    sessions: &std::path::Path,
+) -> String {
+    let slash = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
+    let Some(o) = original else {
+        return format!(
+            "## This task is a clone\n\nIt is a clone of {from}, the same task done for another version of the project; \
+             {from} is no longer on the board. Its plan was copied to this card's plan."
+        );
+    };
+    let code = o.code();
+    let mut text = format!("## This task is a clone\n\nThe same task was already done as {code} \"{}\" for another version of the project", o.title.replace('"', "'"));
+    if let Some(ws) = &o.workspace {
+        text.push_str(&format!(", on branch {}", ws.branch));
+        if let Some(src) = source_of(ws) {
+            text.push_str(&format!(" (made from {src})"));
+        }
+    }
+    text.push('.');
+    if let Some(ws) = here {
+        text.push_str(&format!(" Here it is done again on branch {}", ws.branch));
+        if let Some(src) = source_of(ws) {
+            text.push_str(&format!(" (made from {src})"));
+        }
+        text.push('.');
+    }
+    text.push_str(
+        " The two versions of the code differ, so don't cherry-pick or merge the original's commits: \
+         read how it was done there and make the same change fit this code. Leave the original's branch and files unchanged.\n",
+    );
+    if let Some(ws) = &o.workspace {
+        let base = crate::checks::base_of(ws);
+        text.push_str(&format!("\n- What it changed: `git log --oneline {base}..{b}` and `git diff {base}...{b}` (the branches are in this repo).", b = ws.branch));
+    } else if !o.commits.is_empty() {
+        text.push_str(&format!("\n- Its commits are tagged {code}: `git log --oneline --all --grep {code}`."));
+    }
+    let plan = dir.join("plan.md");
+    if plan.exists() {
+        text.push_str(&format!("\n- Its plan: {} (this card's plan started as a copy of it).", slash(&plan)));
+    }
+    // Every run of its agents, in order: the CLI's own transcript when known, else its output.
+    let runs: Vec<String> = o
+        .sessions
+        .iter()
+        .filter_map(|s| {
+            let file = s.transcript.clone().filter(|t| std::path::Path::new(t).exists()).or_else(|| {
+                let log = sessions.join(format!("{}.log", s.n));
+                log.exists().then(|| slash(&log))
+            })?;
+            Some(format!("  - {} session {}: {}", s.role.name(), s.n, file.replace('\\', "/")))
+        })
+        .collect();
+    if !runs.is_empty() {
+        text.push_str("\n- What its agents did, session by session (read them for the decisions made, what failed and what the user asked for):\n");
+        text.push_str(&runs.join("\n"));
+    }
+    text
+}
+
 /// The prompt in the user's order: [instruction][template][the rest], each part
 /// separated by a rule, empty parts left out (PLAN.md, section 20).
 fn compose(instruction: Option<&str>, template: Option<&str>, rest: String) -> String {
@@ -827,5 +909,68 @@ mod tests {
         assert_eq!(story_part(" As a user I want X. ", dir), "## Story\n\nAs a user I want X.");
         assert!(story_part(&"x".repeat(STORY_INLINE + 1), dir).contains("read it in"));
         assert!(story_part("", dir).contains("no story yet"));
+    }
+
+    #[test]
+    fn a_clone_is_told_how_the_original_was_done() {
+        use tasktrail_core::model::{AgentRole, ForkPoint, SessionRecord, Workspace, WorkspaceOrigin};
+        let tmp = std::env::temp_dir().join(format!("tt-clone-part-{}", std::process::id()));
+        let sessions = tmp.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(tmp.join("plan.md"), "the plan").unwrap();
+        std::fs::write(sessions.join("2.log"), "worker output").unwrap();
+        let ws = |branch: &str, source: &str, fork: Option<&str>| Workspace {
+            branch: branch.into(),
+            worktree: "/w".into(),
+            origin: WorkspaceOrigin::NewFromSource { source: source.into() },
+            fork_point: fork.map(|c| ForkPoint { branch: source.into(), commit: c.into() }),
+            env: None,
+            port: None,
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+        };
+        let mut p = tasktrail_core::project::ProjectState::new(tasktrail_core::model::ProjectMeta {
+            id: "p".into(),
+            name: "p".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut o = p.create_card("Invoice export", 1).unwrap();
+        o.workspace = Some(ws("feature/client-a@tt-1", "client-a", Some("abc123")));
+        let run = |n: u32, role| SessionRecord {
+            n,
+            role,
+            provider: Default::default(),
+            model: String::new(),
+            session_id: String::new(),
+            started_at: 0,
+            ended_at: None,
+            outcome: None,
+            last: None,
+            resumed: false,
+            blocked: 0,
+            moves: vec![],
+            transcript: None,
+        };
+        // Session 1 left no output: only session 2 is listed.
+        o.sessions = vec![run(1, AgentRole::Planner), run(2, AgentRole::Worker)];
+        let here = ws("feature/client-b@tt-2", "client-b", None);
+        let t = super::clone_part(&o.id, Some(&o), Some(&here), &tmp, &sessions);
+        assert!(t.contains("on branch feature/client-a@tt-1 (made from client-a)") && t.contains("on branch feature/client-b@tt-2 (made from client-b)"), "{t}");
+        assert!(t.contains("don't cherry-pick") && t.contains("git diff abc123...feature/client-a@tt-1"), "{t}");
+        assert!(t.contains("plan.md (this card's plan started as a copy") && t.contains("Worker session 2:") && !t.contains("Planner session 1"), "{t}");
+        let gone = super::clone_part("TT-9", None, None, &tmp, &sessions);
+        assert!(gone.contains("TT-9 is no longer on the board"), "{gone}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

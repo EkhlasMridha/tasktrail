@@ -357,6 +357,10 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     if let Some(stage) = col.stage {
         title.push(Span::styled(format!("{stage} "), Style::default().fg(DIM)));
     }
+    // A board event runs when a card arrives here (Settings → Board events).
+    if app.event_boards().contains(&col.board_id) {
+        title.push(Span::styled("⚡ ", Style::default().fg(Color::Yellow)));
+    }
     title.push(Span::styled(format!(" {count} "), Style::default().fg(Color::Indexed(250)).bg(Color::Indexed(237))));
     title.push(Span::raw(" "));
     let border = if target {
@@ -510,9 +514,15 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             },
             Style::default().fg(DIM),
         ),
-        Line::raw(""),
-        Line::styled(" Story", heading),
     ];
+    if let Some(from) = &card.cloned_from {
+        let code = app.model().and_then(|m| m.cards.get(from)).map(|o| o.code().to_string()).unwrap_or_else(|| format!("{from} (no longer on the board)"));
+        lines.push(Line::styled(
+            format!(" ⧉ clone of {code}: the same task on another branch; its agents read how {code} was done"),
+            Style::default().fg(Color::Indexed(141)),
+        ));
+    }
+    lines.extend([Line::raw(""), Line::styled(" Story", heading)]);
     match &view.story {
         None => lines.push(Line::styled(" loading…", Style::default().fg(DIM))),
         Some(s) if s.trim().is_empty() => lines.push(Line::styled(" (none: press e to write one)", Style::default().fg(DIM))),
@@ -731,12 +741,12 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             state
         };
         let hint = match (role == now_role, &live, record) {
-            (true, None, _) if role.uses_slot() && queued.is_some() => "  c leaves the queue",
+            (true, None, _) if role.uses_slot() && queued.is_some() => "  c ↵ leaves the queue",
             (false, _, _) if role == AgentRole::Planner => "  (locked)",
             (false, _, _) => "",
-            (true, Some(_), _) => "  c opens it",
-            (true, None, Some(_)) => "  c resumes it",
-            (true, None, None) => "  c starts it",
+            (true, Some(_), _) => "  c ↵ opens it",
+            (true, None, Some(_)) => "  c ↵ resumes it",
+            (true, None, None) => "  c n starts it",
         };
         lines.push(Line::from(vec![
             Span::styled(format!(" {:<12}", role.name()), Style::default().fg(DIM)),
@@ -813,6 +823,90 @@ fn session_summary(s: &tasktrail_core::model::SessionRecord) -> String {
     t
 }
 
+/// What an agent of the card's agents list is doing, in a word or two.
+fn agent_state(s: &AgentStatus) -> (&'static str, Color) {
+    match s {
+        AgentStatus::Working => ("working", Color::Green),
+        AgentStatus::WaitingForInput => ("needs you", Color::Yellow),
+        AgentStatus::Idle => ("idle", DIM),
+        AgentStatus::Starting => ("starting", Color::Yellow),
+        AgentStatus::Stalled => ("no activity", Color::Yellow),
+        AgentStatus::Queued => ("queued", DIM),
+        AgentStatus::Done | AgentStatus::Exited { code: 0 } => ("done", Color::Cyan),
+        AgentStatus::Failed | AgentStatus::Exited { .. } => ("failed", Color::Red),
+        AgentStatus::Interrupted => ("stopped", Color::Red),
+    }
+}
+
+/// `c`: the card's agents, running ones first; empty, it says so and offers to run one.
+fn draw_card_agents(frame: &mut Frame, app: &App, card: &str, index: usize, area: Rect, hits: &mut Hits) {
+    let list = app.card_agents(card);
+    let width = area.width.saturating_sub(6).clamp(44, 100);
+    let height = (list.len().max(1) as u16 + 4).min(area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    hits.add(rect, Target::Dialog);
+    frame.render_widget(Clear, rect);
+    let title = format!("{card}: agents");
+    let block = dialog_block(&title);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [rows, _, buttons] = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(1)]).areas(inner);
+
+    let foot = if list.is_empty() {
+        let text = vec![Line::styled(" No agents available: none has run on this card yet.", Style::default().fg(DIM))];
+        frame.render_widget(Paragraph::new(text), rows);
+        Line::from(vec![Span::raw(" "), key_chip("n"), Span::styled(" run an agent   ", Style::default().fg(DIM)), key_chip("Esc"), Span::styled(" close", Style::default().fg(DIM))])
+    } else {
+        let room = rows.width as usize;
+        let first = index.saturating_sub(rows.height.saturating_sub(1) as usize);
+        let lines: Vec<Line> = list
+            .iter()
+            .enumerate()
+            .skip(first)
+            .map(|(i, a)| {
+                let chosen = i == index;
+                let bg = if chosen { Style::default().bg(SELECTED_BG) } else { Style::default() };
+                let (word, color) = match a.queued {
+                    Some(pos) => (format!("queued ({})", tasktrail_core::model::ordinal(pos)), Color::Yellow),
+                    None => {
+                        let (w, c) = agent_state(&a.status);
+                        (w.to_string(), c)
+                    }
+                };
+                let model = if a.model.is_empty() { String::new() } else { format!(" {}", a.model) };
+                let (mark, mark_style) = if a.running() { ("▶", bg.fg(Color::Green)) } else { ("·", bg.fg(DIM)) };
+                let mut spans = vec![
+                    Span::styled(if chosen { "▌" } else { " " }, bg.fg(ACCENT)),
+                    Span::styled(format!("{mark} "), mark_style),
+                    Span::styled(a.role.name().to_string(), bg.add_modifier(Modifier::BOLD)),
+                    Span::styled(format!(" · {}{model} · ", a.provider.name()), bg.fg(DIM)),
+                    Span::styled(word, bg.fg(color)),
+                ];
+                let tail = match (&a.activity, a.running(), a.started_at) {
+                    (Some(act), true, _) => format!(" · ↳ {act}"),
+                    (_, false, t) if t != u64::MAX && a.queued.is_none() => format!(" · {}{}", when(t), if a.resume.is_some() { " · Enter resumes" } else { "" }),
+                    _ => String::new(),
+                };
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(clip(&tail, room.saturating_sub(used)), bg.fg(FAINT)));
+                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                spans.push(Span::styled(" ".repeat(room.saturating_sub(used)), bg));
+                Line::from(spans)
+            })
+            .collect();
+        frame.render_widget(Paragraph::new(lines), rows);
+        hits.rows(rows, first, list.len(), Target::Row);
+        let mut foot = vec![Span::raw(" "), key_chip("Enter"), Span::styled(" open   ", Style::default().fg(DIM)), key_chip("n"), Span::styled(" run an agent   ", Style::default().fg(DIM))];
+        if list.get(index).is_some_and(|a| a.running()) {
+            foot.extend([key_chip("x"), Span::styled(" stop   ", Style::default().fg(DIM))]);
+        }
+        foot.extend([key_chip("H"), Span::styled(" sessions   ", Style::default().fg(DIM)), key_chip("Esc"), Span::styled(" close", Style::default().fg(DIM))]);
+        Line::from(foot)
+    };
+    hits.chips(buttons, &foot, Alignment::Left, KEY_BG);
+    frame.render_widget(Paragraph::new(foot), buttons);
+}
+
 /// `YYYY-MM-DD HH:MM` (UTC) from Unix seconds.
 fn when(secs: u64) -> String {
     tasktrail_core::model::utc_time(secs)
@@ -871,6 +965,10 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             };
             frame.render_widget(body.block(dialog_block(title)), rect);
         }
+        Dialog::CardAgents { card, index } => draw_card_agents(frame, app, card, *index, area, hits),
+        Dialog::StopAgent { card, role, .. } => {
+            confirm(frame, area, "Stop agent", &format!("Stop the {} on {card}? Its session is kept: c then Enter resumes it.", role.name()), hits)
+        }
         Dialog::LeaveQueue { card, position } => {
             let place = tasktrail_core::model::ordinal(*position);
             confirm(frame, area, "Waiting for a slot", &format!("{card}'s Worker is {place} in the queue. Take it out? It won't start by itself then."), hits)
@@ -887,6 +985,50 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
         }
         Dialog::ConfirmRuleRemove { name, .. } => {
             confirm(frame, area, "Agent rules", &format!("Remove the rule \"{name}\"? The agent may then do what it stopped."), hits)
+        }
+        Dialog::ConfirmMoveEventRemove { line, .. } => {
+            confirm(frame, area, "Board events", &format!("Remove the board event \"{line}\"? Cards moving that way then keep their worktree and branch."), hits)
+        }
+        Dialog::MoveEvent(f) => {
+            use tasktrail_client::app::board_events::FIELD_FORCE;
+            use tasktrail_core::settings::MoveAction;
+            let e = &f.event;
+            let mut rows = vec![
+                ("When a card moves from", app.board_label(&e.from)),
+                ("to", app.board_label(&e.to)),
+                ("TaskTrail will", e.action.label().to_string()),
+            ];
+            if e.action == MoveAction::RemoveBranch {
+                rows.push(("Even if not merged", if e.force { "yes: delete it anyway".into() } else { "no: keep a branch whose work is only here".into() }));
+            }
+            let mut lines = vec![Line::raw(""),];
+            let mut choices = Vec::new();
+            for (i, (label, value)) in rows.into_iter().enumerate() {
+                let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                let shown = if i == FIELD_FORCE { format!("{} {value}", if e.force { "[x]" } else { "[ ]" }) } else { format!("‹ {value} ›") };
+                if i != FIELD_FORCE {
+                    choices.push((lines.len(), 25, shown.chars().count() as u16));
+                }
+                lines.push(Line::from(vec![Span::styled(format!(" {label:<24}"), Style::default().fg(DIM)), Span::styled(shown, style)]));
+            }
+            lines.push(Line::raw(""));
+            let about = match e.action {
+                MoveAction::RemoveWorktree => "The branch stays: w makes the worktree again.",
+                MoveAction::RemoveBranch => "The worktree goes first; with no worktree, only the branch. origin is never touched.",
+            };
+            lines.push(Line::styled(format!(" {about}"), Style::default().fg(DIM)));
+            lines.push(Line::styled(" Kept always: uncommitted changes, worktrees TaskTrail didn't make or others use.", Style::default().fg(DIM)));
+            let rect = centered(area, 86, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            choice_hits(hits, rect, &choices);
+            if f.fields() > FIELD_FORCE {
+                // The checkbox: a click switches it.
+                let y = rect.y + 1 + 1 + FIELD_FORCE as u16;
+                hits.add(Rect { x: rect.x + 1, y, width: rect.width.saturating_sub(2), height: 1 }, Target::Field { index: FIELD_FORCE, step: 1 });
+            }
+            frame.render_widget(Clear, rect);
+            let title = if f.index.is_some() { "Change the board event" } else { "New board event" };
+            frame.render_widget(Paragraph::new(lines).block(dialog_block(title)), rect);
         }
         Dialog::ConfirmAgentRemove { name } => {
             let scope = if app.rules_here() { " from this project" } else { "" };
@@ -1505,7 +1647,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), area.height.saturating_sub(4).clamp(12, 30));
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
-    let title = format!("Where {} works", form.card);
+    let title = if form.clone { format!("Clone {} onto Planning: the clone's branch", form.card) } else { format!("Where {} works", form.card) };
     let block = dialog_block(&title);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -1729,7 +1871,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     .areas(area);
     let mut tabs = vec![Span::raw(" ")];
     let mut x = tabs_area.x + 1;
-    for (i, tab) in Tab::ALL.into_iter().filter(|t| *t != Tab::Project || app.model().is_some()).enumerate() {
+    for (i, tab) in Tab::ALL.into_iter().filter(|t| !matches!(t, Tab::Project | Tab::Events) || app.model().is_some()).enumerate() {
         let w = tab.label().chars().count() as u16 + 2;
         hits.add(Rect { x, width: w, ..tabs_area }.intersection(tabs_area), Target::Tab(i));
         x += w + 1;
@@ -1789,6 +1931,9 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     if app.settings.tab == Tab::Rules {
         return draw_rules(frame, app, body, help_area, hits);
     }
+    if app.settings.tab == Tab::Events {
+        return draw_board_events(frame, app, body, help_area, hits);
+    }
 
     let tab = app.settings.tab;
     let Some(value) = app.settings_value(tab) else { return frame.render_widget(loading(), body) };
@@ -1817,69 +1962,150 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     }
 }
 
-/// The Agent rules tab: which file and agent, then the agent's job and rules.
+/// The Agent rules tab (PLAN.md 25): the agents and the scope as chips, then the shown
+/// agent's board, job, permissions (checkboxes and ‹ › choices), card moves and advanced
+/// rules, with a line about the selected row.
 fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &mut Hits) {
     use tasktrail_client::app::rules_screen::RulesRow;
+    use tasktrail_client::keys::{Key, KeyCode};
     let Some(view) = &app.rules else { return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body) };
     let [head, _, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
     let here = app.rules_here();
-    let scope = if here { "this project (adds to the rules for all projects)" } else { "all projects" };
-    let head_line = Line::from(vec![
-        Span::styled(format!(" {} ", app.settings.rules_role.name()), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("  rules for {scope}"), Style::default().fg(DIM)),
-    ]);
-    frame.render_widget(Paragraph::new(head_line), head);
+
+    // The agents, as chips: TaskTrail's three │ the user's │ + add.
+    let on = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+    let off = Style::default().fg(Color::Gray).bg(Color::Indexed(236));
+    let mut pieces: Vec<(String, Style, Option<Target>)> = vec![(" ".into(), Style::default(), None)];
+    for (i, role) in app.rules_roles().iter().enumerate() {
+        if i == 3 {
+            pieces.push(("│ ".into(), Style::default().fg(DIM), None));
+        }
+        let style = if *role == app.settings.rules_role { on } else { off };
+        pieces.push((format!(" {} ", role.name()), style, Some(Target::Agent(i))));
+        pieces.push((" ".into(), Style::default(), None));
+    }
+    pieces.push((" + agent ".into(), Style::default().fg(ACCENT), Some(Target::Key(Key::plain(KeyCode::Char('a'))))));
+    pieces.push(("    ".into(), Style::default(), None));
+    for (name, active) in [("All projects", !here), ("This project", here)] {
+        pieces.push((format!(" {name} "), if active { on } else { off }, Some(Target::Key(Key::plain(KeyCode::Char('g'))))));
+        pieces.push((" ".into(), Style::default(), None));
+    }
+    let mut x = head.x;
+    let mut spans = vec![];
+    for (text, style, target) in pieces {
+        let w = text.chars().count() as u16;
+        if let Some(t) = target {
+            hits.add(Rect { x, y: head.y, width: w.min(head.right().saturating_sub(x)), height: 1 }, t);
+        }
+        x = x.saturating_add(w);
+        spans.push(Span::styled(text, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), head);
 
     let rows = app.rules_rows();
-    let label_w = 24;
-    let value_w = (list_area.width as usize).saturating_sub(label_w + 4);
+    let columns = app.rules_columns();
+    // "● " marks a row this project sets itself; the label column after it.
+    let label_w = 28;
+    let value_w = (list_area.width as usize).saturating_sub(label_w + 8);
+    let mark = |own: bool| -> Span<'static> {
+        if here && own {
+            Span::styled("● ", Style::default().fg(ACCENT))
+        } else {
+            Span::raw("  ")
+        }
+    };
+    let label = |text: &str| Span::raw(format!("{:<label_w$}", text));
+    let choice = |text: String| Span::styled(format!("‹ {} ›", clip(&text, value_w)), Style::default().fg(Color::White).add_modifier(Modifier::BOLD));
+    let check = |on: bool| {
+        if on {
+            Span::styled("[x] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled("[ ] ", Style::default().fg(DIM))
+        }
+    };
     let items: Vec<ListItem> = rows
         .iter()
-        .map(|r| match r {
-            RulesRow::Board { column, after, own } => {
-                let place = if after == "wip" { "Work in Progress" } else { "Review" };
-                let from = if *own { "" } else { " (as for all projects)" };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {:<label_w$}", "Board"), Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(clip(&format!("{column} · after {place}{from}"), value_w)),
-                ]))
-            }
-            RulesRow::Job(job) => {
-                let shown = if job.trim().is_empty() { "— (none: the built-in prompt only)".to_string() } else { job.replace('\n', " ") };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {:<label_w$}", "Job"), Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(clip(&shown, value_w), if job.trim().is_empty() { Style::default().fg(DIM) } else { Style::default() }),
-                ]))
-            }
-            RulesRow::Moves { moves, own } => {
-                let from = if *own { "" } else if app.rules_here() { " (as for all projects)" } else { " (the default)" };
-                ListItem::new(Line::from(vec![
-                    Span::styled(format!(" {:<label_w$}", "Moves"), Style::default().add_modifier(Modifier::BOLD)),
-                    Span::raw(clip(&format!("{}{from}", moves.line()), value_w)),
-                ]))
-            }
-            RulesRow::Rule(rule) => {
-                let mut what = vec![];
-                if rule.off {
-                    what.push("turns off the rule with this name".to_string());
+        .map(|r| {
+            let line = match r {
+                RulesRow::Heading(text) => Line::from(Span::styled(format!(" {}", text.to_uppercase()), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
+                RulesRow::Board(name) => Line::from(vec![
+                    mark(false),
+                    label("Board"),
+                    Span::raw(name.clone()),
+                    Span::styled("  TaskTrail's own agent, on its own board", Style::default().fg(DIM)),
+                ]),
+                RulesRow::Column { column, own } => {
+                    let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
+                    let text = if taken { format!("take over {column}") } else { format!("its own: {column}") };
+                    Line::from(vec![mark(*own), label("Column"), choice(text)])
                 }
-                if !rule.only.is_empty() {
-                    what.push(format!("only {}", rule.only.join(", ")));
+                RulesRow::Place { after, own } => {
+                    let text = if after == "wip" { "after Work in Progress" } else { "after Review" };
+                    Line::from(vec![mark(*own), label("Place in the flow"), choice(text.into())])
                 }
-                if !rule.deny.is_empty() {
-                    what.push(format!("never {}", rule.deny.join(", ")));
+                RulesRow::Job(job) => {
+                    let empty = job.trim().is_empty();
+                    let shown = if empty { "— none: the built-in prompt only".to_string() } else { job.replace('\n', " ") };
+                    Line::from(vec![
+                        mark(!empty),
+                        label("Job"),
+                        Span::styled(clip(&shown, value_w + 4), if empty { Style::default().fg(DIM) } else { Style::default() }),
+                    ])
                 }
-                ListItem::new(Line::from(vec![
-                    Span::raw(format!(" {:<label_w$}", clip(&format!("{} [{}]", rule.label(), rule.kind.key()), label_w - 1))),
-                    Span::styled(clip(&what.join("; "), value_w), Style::default().fg(DIM)),
-                ]))
-            }
+                RulesRow::Perm { perm, value, on: Some(on), own } => Line::from(vec![mark(*own), check(*on), Span::raw(perm.label().to_string()), Span::raw(value.clone())]),
+                RulesRow::Perm { perm, value, on: None, own } => Line::from(vec![mark(*own), label(perm.label()), choice(value.clone())]),
+                RulesRow::Move { label: text, on, own, .. } => Line::from(vec![mark(*own), check(*on), Span::raw(text.clone())]),
+                RulesRow::Rule { rule, .. } => {
+                    let mut what = vec![];
+                    if rule.off {
+                        what.push("turns off the rule with this name".to_string());
+                    }
+                    if !rule.only.is_empty() {
+                        what.push(format!("only {}", rule.only.join(", ")));
+                    }
+                    if !rule.deny.is_empty() {
+                        what.push(format!("never {}", rule.deny.join(", ")));
+                    }
+                    Line::from(vec![
+                        mark(false),
+                        label(&clip(&format!("{} [{}]", rule.label(), rule.kind.key()), label_w - 1)),
+                        Span::styled(clip(&what.join("; "), value_w + 4), Style::default().fg(DIM)),
+                    ])
+                }
+                RulesRow::AddRule => Line::from(vec![mark(false), Span::styled("+ add a rule", Style::default().fg(ACCENT))]),
+            };
+            ListItem::new(line)
         })
         .collect();
-    let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD)).highlight_symbol("▌");
+    let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
     let mut state = ListState::default().with_selected(Some(app.settings.row));
     frame.render_stateful_widget(list, list_area, &mut state);
     hits.rows(list_area, state.offset(), rows.len(), Target::Row);
+    // The checkboxes and the ‹ › arrows: after the highlight mark and the "● " column.
+    let left = list_area.x + 3;
+    for (y, i) in (state.offset()..rows.len()).take(list_area.height as usize).enumerate() {
+        let y = list_area.y + y as u16;
+        let at = |x: u16, width: u16| Rect { x, y, width, height: 1 };
+        match &rows[i] {
+            r if r.check().is_some() => hits.add(at(left, 3), Target::Field { index: i, step: 0 }),
+            r if r.steps() => {
+                let value = match r {
+                    RulesRow::Column { column, .. } => {
+                        let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
+                        if taken { format!("take over {column}") } else { format!("its own: {column}") }
+                    }
+                    RulesRow::Place { after, .. } => (if after == "wip" { "after Work in Progress" } else { "after Review" }).to_string(),
+                    RulesRow::Perm { value, .. } => value.clone(),
+                    _ => String::new(),
+                };
+                let x = left + label_w as u16;
+                let width = clip(&value, value_w).chars().count() as u16 + 4;
+                hits.add(at(x, 1), Target::Field { index: i, step: -1 });
+                hits.add(at(x + width - 1, 1), Target::Field { index: i, step: 1 });
+            }
+            _ => {}
+        }
+    }
 
     let path = if here { view.project_path.clone().unwrap_or_default() } else { view.global_path.clone() };
     let (text, style) = if let Some(e) = &view.error {
@@ -1888,20 +2114,63 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
         (format!(" Agents don't start until this is fixed: {p}"), Style::default().fg(Color::Red))
     } else {
         match rows.get(app.settings.row) {
-            Some(RulesRow::Rule(rule)) if !rule.message.trim().is_empty() => (format!(" Tells the agent: {}", rule.message.trim()), Style::default().fg(DIM)),
-            Some(RulesRow::Rule(rule)) => (format!(" {}", rule.kind.about()), Style::default().fg(DIM)),
-            Some(RulesRow::Board { .. }) => (
-                " Enter edits the board's name and place (after wip or review) · a adds an agent · x removes this one".to_string(),
-                Style::default().fg(DIM),
-            ),
-            Some(RulesRow::Moves { .. }) => (
-                " done moves the card on when next = yes; send-back goes only to the boards in back; on arrival = start starts the agent by itself".to_string(),
-                Style::default().fg(DIM),
-            ),
-            _ => (format!(" Checked at every step, never sent in a prompt · {path}"), Style::default().fg(DIM)),
+            Some(RulesRow::Rule { rule, .. }) if !rule.message.trim().is_empty() => (format!(" Tells the agent: {}", rule.message.trim()), Style::default().fg(DIM)),
+            Some(RulesRow::Rule { rule, .. }) => (format!(" {}", rule.kind.about()), Style::default().fg(DIM)),
+            Some(r) => {
+                let own = if here { " ● set for this project only." } else { "" };
+                let text = format!(" {}{own}", r.help());
+                // The file, where there is room for it.
+                let with_path = format!("{text} · {path}");
+                (if with_path.chars().count() <= help_area.width as usize { with_path } else { text }, Style::default().fg(DIM))
+            }
+            None => (String::new(), Style::default()),
         }
     };
     frame.render_widget(Paragraph::new(clip(&text, help_area.width as usize)).style(style), help_area);
+}
+
+/// The Board events tab (PLAN.md 26): one line per event, then "+ add".
+fn draw_board_events(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &mut Hits) {
+    use tasktrail_client::app::board_events::EventRow;
+    let rows = app.event_rows();
+    let [intro, _, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
+    frame.render_widget(
+        Paragraph::new(" When a card moves from one board to another, TaskTrail can remove its worktree, or its branch too.").fg(DIM),
+        intro,
+    );
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|r| match r {
+            EventRow::Event { event, .. } => {
+                let (box_, style) = if event.off { ("[ ] ", Style::default().fg(DIM)) } else { ("[x] ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)) };
+                let text = Style::default().fg(if event.off { DIM } else { Color::White });
+                ListItem::new(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(box_, style),
+                    Span::styled(format!("{} → {}", app.board_label(&event.from), app.board_label(&event.to)), text.add_modifier(Modifier::BOLD)),
+                    Span::styled("   ", text),
+                    Span::styled(clip(&app.event_line(event).split_once(": ").map(|(_, w)| w.to_string()).unwrap_or_default(), 60), text),
+                ]))
+            }
+            EventRow::Add => ListItem::new(Line::from(vec![Span::raw(" "), Span::styled("+ add an event", Style::default().fg(ACCENT))])),
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+    let mut state = ListState::default().with_selected(Some(app.settings.row));
+    frame.render_stateful_widget(list, list_area, &mut state);
+    hits.rows(list_area, state.offset(), rows.len(), Target::Row);
+    // The checkboxes: a click switches the event on or off.
+    for (y, i) in (state.offset()..rows.len()).take(list_area.height as usize).enumerate() {
+        if matches!(rows[i], EventRow::Event { .. }) {
+            hits.add(Rect { x: list_area.x + 2, y: list_area.y + y as u16, width: 3, height: 1 }, Target::Field { index: i, step: 0 });
+        }
+    }
+    let help = match rows.get(app.settings.row) {
+        Some(EventRow::Event { event, .. }) if event.off => " Switched off: kept, but does nothing. Space switches it on.".to_string(),
+        Some(EventRow::Event { .. }) => " Runs in TaskTrail when a card moves that way; the card's timeline says what it did.".to_string(),
+        _ => " Never removed: uncommitted changes, worktrees TaskTrail didn't make or other cards use, anything on origin.".to_string(),
+    };
+    frame.render_widget(Paragraph::new(clip(&help, help_area.width as usize)).fg(DIM), help_area);
 }
 
 /// A yes/no question, with its keys as buttons.
@@ -2104,6 +2373,112 @@ mod tests {
         let (x, y) = find(&s, " yes");
         assert_eq!(hits.at(x - 2, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('y')))), "{s}");
         assert_eq!(hits.at(1, 3).map(|(_, t)| t), Some(Target::Outside));
+    }
+
+    #[test]
+    fn board_events_draw_as_a_list_a_form_and_a_mark_on_the_column() {
+        use tasktrail_client::mouse::Mouse;
+        use tasktrail_core::settings::{MoveAction, MoveEvent};
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        p.meta.settings.move_events = vec![MoveEvent { from: "review".into(), to: "ready".into(), action: MoveAction::RemoveBranch, ..Default::default() }];
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
+        let s = screen(&app, 160, 12);
+        assert!(s.contains("Ready to merge ⚡"), "{s}");
+        assert!(!s.contains("Review ⚡"), "{s}");
+
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        app.settings.tab = Tab::Events;
+        app.settings.row = 0;
+        let (s, hits) = drawn(&app, 120, 20);
+        assert!(s.contains("Board events") && s.contains("[x] Review → Ready to merge   remove the branch and its worktree"), "{s}");
+        assert!(s.contains("+ add an event"), "{s}");
+        let (x, y) = find(&s, "[x] Review");
+        assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Field { index: 0, step: 0 }));
+        // A click on the box switches it off.
+        assert!(!app.on_mouse(Mouse::click(Target::Field { index: 0, step: 0 })).is_empty());
+        assert!(screen(&app, 120, 20).contains("[ ] Review"));
+
+        // The form: choices, and "even if not merged" for the branch.
+        app.on_key(Key::plain(KeyCode::Enter));
+        let (s, hits) = drawn(&app, 120, 20);
+        for text in ["Change the board event", "‹ Review ›", "‹ Ready to merge ›", "‹ remove the branch and its worktree ›", "[ ] no: keep a branch"] {
+            assert!(s.contains(text), "{text:?}\n{s}");
+        }
+        let (x, y) = find(&s, "‹ Review ›");
+        assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Field { index: 0, step: -1 }));
+        // The → arrow of "to" steps the board.
+        let (x, y) = find(&s, "‹ Ready to merge ›");
+        app.on_mouse(Mouse::click(hits.at(x + 17, y).map(|(_, t)| t).unwrap()));
+        assert!(!screen(&app, 120, 20).contains("‹ Ready to merge ›"));
+    }
+
+    #[test]
+    fn the_rules_tab_draws_checkboxes_and_choices_that_click() {
+        use tasktrail_client::mouse::Mouse;
+        use tasktrail_core::rules::RulesFile;
+        let p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            profile: None,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        app.on_daemon(DaemonMsg::Rules(Box::new(tasktrail_proto::RulesView {
+            global: RulesFile::defaults(),
+            global_path: "/d/rules.toml".into(),
+            project: Some("p".into()),
+            project_path: Some("/d/projects/p/rules.toml".into()),
+            ..Default::default()
+        })));
+        app.settings.tab = Tab::Rules;
+        app.on_key(Key::plain(KeyCode::Char('r')));
+        let (s, hits) = drawn(&app, 120, 40);
+        for text in ["WHERE IT WORKS", "PERMISSIONS", "CARD MOVES", "ADVANCED RULES", "‹ its worktree ›", "‹ commit ›", "[x] Secret files", "[ ] May send it back to Planning", "+ add a rule"] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        let at = |text: &str| {
+            let (x, y) = find(&s, text);
+            hits.at(x, y).map(|(_, t)| t)
+        };
+        assert_eq!(at(" Reviewer "), Some(Target::Agent(2)));
+        assert_eq!(at(" + agent "), Some(Target::Key(Key::plain(KeyCode::Char('a')))));
+        let (x, y) = find(&s, " + agent ");
+        let chips = s.lines().nth(y as usize).unwrap();
+        let scope = chips.find(" This project ").map(|i| chips[..i].chars().count() as u16).unwrap();
+        assert!(scope > x, "{s}");
+        assert_eq!(hits.at(scope, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('g')))));
+        let rows = app.rules_rows();
+        let git = rows.iter().position(|r| r.help().contains("What git may do")).unwrap();
+        let web = rows.iter().position(|r| r.help().contains("web pages")).unwrap();
+        assert_eq!(at("‹ commit ›"), Some(Target::Field { index: git, step: -1 }));
+        let (x, y) = find(&s, "‹ commit ›");
+        assert_eq!(hits.at(x + 9, y).map(|(_, t)| t), Some(Target::Field { index: git, step: 1 }), "the › arrow");
+        assert_eq!(at("[x] Web"), Some(Target::Field { index: web, step: 0 }));
+        // Clicking the › arrow steps Git on, as → does.
+        let effects = app.on_mouse(Mouse::click(Target::Field { index: git, step: 1 }));
+        assert!(!effects.is_empty());
+        let s = screen(&app, 120, 40);
+        assert!(s.contains("‹ commit + merge and rebase ›"));
     }
 
     #[test]
@@ -2343,7 +2718,7 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
         let s = screen(&app, 100, 40);
         assert!(s.contains("fix/dev@login-page") && s.contains("develop at 0123456789") && s.contains("http://localhost:20210") && s.contains("stopped"), "{s}");
-        assert!(s.contains("Agents") && s.contains("Planner") && s.contains("c starts it") && !s.contains("(locked)"), "{s}");
+        assert!(s.contains("Agents") && s.contains("Planner") && s.contains("c n starts it") && !s.contains("(locked)"), "{s}");
 
         // A waiting Planner shows on the board row.
         app.on_daemon(DaemonMsg::SessionChanged {
@@ -2362,7 +2737,20 @@ mod tests {
         assert!(screen(&app, 100, 40).contains("waiting for you · May I?"));
         app.on_key(Key::plain(KeyCode::Esc));
         let s = screen(&app, 180, 12);
-        assert!(s.contains("◆ Planner needs you") && s.contains("needs your answer · c opens it"), "on the tile itself:\n{s}");
+        assert!(s.contains("◆ Planner needs you") && s.contains("needs your answer · c ↵ opens it"), "on the tile itself:\n{s}");
+
+        // The running agent has a ■ beside it that stops it; the chip opens the agents.
+        let (s, hits) = drawn(&app, 180, 12);
+        let (x, y) = find(&s, "◆ Planner needs you  ■");
+        let chip = hits.at(x + 3, y).map(|(_, t)| t);
+        assert!(matches!(chip, Some(Target::CardKey { key, .. }) if key == Key::plain(KeyCode::Char('c'))), "{chip:?}\n{s}");
+        let stop = hits.at(x + "◆ Planner needs you  ".chars().count() as u16, y).map(|(_, t)| t);
+        assert!(matches!(stop, Some(Target::CardKey { key, .. }) if key == Key::plain(KeyCode::Char('Q'))), "{stop:?}\n{s}");
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        let s = screen(&app, 140, 20);
+        assert!(s.contains("▶ Planner · Claude · needs you · ↳ May I?") && s.contains("x  stop"), "{s}");
+        app.on_key(Key::plain(KeyCode::Char('x')));
+        assert!(screen(&app, 140, 20).contains("Stop the Planner on"), "the stop asks first");
     }
 
     #[test]
@@ -2509,13 +2897,16 @@ mod tests {
         let s = screen(&app, 140, 14);
         assert!(s.contains(&format!("{} ▲", c.id)) && s.contains("… W 2nd") && s.contains("waits for a slot · c"), "{s}");
         let s = screen(&app, 210, 14);
-        assert!(s.contains("… Worker queued (2nd)") && s.contains("waits for a slot · c leaves the queue"), "{s}");
+        assert!(s.contains("… Worker queued (2nd)") && s.contains("waits for a slot · c ↵ leaves the queue"), "{s}");
 
         app.on_key(Key::plain(KeyCode::Enter));
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });
         let s = screen(&app, 110, 40);
-        assert!(s.contains("▲ high") && s.contains("queued (2nd): waits for a free slot") && s.contains("c leaves the queue"), "{s}");
+        assert!(s.contains("▲ high") && s.contains("queued (2nd): waits for a free slot") && s.contains("c ↵ leaves the queue"), "{s}");
         app.on_key(Key::plain(KeyCode::Char('c')));
+        let s = screen(&app, 110, 40);
+        assert!(s.contains(&format!("{}: agents", c.id)) && s.contains("Worker · Claude · queued (2nd)"), "{s}");
+        app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 110, 40);
         assert!(s.contains("2nd in the queue. Take it out?"), "{s}");
     }
@@ -2542,8 +2933,14 @@ mod tests {
         });
         app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default(), profiles: vec![] });
 
-        // c: the Run agent panel, with buttons that act as their keys.
+        // c: no agent has run yet, the list says so; n opens the Run agent panel, with
+        // buttons that act as their keys.
         app.on_key(Key::plain(KeyCode::Char('c')));
+        let (s, hits) = drawn(&app, 110, 30);
+        assert!(s.contains("No agents available") && s.contains("run an agent"), "{s}");
+        let (x, y) = find(&s, " n  run an agent");
+        assert_eq!(hits.at(x + 1, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('n')))), "{s}");
+        app.on_key(Key::plain(KeyCode::Char('n')));
         let (s, hits) = drawn(&app, 110, 30);
         assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("[instruction] [template] [story]"), "{s}");
         assert!(s.contains("1 Instruction") && s.contains("2 Template") && s.contains("3 Story") && s.contains("Not ready: choose a template"), "{s}");

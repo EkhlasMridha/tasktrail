@@ -198,6 +198,7 @@ mod tests {
             commits: Vec::new(),
             waits: None,
             review_rounds: 0,
+            cloned_from: None,
         }
     }
 

@@ -34,6 +34,9 @@ pub enum WorkEvent {
         /// Why the worktree was made again, if it was: a merged card going back to Work in
         /// Progress (Step 7), or a worktree folder that went missing.
         remade: Option<Remade>,
+        /// The card stays where it is (a clone on Planning) instead of going to Work in
+        /// Progress.
+        stay: bool,
         result: Result<(Workspace, Vec<String>), String>,
     },
     DevReady { client: ClientId, project: ProjectId, card: CardId, result: Result<DevPlan, String> },
@@ -71,7 +74,8 @@ impl Daemon {
         let result = match msg {
             ClientMsg::GetBranches { project, card } => self.get_branches(client, project, card),
             ClientMsg::ListBranches { project } => self.list_branches(client, project),
-            ClientMsg::StartWork { project, card, choice } => self.start_work(client, project, card, choice),
+            ClientMsg::StartWork { project, card, choice } => self.start_work(client, project, card, choice, false),
+            ClientMsg::CloneCard { project, card, choice } => self.clone_card(client, project, card, choice),
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
             ClientMsg::OpenWorkspace { project, card, target } => self.open_workspace(client, &project, &card, target),
@@ -162,7 +166,44 @@ impl Daemon {
         Ok(())
     }
 
-    fn start_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice) -> Result<()> {
+    /// A clone of the card on Planning (see `ClientMsg::CloneCard`): the card with its story
+    /// and plan, then its worktree from `choice`; it stays on Planning.
+    fn clone_card(&mut self, client: ClientId, project: ProjectId, from: CardId, choice: WorkChoice) -> Result<()> {
+        if matches!(choice, WorkChoice::Share { .. }) {
+            bail!("a clone works on a branch of its own: choose its source branch (or an existing branch)");
+        }
+        let store = self.store.clone();
+        let p = self.project_mut(&project)?;
+        let original = p.state.cards.get(&from).with_context(|| format!("no card {from}"))?.clone();
+        let code = original.code().to_string();
+        if let (WorkChoice::Existing { branch, .. }, Some(ws)) = (&choice, &original.workspace) {
+            if *branch == ws.branch {
+                bail!("{code} works on {branch}: its clone needs another branch");
+            }
+        }
+        let at = now();
+        let card = p.state.clone_card(&from, at)?;
+        let id = card.id.clone();
+        store.save_card(&project, &card)?;
+        store.save_boards(&p.state)?;
+        store.write_story(&project, &id, &store.read_story(&project, &from))?;
+        // The original's plan is the clone's first draft: its Planner adapts it.
+        if let Some(plan) = store.read_plan(&project, &from).filter(|p| !p.trim().is_empty()) {
+            tasktrail_core::store::write_atomic(&store.card_dir(&project, &id).join("plan.md"), plan.as_bytes())?;
+        }
+        let boards = p.state.boards.clone();
+        timeline(&store, &project, &id, at, "created", &format!("clone of {code}: the same task, done again on another branch"));
+        timeline(&store, &project, &from, at, "cloned", &format!("cloned to {id}, to do it again on another branch"));
+        info!(project, card = id, from, "cloned");
+        self.notify(&project, &[
+            DaemonMsg::CardChanged { project: project.clone(), card },
+            DaemonMsg::BoardsChanged { project: project.clone(), boards },
+        ]);
+        self.send(client, &DaemonMsg::WorkProgress { project: project.clone(), card: id.clone(), text: format!("clone of {code}: creating the worktree…") });
+        self.start_work(client, project, id, choice, true)
+    }
+
+    fn start_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice, stay: bool) -> Result<()> {
         if let WorkChoice::Share { card: with } = &choice {
             return self.share_workspace(client, project, card, with);
         }
@@ -198,7 +239,7 @@ impl Daemon {
             };
             let result = make_workspace(&ctx, &choice, &destinations, &tasktrail_exe, worktree_card.as_ref(), &mut progress);
             let result = result.map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, source, remade: None, result }));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, source, remade: None, stay, result }));
         });
         Ok(())
     }
@@ -227,7 +268,7 @@ impl Daemon {
             bail!("{code}'s worktree folder {} is gone: w on {code} makes it again first", ws.worktree);
         }
         let notes = vec![format!("sharing {code}'s worktree: one agent works there at a time")];
-        self.adopt_workspace(&project, &card, ws, None, None, None)?;
+        self.adopt_workspace(&project, &card, ws, None, None, None, false)?;
         timeline(&self.store, &project, &card, now(), "workspace", &format!("shares {code}'s worktree"));
         timeline(&self.store, &project, with, now(), "workspace", &format!("{card} shares this worktree"));
         self.send(client, &DaemonMsg::WorkDone { project, card, notes });
@@ -274,7 +315,7 @@ impl Daemon {
                     (ws, notes)
                 })
                 .map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix: None, source: None, remade: Some(why), result }));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix: None, source: None, remade: Some(why), stay: false, result }));
         });
         Ok(())
     }
@@ -379,14 +420,20 @@ impl Daemon {
                 self.send(client, &DaemonMsg::WorkProgress { project, card, text })
             }
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
-            WorkEvent::Started { client, project, card, prefix, source, remade, result } => {
+            WorkEvent::Started { client, project, card, prefix, source, remade, stay, result } => {
                 self.busy.remove(&key(&project, &card));
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|(ws, notes)| {
-                    self.adopt_workspace(&project, &card, ws, prefix, source, remade)?;
+                    self.adopt_workspace(&project, &card, ws, prefix, source, remade, stay)?;
                     Ok(notes)
                 });
                 match outcome {
-                    Ok(notes) => self.send(client, &DaemonMsg::WorkDone { project, card, notes }),
+                    Ok(notes) => {
+                        self.send(client, &DaemonMsg::WorkDone { project: project.clone(), card: card.clone(), notes });
+                        // A clone's worktree is ready: Planning may start its Planner, there.
+                        if stay {
+                            self.created(&project, &card);
+                        }
+                    }
                     Err(e) => self.send(client, &DaemonMsg::Error { message: format!("{e:#}") }),
                 }
             }
@@ -400,8 +447,10 @@ impl Daemon {
         }
     }
 
-    /// Saves a new workspace on the card; a card in Planning moves to Work in Progress.
-    pub(crate) fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>, source: Option<String>, remade: Option<Remade>) -> Result<()> {
+    /// Saves a new workspace on the card; a card in Planning moves to Work in Progress,
+    /// unless it should `stay` (a clone).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn adopt_workspace(&mut self, project: &str, card: &str, ws: Workspace, prefix: Option<String>, source: Option<String>, remade: Option<Remade>, stay: bool) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
@@ -413,7 +462,7 @@ impl Daemon {
         );
         let mut meta = p.state.set_workspace(card, Some(ws), at)?;
         let mut moved = None;
-        if meta.stage != CardStage::WorkInProgress {
+        if meta.stage != CardStage::WorkInProgress && !stay {
             let (m, from) = p.state.move_card(card, WIP, None, at)?;
             meta = m;
             moved = Some(p.state.board(&from).map(|b| b.name.clone()).unwrap_or(from));

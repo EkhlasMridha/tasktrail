@@ -1,25 +1,178 @@
-//! The settings screen's Agent rules tab (PLAN.md, 23.2): each agent's job and the rules
-//! TaskTrail enforces on it, for all projects or for this one, and a box to test a call.
+//! The settings screen's Agent rules tab (PLAN.md, 23.2 and 25): for each agent, where it
+//! works, its job, its permissions as checkboxes and choices, its card moves, and the
+//! advanced rules written by hand; for all projects or for this one, and a box to test a call.
 
-use tasktrail_core::rules::{self, Arrival, CustomAgent, Moves, Places, Rule, RuleKind, RulesFile, RulesRole};
+use tasktrail_core::model::{Board, BoardKind};
+use tasktrail_core::rules::{
+    self, Arrival, CustomAgent, GitLevel, Moves, Permissions, Places, ReadLevel, Rule, RuleKind, RulesFile, RulesRole, ShellLevel, WriteLevel,
+};
 use tasktrail_proto::{ClientMsg, RulesView};
 
 use super::{App, Dialog, Effect, InputPurpose};
 use crate::keys::{Key, KeyCode};
 use crate::text::TextInput;
 
+/// One of an agent's basic permissions, a row of the tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Perm {
+    Write,
+    Read,
+    Secrets,
+    Shell,
+    Git,
+    Web,
+}
+
+impl Perm {
+    pub const ALL: [Perm; 6] = [Perm::Write, Perm::Read, Perm::Secrets, Perm::Shell, Perm::Git, Perm::Web];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Perm::Write => "Writes",
+            Perm::Read => "Reads",
+            Perm::Secrets => "Secret files (.env, keys)",
+            Perm::Shell => "Commands",
+            Perm::Git => "Git",
+            Perm::Web => "Web (fetch and search)",
+        }
+    }
+
+    /// What the bottom line says about it.
+    pub fn help(self) -> &'static str {
+        match self {
+            Perm::Write => "Where it may create and change files. \"plan only\" / \"review only\": just its notes on the card.",
+            Perm::Read => "Where it may read files: anywhere, or only the project, its worktree and the card's folder.",
+            Perm::Secrets => "Whether it may read .env files and keys. Off: TaskTrail stops it and tells it to ask you.",
+            Perm::Shell => "Which commands run: only those that read; also tests, lint and builds; or any.",
+            Perm::Git => "What git may do on its branch. Merge also allows rebase and cherry-pick. Agents never push.",
+            Perm::Web => "Whether it may fetch web pages and search the web.",
+        }
+    }
+
+    /// Whether `p` has this one set.
+    fn is_set(self, p: &Permissions) -> bool {
+        match self {
+            Perm::Write => p.write.is_some(),
+            Perm::Read => p.read.is_some(),
+            Perm::Secrets => p.secrets.is_some(),
+            Perm::Shell => p.shell.is_some(),
+            Perm::Git => p.git.is_some(),
+            Perm::Web => p.web.is_some(),
+        }
+    }
+
+    fn unset(self, p: &mut Permissions) {
+        match self {
+            Perm::Write => p.write = None,
+            Perm::Read => p.read = None,
+            Perm::Secrets => p.secrets = None,
+            Perm::Shell => p.shell = None,
+            Perm::Git => p.git = None,
+            Perm::Web => p.web = None,
+        }
+    }
+
+    /// Sets the value after (or before) the one in effect; a checkbox flips.
+    fn step(self, p: &mut Permissions, effective: &Permissions, forward: bool) {
+        fn next<T: Copy + PartialEq>(all: &[T], now: T, forward: bool) -> T {
+            let at = all.iter().position(|x| *x == now).unwrap_or(0);
+            all[if forward { (at + 1) % all.len() } else { (at + all.len() - 1) % all.len() }]
+        }
+        let r = effective.resolve();
+        match self {
+            Perm::Write => p.write = Some(next(&WriteLevel::ALL, r.write, forward)),
+            Perm::Read => p.read = Some(next(&ReadLevel::ALL, r.read, forward)),
+            Perm::Secrets => p.secrets = Some(!r.secrets),
+            Perm::Shell => p.shell = Some(next(&ShellLevel::ALL, r.shell, forward)),
+            Perm::Git => p.git = Some(next(&GitLevel::ALL, r.git, forward)),
+            Perm::Web => p.web = Some(!r.web),
+        }
+    }
+}
+
+/// One of the card-move choices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MoveOpt {
+    /// Moves the card on when done.
+    Next,
+    /// Starts by itself when a card arrives.
+    Start,
+    /// May send the card back to this earlier board (`planning`, `wip`, `review`).
+    Back(String),
+}
+
 /// One line of the Rules tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulesRow {
-    /// One of the user's agents: its board's name and place; `own`: set in the shown file.
-    Board { column: String, after: String, own: bool },
+    /// A section's title; not selectable.
+    Heading(&'static str),
+    /// One of TaskTrail's own agents: the board it always works on.
+    Board(String),
+    /// One of the user's agents: the column it works in; `own`: set in the shown file.
+    Column { column: String, own: bool },
+    /// One of the user's agents: after Work in Progress (`wip`) or after Review (`review`).
+    Place { after: String, own: bool },
     Job(String),
-    /// Where the agent may move its card and whether a card arriving starts it; `own`:
-    /// set in the shown file (else what applies: the file for all projects, or the defaults).
-    Moves { moves: Moves, own: bool },
-    Rule(Rule),
+    /// A permission: the value in effect, as shown; `on` for a checkbox; `own`: set in the
+    /// shown file.
+    Perm { perm: Perm, value: String, on: Option<bool>, own: bool },
+    /// A card-move checkbox; `own`: the moves are set in the shown file.
+    Move { opt: MoveOpt, label: String, on: bool, own: bool },
+    /// An advanced rule of the shown file, at `index` in its list.
+    Rule { index: usize, rule: Rule },
+    AddRule,
 }
 
+impl RulesRow {
+    pub fn selectable(&self) -> bool {
+        !matches!(self, RulesRow::Heading(_))
+    }
+
+    /// Whether ←→ change it (on other rows they switch tabs).
+    pub fn steps(&self) -> bool {
+        matches!(self, RulesRow::Column { .. } | RulesRow::Place { .. } | RulesRow::Perm { .. } | RulesRow::Move { .. })
+    }
+
+    /// A checkbox: on or off.
+    pub fn check(&self) -> Option<bool> {
+        match self {
+            RulesRow::Perm { on, .. } => *on,
+            RulesRow::Move { on, .. } => Some(*on),
+            _ => None,
+        }
+    }
+
+    /// What the bottom line says about the row.
+    pub fn help(&self) -> String {
+        match self {
+            RulesRow::Heading(_) => String::new(),
+            RulesRow::Board(_) => "TaskTrail's own agents keep their boards. Agents you add (a) get a column of their own, or take over one of yours.".into(),
+            RulesRow::Column { .. } => "←→ its own column, or one of your columns to take over (its cards come along) · Enter renames its own".into(),
+            RulesRow::Place { .. } => "←→ after Work in Progress or after Review · K J: before or after your other agents there".into(),
+            RulesRow::Job(_) => "What it should do, in your words; it goes into the agent's first prompt · Enter types it".into(),
+            RulesRow::Perm { perm, .. } => perm.help().into(),
+            RulesRow::Move { opt: MoveOpt::Next, .. } => "On: `tasktrail agent done` moves the card on to the next board. Off: the card waits for you.".into(),
+            RulesRow::Move { opt: MoveOpt::Start, .. } => "On: the agent starts by itself when a card arrives on its board. Off: you start it with c.".into(),
+            RulesRow::Move { opt: MoveOpt::Back(_), .. } => "On: the agent may send the card back to that board with what needs changing.".into(),
+            RulesRow::Rule { .. } => "A rule written by hand · Enter edits it · d removes it".into(),
+            RulesRow::AddRule => "For what the permissions can't say, e.g. stop `npm install *` · Enter adds one".into(),
+        }
+    }
+}
+
+/// What a project calls one of `planning`, `wip`, `review`.
+fn board_name(boards: &[Board], key: &str) -> String {
+    if let Some(b) = boards.iter().find(|b| b.id == key) {
+        return b.name.clone();
+    }
+    match key {
+        "planning" => "Planning",
+        "wip" => "Work in Progress",
+        "review" => "Review",
+        other => other,
+    }
+    .to_string()
+}
 
 impl App {
     pub(super) fn on_rules(&mut self, view: RulesView) {
@@ -58,57 +211,165 @@ impl App {
         out
     }
 
-    /// Rows before the first rule: the board (the user's agents), the job and the moves.
-    fn first_rule(&self) -> usize {
-        if self.settings.rules_role.is_custom() {
-            3
+    fn rules_boards(&self) -> &[Board] {
+        self.model().map(|m| m.boards.as_slice()).unwrap_or_default()
+    }
+
+    /// The shown agent's permissions in effect: in this project, its own over those for all.
+    fn rules_permissions(&self) -> Permissions {
+        let Some(view) = &self.rules else { return Permissions::default() };
+        let who = self.settings.rules_role;
+        let global = view.global.role(who).permissions.clone();
+        if self.rules_here() {
+            view.project_rules.role(who).permissions.over(&global)
         } else {
-            2
+            global
         }
     }
 
-    /// The shown agent's job and rules, as the tab lists them.
+    /// The shown agent's moves in effect, and whether the shown file sets them.
+    fn rules_moves(&self) -> (Moves, bool) {
+        let who = self.settings.rules_role;
+        let Some(file) = self.rules_file() else { return (Moves::default_for(who), false) };
+        match (&file.role(who).moves, self.rules_here()) {
+            (Some(m), _) => (m.clone(), true),
+            (None, true) => (self.rules.as_ref().map(|v| v.global.role(who).moves(who)).unwrap_or_else(|| Moves::default_for(who)), false),
+            (None, false) => (Moves::default_for(who), false),
+        }
+    }
+
+    /// The shown agent, if it is one of the user's, as it works here.
+    fn rules_agent(&self) -> Option<CustomAgent> {
+        let view = self.rules.as_ref()?;
+        let here = self.rules_here().then_some(&view.project_rules);
+        rules::agents(&view.global, here).into_iter().find(|a| a.role() == self.settings.rules_role)
+    }
+
+    /// The boards before the shown agent's, which it may send a card back to.
+    fn earlier_boards(&self) -> Vec<&'static str> {
+        match self.settings.rules_role {
+            RulesRole::Planner => vec![],
+            RulesRole::Worker => vec!["planning"],
+            RulesRole::Reviewer => vec!["planning", "wip"],
+            RulesRole::Custom(_) => match self.rules_agent() {
+                Some(a) if a.after == "wip" => vec!["planning", "wip"],
+                _ => vec!["planning", "wip", "review"],
+            },
+        }
+    }
+
+    /// The columns an agent can take over: this project's regular columns.
+    pub fn rules_columns(&self) -> Vec<String> {
+        self.rules_boards().iter().filter(|b| b.kind == BoardKind::Regular).map(|b| b.name.clone()).collect()
+    }
+
+    /// The shown agent, as the tab lists it.
     pub fn rules_rows(&self) -> Vec<RulesRow> {
         let Some(file) = self.rules_file() else { return vec![] };
         let who = self.settings.rules_role;
-        let role = file.role(who);
-        let mut rows = vec![];
+        let here = self.rules_here();
+        let mut rows = vec![RulesRow::Heading("Where it works")];
         if who.is_custom() {
-            let view = self.rules.as_ref();
-            let here = self.rules_here().then(|| view.map(|v| &v.project_rules)).flatten();
-            let merged = view.and_then(|v| rules::agents(&v.global, here).into_iter().find(|a| a.role() == who));
-            let own = file.agent(who).is_some_and(|a| !a.column.trim().is_empty() || here.is_none() || a.after != "review");
-            let (column, after) = merged.map(|a| (a.column().to_string(), a.after.clone())).unwrap_or_else(|| (who.name().to_string(), "review".into()));
-            rows.push(RulesRow::Board { column, after, own });
+            let entry = file.agent(who).filter(|a| !a.off);
+            let (column, after) =
+                self.rules_agent().map(|a| (a.column().to_string(), a.after.clone())).unwrap_or_else(|| (who.name().to_string(), "review".into()));
+            rows.push(RulesRow::Column { column, own: entry.is_some_and(|a| !here || !a.column.trim().is_empty()) });
+            rows.push(RulesRow::Place { after, own: entry.is_some() });
+        } else {
+            rows.push(RulesRow::Board(board_name(self.rules_boards(), who.board())));
         }
-        let moves = match (&role.moves, self.rules_here()) {
-            (Some(m), _) => RulesRow::Moves { moves: m.clone(), own: true },
-            (None, true) => RulesRow::Moves { moves: self.rules.as_ref().map(|v| v.global.role(who).moves(who)).unwrap_or_else(|| Moves::default_for(who)), own: false },
-            (None, false) => RulesRow::Moves { moves: Moves::default_for(who), own: false },
-        };
-        rows.push(RulesRow::Job(role.job.clone()));
-        rows.push(moves);
-        rows.extend(role.rules.iter().cloned().map(RulesRow::Rule));
+
+        rows.push(RulesRow::Heading("Job"));
+        rows.push(RulesRow::Job(file.role(who).job.clone()));
+
+        rows.push(RulesRow::Heading("Permissions"));
+        let mine = &file.role(who).permissions;
+        let r = self.rules_permissions().resolve();
+        for perm in Perm::ALL {
+            let (value, on) = match perm {
+                Perm::Write => (r.write.label(who).to_string(), None),
+                Perm::Read => (r.read.label().to_string(), None),
+                Perm::Secrets => (String::new(), Some(r.secrets)),
+                Perm::Shell => (r.shell.label().to_string(), None),
+                Perm::Git => (r.git.label().to_string(), None),
+                Perm::Web => (String::new(), Some(r.web)),
+            };
+            rows.push(RulesRow::Perm { perm, value, on, own: perm.is_set(mine) });
+        }
+
+        rows.push(RulesRow::Heading("Card moves"));
+        let (moves, own) = self.rules_moves();
+        rows.push(RulesRow::Move { opt: MoveOpt::Next, label: "Moves the card on when done".into(), on: moves.next, own });
+        rows.push(RulesRow::Move { opt: MoveOpt::Start, label: "Starts by itself when a card arrives".into(), on: moves.on_arrival == Arrival::Start, own });
+        for b in self.earlier_boards() {
+            let label = format!("May send it back to {}", board_name(self.rules_boards(), b));
+            rows.push(RulesRow::Move { opt: MoveOpt::Back(b.into()), label, on: moves.back.iter().any(|x| x == b), own });
+        }
+
+        rows.push(RulesRow::Heading(if here { "Advanced rules (this project's own)" } else { "Advanced rules" }));
+        rows.extend(file.role(who).rules.iter().cloned().enumerate().map(|(index, rule)| RulesRow::Rule { index, rule }));
+        rows.push(RulesRow::AddRule);
         rows
+    }
+
+    /// Moves the selection off a heading: down if it can, else up.
+    pub(super) fn settle_rules_row(&mut self) {
+        let rows = self.rules_rows();
+        if rows.get(self.settings.row).is_none_or(|r| r.selectable()) {
+            return;
+        }
+        let at = self.settings.row;
+        let below = (at..rows.len()).find(|&i| rows[i].selectable());
+        if let Some(i) = below.or_else(|| (0..at).rev().find(|&i| rows[i].selectable())) {
+            self.settings.row = i;
+        }
+    }
+
+    /// The keys that move around the tab and step its choices; `None` leaves the key to the
+    /// settings screen (←→ switch tabs on rows without a choice).
+    pub(super) fn on_key_rules_nav(&mut self, key: Key) -> Option<Vec<Effect>> {
+        let rows = self.rules_rows();
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                if let Some(i) = (0..self.settings.row).rev().find(|&i| rows[i].selectable()) {
+                    self.settings.row = i;
+                }
+                Some(vec![])
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(i) = (self.settings.row + 1..rows.len()).find(|&i| rows[i].selectable()) {
+                    self.settings.row = i;
+                }
+                Some(vec![])
+            }
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if rows.get(self.settings.row).is_some_and(|r| r.steps()) => {
+                Some(self.step_rules_row(matches!(key.code, KeyCode::Right | KeyCode::Char('l'))))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn on_key_rules(&mut self, key: Key) -> Vec<Effect> {
         let Some(view) = &self.rules else { return vec![] };
         let editable = view.error.is_none();
         let path = if self.rules_here() { view.project_path.clone().unwrap_or_default() } else { view.global_path.clone() };
+        let row = self.rules_rows().get(self.settings.row).cloned();
         match key.code {
-            KeyCode::Char('r') => {
+            KeyCode::Char(c @ ('r' | 'R')) => {
                 let roles = self.rules_roles();
                 let at = roles.iter().position(|r| *r == self.settings.rules_role).unwrap_or(0);
-                self.settings.rules_role = roles[(at + 1) % roles.len()];
-                self.settings.row = 0;
+                let to = if c == 'r' { at + 1 } else { at + roles.len() - 1 };
+                self.pick_rules_agent(to % roles.len());
             }
             KeyCode::Char('g') => {
                 if self.model().is_none() {
                     self.message = Some("Open a project to give it rules of its own.".into());
                 } else {
                     self.settings.rules_here = !self.settings.rules_here;
-                    self.settings.row = 0;
+                    if !self.rules_roles().contains(&self.settings.rules_role) {
+                        self.settings.rules_role = RulesRole::Planner;
+                    }
+                    self.clamp_settings_row();
                 }
             }
             KeyCode::Char('t') => {
@@ -119,14 +380,14 @@ impl App {
                 })
             }
             _ if !editable => {
-                if matches!(key.code, KeyCode::Enter | KeyCode::Char('n' | 'd' | 'a' | 'x')) {
+                if matches!(key.code, KeyCode::Enter | KeyCode::Char('n' | 'd' | 'a' | 'x' | 'u' | ' ' | 'K' | 'J')) {
                     self.message = Some(format!("The rules file doesn't read; fix it by hand first: {path}"));
                 }
             }
             KeyCode::Char('a') => {
                 self.dialog = Some(Dialog::Input {
                     purpose: InputPurpose::NewAgent,
-                    title: "A new agent with a board of its own: its name (e.g. Security)".into(),
+                    title: "A new agent with a column of its own: its name (e.g. Security)".into(),
                     input: TextInput::default(),
                 });
             }
@@ -138,56 +399,220 @@ impl App {
                     self.message = Some(format!("The {} is TaskTrail's own: only agents you added can be removed.", who.name()));
                 }
             }
-            KeyCode::Enter | KeyCode::Char(' ') => match self.rules_rows().get(self.settings.row) {
-                Some(RulesRow::Board { column, after, .. }) => {
-                    self.dialog = Some(Dialog::Input {
-                        purpose: InputPurpose::AgentBoard,
-                        title: format!("The {}'s board (after: wip or review)", self.settings.rules_role.name()),
-                        input: TextInput::new(&format!("column = {column} | after = {after}")),
-                    });
-                }
-                Some(RulesRow::Job(job)) => {
-                    if job.contains('\n') {
-                        self.message = Some(format!("This job has several lines: change it in {path}"));
-                        return vec![];
-                    }
-                    self.dialog = Some(Dialog::Input {
-                        purpose: InputPurpose::RuleJob,
-                        title: format!("The {}'s job (goes into its first prompt)", self.settings.rules_role.name()),
-                        input: TextInput::new(job),
-                    });
-                }
-                Some(RulesRow::Moves { moves, .. }) => {
-                    self.dialog = Some(Dialog::Input {
-                        purpose: InputPurpose::RuleMoves,
-                        title: format!("The {}'s moves (back: planning, wip, review; on arrival: start or wait; empty: the default)", self.settings.rules_role.name()),
-                        input: TextInput::new(&moves_line(moves)),
-                    });
-                }
-                Some(RulesRow::Rule(rule)) => {
-                    self.dialog = Some(Dialog::Input {
-                        purpose: InputPurpose::RuleEdit(Some(self.settings.row - self.first_rule())),
-                        title: format!("Rule \"{}\"", rule.label()),
-                        input: TextInput::new(&rule_line(rule)),
-                    });
-                }
-                None => {}
-            },
-            KeyCode::Char('n') => {
-                self.dialog = Some(Dialog::Input {
-                    purpose: InputPurpose::RuleEdit(None),
-                    title: format!("New rule for the {} (kind: {})", self.settings.rules_role.name(), RuleKind::KEYS.join(", ")),
-                    input: TextInput::new("kind = shell | name =  | deny =  | only =  | message = "),
-                });
+            KeyCode::Char(c @ ('K' | 'J')) => return self.move_agent(c == 'J'),
+            KeyCode::Char('u') => return self.unset_rules_row(),
+            KeyCode::Enter | KeyCode::Char(' ') => {
+                // Enter steps a choice too, except the column, where it renames.
+                let steps = match &row {
+                    Some(RulesRow::Column { .. }) => key.code == KeyCode::Char(' '),
+                    Some(r) => r.steps(),
+                    None => false,
+                };
+                return if steps { self.step_rules_row(true) } else { self.edit_rules_row() };
             }
+            KeyCode::Char('n') => self.new_rule_box(),
             KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(RulesRow::Rule(rule)) = self.rules_rows().get(self.settings.row) {
-                    self.dialog = Some(Dialog::ConfirmRuleRemove { index: self.settings.row - self.first_rule(), name: rule.label() });
+                if let Some(RulesRow::Rule { index, rule }) = row {
+                    self.dialog = Some(Dialog::ConfirmRuleRemove { index, name: rule.label() });
                 }
             }
             _ => {}
         }
         vec![]
+    }
+
+    /// The key bar, for the selected row.
+    pub fn rules_hints(&self) -> &'static str {
+        let here = self.rules_here();
+        match (self.rules_rows().get(self.settings.row), here) {
+            (Some(r), true) if r.check().is_some() => "Space switch · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · Tab tab · Esc back",
+            (Some(r), false) if r.check().is_some() => "Space switch · ↑↓ select · r agent · g this project · t test a call · a add agent · x remove it · Tab tab · Esc back",
+            (Some(RulesRow::Column { .. }), _) => "←→ own column or take one over · Enter rename · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
+            (Some(RulesRow::Place { .. }), _) => "←→ after WIP or Review · K J earlier or later · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
+            (Some(r), true) if r.steps() => "←→ choose · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · Tab tab · Esc back",
+            (Some(r), false) if r.steps() => "←→ choose · ↑↓ select · r agent · g this project · t test a call · a add agent · Tab tab · Esc back",
+            (Some(RulesRow::Rule { .. }), _) => "Enter edit · d remove · n new rule · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
+            _ => "Enter change · ↑↓ select · r agent · g this project/all · t test a call · a add agent · x remove it · ←→ tab · Esc back",
+        }
+    }
+
+    /// Shows the agent at `index` of [`Self::rules_roles`] (a click on its chip, or r).
+    pub fn pick_rules_agent(&mut self, index: usize) {
+        if let Some(role) = self.rules_roles().get(index) {
+            self.settings.rules_role = *role;
+            // The same row where there is one, so going through the agents compares them.
+            self.clamp_settings_row();
+        }
+    }
+
+    fn new_rule_box(&mut self) {
+        self.dialog = Some(Dialog::Input {
+            purpose: InputPurpose::RuleEdit(None),
+            title: format!("New rule for the {} (kind: {})", self.settings.rules_role.name(), RuleKind::KEYS.join(", ")),
+            input: TextInput::new("kind = shell | name =  | deny =  | only =  | message = "),
+        });
+    }
+
+    /// Enter on a row that is typed: the job, a rule, the column's name.
+    fn edit_rules_row(&mut self) -> Vec<Effect> {
+        let who = self.settings.rules_role;
+        match self.rules_rows().get(self.settings.row).cloned() {
+            Some(RulesRow::Column { column, .. }) => {
+                let taken = self.rules_columns().iter().any(|c| c.eq_ignore_ascii_case(&column));
+                self.dialog = Some(Dialog::Input {
+                    purpose: InputPurpose::AgentBoard,
+                    title: format!("The name of the {}'s own column", who.name()),
+                    input: TextInput::new(if taken { who.name() } else { &column }),
+                });
+            }
+            Some(RulesRow::Job(job)) => {
+                if job.contains('\n') {
+                    let path = self.rules.as_ref().map(|v| if self.rules_here() { v.project_path.clone().unwrap_or_default() } else { v.global_path.clone() });
+                    self.message = Some(format!("This job has several lines: change it in {}", path.unwrap_or_default()));
+                    return vec![];
+                }
+                self.dialog = Some(Dialog::Input {
+                    purpose: InputPurpose::RuleJob,
+                    title: format!("The {}'s job (goes into its first prompt)", who.name()),
+                    input: TextInput::new(&job),
+                });
+            }
+            Some(RulesRow::Rule { index, rule }) => {
+                self.dialog = Some(Dialog::Input {
+                    purpose: InputPurpose::RuleEdit(Some(index)),
+                    title: format!("Rule \"{}\"", rule.label()),
+                    input: TextInput::new(&rule_line(&rule)),
+                });
+            }
+            Some(RulesRow::AddRule) => self.new_rule_box(),
+            Some(RulesRow::Board(name)) => {
+                self.message = Some(format!("The {} always works on {name}. Press a to add an agent with a column of its own.", who.name()))
+            }
+            _ => {}
+        }
+        vec![]
+    }
+
+    /// Changes the selected choice: the next value (or the previous), a checkbox on or off.
+    fn step_rules_row(&mut self, forward: bool) -> Vec<Effect> {
+        let who = self.settings.rules_role;
+        match self.rules_rows().get(self.settings.row).cloned() {
+            Some(RulesRow::Perm { perm, .. }) => {
+                let effective = self.rules_permissions();
+                self.change_rules(|file| {
+                    perm.step(&mut file.role_mut(who).permissions, &effective, forward);
+                    Ok(())
+                })
+            }
+            Some(RulesRow::Move { opt, .. }) => {
+                let (mut moves, _) = self.rules_moves();
+                match opt {
+                    MoveOpt::Next => moves.next = !moves.next,
+                    MoveOpt::Start => moves.on_arrival = if moves.on_arrival == Arrival::Start { Arrival::Wait } else { Arrival::Start },
+                    MoveOpt::Back(b) => {
+                        if moves.back.contains(&b) {
+                            moves.back.retain(|x| *x != b);
+                        } else {
+                            moves.back.push(b);
+                            let order = ["planning", "wip", "review"];
+                            moves.back.sort_by_key(|x| order.iter().position(|o| o == x).unwrap_or(order.len()));
+                        }
+                    }
+                }
+                self.change_rules(|file| {
+                    file.role_mut(who).moves = Some(moves);
+                    Ok(())
+                })
+            }
+            Some(RulesRow::Place { after, .. }) => {
+                let after = if after == "wip" { "review" } else { "wip" };
+                self.set_agent(|a| a.after = after.to_string())
+            }
+            Some(RulesRow::Column { column, .. }) => {
+                // Its own column (by its name, or the one it was given), then each of the
+                // project's columns, to take over.
+                let columns = self.rules_columns();
+                let own = if columns.iter().any(|c| c.eq_ignore_ascii_case(&column)) { who.name().to_string() } else { column.clone() };
+                if columns.is_empty() {
+                    self.message = Some("No columns of yours here to take over: add one on the board (A), or press Enter to rename this one.".into());
+                    return vec![];
+                }
+                let options: Vec<String> = std::iter::once(own.clone()).chain(columns).collect();
+                let at = options.iter().position(|c| c.eq_ignore_ascii_case(&column)).unwrap_or(0);
+                let to = options[if forward { (at + 1) % options.len() } else { (at + options.len() - 1) % options.len() }].clone();
+                let column = if to.eq_ignore_ascii_case(who.name()) { String::new() } else { to };
+                self.set_agent(|a| a.column = column)
+            }
+            _ => vec![],
+        }
+    }
+
+    /// `u`: back to what all projects have (this project's own choice goes).
+    fn unset_rules_row(&mut self) -> Vec<Effect> {
+        if !self.rules_here() {
+            self.message = Some("u is for this project's own choices: g shows them.".into());
+            return vec![];
+        }
+        let who = self.settings.rules_role;
+        match self.rules_rows().get(self.settings.row).cloned() {
+            Some(RulesRow::Perm { perm, own: true, .. }) => self.change_rules(|file| {
+                perm.unset(&mut file.role_mut(who).permissions);
+                Ok(())
+            }),
+            Some(RulesRow::Move { own: true, .. }) => self.change_rules(|file| {
+                file.role_mut(who).moves = None;
+                Ok(())
+            }),
+            Some(RulesRow::Column { own: true, .. }) => self.set_agent(|a| a.column = String::new()),
+            _ => {
+                self.message = Some("This row is as for all projects already.".into());
+                vec![]
+            }
+        }
+    }
+
+    /// Changes the shown agent's entry in the shown file (made there if it has none).
+    fn set_agent(&mut self, change: impl FnOnce(&mut CustomAgent)) -> Vec<Effect> {
+        let who = self.settings.rules_role;
+        let after = self.rules_agent().map(|a| a.after).unwrap_or_else(|| "review".into());
+        self.change_rules(|file| {
+            if !file.agents.iter().any(|a| a.role() == who) {
+                file.agents.push(CustomAgent { name: who.name().to_string(), after, ..Default::default() });
+            }
+            let a = file.agents.iter_mut().find(|a| a.role() == who).ok_or_else(|| "no such agent".to_string())?;
+            change(a);
+            Ok(())
+        })
+    }
+
+    /// K / J: the shown agent before or after the next of the user's agents in its place.
+    fn move_agent(&mut self, later: bool) -> Vec<Effect> {
+        let who = self.settings.rules_role;
+        if !who.is_custom() {
+            self.message = Some(format!("The {} is TaskTrail's own and keeps its place.", who.name()));
+            return vec![];
+        }
+        if self.rules_here() && self.rules.as_ref().is_some_and(|v| v.global.agent(who).is_some()) {
+            self.message = Some(format!("The {} is for all projects: order it there (g).", who.name()));
+            return vec![];
+        }
+        let effects = self.change_rules(|file| {
+            let list = &mut file.agents;
+            let at = list.iter().position(|a| a.role() == who).ok_or("no such agent")?;
+            let after = list[at].after.clone();
+            let near = if later {
+                (at + 1..list.len()).find(|&i| list[i].after == after && !list[i].off)
+            } else {
+                (0..at).rev().find(|&i| list[i].after == after && !list[i].off)
+            };
+            let near = near.ok_or_else(|| format!("the {} is already {}", who.name(), if later { "last" } else { "first" }))?;
+            list.swap(at, near);
+            Ok(())
+        });
+        if !effects.is_empty() {
+            self.message = Some(format!("The {} moved {} in the flow.", who.name(), if later { "later" } else { "earlier" }));
+        }
+        effects
     }
 
     /// What was typed in one of the Rules tab's boxes.
@@ -214,66 +639,20 @@ impl App {
                 });
                 if !effects.is_empty() {
                     self.settings.rules_role = role;
-                    self.settings.row = 0;
-                    self.message = Some(format!("Added the {name}, with a board after Review. Write its job, and look over its rules and moves."));
+                    self.clamp_settings_row();
+                    self.message = Some(format!("Added the {name}, with a column after Review. Write its job, and look over its permissions and moves."));
                 }
                 effects
             }
             InputPurpose::AgentBoard => {
-                let (mut column, mut after) = (String::new(), "review".to_string());
-                for part in text.split('|').map(str::trim).filter(|p| !p.is_empty()) {
-                    let Some((key, value)) = part.split_once('=') else {
-                        self.message = Some(format!("Not saved: \"{part}\" needs a key = value"));
-                        return vec![];
-                    };
-                    match key.trim().to_lowercase().as_str() {
-                        "column" | "board" | "name" => column = value.trim().to_string(),
-                        "after" => after = value.trim().to_lowercase(),
-                        other => {
-                            self.message = Some(format!("Not saved: no \"{other}\": use column, after"));
-                            return vec![];
-                        }
-                    }
-                }
-                let after = match after.as_str() {
-                    "wip" | "work in progress" => "wip",
-                    "review" => "review",
-                    _ => {
-                        self.message = Some("Not saved: after is wip or review".into());
-                        return vec![];
-                    }
-                };
-                let name = role.name().to_string();
-                let column = if column == name { String::new() } else { column };
-                self.change_rules(|file| {
-                    file.role_mut(role);
-                    let a = file.agents.iter_mut().find(|a| a.role() == role).ok_or_else(|| "no such agent".to_string())?;
-                    a.column = column;
-                    a.after = after.to_string();
-                    Ok(())
-                })
+                let column = text.trim().to_string();
+                let column = if column.eq_ignore_ascii_case(role.name()) { String::new() } else { column };
+                self.set_agent(|a| a.column = column)
             }
             InputPurpose::RuleJob => self.change_rules(|file| {
                 file.role_mut(role).job = text.trim().to_string();
                 Ok(())
             }),
-            InputPurpose::RuleMoves => {
-                let moves = if text.trim().is_empty() {
-                    None
-                } else {
-                    match parse_moves_line(text) {
-                        Ok(m) => Some(m),
-                        Err(e) => {
-                            self.message = Some(format!("Not saved: {e}"));
-                            return vec![];
-                        }
-                    }
-                };
-                self.change_rules(|file| {
-                    file.role_mut(role).moves = moves;
-                    Ok(())
-                })
-            }
             InputPurpose::RuleEdit(at) => {
                 let rule = match parse_rule_line(text) {
                     Ok(r) => r,
@@ -290,8 +669,9 @@ impl App {
                     }
                     Ok(())
                 });
+                // The new rule is selected: the row before "add a rule".
                 if at.is_none() && !effects.is_empty() {
-                    self.settings.row = self.rules_rows().len();
+                    self.settings.row = self.rules_rows().len().saturating_sub(2);
                 }
                 effects
             }
@@ -308,7 +688,7 @@ impl App {
             }
             Ok(())
         });
-        self.settings.row = self.settings.row.saturating_sub(1);
+        self.clamp_settings_row();
         effects
     }
 
@@ -332,7 +712,7 @@ impl App {
         });
         if !effects.is_empty() {
             self.settings.rules_role = RulesRole::Planner;
-            self.settings.row = 0;
+            self.clamp_settings_row();
         }
         effects
     }
@@ -397,44 +777,6 @@ pub fn rule_line(rule: &Rule) -> String {
     parts.join(" | ")
 }
 
-/// The moves as one line, for their edit box: `next = yes | back = wip | on arrival = start`.
-pub fn moves_line(m: &Moves) -> String {
-    format!("next = {} | back = {} | on arrival = {}", if m.next { "yes" } else { "no" }, m.back.join(", "), m.on_arrival.key())
-}
-
-/// Reads the moves' edit line back.
-pub fn parse_moves_line(text: &str) -> Result<Moves, String> {
-    let mut m = Moves { next: false, back: vec![], on_arrival: Arrival::Wait };
-    let mut seen_next = false;
-    for part in text.split('|').map(str::trim).filter(|p| !p.is_empty()) {
-        let (key, value) = part.split_once('=').ok_or_else(|| format!("\"{part}\" needs a key = value"))?;
-        let value = value.trim().to_lowercase();
-        match key.trim().to_lowercase().as_str() {
-            "next" => {
-                seen_next = true;
-                m.next = match value.as_str() {
-                    "yes" | "true" | "on" | "1" => true,
-                    "no" | "false" | "off" | "0" => false,
-                    _ => return Err("next is yes or no".into()),
-                }
-            }
-            "back" => m.back = value.split(',').map(str::trim).filter(|b| !b.is_empty()).map(str::to_string).collect(),
-            "on arrival" | "on_arrival" | "arrival" => {
-                m.on_arrival = match value.as_str() {
-                    "start" => Arrival::Start,
-                    "wait" => Arrival::Wait,
-                    _ => return Err("on arrival is start or wait".into()),
-                }
-            }
-            other => return Err(format!("no \"{other}\": use next, back, on arrival")),
-        }
-    }
-    if !seen_next {
-        return Err("say next = yes or no".into());
-    }
-    Ok(m)
-}
-
 /// Reads a rule's edit line back.
 pub fn parse_rule_line(text: &str) -> Result<Rule, String> {
     let (head, message) = match text.find("message =").or_else(|| text.find("message=")) {
@@ -485,20 +827,17 @@ mod tests {
 
     #[test]
     fn rule_lines_read_back() {
-        for rule in RulesFile::defaults().planner.rules.iter().chain(&RulesFile::defaults().worker.rules) {
-            assert_eq!(&parse_rule_line(&rule_line(rule)).unwrap(), rule);
+        for role in [RulesRole::Planner, RulesRole::Worker, RulesRole::Reviewer] {
+            for rule in rules::merge(&RulesFile::defaults(), None, role).rules {
+                assert_eq!(parse_rule_line(&rule_line(&rule)).unwrap(), rule);
+            }
         }
-        assert!(parse_rule_line("kind = net | deny = x").is_err());
-        assert!(parse_rule_line("kind = git | name = x").is_err(), "a rule needs patterns");
-        let off = parse_rule_line("kind = git | name = no pushing or merging | off = yes").unwrap();
-        assert!(off.off);
     }
 
-    #[test]
-    fn rules_tab_edits_tests_and_scopes() {
-        let (mut app, _) = open_app(&[]);
-        let effects = press(&mut app, KeyCode::Char('s'));
-        assert!(sent(&effects).iter().any(|m| matches!(m, ClientMsg::GetRules { project: Some(_) })));
+    /// The settings screen on the Rules tab, with the default rules and this project's
+    /// file empty.
+    fn rules_tab(app: &mut App) -> Option<String> {
+        press(app, KeyCode::Char('s'));
         let project = app.project_id();
         app.on_daemon(DaemonMsg::Rules(Box::new(RulesView {
             global: RulesFile::defaults(),
@@ -509,98 +848,148 @@ mod tests {
         })));
         app.settings.tab = Tab::Rules;
         app.settings.row = 0;
-        // The Planner first: its job, its moves, then its three rules.
-        assert_eq!(app.rules_rows().len(), 5);
+        app.clamp_settings_row();
+        project
+    }
+
+    /// Selects the row `pick` finds.
+    fn select(app: &mut App, pick: impl Fn(&RulesRow) -> bool) {
+        app.settings.row = app.rules_rows().iter().position(pick).unwrap_or_else(|| panic!("{:?}", app.rules_rows()));
+    }
+
+    fn perm(app: &App, which: Perm) -> (String, Option<bool>, bool) {
+        app.rules_rows()
+            .into_iter()
+            .find_map(|r| match r {
+                RulesRow::Perm { perm, value, on, own } if perm == which => Some((value, on, own)),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn rules_tab_shows_permissions_as_choices_and_checkboxes() {
+        let (mut app, _) = open_app(&[]);
+        rules_tab(&mut app);
+        // Headings aren't selected: the first row is the Planner's board.
+        assert_eq!(app.rules_rows()[0], RulesRow::Heading("Where it works"));
+        assert_eq!(app.settings.row, 1);
+        assert_eq!(app.rules_rows()[1], RulesRow::Board("Planning".into()));
+        assert_eq!(perm(&app, Perm::Write).0, "its plan only");
+        assert_eq!(perm(&app, Perm::Git).0, "read-only");
+        assert_eq!(perm(&app, Perm::Secrets).1, Some(true));
+        // ↓ skips the heading under the board.
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.rules_rows()[app.settings.row], RulesRow::Job(String::new()));
+
+        // The Worker may merge: Git one step on, with →.
         press(&mut app, KeyCode::Char('r'));
         assert_eq!(app.settings.rules_role, RulesRole::Worker);
+        assert_eq!(perm(&app, Perm::Git).0, "commit");
+        select(&mut app, |r| matches!(r, RulesRow::Perm { perm: Perm::Git, .. }));
+        let effects = press(&mut app, KeyCode::Right);
+        let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert_eq!(rules.worker.permissions.git, Some(GitLevel::Merge));
+        assert_eq!(perm(&app, Perm::Git).0, "commit + merge and rebase");
+        let merged = rules::merge(rules, None, RulesRole::Worker);
+        assert!(rules::check(&merged.rules, &Places::default(), "/", &rules::test_payload("git merge main")).is_none(), "merging is allowed");
+        assert!(rules::check(&merged.rules, &Places::default(), "/", &rules::test_payload("git push")).is_some(), "pushing never is");
+        // ← goes back.
+        press(&mut app, KeyCode::Left);
+        assert_eq!(perm(&app, Perm::Git).0, "commit");
 
-        // A call is tested against the Worker's rules.
+        // A checkbox: Space switches it, and the rule it makes stops the call.
+        select(&mut app, |r| matches!(r, RulesRow::Perm { perm: Perm::Secrets, .. }));
+        assert!(app.hints().starts_with("Space switch"), "{}", app.hints());
+        let effects = press(&mut app, KeyCode::Char(' '));
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
+        assert_eq!(rules.worker.permissions.secrets, Some(false));
         press(&mut app, KeyCode::Char('t'));
-        for c in "git push".chars() {
+        for c in "read .env".chars() {
             press(&mut app, KeyCode::Char(c));
         }
         press(&mut app, KeyCode::Enter);
-        assert!(app.message.as_deref().unwrap().starts_with("Stopped by \"no pushing or merging\""), "{:?}", app.message);
+        assert!(app.message.as_deref().unwrap().starts_with("Stopped by \"no secret files\""), "{:?}", app.message);
 
-        // A new rule for all projects.
-        press(&mut app, KeyCode::Char('n'));
+        // ←→ on a row without a choice still switch tabs.
+        select(&mut app, |r| matches!(r, RulesRow::Job(_)));
+        press(&mut app, KeyCode::Right);
+        assert_eq!(app.settings.tab, Tab::Events);
+    }
+
+    #[test]
+    fn this_project_sets_its_own_and_u_goes_back_to_all_projects() {
+        let (mut app, _) = open_app(&[]);
+        let project = rules_tab(&mut app);
+        press(&mut app, KeyCode::Char('r'));
+        press(&mut app, KeyCode::Char('g'));
+        assert!(app.rules_here());
+        // Shown as for all projects until set here.
+        assert_eq!(perm(&app, Perm::Write), ("its worktree".into(), None, false));
+        select(&mut app, |r| matches!(r, RulesRow::Perm { perm: Perm::Web, .. }));
+        let effects = press(&mut app, KeyCode::Enter);
+        let [ClientMsg::SetRules { project: Some(p), rules }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(Some(p.clone()), project);
+        assert_eq!(rules.worker.permissions, Permissions { web: Some(false), ..Default::default() });
+        assert_eq!(perm(&app, Perm::Web), (String::new(), Some(false), true));
+        assert!(app.hints().contains("u as for all projects"));
+        let effects = press(&mut app, KeyCode::Char('u'));
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
+        assert!(rules.worker.permissions.is_empty());
+
+        // The moves: a checkbox each; the first change copies the moves for all projects.
+        select(&mut app, |r| matches!(r, RulesRow::Move { opt: MoveOpt::Start, .. }));
+        let effects = press(&mut app, KeyCode::Char(' '));
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
+        assert_eq!(rules.worker.moves, Some(Moves { next: true, back: vec![], on_arrival: Arrival::Wait }));
+        select(&mut app, |r| matches!(r, RulesRow::Move { opt: MoveOpt::Back(b), .. } if b == "planning"));
+        let effects = press(&mut app, KeyCode::Char(' '));
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
+        assert_eq!(rules.worker.moves.as_ref().unwrap().back, ["planning"]);
+
+        // An advanced rule for this project only.
+        select(&mut app, |r| *r == RulesRow::AddRule);
+        press(&mut app, KeyCode::Enter);
         if let Some(Dialog::Input { input, .. }) = &mut app.dialog {
             *input = TextInput::new("kind = shell | name = no installs | deny = npm install * | message = Ask the user.");
         }
         let effects = press(&mut app, KeyCode::Enter);
-        let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
-        assert_eq!(rules.worker.rules.last().unwrap().name, "no installs");
-
-        // This project's own: the Worker's job.
-        press(&mut app, KeyCode::Char('g'));
-        assert!(app.rules_here());
-        assert_eq!(app.rules_rows().len(), 2);
-        press(&mut app, KeyCode::Enter);
-        for c in "Run the tests.".chars() {
-            press(&mut app, KeyCode::Char(c));
-        }
-        let effects = press(&mut app, KeyCode::Enter);
-        let [ClientMsg::SetRules { project: Some(p), rules }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert_eq!(Some(p.clone()), project);
-        assert_eq!(rules.worker.job, "Run the tests.");
-
-        // Removing asks first.
-        press(&mut app, KeyCode::Char('g'));
-        app.settings.row = 2;
+        let [ClientMsg::SetRules { project: Some(_), rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert_eq!(rules.worker.rules[0].name, "no installs");
+        assert!(matches!(&app.rules_rows()[app.settings.row], RulesRow::Rule { index: 0, .. }));
         press(&mut app, KeyCode::Char('d'));
         assert!(matches!(app.dialog, Some(Dialog::ConfirmRuleRemove { index: 0, .. })));
         let effects = press(&mut app, KeyCode::Char('y'));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
-        assert_eq!(rules.worker.rules[0].name, "no pushing or merging");
-
-        // This project's Worker moves: shown as for all projects until set here.
-        press(&mut app, KeyCode::Char('g'));
-        app.settings.row = 1;
-        assert!(matches!(&app.rules_rows()[1], RulesRow::Moves { own: false, moves } if moves.on_arrival == Arrival::Start));
-        press(&mut app, KeyCode::Enter);
-        if let Some(Dialog::Input { input, .. }) = &mut app.dialog {
-            assert_eq!(input.text(), "next = yes | back =  | on arrival = start");
-            *input = TextInput::new("next = no | back = planning | on arrival = wait");
-        }
-        let effects = press(&mut app, KeyCode::Enter);
-        let [ClientMsg::SetRules { project: Some(_), rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
-        assert_eq!(rules.worker.moves, Some(Moves { next: false, back: vec!["planning".into()], on_arrival: Arrival::Wait }));
-        assert!(matches!(&app.rules_rows()[1], RulesRow::Moves { own: true, .. }));
+        assert!(rules.worker.rules.is_empty());
     }
 
     #[test]
-    fn rules_tab_adds_moves_and_removes_an_agent() {
-        let (mut app, _) = open_app(&[]);
-        press(&mut app, KeyCode::Char('s'));
-        let project = app.project_id();
-        app.on_daemon(DaemonMsg::Rules(Box::new(RulesView {
-            global: RulesFile::defaults(),
-            global_path: "/d/rules.toml".into(),
-            project: project.clone(),
-            project_path: Some("/d/projects/p/rules.toml".into()),
-            ..Default::default()
-        })));
-        app.settings.tab = Tab::Rules;
+    fn your_agents_choose_their_column_and_place() {
+        let (_, mut p) = open_app(&[]);
+        p.add_regular("QA").unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] },
+        });
+        rules_tab(&mut app);
 
         // TaskTrail's own agents can't be removed.
         press(&mut app, KeyCode::Char('x'));
         assert!(app.dialog.is_none());
 
-        // A new agent for all projects: a board after Review, no changes allowed.
+        // A new agent for all projects: its own column after Review, no changes allowed.
         press(&mut app, KeyCode::Char('a'));
         for c in "Security".chars() {
             press(&mut app, KeyCode::Char(c));
         }
         let effects = press(&mut app, KeyCode::Enter);
         let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
-        assert_eq!(rules.agents.len(), 1);
         assert_eq!(rules.agents[0].name, "Security");
         let role = app.settings.rules_role;
-        assert!(role.is_custom());
         assert_eq!(role.name(), "Security");
-        assert!(matches!(&app.rules_rows()[0], RulesRow::Board { column, after, .. } if column == "Security" && after == "review"));
-        assert!(app.rules_roles().contains(&role));
-
+        assert_eq!(app.rules_rows()[app.settings.row], RulesRow::Column { column: "Security".into(), own: true });
+        assert_eq!(perm(&app, Perm::Write).0, "nothing (the temp folder only)");
         // The same name again is refused.
         press(&mut app, KeyCode::Char('a'));
         for c in "security".chars() {
@@ -608,20 +997,51 @@ mod tests {
         }
         assert!(sent(&press(&mut app, KeyCode::Enter)).is_empty());
 
-        // Its board: renamed and moved after Work in Progress.
-        app.settings.row = 0;
+        // → takes over the QA column; ← gives it its own again.
+        let effects = press(&mut app, KeyCode::Right);
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert_eq!(rules.agents[0].column, "QA");
+        let effects = press(&mut app, KeyCode::Left);
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
+        assert_eq!(rules.agents[0].column, "");
+        // Enter renames its own column.
         press(&mut app, KeyCode::Enter);
         if let Some(Dialog::Input { input, .. }) = &mut app.dialog {
-            assert_eq!(input.text(), "column = Security | after = review");
-            *input = TextInput::new("column = Security check | after = wip");
+            assert_eq!(input.text(), "Security");
+            *input = TextInput::new("Security check");
         }
         let effects = press(&mut app, KeyCode::Enter);
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
+        assert_eq!(rules.agents[0].column, "Security check");
+
+        // Its place: after Work in Progress, and it may then send cards back to Planning
+        // and Work in Progress only.
+        select(&mut app, |r| matches!(r, RulesRow::Place { .. }));
+        let effects = press(&mut app, KeyCode::Right);
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
+        assert_eq!(rules.agents[0].after, "wip");
+        let backs = app.rules_rows().iter().filter(|r| matches!(r, RulesRow::Move { opt: MoveOpt::Back(_), .. })).count();
+        assert_eq!(backs, 2);
+
+        // A second agent there: K and J order them.
+        press(&mut app, KeyCode::Char('a'));
+        for c in "Docs".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        select(&mut app, |r| matches!(r, RulesRow::Place { .. }));
+        press(&mut app, KeyCode::Right);
+        let effects = press(&mut app, KeyCode::Char('K'));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
-        assert_eq!((rules.agents[0].column.as_str(), rules.agents[0].after.as_str()), ("Security check", "wip"));
+        assert_eq!(rules.agents.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Docs", "Security"]);
+        assert!(sent(&press(&mut app, KeyCode::Char('K'))).is_empty(), "already first");
+
+        // A click on an agent's chip shows it.
+        app.on_mouse(crate::mouse::Mouse::click(crate::mouse::Target::Agent(4)));
+        assert_eq!(app.settings.rules_role, role);
 
         // In this project, removing an agent for all projects turns it off here.
         press(&mut app, KeyCode::Char('g'));
-        assert!(app.rules_roles().contains(&role));
         app.settings.rules_role = role;
         press(&mut app, KeyCode::Char('x'));
         assert!(matches!(&app.dialog, Some(Dialog::ConfirmAgentRemove { name }) if name == "Security"));
@@ -630,24 +1050,23 @@ mod tests {
         assert!(rules.agents[0].off);
         assert!(!app.rules_roles().contains(&role));
         assert_eq!(app.settings.rules_role, RulesRole::Planner);
-
-        // For all projects, it goes from the file.
-        press(&mut app, KeyCode::Char('g'));
-        app.settings.rules_role = role;
-        press(&mut app, KeyCode::Char('x'));
-        let effects = press(&mut app, KeyCode::Char('y'));
-        let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
-        assert!(rules.agents.is_empty());
     }
 
     #[test]
-    fn moves_lines_read_back() {
-        for role in RulesRole::BUILT_IN {
-            let m = Moves::default_for(role);
-            assert_eq!(parse_moves_line(&moves_line(&m)).unwrap(), m);
-        }
-        assert!(parse_moves_line("next = maybe").is_err());
-        assert!(parse_moves_line("back = wip").is_err(), "next must be said");
-        assert!(parse_moves_line("next = yes | on arrival = later").is_err());
+    fn clicks_switch_checkboxes_and_step_choices() {
+        use crate::mouse::{Mouse, Target};
+        let (mut app, _) = open_app(&[]);
+        rules_tab(&mut app);
+        let web = app.rules_rows().iter().position(|r| matches!(r, RulesRow::Perm { perm: Perm::Web, .. })).unwrap();
+        let effects = app.on_mouse(Mouse::click(Target::Field { index: web, step: 0 }));
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(rules.planner.permissions.web, Some(false));
+        let shell = app.rules_rows().iter().position(|r| matches!(r, RulesRow::Perm { perm: Perm::Shell, .. })).unwrap();
+        let effects = app.on_mouse(Mouse::click(Target::Field { index: shell, step: 1 }));
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(rules.planner.permissions.shell, Some(ShellLevel::Test));
+        // A click on a heading selects the row under it.
+        app.on_mouse(Mouse::click(Target::Row(0)));
+        assert_eq!(app.settings.row, 1);
     }
 }

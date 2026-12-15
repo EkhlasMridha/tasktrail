@@ -124,6 +124,12 @@ pub struct Board {
 }
 
 impl BoardKind {
+    /// Agents work in the task's worktree on this board (Work in Progress, Review, the
+    /// user's agent boards): a board event may not take the worktree away there (PLAN.md 26).
+    pub fn agents_work_in_worktree(&self) -> bool {
+        matches!(self, BoardKind::WorkInProgress | BoardKind::Review | BoardKind::Agent { .. })
+    }
+
     /// Work in Progress, Review, an agent board or Ready to merge: the task works in its
     /// worktree there.
     pub fn is_work(&self) -> bool {
@@ -257,6 +263,11 @@ pub struct CardMeta {
     /// approved (PLAN.md, 23.1: the rounds are capped).
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub review_rounds: u32,
+    /// The card this one is a clone of: the same task, done again on another source
+    /// branch (another client's version of the project). Its agents get the original's
+    /// work as context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloned_from: Option<CardId>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {

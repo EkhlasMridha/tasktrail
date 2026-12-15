@@ -1,0 +1,307 @@
+//! A card's agents (`c`): every agent that ran on the card, the running ones first.
+//! Enter opens a running one, resumes a stopped one, or offers to take a queued Worker
+//! out of the queue; `n` runs one from the Run agent panel; `x` stops one. `Q` on the
+//! board (or the ■ on a tile) stops the card's running agent.
+
+use tasktrail_proto::{AgentRole, AgentStatus, CardId, ClientMsg, Provider, SessionId};
+
+use super::{App, Dialog, Effect};
+use crate::keys::{Key, KeyCode};
+
+/// One agent of a card, as the agents list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentRow {
+    pub role: AgentRole,
+    pub provider: Provider,
+    /// Empty: the provider's default.
+    pub model: String,
+    pub status: AgentStatus,
+    /// Its live session, while it runs.
+    pub session: Option<SessionId>,
+    /// Its place in the queue, while its Worker waits for a slot.
+    pub queued: Option<u32>,
+    /// What it did last.
+    pub activity: Option<String>,
+    pub started_at: u64,
+    /// The card's session (its `n`) that going back to it resumes.
+    pub resume: Option<u32>,
+}
+
+impl AgentRow {
+    pub fn running(&self) -> bool {
+        self.session.is_some()
+    }
+}
+
+impl App {
+    /// The card's agents: running ones first, then the latest started.
+    pub fn card_agents(&self, card: &str) -> Vec<AgentRow> {
+        let Some(meta) = self.model().and_then(|m| m.cards.get(card)) else { return vec![] };
+        let resume = |role: AgentRole| meta.sessions.iter().rev().find(|s| s.role == role && !s.session_id.is_empty()).map(|s| s.n);
+        let queued = |role: AgentRole| self.queue_position(card).filter(|_| role.uses_slot());
+        let live = self.agent_sessions(card);
+        let mut rows: Vec<AgentRow> = meta
+            .agents
+            .iter()
+            .map(|a| {
+                let s = live.iter().find(|s| s.role == Some(a.role));
+                AgentRow {
+                    role: a.role,
+                    provider: s.and_then(|s| s.provider).unwrap_or(a.provider),
+                    model: a.model.clone(),
+                    status: s.map(|s| s.status.clone()).unwrap_or_else(|| a.status.clone()),
+                    session: s.map(|s| s.id.clone()),
+                    queued: queued(a.role),
+                    activity: s.and_then(|s| s.last_event.clone()),
+                    started_at: a.started_at,
+                    resume: resume(a.role),
+                }
+            })
+            .collect();
+        // A live session the card has no record of yet (it is just starting).
+        let unrecorded: Vec<_> = live.iter().filter(|s| !rows.iter().any(|r| Some(r.role) == s.role)).collect();
+        for s in unrecorded {
+            let role = s.role.expect("agent sessions have a role");
+            rows.push(AgentRow {
+                role,
+                provider: s.provider.unwrap_or_default(),
+                model: meta.models.get(&role).cloned().unwrap_or_default(),
+                status: s.status.clone(),
+                session: Some(s.id.clone()),
+                queued: None,
+                activity: s.last_event.clone(),
+                started_at: u64::MAX,
+                resume: None,
+            });
+        }
+        // A Worker waiting for its first slot.
+        let project = self.model().map(|m| m.meta.id.clone()).unwrap_or_default();
+        for q in self.queue.iter().filter(|q| q.project == project && q.card == card) {
+            if !rows.iter().any(|r| r.role == q.role) {
+                rows.push(AgentRow {
+                    role: q.role,
+                    provider: meta.providers.get(&q.role).copied().unwrap_or_else(|| self.default_provider()),
+                    model: meta.models.get(&q.role).cloned().unwrap_or_default(),
+                    status: AgentStatus::Queued,
+                    session: None,
+                    queued: Some(q.position),
+                    activity: None,
+                    started_at: u64::MAX,
+                    resume: None,
+                });
+            }
+        }
+        rows.sort_by_key(|r| (!r.running(), r.queued.is_none(), std::cmp::Reverse(r.started_at)));
+        rows
+    }
+
+    /// `c`: the card's agents (an empty list says so, and offers to run one).
+    pub(super) fn open_card_agents(&mut self, card: CardId) -> Vec<Effect> {
+        self.dialog = Some(Dialog::CardAgents { card, index: 0 });
+        vec![]
+    }
+
+    pub(super) fn on_key_card_agents(&mut self, key: Key) -> Vec<Effect> {
+        let Some(Dialog::CardAgents { card, index }) = self.dialog.clone() else { return vec![] };
+        let list = self.card_agents(&card);
+        let last = list.len().saturating_sub(1);
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => self.dialog = Some(Dialog::CardAgents { card, index: index.saturating_sub(1) }),
+            KeyCode::Down | KeyCode::Char('j') => self.dialog = Some(Dialog::CardAgents { card, index: (index + 1).min(last) }),
+            KeyCode::Char('n') => return self.open_agent_panel(card, super::agents::PANEL_PROVIDER),
+            KeyCode::Enter => match list.get(index) {
+                None => return self.open_agent_panel(card, super::agents::PANEL_PROVIDER),
+                Some(row) => return self.go_to_agent(card, row.clone()),
+            },
+            KeyCode::Char('x') => match list.get(index) {
+                Some(row) if row.running() => self.ask_stop(card, row),
+                Some(row) => self.message = Some(format!("The {} on {card} isn't running.", row.role.name())),
+                None => {}
+            },
+            KeyCode::Char('H') => return self.open_sessions(card),
+            _ => self.dialog = None,
+        }
+        vec![]
+    }
+
+    /// Enter on an agent: open it, take it out of the queue, or go back to its session.
+    fn go_to_agent(&mut self, card: CardId, row: AgentRow) -> Vec<Effect> {
+        if let Some(id) = row.session {
+            return self.open_session(id);
+        }
+        if let Some(position) = row.queued {
+            self.dialog = Some(Dialog::LeaveQueue { card, position });
+            return vec![];
+        }
+        let Some(n) = row.resume else {
+            self.message = Some(format!("The {} on {card} can't be resumed: its CLI never told its session id. n runs a new one.", row.role.name()));
+            return vec![];
+        };
+        let Some(project) = self.project_id() else { return vec![] };
+        self.dialog = None;
+        let (cols, rows) = self.term_area;
+        self.message = Some(format!("Going back to the {} on {card}…", row.role.name()));
+        vec![Effect::Send(ClientMsg::ResumeSession { project, card, n, cols, rows })]
+    }
+
+    fn ask_stop(&mut self, card: CardId, row: &AgentRow) {
+        let Some(session) = row.session.clone() else { return };
+        self.dialog = Some(Dialog::StopAgent { card, role: row.role, session });
+    }
+
+    /// `Q` (or the ■ on the tile): stop the card's running agent, after a yes.
+    pub(super) fn stop_key(&mut self, card: CardId) -> Vec<Effect> {
+        let running: Vec<AgentRow> = self.card_agents(&card).into_iter().filter(AgentRow::running).collect();
+        match running.as_slice() {
+            [] => self.message = Some(format!("No agent runs on {card}.")),
+            [row] => self.ask_stop(card, row),
+            _ => {
+                self.message = Some(format!("{} agents run on {card}: choose one, x stops it.", running.len()));
+                self.dialog = Some(Dialog::CardAgents { card, index: 0 });
+            }
+        }
+        vec![]
+    }
+
+    pub(super) fn on_key_stop_agent(&mut self, key: Key) -> Vec<Effect> {
+        let Some(Dialog::StopAgent { card, role, session }) = self.dialog.take() else { return vec![] };
+        if !matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
+            return vec![];
+        }
+        self.message = Some(format!("Stopping the {} on {card}… (c resumes it later)", role.name()));
+        vec![Effect::Send(ClientMsg::KillSession { session })]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::open_app;
+    use super::*;
+    use tasktrail_core::model::{AgentRecord, SessionRecord};
+    use tasktrail_proto::{DaemonMsg, SessionInfo};
+
+    fn sent(effects: &[Effect]) -> Vec<&ClientMsg> {
+        effects.iter().filter_map(|e| if let Effect::Send(m) = e { Some(m) } else { None }).collect()
+    }
+
+    fn record(role: AgentRole, status: AgentStatus, started_at: u64) -> AgentRecord {
+        AgentRecord { role, provider: Provider::Claude, model: String::new(), session_id: format!("{}-id", role.name()), status, started_at }
+    }
+
+    fn session(n: u32, role: AgentRole) -> SessionRecord {
+        SessionRecord {
+            n,
+            role,
+            provider: Provider::Claude,
+            model: String::new(),
+            session_id: format!("{}-id", role.name()),
+            started_at: n as u64,
+            ended_at: Some(n as u64),
+            outcome: Some(AgentStatus::Done),
+            last: None,
+            resumed: false,
+            blocked: 0,
+            moves: vec![],
+            transcript: None,
+        }
+    }
+
+    fn live(card: &str, role: AgentRole) -> DaemonMsg {
+        DaemonMsg::SessionChanged {
+            info: SessionInfo {
+                id: format!("s-{}", role.name()),
+                title: card.into(),
+                status: AgentStatus::Working,
+                last_event: Some("Edit src/main.rs".into()),
+                agent_session_id: None,
+                provider: Some(Provider::Claude),
+                card: Some(card.into()),
+                role: Some(role),
+                project: Some("p".into()),
+            },
+        }
+    }
+
+    /// The first card with a Planner that finished and a Worker, both resumable.
+    fn app_with_agents() -> (App, CardId) {
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        let c = p.cards.get_mut(&card).unwrap();
+        c.agents = vec![record(AgentRole::Planner, AgentStatus::Done, 1), record(AgentRole::Worker, AgentStatus::Interrupted, 2)];
+        c.sessions = vec![session(1, AgentRole::Planner), session(2, AgentRole::Worker)];
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        (app, card)
+    }
+
+    #[test]
+    fn c_on_a_card_without_agents_says_so_and_n_runs_one() {
+        let (mut app, card) = {
+            let (app, _) = open_app(&["a"]);
+            let card = app.selected_card().unwrap();
+            (app, card)
+        };
+        assert!(app.on_key(Key::plain(KeyCode::Char('c'))).is_empty());
+        assert!(matches!(&app.dialog, Some(Dialog::CardAgents { card: c, .. }) if *c == card));
+        assert!(app.card_agents(&card).is_empty());
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(&app.dialog, Some(Dialog::Agent(f)) if f.role == AgentRole::Planner), "{:?}", app.dialog);
+    }
+
+    #[test]
+    fn the_list_puts_running_agents_first_and_enter_opens_or_resumes() {
+        let (mut app, card) = app_with_agents();
+        let rows = app.card_agents(&card);
+        assert_eq!(rows.iter().map(|r| r.role).collect::<Vec<_>>(), [AgentRole::Worker, AgentRole::Planner], "latest first");
+
+        // The Planner runs again: it comes first, and Enter opens its live session.
+        app.on_daemon(live(&card, AgentRole::Planner));
+        let rows = app.card_agents(&card);
+        assert_eq!((rows[0].role, rows[0].running()), (AgentRole::Planner, true));
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::Attach { .. }, ..]), "{effects:?}");
+        app.close_session();
+
+        // The stopped Worker: Enter goes back to its session.
+        app.screen = super::super::Screen::Board;
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        app.on_key(Key::plain(KeyCode::Down));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::ResumeSession { n: 2, .. }]), "{effects:?}");
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn q_stops_the_running_agent_after_a_yes() {
+        let (mut app, card) = app_with_agents();
+        app.on_key(Key::plain(KeyCode::Char('Q')));
+        assert_eq!(app.message.as_deref(), Some(format!("No agent runs on {card}.").as_str()));
+        assert!(app.dialog.is_none());
+
+        app.on_daemon(live(&card, AgentRole::Worker));
+        app.on_key(Key::plain(KeyCode::Char('Q')));
+        assert!(matches!(&app.dialog, Some(Dialog::StopAgent { role: AgentRole::Worker, .. })), "{:?}", app.dialog);
+        assert!(app.on_key(Key::plain(KeyCode::Char('n'))).is_empty(), "no keeps it running");
+        assert!(app.dialog.is_none());
+
+        app.on_key(Key::plain(KeyCode::Char('Q')));
+        let effects = app.on_key(Key::plain(KeyCode::Char('y')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::KillSession { session }] if session == "s-Worker"), "{effects:?}");
+
+        // Two running: Q opens the list to choose, x stops the chosen one.
+        app.on_daemon(live(&card, AgentRole::Planner));
+        app.on_key(Key::plain(KeyCode::Char('Q')));
+        assert!(matches!(&app.dialog, Some(Dialog::CardAgents { .. })), "{:?}", app.dialog);
+        app.on_key(Key::plain(KeyCode::Char('x')));
+        assert!(matches!(&app.dialog, Some(Dialog::StopAgent { .. })), "{:?}", app.dialog);
+    }
+
+    #[test]
+    fn clicking_the_stop_button_on_a_tile_asks_to_stop() {
+        let (mut app, card) = app_with_agents();
+        app.on_daemon(live(&card, AgentRole::Worker));
+        let click = crate::mouse::Target::CardKey { col: 0, row: 0, key: Key::plain(KeyCode::Char('Q')) };
+        app.on_mouse(crate::mouse::Mouse::click(click));
+        assert!(matches!(&app.dialog, Some(Dialog::StopAgent { .. })), "{:?}", app.dialog);
+    }
+}

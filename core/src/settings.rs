@@ -42,6 +42,56 @@ pub struct ProjectSettings {
     /// How many times the Reviewer may send a card back to the Worker before the card
     /// waits in Review for the user (PLAN.md, 23.1). 0: the Reviewer never sends it back.
     pub review_rounds: u32,
+    /// What TaskTrail does when a card moves from one board to another (PLAN.md 26).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub move_events: Vec<MoveEvent>,
+}
+
+/// What a board event does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveAction {
+    /// Removes the task's worktree; the branch stays.
+    #[default]
+    RemoveWorktree,
+    /// Removes the worktree (if it is still there), then the local branch.
+    RemoveBranch,
+}
+
+impl MoveAction {
+    pub const ALL: [MoveAction; 2] = [MoveAction::RemoveWorktree, MoveAction::RemoveBranch];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MoveAction::RemoveWorktree => "remove the worktree",
+            MoveAction::RemoveBranch => "remove the branch and its worktree",
+        }
+    }
+}
+
+/// Something TaskTrail does when a card moves from one board to another (PLAN.md 26).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MoveEvent {
+    /// The board the card leaves; empty: any board.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub from: String,
+    /// The board it arrives on.
+    pub to: String,
+    pub action: MoveAction,
+    /// Removes the branch even when its work is in no destination and not on origin.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub force: bool,
+    /// Turned off: kept, but does nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub off: bool,
+}
+
+impl MoveEvent {
+    /// Whether a card moving `from` → `to` sets it off.
+    pub fn fires(&self, from: &str, to: &str) -> bool {
+        !self.off && self.to == to && from != to && (self.from.is_empty() || self.from == from)
+    }
 }
 
 /// Checks run when the Worker finishes its turn: lint, type check, tests.
@@ -225,6 +275,7 @@ impl Default for ProjectSettings {
             checks: CheckSettings::default(),
             default_source: None,
             review_rounds: 3,
+            move_events: vec![],
         }
     }
 }
@@ -264,6 +315,13 @@ impl ProjectSettings {
         for (file, c) in &self.dev.when_file {
             if !c.contains("{port}") {
                 out.push(format!("the dev command for {file} needs {{port}}"));
+            }
+        }
+        for e in &self.move_events {
+            if e.to.trim().is_empty() {
+                out.push("a board event needs the board a card moves to".into());
+            } else if e.from == e.to {
+                out.push("a board event needs two different boards".into());
             }
         }
         if !self.commit.tag.contains("{id}") {

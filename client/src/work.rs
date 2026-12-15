@@ -69,6 +69,8 @@ pub struct WorkForm {
     /// Cards with a worktree of their own this card can work in too.
     pub shares: Vec<ShareOption>,
     pub share: usize,
+    /// Cloning `card` (`Y`): the branch is the clone's, made now; the clone stays on Planning.
+    pub clone: bool,
 }
 
 /// What a new branch starts from by default: the choices made last time.
@@ -108,6 +110,7 @@ impl WorkForm {
             quick: false,
             shares: Vec::new(),
             share: 0,
+            clone: false,
         }
     }
 

@@ -540,14 +540,18 @@ impl Daemon {
     fn move_home(&mut self, project: &str, card: &str, board: &str) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
-        let (meta, _) = p.state.move_card(card, board, None, now())?;
+        let (meta, from) = p.state.move_card(card, board, None, now())?;
         store.save_card(project, &meta)?;
         store.save_boards(&p.state)?;
         let boards = p.state.boards.clone();
+        let home = meta.home_board.clone();
         self.notify(project, &[
             DaemonMsg::CardChanged { project: project.into(), card: meta },
             DaemonMsg::BoardsChanged { project: project.into(), boards },
         ]);
+        if from != home {
+            self.on_moved(project, card, &from, &home);
+        }
         Ok(())
     }
 
