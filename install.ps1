@@ -57,7 +57,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Toolchain = 'stable-x86_64-pc-windows-gnu'
+$Toolchain = $null   # chosen at build time (MSVC if available, else GNU + MinGW)
 $Programs = @('tasktrail.exe', 'tasktraild.exe')
 $ProtocolKey = 'HKCU:\Software\Classes\tasktrail'
 
@@ -167,6 +167,93 @@ function Stop-InstalledDaemon {
     throw "The TaskTrail daemon ($daemon) didn't stop. Run 'tasktrail daemon stop', then this script again."
 }
 
+# ---------------------------------------------------------------- build environment
+# Everything below makes a bare machine able to compile TaskTrail without manual steps.
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch {}
+$ProgressPreference = 'SilentlyContinue'   # Invoke-WebRequest is very slow with the progress bar on 5.1
+
+# Pick up PATH changes made by installers that ran during this script.
+function Update-SessionPath {
+    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $user = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $env:Path = (@($machine, $user, "$env:USERPROFILE\.cargo\bin") | Where-Object { $_ }) -join ';'
+}
+
+function Install-WithWinget([string]$Id) {
+    if (-not (Test-Command 'winget')) { return $false }
+    Invoke-Tool { winget install --id $Id -e --silent --accept-package-agreements --accept-source-agreements --disable-interactivity } -Quiet
+    Update-SessionPath
+    return $true
+}
+
+function Ensure-Rustup {
+    Update-SessionPath
+    if ((Test-Command 'cargo') -and (Test-Command 'rustup')) { return }
+    Write-Note 'Rust is not installed: installing rustup...'
+    $init = Join-Path ([IO.Path]::GetTempPath()) 'rustup-init.exe'
+    Invoke-WebRequest -UseBasicParsing -Uri 'https://win.rustup.rs/x86_64' -OutFile $init
+    Invoke-Tool { & $init -y --profile minimal --default-toolchain none --no-modify-path } -Quiet
+    Remove-Item $init -Force -ErrorAction SilentlyContinue
+    Update-SessionPath
+    if (-not (Test-Command 'rustup')) { throw 'Installing Rust (rustup) failed. Check your internet connection and run this script again.' }
+}
+
+# The Visual Studio C++ build tools (MSVC linker), if present.
+function Test-MsvcTools {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path $vswhere)) { return $false }
+    $found = & $vswhere -products '*' -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+    return [bool]$found
+}
+
+# MinGW's gcc and dlltool (the Rust GNU toolchain needs both). Looks in PATH, then in the
+# places winget, MSYS2 and this script put it.
+function Find-MingwBin {
+    $local = Join-Path $env:LOCALAPPDATA 'tasktrail-toolchain'
+    $candidates = @(
+        (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*" -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'mingw64\bin' }),
+        (Join-Path $local 'mingw64\bin'),
+        'C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin'
+    ) | Where-Object { $_ }
+    foreach ($dir in $candidates) {
+        if ((Test-Path (Join-Path $dir 'gcc.exe')) -and (Test-Path (Join-Path $dir 'dlltool.exe'))) { return $dir }
+    }
+    return $null
+}
+
+function Ensure-Mingw {
+    if ((Test-Command 'gcc') -and (Test-Command 'dlltool')) { return }
+    $bin = Find-MingwBin
+    if (-not $bin) {
+        Write-Note 'No C toolchain found: installing MinGW-w64 (WinLibs)...'
+        if (Install-WithWinget 'BrechtSanders.WinLibs.POSIX.UCRT') { $bin = Find-MingwBin }
+    }
+    if (-not $bin) {
+        Write-Note 'winget is unavailable or failed: downloading MinGW-w64 directly (about 250 MB)...'
+        $release = Invoke-RestMethod -UseBasicParsing -Uri 'https://api.github.com/repos/brechtsanders/winlibs_mingw/releases/latest' -Headers @{ 'User-Agent' = 'tasktrail-installer' }
+        $asset = $release.assets | Where-Object { $_.name -match '^winlibs-x86_64-posix-seh-gcc-[\d.]+-mingw-w64ucrt-[\w.-]+\.zip$' } | Select-Object -First 1
+        if (-not $asset) { throw 'Could not find a MinGW-w64 download. Install MSYS2 or Visual Studio Build Tools and run this script again.' }
+        $zip = Join-Path ([IO.Path]::GetTempPath()) $asset.name
+        Invoke-WebRequest -UseBasicParsing -Uri $asset.browser_download_url -OutFile $zip
+        $dest = Join-Path $env:LOCALAPPDATA 'tasktrail-toolchain'
+        New-Item -ItemType Directory -Force -Path $dest | Out-Null
+        Expand-Archive -Path $zip -DestinationPath $dest -Force
+        Remove-Item $zip -Force -ErrorAction SilentlyContinue
+        $bin = Find-MingwBin
+    }
+    if (-not $bin) { throw 'Installing MinGW-w64 failed. Install MSYS2 or Visual Studio Build Tools and run this script again.' }
+    $env:Path = "$bin;$env:Path"   # this build only; the user's PATH is left alone
+    Write-Ok "MinGW-w64 ready ($bin)"
+}
+
+# Returns the rustup toolchain to build with, after making sure its linker exists.
+function Resolve-Toolchain {
+    if (Test-MsvcTools) { Write-Ok 'Visual Studio C++ tools found: using the MSVC toolchain'; return 'stable-x86_64-pc-windows-msvc' }
+    Write-Note 'No Visual Studio C++ tools: using the GNU toolchain with MinGW-w64'
+    Ensure-Mingw
+    return 'stable-x86_64-pc-windows-gnu'
+}
+
 function Confirm-Yes([string]$Question) {
     if ($Yes) { return $false }
     $answer = Read-Host "    $Question [y/N]"
@@ -203,7 +290,10 @@ Write-Host ''
 
 # ---------------------------------------------------------------- tools it uses
 Write-Step 'Checking the tools TaskTrail runs'
-if (Test-Command 'git') { Write-Ok (git --version) } else { Write-Warn 'Git is not on PATH: TaskTrail needs it (winget install Git.Git).' }
+if (Test-Command 'git') { Write-Ok (git --version) } else {
+    Write-Note 'Git is not installed: installing it with winget...'
+    if ((Install-WithWinget 'Git.Git') -and (Test-Command 'git')) { Write-Ok (git --version) } else { Write-Warn 'Git is not on PATH: TaskTrail needs it (https://git-scm.com/download/win).' }
+}
 if (Test-Command 'claude') { Write-Ok 'Claude Code found' } else { Write-Warn 'Claude Code (claude) is not on PATH: the agents need it.' }
 
 # ---------------------------------------------------------------- get the programs
@@ -220,10 +310,10 @@ if ($From) {
     $sourceDir = $prebuiltDir
 } elseif (Test-Path $cargoToml) {
     Write-Step 'Building from source'
-    if (-not (Test-Command 'cargo')) {
-        throw 'Rust is not installed: install it (winget install Rustlang.Rustup), open a new terminal, and run this script again.'
-    }
-    Invoke-Tool { rustup toolchain install $Toolchain --profile minimal } -Quiet
+    Ensure-Rustup
+    $Toolchain = Resolve-Toolchain
+    Invoke-Tool { rustup toolchain install $Toolchain --profile minimal --no-self-update }
+    if ($LASTEXITCODE -ne 0) { throw "Could not install the Rust toolchain $Toolchain." }
     $stamp = Get-BuildStamp $PSScriptRoot
     $number = Get-VersionNumber $PSScriptRoot
     Write-Note "compiling $number, $stamp (the first build takes a few minutes)..."

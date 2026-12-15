@@ -54,7 +54,7 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
 
 | Requirement | Notes |
 |---|---|
-| Windows 10 or 11 | TaskTrail uses ConPTY and named pipes. |
+| Windows 10/11 or Linux | Windows uses ConPTY and named pipes; Linux uses PTYs and Unix sockets. Building on Linux needs a C linker (`build-essential`). |
 | [Git](https://git-scm.com/) | Must be on `PATH` (`winget install Git.Git`). |
 | A modern terminal | [Windows Terminal](https://aka.ms/terminal) is recommended. |
 | At least one AI CLI | [Claude Code](https://docs.anthropic.com/en/docs/claude-code) (`npm i -g @anthropic-ai/claude-code`), [opencode](https://opencode.ai) or [Codex](https://github.com/openai/codex) (`npm i -g @openai/codex`). Each must be signed in. |
@@ -62,7 +62,17 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
 
 ## Installation
 
-### Install from source (recommended)
+### Linux
+
+```bash
+git clone https://github.com/EkhlasMridha/tasktrail.git
+cd tasktrail
+./install.sh
+```
+
+`install.sh` builds in release mode, installs to `~/.local/share/tasktrail` (your `data/` lives there and is kept on updates), and symlinks `tasktrail` and `tasktraild` into `~/.local/bin`. Options: `--install-dir`, `--bin-dir`, `--from <folder>`, `--from-source`, `--uninstall`, `--delete-data`, `--yes` (see `./install.sh --help`).
+
+### Install from source on Windows (recommended)
 
 ```powershell
 git clone https://github.com/EkhlasMridha/tasktrail.git
