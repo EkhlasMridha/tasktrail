@@ -123,6 +123,16 @@ pub fn hosts_has(domain: &str) -> bool {
     })
 }
 
+/// The address to open in the browser: the workspace's domain when the hosts file has
+/// it, else localhost (a domain the machine can't resolve would only show an error page).
+pub fn browse_url(ws: &Workspace) -> Option<String> {
+    let port = ws.port?;
+    match ws.domain.as_deref() {
+        Some(d) if hosts_has(d) => Some(format!("http://{d}:{port}")),
+        _ => Some(format!("http://localhost:{port}")),
+    }
+}
+
 /// Opens a URL in the default browser. `TASKTRAIL_NO_OPEN` turns it off (tests).
 pub fn open_url(url: &str) -> Result<()> {
     if std::env::var_os("TASKTRAIL_NO_OPEN").is_some() {

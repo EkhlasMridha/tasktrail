@@ -251,9 +251,9 @@ pub fn refresh(ctx: &Ctx, ws: &mut Workspace) -> Result<Vec<String>> {
         // Worktrunk's script saves the block itself; TaskTrail only saves for builtin.
         let save = ws.env.is_some() && ws.provider == SetupProvider::Builtin;
         let reserved = if save || registry.get(&ws.branch).is_none() { ports::reserved_ranges() } else { vec![] };
-        let b = ports::block_for(&ws.branch, plan.layout, &mut registry, &reserved, save)?;
-        block = Some(b);
-        own_port = Some(plan.layout.port(b, plan.slot));
+        let start = ports::block_for(&ws.branch, plan.layout, &mut registry, &reserved, save)?;
+        block = Some(start);
+        own_port = Some(start + plan.slot);
     }
     ws.port = own_port;
 
@@ -266,7 +266,7 @@ pub fn refresh(ctx: &Ctx, ws: &mut Workspace) -> Result<Vec<String>> {
         if let (Some((group, me)), Some(b)) = (&plan.member, block) {
             let grp = ctx.groups.get(group).expect("member");
             let slots: BTreeMap<String, u32> = grp.slots().into_iter().collect();
-            let port_of = |p: &str| slots.get(p).map(|s| plan.layout.port(b, *s));
+            let port_of = |p: &str| slots.get(p).map(|s| b + *s);
             let me_repo = grp.repos.get(me).expect("member");
             for k in &me_repo.self_keys {
                 rewrite.ports.insert(k.clone(), own_port.unwrap_or_default());

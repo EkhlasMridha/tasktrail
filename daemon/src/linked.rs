@@ -34,7 +34,7 @@ pub struct LinkedCheck {
 }
 
 /// A linked repo's setup context: its own TaskTrail settings when it is a project too.
-fn ctx_for(store: &tasktrail_core::store::Store, base: &Ctx, repo: &Path) -> Ctx {
+pub(crate) fn ctx_for(store: &tasktrail_core::store::Store, base: &Ctx, repo: &Path) -> Ctx {
     let info = tasktrail_core::repo::discover(repo).ok();
     let settings = info
         .as_ref()

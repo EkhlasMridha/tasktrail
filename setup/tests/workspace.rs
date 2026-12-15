@@ -86,9 +86,10 @@ fn builtin_workspaces_from_new_and_existing_branches() {
     assert!(env.contains(&format!("BASE_URL=http://localhost:{own}")), "{env}");
     assert!(env.contains(&format!("API_URL=http://localhost:{}", own + 1)), "{env}");
     assert!(env.contains("AUTH=http://finstylentdev.com:3000"), "{env}");
-    // Saved in the registry, found again with the same block.
+    // Saved in the registry as the block's first port (as Worktrunk's script saves it),
+    // found again with the same block.
     let reg = std::fs::read_to_string(root.join("port-blocks.txt")).unwrap();
-    assert_eq!(reg, format!("{branch} {block} 10\n"));
+    assert_eq!(reg, format!("{branch} {own} 10\n"));
 
     // The same branch in api, existing there: the child points at the mother, and the
     // mother's worktree is updated to api's port.

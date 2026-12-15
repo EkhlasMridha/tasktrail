@@ -7,11 +7,11 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, BoardKind, CardStage, Workspace, WIP};
+use tasktrail_core::model::{now, BoardKind, CardStage, Linked, Workspace, WIP};
 use tasktrail_proto::{
     BranchList, CardId, ClientMsg, DaemonMsg, OpenTarget, ProjectId, SessionId, WorkChoice,
 };
-use tasktrail_setup::{commit_hook, dev, Choice, Ctx};
+use tasktrail_setup::{commit_hook, dev, mother, Choice, Ctx};
 use tracing::{info, warn};
 
 use crate::projects::timeline;
@@ -57,12 +57,54 @@ pub struct DevPlan {
     notes: Vec<String>,
     /// The port already answers: only the browser opens.
     already: bool,
+    /// The group's mother, started first when the card's repo is one of its children.
+    mother: Option<Box<MotherPlan>>,
 }
 
-/// A dev server session's title is `dev · <card>`: the card's agents and Commit & log
-/// sessions are the card's too, but aren't its dev server.
-pub(crate) fn is_dev_title(title: &str) -> bool {
-    title.starts_with(tasktrail_proto::DEV_TITLE)
+/// The mother's dev server for a child's card: its worktree of the same branch.
+pub struct MotherPlan {
+    /// The group's name for it.
+    name: String,
+    /// Its primary checkout.
+    repo: String,
+    ws: Workspace,
+    /// `None`: it runs already (its port answers), so it isn't started.
+    command: Option<String>,
+}
+
+/// The title of a mother's dev server started for `card`: `dev · <card> · <mother> on <port>`.
+fn mother_title(card: &str, name: &str, port: Option<u32>) -> String {
+    let on = port.map(|p| format!(" on {p}")).unwrap_or_default();
+    format!("{}{card} · {name}{on}", tasktrail_proto::DEV_TITLE)
+}
+
+/// The port in a mother's dev server title.
+fn mother_title_port(title: &str) -> Option<u32> {
+    title.rsplit_once(" on ").and_then(|(_, p)| p.parse().ok())
+}
+
+/// The dev command, after the install command when it hasn't run in the worktree yet.
+fn with_install(ctx: &Ctx, ws: &Workspace, command: String) -> String {
+    match &ctx.settings.install {
+        Some(install) if !ws.installed && !install.trim().is_empty() => format!("{install} && {command}"),
+        _ => command,
+    }
+}
+
+/// The mother's worktree of the child's branch (found or made), both worktrees' env files
+/// pointing at each other's port, and its dev command unless it runs already. Off the
+/// event loop.
+fn mother_plan(ctx: &Ctx, ws: &Workspace, name: &str, mctx: &Ctx, destinations: &[String], installed: bool) -> Result<(MotherPlan, Vec<String>)> {
+    let (mut mws, made) = mother::workspace(mctx, ws, destinations)?;
+    let mut notes: Vec<String> = made.into_iter().map(|n| format!("{name}: {n}")).collect();
+    // A worktree TaskTrail didn't just make was set up by whoever made it.
+    mws.installed |= installed || !mws.created;
+    notes.extend(mother::sync_ports(ctx, ws, mctx, &mws)?);
+    let command = match mws.port.is_some_and(dev::is_listening) {
+        true => None,
+        false => Some(with_install(mctx, &mws, dev::command(mctx, &mws)?)),
+    };
+    Ok((MotherPlan { name: name.to_string(), repo: mctx.primary.display().to_string().replace('\\', "/"), ws: mws, command }, notes))
 }
 
 fn key(project: &str, card: &str) -> String {
@@ -325,20 +367,44 @@ impl Daemon {
         if self.dev_session(&card).is_some() {
             bail!("{card}'s dev server is already running (l shows its output)");
         }
-        let (ctx, _, _) = self.work_ctx(&project)?;
+        let (ctx, destinations, _) = self.work_ctx(&project)?;
+        // A child of a linked group runs with its mother (unless this card runs it already).
+        let mother = mother::of(&ctx).filter(|_| self.mother_sessions(&card).is_empty());
+        let mctx = mother.as_ref().and_then(|m| m.repo.as_ref()).map(|r| crate::linked::ctx_for(&self.store, &ctx, r));
+        let mother_installed = mother.as_ref().is_some_and(|m| {
+            self.projects
+                .get(&project)
+                .and_then(|p| p.state.cards.get(&card))
+                .is_some_and(|c| c.linked.iter().any(|l| l.project == m.name && l.workspace.installed))
+        });
         let events = self.events.clone();
+        let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
+            let _shell = tasktrail_core::proc::log_to(shell);
             let result = (|| {
                 let mut ws = ws;
                 // Ports and env files again, as `wtk open` does.
-                let notes = tasktrail_setup::refresh(&ctx, &mut ws)?;
-                let command = dev::command(&ctx, &ws)?;
-                let already = ws.port.is_some_and(dev::is_listening);
-                let command = match (&ctx.settings.install, ws.installed) {
-                    (Some(install), false) if !install.trim().is_empty() => format!("{install} && {command}"),
-                    _ => command,
+                let mut notes = tasktrail_setup::refresh(&ctx, &mut ws)?;
+                let mother = match (mother, mctx) {
+                    (None, _) => None,
+                    (Some(m), None) => {
+                        notes.push(format!("{} (the mother project) has no checkout on this machine: not started", m.name));
+                        None
+                    }
+                    (Some(m), Some(mctx)) => match mother_plan(&ctx, &ws, &m.name, &mctx, &destinations, mother_installed) {
+                        Ok((plan, more)) => {
+                            notes.extend(more);
+                            Some(Box::new(plan))
+                        }
+                        Err(e) => {
+                            notes.push(format!("{} (the mother project) not started: {e:#}", m.name));
+                            None
+                        }
+                    },
                 };
-                Ok::<_, anyhow::Error>(DevPlan { ws, command, notes, already })
+                let command = with_install(&ctx, &ws, dev::command(&ctx, &ws)?);
+                let already = ws.port.is_some_and(dev::is_listening);
+                Ok::<_, anyhow::Error>(DevPlan { ws, command, notes, already, mother })
             })()
             .map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Work(WorkEvent::DevReady { client, project, card, result }));
@@ -346,33 +412,60 @@ impl Daemon {
         Ok(())
     }
 
-    /// The card's running dev server session.
+    /// The card's running dev server session, titled `dev · <card>`: the card's agents,
+    /// Commit & log sessions and its mother's dev server are the card's too, but aren't it.
     fn dev_session(&self, card: &str) -> Option<SessionId> {
+        let title = format!("{}{card}", tasktrail_proto::DEV_TITLE);
         self.sessions
             .iter()
-            .find(|(_, s)| s.info.card.as_deref() == Some(card) && s.pty.is_some() && is_dev_title(&s.info.title))
+            .find(|(_, s)| s.info.card.as_deref() == Some(card) && s.pty.is_some() && s.info.title == title)
             .map(|(id, _)| id.clone())
     }
 
+    /// The mother's dev servers started for the card (its repo is a group's child).
+    fn mother_sessions(&self, card: &str) -> Vec<SessionId> {
+        let prefix = format!("{}{card} · ", tasktrail_proto::DEV_TITLE);
+        self.sessions
+            .iter()
+            .filter(|(_, s)| s.info.card.as_deref() == Some(card) && s.pty.is_some() && s.info.title.starts_with(&prefix))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// Stops the card's dev server, and the mother's started with it.
     fn stop_dev(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
         let ws = self.card_workspace(project, card)?;
-        let mut pid = None;
-        if let Some(id) = self.dev_session(card) {
-            if let Some(pty) = self.sessions.get_mut(&id).and_then(|s| s.pty.as_mut()) {
-                pid = pty.pid;
-                let _ = pty.killer.kill();
+        // (pty pid, port) of each server to stop: the card's own first.
+        let mut stops: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+        let own = self.dev_session(card);
+        let mothers = self.mother_sessions(card);
+        for id in own.iter().chain(&mothers) {
+            if let Some(s) = self.sessions.get_mut(id) {
+                let port = if Some(id) == own.as_ref() { ws.port } else { mother_title_port(&s.info.title) };
+                if let Some(pty) = s.pty.as_mut() {
+                    stops.push((pty.pid, port));
+                    let _ = pty.killer.kill();
+                }
             }
+        }
+        if own.is_none() {
+            stops.insert(0, (None, ws.port));
         }
         let events = self.events.clone();
         let card = card.to_string();
         tokio::task::spawn_blocking(move || {
-            // The shell's children (node, ...) don't go with it on Windows.
-            if let Some(pid) = pid {
-                dev::kill_tree(pid);
+            let mut stopped = 0;
+            for (pid, port) in &stops {
+                // The shell's children (node, ...) don't go with it on Windows.
+                if let Some(pid) = pid {
+                    dev::kill_tree(*pid);
+                    stopped += 1;
+                }
+                stopped += port.map(dev::stop_port).unwrap_or(0);
             }
-            let others = ws.port.map(dev::stop_port).unwrap_or(0);
-            let text = match (pid, others) {
-                (None, 0) => format!("{card}'s dev server wasn't running"),
+            let text = match (stopped, stops.len() > 1) {
+                (0, _) => format!("{card}'s dev server wasn't running"),
+                (_, true) => format!("{card}'s dev server and its mother project's stopped"),
                 _ => format!("{card}'s dev server stopped"),
             };
             let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
@@ -384,7 +477,7 @@ impl Daemon {
         let ws = self.ready_workspace(project, card)?;
         match target {
             OpenTarget::Browser => {
-                let url = ws.url().context("this task has no port")?;
+                let url = dev::browse_url(&ws).context("this task has no port")?;
                 dev::open_url(&url)?;
                 if !ws.port.is_some_and(dev::is_listening) {
                     self.send(client, &DaemonMsg::Notice { text: format!("{url} opened; its dev server isn't running (r starts it)") });
@@ -508,13 +601,21 @@ impl Daemon {
     }
 
     fn start_dev(&mut self, client: ClientId, project: &str, card: &str, plan: DevPlan) -> Result<()> {
-        let DevPlan { mut ws, command, notes, already } = plan;
-        let url = ws.url();
+        let DevPlan { mut ws, command, mut notes, already, mother } = plan;
+        // The mother first: the child's links point at it.
+        if let Some(m) = mother {
+            notes.insert(0, self.start_mother(project, card, *m)?);
+        }
+        let url = dev::browse_url(&ws);
         if already {
             self.save_workspace(project, card, ws)?;
             if let Some(url) = &url {
                 let _ = dev::open_url(url);
-                self.send(client, &DaemonMsg::Notice { text: format!("Already running: {url} opened") });
+                let mut text = format!("Already running: {url} opened");
+                if !notes.is_empty() {
+                    text = format!("{text} ({})", notes.join("; "));
+                }
+                self.send(client, &DaemonMsg::Notice { text });
             }
             return Ok(());
         }
@@ -537,8 +638,8 @@ impl Daemon {
         let port = ws.port;
         self.save_workspace(project, card, ws)?;
         let mut text = format!("Starting the dev server: {command}");
-        if let Some(n) = notes.first() {
-            text = format!("{text} ({n})");
+        if !notes.is_empty() {
+            text = format!("{text} ({})", notes.join("; "));
         }
         self.send(client, &DaemonMsg::Notice { text });
 
@@ -560,6 +661,48 @@ impl Daemon {
             });
         }
         Ok(())
+    }
+
+    /// Starts the mother's dev server for a child's card (unless its port answers already),
+    /// and keeps a worktree TaskTrail made for it on the card, so cleaning the card up
+    /// removes it. Returns a note for the user.
+    fn start_mother(&mut self, project: &str, card: &str, m: MotherPlan) -> Result<String> {
+        let MotherPlan { name, repo, mut ws, command } = m;
+        let port = ws.port;
+        let at = port.map(|p| format!(" on {p}")).unwrap_or_default();
+        let note = match command {
+            None => format!("{name} already runs{at}"),
+            Some(command) => {
+                let argv = if cfg!(windows) {
+                    vec!["cmd.exe".into(), "/d".into(), "/s".into(), "/c".into(), command.clone()]
+                } else {
+                    vec!["sh".into(), "-c".into(), command.clone()]
+                };
+                let mut env = vec![("TASKTRAIL_CARD".to_string(), card.to_string())];
+                if let Some(p) = port {
+                    env.push(("PORT".into(), p.to_string()));
+                }
+                let extra = SessionExtra { env, project: Some(project.to_string()), card: Some(card.to_string()), ..Default::default() };
+                let id = self.start_session(Some(argv), Some(ws.worktree.clone()), mother_title(card, &name, port), 120, 30, extra)?;
+                info!(project, card, session = id, command, "mother's dev server started");
+                let info = self.sessions[&id].info.clone();
+                self.broadcast_ui(&DaemonMsg::SessionChanged { info });
+                ws.installed = true;
+                format!("{name} (the mother project) started first{at}")
+            }
+        };
+        let known = self.project_mut(project)?.state.cards.get(card).is_some_and(|c| c.linked.iter().any(|l| l.project == name));
+        if known || ws.created {
+            let made = !known;
+            self.change_card_pub(project, card, |c| match c.linked.iter_mut().find(|l| l.project == name) {
+                Some(l) => l.workspace = ws,
+                None => c.linked.push(Linked { project: name.clone(), repo, workspace: ws, placements: vec![] }),
+            })?;
+            if made {
+                timeline(&self.store, project, card, now(), "linked", &format!("also open in {name}, the mother project, to run with it"));
+            }
+        }
+        Ok(note)
     }
 
     /// Saves a changed workspace (ports, env, installed) and tells the windows.
