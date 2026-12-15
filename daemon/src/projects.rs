@@ -43,9 +43,13 @@ impl Daemon {
             ClientMsg::SetProjectSettings { project, settings } => self.set_settings(client, &project, *settings),
             ClientMsg::ApplyProfile { project, profile } => self.apply_profile(&project, &profile),
             ClientMsg::GetConfig => self.send_config(Some(client)),
-            ClientMsg::SetGlobalSettings { settings } => {
-                // A higher Worker limit starts waiting Workers at once.
-                self.store.save_global_settings(&settings).and_then(|()| self.send_config(None)).map(|()| self.pump_queue())
+            ClientMsg::SetGlobalSettings { mut settings } => {
+                let folder = settings.data_folder.take();
+                self.choose_data_folder(client, folder)
+                    .and_then(|()| self.store.save_global_settings(&settings))
+                    .and_then(|()| self.send_config(None))
+                    // A higher Worker limit starts waiting Workers at once.
+                    .map(|()| self.pump_queue())
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
             ClientMsg::GetRules { project } => {
@@ -391,19 +395,15 @@ impl Daemon {
         if to_wip && was_merged {
             timeline(&store, project, card, at, "reopened", "back to Work in Progress in its worktree");
         }
-        let to_planning = kind == Some(BoardKind::Planning);
+        // Every agent works on its own board only (PLAN.md 27): the agent of the board the
+        // card leaves stops (c resumes it once the card is back), or stops waiting for a slot.
+        let left = (from != home).then(|| p.state.board(&from).and_then(|b| tasktrail_core::model::AgentRole::of_kind(&b.kind))).flatten();
         self.notify(project, &[
             DaemonMsg::CardChanged { project: project.into(), card: meta },
             DaemonMsg::BoardsChanged { project: project.into(), boards },
         ]);
-        if to_wip {
-            self.hand_to_worker(project, card);
-        }
-        if to_planning {
-            // Back to planning: the Worker stops (it can be resumed later), or stops
-            // waiting for a slot.
-            self.dequeue(project, card, true);
-            self.stop_agent(card, tasktrail_core::model::AgentRole::Worker);
+        if let Some(role) = left {
+            self.leave_board(project, card, role);
         }
         if from != home {
             self.on_moved(project, card, &from, &home);
@@ -471,9 +471,36 @@ impl Daemon {
 
     /// Sends global settings, groups and profiles to one client, or to every window
     /// after a change.
+    /// The data folder chosen in the settings, for the next daemon start; empty: the
+    /// default. The data moves there then (`paths::pin_data_dir`).
+    fn choose_data_folder(&mut self, client: ClientId, folder: Option<String>) -> Result<()> {
+        use tasktrail_core::paths;
+        let folder = folder.map(|f| f.trim().trim_matches('"').to_string()).filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
+        let target = folder.clone().unwrap_or_else(paths::default_data_dir);
+        let chosen = paths::read_choice().map(|c| c.folder).unwrap_or_else(paths::default_data_dir);
+        if paths::same_dir(&target, &chosen) {
+            return Ok(());
+        }
+        let now = self.store.data_dir().to_path_buf();
+        let moving = paths::choose_data_dir(folder.as_deref(), &now)?;
+        info!(folder = %target.display(), moving, "data folder chosen for the next start");
+        let restart = "close every TaskTrail window (or run `tasktrail daemon stop`) to restart it";
+        let text = if paths::same_dir(&target, &now) {
+            format!("TaskTrail keeps its data in {}", target.display())
+        } else if moving {
+            format!("TaskTrail's data moves to {} when the daemon restarts (copied from {}, which stays as it is): {restart}", target.display(), now.display())
+        } else {
+            format!("TaskTrail uses the data already in {} when the daemon restarts: {restart}", target.display())
+        };
+        self.send(client, &DaemonMsg::Notice { text });
+        Ok(())
+    }
+
     pub(crate) fn send_config(&mut self, to: Option<ClientId>) -> Result<()> {
+        let mut settings = self.store.global_settings();
+        settings.data_folder = tasktrail_core::paths::read_choice().map(|c| c.folder.display().to_string());
         let msg = DaemonMsg::Config {
-            settings: self.store.global_settings(),
+            settings,
             groups: self.store.groups()?,
             profiles: profiles::all(self.store.data_dir())
                 .into_iter()

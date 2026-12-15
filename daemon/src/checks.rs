@@ -178,6 +178,10 @@ impl Daemon {
         let mut kind = if checks.state == CheckState::Failed { Toast::Problem } else { Toast::Finished };
         if checks.state != CheckState::Failed {
             self.check_retries.remove(&key);
+            // The Worker is done and checked: the card leaves Work in Progress (PLAN.md 27).
+            if auto {
+                self.worker_moves_on(&project, &card);
+            }
             // The Reviewer reviews it next (PLAN.md, 23.1), after Commit & log if that runs.
             let mut review_now = auto;
             // The Worker's turn is done and checked: Commit & log takes its changes.
@@ -218,8 +222,12 @@ impl Daemon {
                     text = format!("The checks failed: sent back to the Worker ({} of {max})", tries + 1);
                     kind = Toast::Problem;
                 }
-                _ if max > 0 && tries >= max => text = format!("The checks still fail after {max} tries: it needs you"),
-                _ => {}
+                _ if max > 0 && tries >= max => {
+                    text = format!("The checks still fail after {max} tries: it needs you");
+                    self.set_waits(&project, &card, Some(text.clone()));
+                }
+                // No Worker to send it back to (it exited), or no retries: the user decides.
+                _ => self.set_waits(&project, &card, Some("the checks failed: it needs you (V runs them again)".into())),
             }
         }
         match (worker, auto) {

@@ -121,6 +121,8 @@ fn cards_run_their_agents_on_opencode_and_codex() {
     std::env::set_var("TASKTRAIL_PORT_REGISTRY", root.join("port-blocks.txt"));
     std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", root.join("vivasync.json"));
     std::env::set_var("TASKTRAIL_CLAUDE", root.join("no-claude-here.cmd"));
+    // Claude Code's config (trust entries) stays in the test's folder, not in ~/.claude.json.
+    std::env::set_var("CLAUDE_CONFIG_DIR", root.join("claude-home"));
     std::env::set_var("TASKTRAIL_OPENCODE", &opencode);
     std::env::set_var("TASKTRAIL_CODEX", &codex);
     std::env::set_var("TASKTRAIL_FAKE_LOG", &log);

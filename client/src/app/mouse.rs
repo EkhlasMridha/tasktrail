@@ -258,7 +258,7 @@ impl App {
             return;
         }
         match &mut self.dialog {
-            Some(Dialog::PickModel { index, .. } | Dialog::PickProfile { index, .. } | Dialog::AlsoOpen { index, .. }) => *index = i,
+            Some(Dialog::PickProfile { index, .. } | Dialog::AlsoOpen { index, .. }) => *index = i,
             Some(Dialog::MergeChoice { index, needs, .. }) => *index = i.min(if needs.is_empty() { 1 } else { 2 }),
             Some(Dialog::AddColumn(f)) => f.selected = i,
             Some(Dialog::Projects { list, index }) => *index = i.min(list.as_ref().map_or(0, Vec::len).saturating_sub(1)),

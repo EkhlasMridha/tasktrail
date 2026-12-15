@@ -124,6 +124,8 @@ fn worker_status_checks_time_and_missing_worktrees() {
     std::env::set_var("TASKTRAIL_PORT_REGISTRY", root.join("port-blocks.txt"));
     std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", root.join("vivasync.json"));
     std::env::set_var("TASKTRAIL_CLAUDE", &fake);
+    // Claude Code's config (trust entries) stays in the test's folder, not in ~/.claude.json.
+    std::env::set_var("CLAUDE_CONFIG_DIR", root.join("claude-home"));
     std::env::set_var("TASKTRAIL_FAKE_LOG", &log);
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");
@@ -179,8 +181,11 @@ fn worker_status_checks_time_and_missing_worktrees() {
         // A second of work, to see it on the card.
         tokio::time::sleep(Duration::from_millis(1100)).await;
 
-        // Its turn ends: its time is on the card, the checks run and fail, and the failure
-        // goes back to it once.
+        // It says it is done and its turn ends: its time is on the card, the checks run on
+        // Work in Progress and fail, and the failure goes back to it once.
+        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
+        assert!(ok, "{text}");
         hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
         let mine = id.clone();
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "checks failed", move |m| {
@@ -219,6 +224,9 @@ fn worker_status_checks_time_and_missing_worktrees() {
         let tree = std::path::PathBuf::from(card.workspace.as_ref().unwrap().worktree.clone());
         std::fs::write(tree.join("feature.txt"), "done\n").unwrap();
         hook(&worker.id, r#"{"hook_event_name":"UserPromptSubmit","prompt":"again"}"#);
+        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
+        assert!(ok, "{text}");
         hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
         let deadline = Instant::now() + Duration::from_secs(15);
         let commit_call = loop {
@@ -232,6 +240,11 @@ fn worker_status_checks_time_and_missing_worktrees() {
         assert!(timeline().contains("Commit & log (after the Worker)"), "{}", timeline());
 
         // The worktree folder goes away: the card says so, and w makes it again.
+        // On Ready to merge no agent works (PLAN.md 27), so none starts and remakes the
+        // folder meanwhile (the Reviewer would, once Commit & log ends).
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "ready".into(), index: None });
+        let mine = id.clone();
+        next(&mut c, "card on Ready to merge", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.home_board == "ready")).await;
         // Every session in the worktree stops first (Windows keeps a folder in use).
         c.link.send(ClientMsg::ListSessions);
         let DaemonMsg::Sessions { list } = next(&mut c, "Sessions", |m| matches!(m, DaemonMsg::Sessions { .. })).await else { unreachable!() };
@@ -246,18 +259,24 @@ fn worker_status_checks_time_and_missing_worktrees() {
             assert!(Instant::now() < deadline, "the worktree folder stays locked");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        c.link.send(ClientMsg::RunChecks { project: p.clone(), card: id.clone() });
-        let DaemonMsg::Error { message } = next(&mut c, "error: folder gone", |m| matches!(m, DaemonMsg::Error { .. })).await else { unreachable!() };
-        assert!(message.contains("is gone") && message.contains("w makes it again"), "{message}");
+        // The folder watcher flags it on its own time; then the checks refuse to run.
         let mine = id.clone();
         next(&mut c, "missing flagged", move |m| {
             matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.workspace.as_ref().is_some_and(|w| w.missing))
         })
         .await;
-        c.link.send(ClientMsg::RecreateWorktree { project: p.clone(), card: id.clone() });
+        c.link.send(ClientMsg::RunChecks { project: p.clone(), card: id.clone() });
+        let DaemonMsg::Error { message } = next(&mut c, "error: folder gone", |m| matches!(m, DaemonMsg::Error { .. })).await else { unreachable!() };
+        assert!(message.contains("is gone") && message.contains("w makes it again"), "{message}");
+        // Starting the Worker makes it again from the branch by itself, then the Worker runs.
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 80, rows: 24 });
+        let DaemonMsg::Notice { text } = next(&mut c, "remaking notice", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("making it again"))).await else { unreachable!() };
+        assert!(text.contains("the Worker starts after"), "{text}");
         next(&mut c, "WorkDone", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;
         assert!(tree.join("README.md").exists(), "made again from the branch");
         assert!(timeline().contains("made again from the task branch"));
+        let mine = id.clone();
+        next(&mut c, "Worker started", move |m| matches!(m, DaemonMsg::SessionStarted { info } if info.card.as_deref() == Some(mine.as_str()) && info.role == Some(AgentRole::Worker))).await;
         c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
         let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
         assert!(!card.workspace.unwrap().missing);

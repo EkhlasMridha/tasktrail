@@ -1,7 +1,7 @@
-//! A card's agent sessions (PLAN.md, 23.5): `H` in the card view lists every run of its
-//! agents; Enter shows one's output, `c` goes back to it.
+//! A card's agent sessions (PLAN.md, 23.5): `H` in the card's agents (`c`) lists every
+//! run of its agents; Enter shows one's output, `c` goes back to it.
 
-use tasktrail_proto::{CardId, ClientMsg};
+use tasktrail_proto::{AgentRole, CardId, ClientMsg};
 
 use super::{App, Dialog, Effect};
 use crate::keys::{Key, KeyCode};
@@ -14,7 +14,7 @@ impl App {
         list
     }
 
-    /// `H` in the card view.
+    /// `H` in the card's agents (`c`).
     pub(super) fn open_sessions(&mut self, card: CardId) -> Vec<Effect> {
         if self.card_sessions(&card).is_empty() {
             self.message = Some(format!("No agent has run on {card} yet."));
@@ -54,13 +54,18 @@ impl App {
                             self.message = Some(format!("Session {} can't be resumed: its CLI never told its session id.", s.n));
                             return vec![];
                         }
+                        if s.role == AgentRole::Planner && self.planning_locked(&card) {
+                            self.message = Some(format!("Session {} is the Planner's: planning is locked now {card} is past Planning (Enter shows its log)", s.n));
+                            return vec![];
+                        }
                         let n = s.n;
                         self.dialog = None;
                         let (cols, rows) = self.term_area;
                         self.message = Some(format!("Going back to session {n}…"));
                         return vec![Effect::Send(ClientMsg::ResumeSession { project, card, n, cols, rows })];
                     }
-                    _ => self.dialog = None,
+                    // Back to the card's agents, where the list was opened from.
+                    _ => self.dialog = Some(Dialog::CardAgents { card, index: 0 }),
                 }
             }
             Some(Dialog::SessionLog { card, n, title, text, scroll }) => {

@@ -330,6 +330,9 @@ impl Daemon {
         if r.session_id.is_empty() {
             bail!("session {n} can't be resumed: its CLI never told its session id");
         }
+        if !crate::providers::can_resume(r.provider, &r.session_id) {
+            bail!("session {n} can't be resumed: it never got its prompt, so its CLI saved no conversation");
+        }
         let current = c.agent(r.role).cloned();
         if let Some(id) = self.agent_session(card, r.role) {
             let same = self.agent_links.get(&id).and_then(|l| c.session(l.run)).is_some_and(|run| run.session_id == r.session_id);

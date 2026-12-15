@@ -295,8 +295,11 @@ impl Daemon {
                 self.move_on(&link);
                 true
             }
-            // The Worker's turn ending moves its card to Review and runs the checks.
-            AgentAction::Done => false,
+            // The Worker is done: the checks run on Work in Progress, then the card moves on.
+            AgentAction::Done => {
+                self.worker_done(&link);
+                true
+            }
             AgentAction::SendBack { to, findings } => {
                 self.send_back(&link, &to, findings);
                 true
@@ -479,7 +482,7 @@ impl Daemon {
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
                 }
             }
-            Ok(Started::Queued(_)) => {}
+            Ok(Started::Queued(_) | Started::Remaking { .. }) => {}
             Err(e) => {
                 warn!(card, "the {} didn't start by itself: {e:#}", role.name());
                 timeline(&self.store.clone(), project, card, now(), "agent", &format!("the {} didn't start by itself: {e:#}", role.name()));

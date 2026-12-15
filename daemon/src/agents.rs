@@ -29,6 +29,19 @@ pub enum Started {
     Session(SessionId),
     /// Every Worker slot is taken: it waits, at this place in the queue (1: next).
     Queued(u32),
+    /// The card's worktree folder was gone: it is being made again from the branch, and
+    /// the agent starts when it is there.
+    Remaking { branch: String },
+}
+
+/// An agent to start once its card's worktree is made again (`Daemon::after_remake`).
+#[derive(Debug, Clone)]
+pub struct AfterRemake {
+    pub role: AgentRole,
+    pub cols: u16,
+    pub rows: u16,
+    /// Who asked for it: its session opens there.
+    pub client: Option<ClientId>,
 }
 
 /// A Worker's turn, as its hooks tell it: what moves its card between Work in Progress
@@ -45,7 +58,9 @@ impl Daemon {
     pub(crate) fn on_agent_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::StartAgent { project, card, role, cols, rows } => {
-                self.start_agent(&project, &card, role, cols, rows, false).map(|started| match started {
+                // The user asked for this agent: the card goes to its board first (PLAN.md 27).
+                let started = self.bring_to_board(&project, &card, role).and_then(|()| self.start_agent(&project, &card, role, cols, rows, false));
+                started.map(|started| match started {
                     Started::Session(id) => {
                         let info = self.sessions[&id].info.clone();
                         self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
@@ -57,6 +72,15 @@ impl Daemon {
                         let limit = self.worker_limit().unwrap_or(0) as u32;
                         let waits = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).and_then(|c| c.waits.clone()).filter(|w| crate::shared::is_worktree_wait(w));
                         self.send(client, &DaemonMsg::AgentQueued { project, card, role, position, limit, waits });
+                    }
+                    Started::Remaking { branch } => {
+                        // Its session opens here when it starts.
+                        let key = format!("{project}/{card}");
+                        if let Some(a) = self.after_remake.get_mut(&key) {
+                            a.client = Some(client);
+                        }
+                        let text = format!("{card}'s worktree folder was gone: making it again from {branch}; the {} starts after", role.name());
+                        self.send(client, &DaemonMsg::Notice { text });
                     }
                 })
             }
@@ -91,6 +115,43 @@ impl Daemon {
             .map(|(id, _)| id.clone())
     }
 
+    /// Every agent works on its own board and nowhere else (PLAN.md 27): the Planner on
+    /// Planning, the Worker on Work in Progress, the Reviewer on Review, the user's agents
+    /// on their own columns. Every path that starts an agent checks this.
+    pub(crate) fn agent_may_run(&self, project: &str, card: &str, role: AgentRole) -> Result<()> {
+        let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
+        let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+        let own = role.board();
+        if c.home_board == own {
+            return Ok(());
+        }
+        let name = |id: &str| p.state.board(id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string());
+        bail!("the {} works only on {}, and {} is on {}", role.name(), name(own), c.code(), name(&c.home_board))
+    }
+
+    /// The user starts an agent on a card that is on another board: the card moves to the
+    /// agent's board first (the move's own rules apply: nothing goes back to Planning once
+    /// it has a branch). An agent that works in the worktree needs one before the move.
+    pub(crate) fn bring_to_board(&mut self, project: &str, card: &str, role: AgentRole) -> Result<()> {
+        let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
+        let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+        let own = role.board();
+        if c.home_board == own {
+            return Ok(());
+        }
+        if p.state.board(own).is_none() {
+            bail!("there is no board for the {} in this project", role.name());
+        }
+        if role == AgentRole::Planner && c.stage != CardStage::Planning {
+            bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
+        }
+        if role != AgentRole::Planner && c.workspace.is_none() {
+            bail!("{card} has no branch yet: w (or W) makes it, then the {} can start", role.name());
+        }
+        info!(project, card, role = role.name(), to = own, "the user starts an agent off its board: the card moves to it first");
+        self.move_card(project, card, own, None)
+    }
+
     /// Starts (or resumes) a card's agent; a running one is returned as it is. A Worker
     /// over the limit waits in the queue instead (PLAN.md, section 22); `from_queue`: the
     /// queue starts it, its slot is already free.
@@ -99,8 +160,18 @@ impl Daemon {
         if role == AgentRole::Planner && stage.is_some_and(|s| s != CardStage::Planning) {
             bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
         }
+        // Only on its own board: the queue, an arrival or a remake may come after a move.
+        self.agent_may_run(project, card, role)?;
         if let Some(id) = self.agent_session(card, role) {
             return Ok(Started::Session(id));
+        }
+        // Every agent but the Planner works in the card's worktree: a folder that went
+        // missing is made again from the card's branch first, then the agent starts.
+        if role != AgentRole::Planner {
+            let ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.workspace.clone());
+            if let Some(ws) = ws.filter(|w| !w.in_primary && !std::path::Path::new(&w.worktree).exists()) {
+                return self.remake_then_start(project, card, role, cols, rows, &ws.branch);
+            }
         }
         if role.uses_slot() && !from_queue {
             if let Some(pos) = self.queue_position(project, card) {
@@ -195,11 +266,12 @@ impl Daemon {
         // The card's model belongs to its provider; else that provider's default.
         let model = meta.models.get(&role).cloned().or_else(|| global.default_model(provider, role)).unwrap_or_default();
         if let Some(why) = tasktrail_core::settings::model_problem(&model) {
-            anyhow::bail!("the {}'s model: {why}; M picks another", role.name());
+            anyhow::bail!("the {}'s model: {why}; pick another in the Run agent panel (p)", role.name());
         }
         let previous = meta.agent(role).cloned();
-        // Resume only the same CLI on the same model, and only with a session id to resume.
-        let resume = previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && !a.session_id.is_empty());
+        // Resume only the same CLI on the same model, and only a conversation the CLI saved:
+        // an agent that never got its prompt left none, so it starts afresh.
+        let resume = previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && providers::can_resume(provider, &a.session_id));
         let session_id = match (&previous, resume) {
             (Some(a), true) => a.session_id.clone(),
             _ => providers::new_session_id(provider),
@@ -288,16 +360,55 @@ impl Daemon {
         let what = if resume { "resumed" } else { "started" };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
-        // Work starts again on a card in Review (or on an agent board of the user's):
-        // back to Work in Progress (PLAN.md, section 21).
-        let checked_on = self.role_of_board(project, &meta.home_board).is_some_and(|r| r == AgentRole::Reviewer || r.is_custom());
-        if role == AgentRole::Worker && checked_on {
-            info!(card, "the Worker started on a card past Work in Progress: back to {WIP}");
-            if let Err(e) = self.move_card(project, card, WIP, None) {
-                warn!(card, "not moved to {WIP}: {e:#}");
+        Ok(Started::Session(id))
+    }
+
+    /// The card's worktree folder is gone: it is made again from `branch`, and the agent
+    /// starts when it is there (`started_after_remake`).
+    fn remake_then_start(&mut self, project: &str, card: &str, role: AgentRole, cols: u16, rows: u16, branch: &str) -> Result<Started> {
+        let key = format!("{project}/{card}");
+        let client = self.after_remake.get(&key).and_then(|a| a.client);
+        self.after_remake.insert(key.clone(), AfterRemake { role, cols, rows, client });
+        // Already being made (by `w`, or an earlier start): the agent waits for that.
+        if !self.busy.contains(&key) {
+            if let Err(e) = self.remake(None, project, card, crate::work::Remade::Missing) {
+                self.after_remake.remove(&key);
+                return Err(e);
+            }
+            info!(project, card, role = role.name(), branch, "worktree folder gone: making it again before the agent starts");
+            timeline(&self.store.clone(), project, card, now(), "workspace", &format!("the worktree folder was gone: making it again from {branch}, then the {} starts", role.name()));
+        }
+        Ok(Started::Remaking { branch: branch.to_string() })
+    }
+
+    /// The card's workspace was made (again), or making it failed: the agent waiting for
+    /// it starts, or the card says why it didn't.
+    pub(crate) fn started_after_remake(&mut self, project: &str, card: &str, made: Result<(), String>) {
+        let Some(after) = self.after_remake.remove(&format!("{project}/{card}")) else { return };
+        let who = after.role.name();
+        let result = made.map_err(anyhow::Error::msg).and_then(|()| self.start_agent(project, card, after.role, after.cols, after.rows, false));
+        match result {
+            Ok(Started::Session(id)) => {
+                let Some(info) = self.sessions.get(&id).map(|s| s.info.clone()) else { return };
+                let others: Vec<ClientId> = self.ui_clients().into_iter().filter(|c| Some(*c) != after.client).collect();
+                if let Some(client) = after.client {
+                    self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
+                }
+                self.send_to(&others, &DaemonMsg::SessionChanged { info });
+                self.set_waits(project, card, None);
+            }
+            Ok(Started::Queued(_)) => self.set_waits(project, card, None),
+            // Gone again, already: don't go round in circles.
+            Ok(Started::Remaking { .. }) => {
+                self.after_remake.remove(&format!("{project}/{card}"));
+            }
+            Err(e) => {
+                warn!(card, "the {who} didn't start after the worktree was made again: {e:#}");
+                timeline(&self.store.clone(), project, card, now(), "agent", &format!("the {who} didn't start: {e:#}"));
+                self.set_waits(project, card, Some(format!("the {who} didn't start: {e:#}")));
+                self.notify(project, &[DaemonMsg::Notice { text: format!("{card}'s {who} didn't start: {e:#}") }]);
             }
         }
-        Ok(Started::Session(id))
     }
 
     /// The card's prompt: the instruction (empty: none) and the template (`None`: the
@@ -524,22 +635,29 @@ impl Daemon {
         if let Some(id) = self.agent_session(card, role) {
             if let Some(pty) = self.sessions.get_mut(&id).and_then(|s| s.pty.as_mut()) {
                 info!(card, session = id, role = role.name(), "stopping the agent");
-                let _ = pty.killer.kill();
+                pty.stop();
                 self.stopped_agents.insert(id);
             }
         }
     }
 
-    /// Moving a card into Work in Progress ends its planning (PLAN.md, Step 5): the
-    /// Planner stops (planning is locked). The Worker doesn't start by itself: the user
-    /// starts it (`c`) when they want it.
-    pub(crate) fn hand_to_worker(&mut self, _project: &str, card: &str) {
-        self.stop_agent(card, AgentRole::Planner);
+    /// The card left `role`'s board: that agent stops (its conversation is kept, so it
+    /// resumes when the card comes back), and a Worker waiting for a slot leaves the queue.
+    pub(crate) fn leave_board(&mut self, project: &str, card: &str, role: AgentRole) {
+        if self.queue.iter().any(|w| w.project == project && w.card == card && w.role == role) {
+            self.dequeue(project, card, true);
+        }
+        if self.agent_session(card, role).is_some() {
+            info!(project, card, role = role.name(), "the card left the agent's board: the agent stops");
+            timeline(&self.store.clone(), project, card, now(), "agent", &format!("the {} stopped: the card left its board", role.name()));
+            self.stop_agent(card, role);
+        }
     }
 
-    /// The Review board follows the Worker (as Vibe Kanban's "In Review"): a card in Work
-    /// in Progress whose Worker finished its turn moves to Review, and back when the user
-    /// prompts the Worker again. Cards the user put anywhere else stay where they are.
+    /// A board agent's turn started or ended (PLAN.md 27). Ending it, the agent's
+    /// `tasktrail agent …` request is carried out; an agent that ended its turn without one
+    /// (a question, or it forgot) leaves the card where it is, for the user. Nothing moves
+    /// the card just because a turn started or ended.
     pub(crate) fn on_worker_turn(&mut self, session: &SessionId, turn: Turn) {
         if turn == Turn::Finished {
             self.commit_run_ended(session);
@@ -558,58 +676,59 @@ impl Daemon {
             if waits && self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.home_board == link.role.board()) {
                 self.set_waits(&link.project, &link.card, None);
             }
-        }
-        // A Reviewer that ended its turn with no verdict leaves the card for the user; so
-        // does one of the user's agents that didn't say it is done.
-        if (link.role == AgentRole::Reviewer || link.role.is_custom()) && turn == Turn::Finished {
-            let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card));
-            if card.is_some_and(|c| c.home_board == link.role.board() && c.waits.is_none()) {
-                let who = link.role.name();
-                info!(card = link.card, role = who, "the agent stopped without a verdict");
-                let (why, toast) = if link.role == AgentRole::Reviewer {
-                    ("the Reviewer stopped without approving or sending it back".to_string(), "The Reviewer stopped without a verdict: it needs you".to_string())
-                } else {
-                    (format!("the {who} stopped without saying it is done or sending it back"), format!("The {who} stopped without saying it is done: it needs you"))
-                };
-                self.set_waits(&link.project, &link.card, Some(why));
-                self.toast(crate::watch::Toast::NeedsYou, session, &toast);
-            }
-        }
-        if link.role != AgentRole::Worker {
             return;
         }
-        let home = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).map(|c| c.home_board.clone());
-        // The board after Work in Progress: Review, or one of the user's agent boards.
-        let after = self.next_board(&link.project, AgentRole::Worker);
-        let (from, to) = match turn {
-            Turn::Finished => (WIP, after.as_str()),
-            Turn::Started => (after.as_str(), WIP),
-        };
-        if home.as_deref() != Some(from) {
+        // The Planner talks with the user until the plan is right: its turns end often.
+        if link.role == AgentRole::Planner {
             return;
         }
-        // The user's rules may keep the card where it is: it waits for them there.
-        if turn == Turn::Finished && !self.moves_of(&link.project, AgentRole::Worker).next {
-            info!(card = link.card, "the Worker finished; its moves keep the card in {from}");
-            self.set_waits(&link.project, &link.card, Some("the Worker finished; the rules keep the card here for you".into()));
-            self.toast(crate::watch::Toast::Finished, session, "The Worker finished: the card stays in Work in Progress for you");
-            return;
+        // Ended its turn with no verdict: the card waits for the user on the agent's board.
+        let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card));
+        if card.is_some_and(|c| c.home_board == link.role.board() && c.waits.is_none()) {
+            let who = link.role.name();
+            info!(card = link.card, role = who, "the agent stopped without a verdict");
+            let (why, toast) = match link.role {
+                AgentRole::Reviewer => ("the Reviewer stopped without approving or sending it back".to_string(), "The Reviewer stopped without a verdict: it needs you".to_string()),
+                AgentRole::Worker => ("the Worker stopped without saying it is done".to_string(), "The Worker stopped without saying it is done: it needs you".to_string()),
+                _ => (format!("the {who} stopped without saying it is done or sending it back"), format!("The {who} stopped without saying it is done: it needs you")),
+            };
+            self.set_waits(&link.project, &link.card, Some(why));
+            self.toast(crate::watch::Toast::NeedsYou, session, &toast);
         }
-        info!(card = link.card, ?turn, "the Worker's turn moves the card to {to}");
-        if let Err(e) = self.move_card(&link.project, &link.card, to, None) {
-            warn!(card = link.card, "not moved to {to}: {e:#}");
-            return;
+    }
+
+    /// The Worker said it is done and its turn ended: the checks run while the card is
+    /// still on Work in Progress, so a failure goes back to the Worker there; when they
+    /// pass, the card moves on (`worker_moves_on`).
+    pub(crate) fn worker_done(&mut self, link: &AgentLink) {
+        timeline(&self.store.clone(), &link.project, &link.card, now(), "agent", "the Worker is done: the checks run");
+        if let Err(e) = self.run_checks(None, &link.project, &link.card, true) {
+            warn!(card = link.card, "no checks: {e:#}");
+            self.worker_moves_on(&link.project, &link.card);
         }
-        if turn == Turn::Finished {
-            self.note_run_move(&link, to);
+    }
+
+    /// The Worker's work is done and checked: the card leaves Work in Progress for the next
+    /// board (Review, or one of the user's agents), and the Worker stops with it.
+    pub(crate) fn worker_moves_on(&mut self, project: &str, card: &str) -> bool {
+        let home = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map(|c| c.home_board.clone());
+        if home.as_deref() != Some(WIP) {
+            // The user moved it meanwhile: their move stands.
+            return false;
         }
-        // The checks run, then tell the user (or send a failure back to the Worker).
-        if turn == Turn::Finished {
-            if let Err(e) = self.run_checks(None, &link.project, &link.card, true) {
-                warn!(card = link.card, "no checks: {e:#}");
-                self.toast(crate::watch::Toast::Finished, session, "The Worker finished: ready for review");
-            }
+        let to = self.next_board(project, AgentRole::Worker);
+        let link = self.agent_session(card, AgentRole::Worker).and_then(|id| self.agent_links.get(&id).cloned());
+        info!(card, "the Worker is done and checked: the card moves to {to}");
+        if let Err(e) = self.move_card(project, card, &to, None) {
+            warn!(card, "not moved to {to}: {e:#}");
+            let name = self.board_name(project, &to);
+            timeline(&self.store.clone(), project, card, now(), "agent", &format!("the Worker is done, but the card couldn't move to {name}: {e:#}"));
+            return false;
         }
+        if let Some(link) = link {
+            self.note_run_move(&link, &to);
+        }
+        true
     }
 
     /// Agents that were running (or queued) when the daemon last stopped show as

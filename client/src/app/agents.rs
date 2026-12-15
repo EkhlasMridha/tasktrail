@@ -208,6 +208,15 @@ impl App {
         }
     }
 
+    /// Every agent works on its own board only (PLAN.md 27): the name of the board the card
+    /// moves to before `role` starts, when it is on another one.
+    pub fn moves_for(&self, card: &str, role: AgentRole) -> Option<String> {
+        let m = self.model()?;
+        let c = m.cards.get(card)?;
+        let own = role.board();
+        (c.home_board != own).then(|| m.boards.iter().find(|b| b.id == own).map(|b| b.name.clone()).unwrap_or_else(|| own.to_string()))
+    }
+
     /// Opens the Run agent panel on `field` (the brief for `p`).
     pub(super) fn open_agent_panel(&mut self, card: CardId, field: usize) -> Vec<Effect> {
         let Some(meta) = self.model().and_then(|m| m.cards.get(&card)).cloned() else { return vec![] };
@@ -552,41 +561,6 @@ impl App {
         self.config.as_ref()?.settings.default_model(provider, role)
     }
 
-    /// `M`: the models of the card's provider for its role. With no list (Codex), the Run
-    /// agent panel opens on its Model row instead, where a name can be typed.
-    pub(super) fn pick_model(&mut self, card: CardId) -> Vec<Effect> {
-        let role = self.agent_role(&card);
-        let Some(meta) = self.model().and_then(|m| m.cards.get(&card)).cloned() else { return vec![] };
-        let provider = self.card_provider(&meta, role);
-        let options = self.model_choices(provider);
-        if options.is_empty() {
-            return self.open_agent_panel(card, PANEL_MODEL);
-        }
-        let current = meta.models.get(&role).cloned();
-        let index = current.and_then(|m| options.iter().position(|x| *x == m)).map(|i| i + 1).unwrap_or(0);
-        self.dialog = Some(Dialog::PickModel { card, role, provider, options, index });
-        self.want_providers()
-    }
-
-    pub(super) fn on_key_model_dialog(&mut self, key: Key) -> Vec<Effect> {
-        let Some(Dialog::PickModel { card, role, options, index, .. }) = &mut self.dialog else { return vec![] };
-        match key.code {
-            KeyCode::Esc => self.dialog = None,
-            KeyCode::Up => *index = index.saturating_sub(1),
-            KeyCode::Down => *index = (*index + 1).min(options.len()),
-            KeyCode::Enter => {
-                let (card, role) = (card.clone(), *role);
-                let model = index.checked_sub(1).and_then(|i| options.get(i)).cloned();
-                self.dialog = None;
-                let Some(project) = self.project_id() else { return vec![] };
-                let what = model.clone().unwrap_or_else(|| "the default model".into());
-                self.message = Some(format!("{card}: the {} uses {what} from its next start", role.name()));
-                return vec![Effect::Send(ClientMsg::SetCardModel { project, card, role, model })];
-            }
-            _ => {}
-        }
-        vec![]
-    }
 }
 
 #[cfg(test)]
@@ -788,18 +762,6 @@ mod tests {
         assert!(app.message.as_deref().unwrap().contains("no workspace"));
     }
 
-    #[test]
-    fn the_model_chooser_sets_the_cards_model() {
-        let (mut app, _) = open_app(&["a"]);
-        app.on_key(Key::plain(KeyCode::Enter));
-        app.on_key(Key::plain(KeyCode::Char('M')));
-        app.on_key(Key::plain(KeyCode::Down));
-        app.on_key(Key::plain(KeyCode::Down));
-        let effects = app.on_key(Key::plain(KeyCode::Enter));
-        let [ClientMsg::SetCardModel { role, model, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert_eq!((*role, model.as_deref()), (AgentRole::Planner, Some("sonnet")));
-    }
-
     fn providers(app: &mut App, codex_missing: bool) {
         let info = |provider, models: &[&str], problem: Option<&str>| ProviderInfo {
             provider,
@@ -873,24 +835,6 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Left)); // Claude, the default
         let effects = app.on_key(AgentForm::SAVE);
         assert!(matches!(sent(&effects)[..], [ClientMsg::SetCardProvider { provider: None, .. }]), "{effects:?}");
-    }
-
-    #[test]
-    fn the_model_chooser_lists_the_cards_provider() {
-        let (mut app, mut p) = open_app(&["a"]);
-        providers(&mut app, false);
-        let card = app.selected_card().unwrap();
-        p.cards.get_mut(&card).unwrap().providers.insert(AgentRole::Planner, Provider::Opencode);
-        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
-        app.on_key(Key::plain(KeyCode::Enter));
-        app.on_key(Key::plain(KeyCode::Char('M')));
-        assert!(matches!(&app.dialog, Some(Dialog::PickModel { provider: Provider::Opencode, options, .. }) if options.len() == 3));
-        app.on_key(Key::plain(KeyCode::Esc));
-        // Codex has no list: M opens the panel on its Model row, to type one.
-        p.cards.get_mut(&card).unwrap().providers.insert(AgentRole::Planner, Provider::Codex);
-        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
-        app.on_key(Key::plain(KeyCode::Char('M')));
-        assert_eq!(panel(&app).field, PANEL_MODEL);
     }
 
     #[test]

@@ -146,6 +146,10 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
                 RunKind::Fresh(p) if p != f.provider => format!("a new {} session starts; the {} one stays in the timeline", f.provider.name(), p.name()),
                 RunKind::Fresh(_) => "a new session starts (the model changed)".into(),
             };
+            if let Some(board) = app.moves_for(&f.card, f.role) {
+                let first = format!("the card moves to {board} first (the {} works only there)", f.role.name());
+                t = if t.is_empty() { first } else { format!("{first} · {t}") };
+            }
             if f.provider == Provider::Codex {
                 let tip = "first time: type /hooks in Codex and trust TaskTrail's, so the card can follow it";
                 t = if t.is_empty() { tip.to_string() } else { format!("{t} · {tip}") };

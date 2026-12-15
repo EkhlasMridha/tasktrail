@@ -133,6 +133,13 @@ impl App {
             self.dialog = Some(Dialog::LeaveQueue { card, position });
             return vec![];
         }
+        // Past Planning the Planner is done for good: the card's own agent runs instead.
+        if row.role == AgentRole::Planner && self.planning_locked(&card) {
+            let next = self.agent_role(&card);
+            let effects = self.open_agent_panel(card.clone(), super::agents::PANEL_PROVIDER);
+            self.message = Some(format!("Planning is locked now {card} is past Planning: run the {} instead", next.name()));
+            return effects;
+        }
         let Some(n) = row.resume else {
             self.message = Some(format!("The {} on {card} can't be resumed: its CLI never told its session id. n runs a new one.", row.role.name()));
             return vec![];
@@ -142,6 +149,11 @@ impl App {
         let (cols, rows) = self.term_area;
         self.message = Some(format!("Going back to the {} on {card}…", row.role.name()));
         vec![Effect::Send(ClientMsg::ResumeSession { project, card, n, cols, rows })]
+    }
+
+    /// The card has left Planning: its Planner can't run again.
+    pub(super) fn planning_locked(&self, card: &str) -> bool {
+        self.model().and_then(|m| m.cards.get(card)).is_some_and(|c| c.stage != tasktrail_proto::CardStage::Planning)
     }
 
     fn ask_stop(&mut self, card: CardId, row: &AgentRow) {
@@ -233,6 +245,62 @@ mod tests {
         (app, card)
     }
 
+    /// A card with its branch, on `board`.
+    fn on_board(board: &str) -> (App, CardId) {
+        let (mut app, mut p) = open_app(&["a"]);
+        let id = app.selected_card().unwrap();
+        let ws = tasktrail_proto::Workspace {
+            branch: "feature/x".into(),
+            worktree: "/r.x".into(),
+            origin: tasktrail_proto::WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+        };
+        p.set_workspace(&id, Some(ws), 1).unwrap();
+        let (card, _) = p.move_card(&id, board, None, 2).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card });
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        (app, id)
+    }
+
+    #[test]
+    fn moving_a_card_off_the_board_of_a_working_agent_asks_first() {
+        let (mut app, card) = on_board(tasktrail_core::model::WIP);
+        app.on_daemon(live(&card, AgentRole::Worker));
+        assert!(app.move_to(card.clone(), "review".into(), None).is_empty());
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmMove { role: AgentRole::Worker, to, .. }) if to == "Review"), "{:?}", app.dialog);
+        let effects = app.on_key(Key::plain(KeyCode::Char('y')));
+        assert!(matches!(sent(&effects).as_slice(), [ClientMsg::MoveCard { board, .. }] if board == "review"), "{effects:?}");
+        // Any other key keeps the card where it is.
+        app.move_to(card.clone(), "review".into(), None);
+        assert!(sent(&app.on_key(Key::plain(KeyCode::Char('n')))).is_empty());
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn an_idle_agent_or_another_boards_agent_doesnt_hold_the_move() {
+        let (mut app, card) = on_board(tasktrail_core::model::WIP);
+        // Only the Reviewer runs (it works on Review): leaving WiP stops nobody working.
+        app.on_daemon(live(&card, AgentRole::Reviewer));
+        let effects = app.move_to(card.clone(), "review".into(), None);
+        assert!(matches!(sent(&effects).as_slice(), [ClientMsg::MoveCard { .. }]), "{effects:?}");
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn the_run_panel_says_when_the_card_moves_to_the_agents_board_first() {
+        let (app, card) = on_board(tasktrail_core::model::REVIEW);
+        assert_eq!(app.moves_for(&card, AgentRole::Worker).as_deref(), Some("Work in Progress"));
+        assert_eq!(app.moves_for(&card, AgentRole::Reviewer), None);
+    }
+
     #[test]
     fn c_on_a_card_without_agents_says_so_and_n_runs_one() {
         let (mut app, card) = {
@@ -269,6 +337,24 @@ mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(sent(&effects)[..], [ClientMsg::ResumeSession { n: 2, .. }]), "{effects:?}");
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn enter_on_the_planner_past_planning_offers_the_worker_instead() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        let c = p.cards.get_mut(&card).unwrap();
+        c.stage = tasktrail_proto::CardStage::WorkInProgress;
+        c.home_board = tasktrail_core::model::WIP.into();
+        c.agents = vec![record(AgentRole::Planner, AgentStatus::Done, 1)];
+        c.sessions = vec![session(1, AgentRole::Planner)];
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(&app.dialog, Some(Dialog::CardAgents { .. })), "{:?}", app.dialog);
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(!sent(&effects).iter().any(|m| matches!(m, ClientMsg::ResumeSession { .. } | ClientMsg::StartAgent { .. })), "the locked Planner isn't resumed: {effects:?}");
+        assert!(matches!(&app.dialog, Some(Dialog::Agent(f)) if f.role == AgentRole::Worker), "{:?}", app.dialog);
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("run the Worker instead")), "{:?}", app.message);
     }
 
     #[test]

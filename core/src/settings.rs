@@ -373,6 +373,10 @@ pub struct GlobalSettings {
     pub agents: AgentLimits,
     /// Background git updates (PLAN.md, Step 7).
     pub git: GitSettings,
+    /// Where TaskTrail keeps its data; `None`: `data\` next to the binaries. Not saved with
+    /// the settings (they live in that folder): the daemon fills it in from, and saves it
+    /// to, `data-folder.json` next to the binaries (`paths::choose_data_dir`).
+    pub data_folder: Option<String>,
 }
 
 /// Background git updates: how often TaskTrail fetches while a window is open.
@@ -420,7 +424,7 @@ impl AgentLimits {
 pub struct NotificationSettings {
     /// An agent asks a question or wants permission.
     pub needs_you: bool,
-    /// A Worker finished its turn; the checks passed.
+    /// The Worker said it is done; the checks passed.
     pub finished: bool,
     /// An agent didn't start, went quiet, or failed; the checks failed.
     pub problems: bool,
@@ -545,6 +549,7 @@ impl Default for GlobalSettings {
             notifications: NotificationSettings::default(),
             agents: AgentLimits::default(),
             git: GitSettings::default(),
+            data_folder: None,
         }
     }
 }

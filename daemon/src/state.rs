@@ -167,6 +167,9 @@ pub struct Daemon {
     pub(crate) pending_input: HashMap<SessionId, (String, u32)>,
     /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends.
     pub(crate) review_after_commit: HashSet<String>,
+    /// Agents (per `project/card`) that start once the card's missing worktree folder is
+    /// made again from its branch.
+    pub(crate) after_remake: HashMap<String, crate::agents::AfterRemake>,
     /// Workers waiting for a free slot (PLAN.md, section 22), and the last join number.
     pub(crate) queue: Vec<crate::queue::Waiting>,
     pub(crate) queue_seq: u64,
@@ -202,6 +205,7 @@ impl Daemon {
             followups: HashMap::new(),
             pending_input: HashMap::new(),
             review_after_commit: HashSet::new(),
+            after_remake: HashMap::new(),
             queue: Vec::new(),
             queue_seq: 0,
         }
@@ -392,7 +396,7 @@ impl Daemon {
             ClientMsg::TermResize { session, cols, rows } => self.resize(&session, cols, rows),
             ClientMsg::KillSession { session } => {
                 if let Some(pty) = self.sessions.get_mut(&session).and_then(|s| s.pty.as_mut()) {
-                    let _ = pty.killer.kill();
+                    pty.stop();
                 }
             }
             ClientMsg::Focus { session } => {

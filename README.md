@@ -43,7 +43,8 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
 - **AI agents on the cards.** A *Planner* turns a story into a plan without changing code. A *Worker* then does the work in the task's worktree, and a *Reviewer* checks it against the plan and the story. Agents run in a real terminal you can watch and type into.
 - **Your choice of AI provider.** Claude Code, opencode or Codex, set as a default and changeable for each card and role. Different tasks can use different providers at the same time.
 - **Structured prompts.** Each card's prompt is built as `[your instruction][template][story]`, from reusable templates for stories and issues. Cards whose prompt is prepared show **● ready**.
-- **Automatic Review.** When a Worker finishes its turn, its card moves to Review and the Reviewer reviews it. It sends the card back with its findings, or approves it to Ready to merge.
+- **One board for each agent.** Every agent works only on its own column: the Planner on Planning, the Worker on Work in Progress, the Reviewer on Review. When a card leaves a column, that column's agent stops.
+- **Automatic Review.** When the Worker says it is done and the checks pass, its card moves to Review and the Reviewer reviews it. It sends the card back with its findings, or approves it to Ready to merge.
 - **Your own agent boards.** Add an agent of your own, such as a security check, with a board between the built-in ones and its own job, rules and moves.
 - **Merging on the board.** Moving a card onto a branch column merges its branch there, locally. A built-in resolver handles conflicts, with optional help from Claude.
 - **Sessions that outlive the window.** The `tasktraild` daemon owns every agent and dev server. Close the board, open it again, and everything is still running.
@@ -141,7 +142,7 @@ On the board:
 2. Press **`p`** to prepare its prompt, then **Ctrl+S**. The card shows **● ready**.
 3. Press **`c`** and **Enter** to run the **Planner**. It writes a plan for the task.
 4. Press **Shift+→** to move the card to **Work in Progress**. Choose the source branch, and TaskTrail creates the task's branch and worktree. Press **`c`** to start the **Worker** on the plan.
-5. When the Worker finishes, the card moves to **Review** and the **Reviewer** checks it. Approved cards move to **Ready to merge**. Move the card onto a destination branch column to merge it.
+5. When the Worker says it is done and the checks pass, the card moves to **Review** and the **Reviewer** checks it. Approved cards move to **Ready to merge**. Move the card onto a destination branch column to merge it.
 
 Press **`?`** at any time for the full list of keys.
 
@@ -159,7 +160,7 @@ Press **`?`** at any time for the full list of keys.
 
 - **Planning:** new tasks and tasks being planned.
 - **Work in Progress:** tasks that have a branch and worktree, with their Worker active.
-- **Review:** tasks whose Worker has finished a turn, with their Reviewer active.
+- **Review:** tasks whose Worker is done and whose checks passed, with their Reviewer active.
 - **Ready to merge:** tasks the Reviewer approved, waiting for you to merge them.
 - **Your agents' boards:** one for each agent you added, after Work in Progress or after Review (see [Your own agent boards](#your-own-agent-boards)).
 - **Destination columns:** one for each branch that tasks are merged into (`b` adds one). They are ordered by stage (dev, staging, production).
@@ -176,6 +177,8 @@ Planning ──► Work in Progress ◄──► Review ──► Ready to merge
       Planner         work starts again
 ```
 
+**Each agent works only on its own board.** The Planner runs on Planning, the Worker on Work in Progress, the Reviewer on Review, and each of your own agents on its column. Ready to merge, regular columns and destination columns have no agent. When a card leaves a board, that board's agent stops. Its conversation is kept, so **`c`** resumes it once the card is back. If the agent is working at that moment, TaskTrail asks before moving the card. Starting an agent from another board (for example, the Worker on a card in Review) moves the card to that agent's board first. The Run agent panel says so before you start.
+
 1. **Plan.** In Planning, prepare the card's prompt and run the **Planner**. The Planner reads the code and writes a plan without changing anything. Talk to it to refine the plan.
 2. **Start the work.** Moving the card to Work in Progress the first time asks where the task works:
    - **New branch + worktree:** pick the branch to start from (your own checked-out branch is tagged *your checkout*), then the prefix and environment. The part after `@` is the task number, so TK-0084 becomes `feature/dev@tk-0084`. TaskTrail creates the branch and a worktree; your checkout is left as it is.
@@ -184,7 +187,7 @@ Planning ──► Work in Progress ◄──► Review ──► Ready to merge
    The Planner stops. The **Worker** doesn't start by itself: press **`c`** when you want it to work on the plan, inside the worktree. The card shows each step: creating the worktree, then *starting* until the Worker shows its first sign of work, then working.
 
    **`W`** (quick start) creates the branch and worktree in one key, with the source, prefix and environment you used last time. It asks only when it can't: the first time in a project, or when that branch name is taken.
-3. **Review.** When the Worker finishes its turn, the card moves to **Review** by itself, and the project's checks run in the worktree (see [Checks](#checks)). If they pass and the worktree has changes, **Commit & log** runs by itself (see [Committing](#committing)). Then the **Reviewer** reviews the work (see [The Reviewer](#the-reviewer)). If you answer the Worker, or start it again, the card goes back to **Work in Progress**. You can also move cards between these columns yourself.
+3. **Review.** When the Worker says it is done (`tasktrail agent done`, as its prompt tells it), the project's checks run in the worktree while the card is still in Work in Progress (see [Checks](#checks)). When they pass, the card moves to **Review** and the Worker stops. If the worktree has changes, **Commit & log** runs by itself (see [Committing](#committing)). Then the **Reviewer** reviews the work (see [The Reviewer](#the-reviewer)). A Worker turn that ends without *done* (for example, a question for you) leaves the card in Work in Progress, marked as waiting for you. Starting the Worker on a card in Review brings the card back to **Work in Progress**. You can also move cards between these columns yourself.
 4. **Ready to merge.** A card the Reviewer approved waits here.
 5. **Merge.** Move the card onto a destination branch column to merge its branch there.
 
@@ -222,7 +225,7 @@ A card is **● ready** once its prompt has been saved with a template and the c
 - Inside an agent's terminal, every key goes to the agent. Press **Ctrl+]** to go back.
 - **`a`** lists the open project's sessions with their status. Sessions keep running when TaskTrail is closed.
 - **`P`** switches this window to another project. The list shows each project's running and waiting sessions; **Enter** (or its number) opens it here. Agents in every project keep running, and their notifications still appear.
-- **`M`** changes the model of the card's agent. The choice also becomes that provider's default for the role.
+- The **Model** row of the Run agent panel (**`p`**, or **`c`** then **`n`**) changes the model of the card's agent. The choice also becomes that provider's default for the role.
 - Starting an agent that has run before **resumes its earlier conversation**, as long as the provider and model are the same.
 - When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
 - **Honest statuses.** An agent shows **◌ starting** until its first hook event, not *working*. If it shows nothing within 90 seconds (for example, it never got its prompt), or a working agent shows nothing for 15 minutes, the card shows **⚠ no activity** and a notification appears. **`c`** opens the agent to see why.
@@ -233,10 +236,10 @@ A card is **● ready** once its prompt has been saved with a template and the c
 
 #### Checks
 
-Set **Settings → This project → Check command** (`checks.command`) to what should pass before you review, for example `npm run lint && npx tsc --noEmit`. When the Worker finishes a turn:
+Set **Settings → This project → Check command** (`checks.command`) to what should pass before you review, for example `npm run lint && npx tsc --noEmit`. When the Worker says it is done:
 
 - The command runs in the task's worktree, and the card shows the result with the size of the change: **✓ 7f +210 −40**, or **✗ checks**. `{base}` in the command is replaced with where the task started.
-- A failure goes back to the Worker as its next prompt, pointing at the output in the card's `checks.log`, up to `checks.retries` times in a row (default 2). After that, the card waits in Review with the failure on it.
+- A failure goes back to the Worker as its next prompt, pointing at the output in the card's `checks.log`, up to `checks.retries` times in a row (default 2). After that, the card waits in Work in Progress with the failure on it.
 - Without a check command, the card still shows the size of the change.
 - **`V`** runs the checks again by hand. The card view (**Enter**) shows the last lines of a failure.
 
@@ -303,7 +306,7 @@ Besides the Planner, Worker and Reviewer, you can add agents of your own, each w
 Everything an agent did stays on its card.
 
 - **Every session is kept.** Each time an agent starts or resumes, the card records it: the agent, provider and model, when it started and ended, how it ended, how many steps the rules stopped, and the CLI's own transcript file. Its terminal output is saved too.
-- **`H`** (card view) lists the card's sessions, newest first. **Enter** shows a session's output (**`r`** reloads a running one). **`c`** goes back to that session: the card's agent for that role takes the session's provider and model, and the session resumes.
+- **`H`** in the card's agents (**`c`**) lists the card's sessions, newest first. **Enter** shows a session's output (**`r`** reloads a running one). **`c`** goes back to that session: the card's agent for that role takes the session's provider and model, and the session resumes.
 - **The card's commits.** After each agent turn, and whenever you open the card, TaskTrail reads the card's own commits on its branch and keeps their hashes on the card: commits tagged `#<card id>:`, and untagged ones made after the task started when no other card shares the branch. A commit that is later amended or rebased away stays listed, marked as no longer on the branch. The card view shows them.
 - **`tasktrail team`** is the agent directory. For an agent's card it prints each agent's board, job and rules, and what each did there: the plan, the sessions with their logs, and the commits. Agents are told in one line that it exists, and run it when they need it. Nothing of it goes into prompts. The rules always let it run.
 

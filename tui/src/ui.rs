@@ -414,7 +414,7 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                     Line::styled("Nothing to review.", dim),
                     Line::raw(""),
                     Line::styled("Cards land here when", faint),
-                    Line::styled("their Worker finishes.", faint),
+                    Line::styled("their Worker is done.", faint),
                 ],
                 ColumnKind::Agent => vec![
                     Line::raw(""),
@@ -969,6 +969,10 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
         Dialog::StopAgent { card, role, .. } => {
             confirm(frame, area, "Stop agent", &format!("Stop the {} on {card}? Its session is kept: c then Enter resumes it.", role.name()), hits)
         }
+        Dialog::ConfirmMove { card, role, to, .. } => {
+            let who = role.name();
+            confirm(frame, area, "Move card", &format!("The {who} is working on {card}. Moving it to {to} stops the {who}: each agent works only on its own board. Move it?"), hits)
+        }
         Dialog::LeaveQueue { card, position } => {
             let place = tasktrail_core::model::ordinal(*position);
             confirm(frame, area, "Waiting for a slot", &format!("{card}'s Worker is {place} in the queue. Take it out? It won't start by itself then."), hits)
@@ -1267,25 +1271,6 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             }
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("What should the merge bring?")), rect);
-        }
-        Dialog::PickModel { role, provider, options, index, .. } => {
-            let default = app.default_model(*provider, *role).unwrap_or_else(|| "its own".into());
-            let mut rows = vec![format!("Default ({default})")];
-            rows.extend(options.iter().cloned());
-            let width = rows.iter().map(|o| o.chars().count()).max().unwrap_or(20).clamp(40, 70) as u16 + 4;
-            let rect = centered(area, width, (rows.len() as u16 + 2).min(area.height.saturating_sub(2)));
-            frame.render_widget(Clear, rect);
-            let len = rows.len();
-            let items: Vec<ListItem> = rows.into_iter().map(|o| ListItem::new(format!(" {o}"))).collect();
-            let title = format!("{} model · {}", role.name(), provider.name());
-            let list = List::new(items)
-                .block(dialog_block(&title))
-                .highlight_style(Style::default().bg(SELECTED_BG))
-                .highlight_symbol("▌");
-            let mut state = ListState::default().with_selected(Some(*index));
-            hits.add(rect, Target::Dialog);
-            frame.render_stateful_widget(list, rect, &mut state);
-            hits.rows(rect.inner(Margin { horizontal: 1, vertical: 1 }), state.offset(), len, Target::Row);
         }
         Dialog::PickProfile { index, for_init } => {
             let title = if *for_init { "Set this repo up from a profile" } else { "Apply a profile (replaces these settings)" };

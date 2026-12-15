@@ -55,8 +55,15 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_SCROLLBACK);
 
+    // The data folder first: a newly chosen one gets its data now, before anything uses it.
+    let moved = tasktrail_core::paths::pin_data_dir();
     if let Err(e) = init_logging(foreground) {
         eprintln!("tasktraild: logging unavailable: {e:#}");
+    }
+    match moved {
+        Ok(Some(note)) => info!("{note}"),
+        Ok(None) => {}
+        Err(e) => error!("the data folder couldn't be moved: {e:#}"),
     }
     let config = state::Config { idle_exit: Duration::from_secs(idle_exit), scrollback };
     if let Err(e) = run(config) {

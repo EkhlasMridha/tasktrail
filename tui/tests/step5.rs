@@ -131,6 +131,9 @@ fn planner_and_worker_run_as_card_agents() {
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");
     std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");
+    // Where Claude Code keeps its conversations: TaskTrail resumes only one saved there.
+    let claude_home = root.join("claude-home");
+    std::env::set_var("CLAUDE_CONFIG_DIR", &claude_home);
 
     let daemon = start_daemon();
     let out = Command::new(exe("tasktrail")).current_dir(&repo).arg("init").output().unwrap();
@@ -208,25 +211,37 @@ fn planner_and_worker_run_as_card_agents() {
         };
         assert!(message.contains("locked"), "{message}");
 
-        // The Review board follows the Worker: its turn ends, the card goes to Review;
-        // the user prompts it again, the card is back in Work in Progress.
+        // Every agent works on its own board only (PLAN.md 27). A Worker turn that ends
+        // without `tasktrail agent done` (a question) leaves the card on Work in Progress,
+        // waiting for the user.
         let on = |board: &'static str| {
             let id = id.clone();
             move |m: &DaemonMsg| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == id && card.home_board == board)
         };
         hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
+        let waiting = id.clone();
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "card waits on WiP", move |m| {
+            matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == waiting && card.waits.as_deref().is_some_and(|w| w.contains("without saying it is done")))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert_eq!(card.home_board, "wip", "a turn end alone moves nothing");
+        // The user answers; the Worker says it is done and ends its turn: the checks run on
+        // Work in Progress, then the card goes on to Review and the Worker stops with it.
+        hook(&worker.id, r#"{"hook_event_name":"UserPromptSubmit","prompt":"also do Y"}"#);
+        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
+        assert!(ok, "{text}");
+        hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "card in Review", on("review")).await else { unreachable!() };
         assert_eq!(card.stage, tasktrail_proto::CardStage::WorkInProgress, "Review keeps the work stage");
-        hook(&worker.id, r#"{"hook_event_name":"UserPromptSubmit","prompt":"also do Y"}"#);
-        next(&mut c, "card back in WiP", on("wip")).await;
-        // Tool use alone doesn't move a card the user put in Review by hand.
-        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "review".into(), index: None });
-        next(&mut c, "moved to Review", on("review")).await;
-        hook(&worker.id, r#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"a"}}"#);
-        hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
-        c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
-        let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
-        assert_eq!(card.home_board, "review");
+        let gone = worker.id.clone();
+        next(&mut c, "the Worker stops off its board", move |m| {
+            matches!(m, DaemonMsg::SessionChanged { info } if info.id == gone && matches!(info.status, AgentStatus::Exited { .. }))
+        })
+        .await;
         // With its branch made, the card never goes back to Planning.
         c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "planning".into(), index: None });
         let DaemonMsg::Error { message } = next(&mut c, "error: not to Planning", |m| matches!(m, DaemonMsg::Error { .. })).await else { unreachable!() };
@@ -235,23 +250,27 @@ fn planner_and_worker_run_as_card_agents() {
     });
 
     // The daemon goes away with the agents running: next time they are Interrupted, and
-    // starting the Worker again resumes its conversation.
+    // starting the Worker again resumes its conversation (which the fake CLI didn't save:
+    // written here as Claude Code would have, once it got its prompt).
+    let transcripts = claude_home.join("projects").join("app");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    std::fs::write(transcripts.join(format!("{worker_uuid}.jsonl")), "{}\n").unwrap();
     drop(daemon);
     let _daemon = start_daemon();
     rt.block_on(async {
         let mut c = connect().await;
         let view = open(&mut c, &repo).await;
         let card = view.cards.iter().find(|c| c.id == id).unwrap();
-        // The Planner was stopped when planning ended; the Worker was cut off.
+        // The Planner stopped when the card left Planning, the Worker when it left WiP.
         assert_eq!(card.agent(AgentRole::Planner).unwrap().status, AgentStatus::Done);
-        assert_eq!(card.agent(AgentRole::Worker).unwrap().status, AgentStatus::Interrupted);
+        assert_eq!(card.agent(AgentRole::Worker).unwrap().status, AgentStatus::Done);
         let before = calls(&log).len();
         assert_eq!(card.home_board, "review");
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 100, rows: 30 });
-        next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await;
-        // Work starts again: the card is back in Work in Progress by itself.
+        // The user starts the Worker on a card in Review: the card goes to its board first.
         let back = id.clone();
         next(&mut c, "card back in WiP", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == back && card.home_board == "wip")).await;
+        next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await;
         let resumed = wait_calls(&log, before + 1).await.remove(before);
         assert!(resumed.contains(&format!("--resume {worker_uuid}")) && !resumed.contains("brief.md"), "{resumed}");
     });

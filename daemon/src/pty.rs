@@ -18,6 +18,22 @@ pub struct Pty {
     pub pid: Option<u32>,
 }
 
+impl Pty {
+    /// Stops the program and everything it started (a CLI's tool shells and servers keep
+    /// running otherwise, and on Windows they hold the worktree folder). Off the event loop:
+    /// `taskkill /T` takes a moment.
+    pub fn stop(&mut self) {
+        let mut killer = self.killer.clone_killer();
+        let pid = self.pid;
+        let _ = std::thread::Builder::new().name("pty-stop".into()).spawn(move || {
+            if let Some(pid) = pid {
+                tasktrail_setup::dev::kill_tree(pid);
+            }
+            let _ = killer.kill();
+        });
+    }
+}
+
 pub fn spawn(
     cmd: CommandBuilder,
     rows: u16,

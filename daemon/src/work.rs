@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, BoardKind, CardStage, Linked, Workspace, WIP};
+use tasktrail_core::model::{now, AgentRole, BoardKind, CardStage, Linked, Workspace, WIP};
 use tasktrail_proto::{
     BranchList, CardId, ClientMsg, DaemonMsg, OpenTarget, ProjectId, SessionId, WorkChoice,
 };
@@ -23,9 +23,10 @@ const DEV_START_WAIT: Duration = Duration::from_secs(180);
 pub enum WorkEvent {
     Branches { client: ClientId, project: ProjectId, card: CardId, result: Result<BranchList, String> },
     RepoBranches { client: ClientId, project: ProjectId, result: Result<BranchList, String> },
-    Progress { client: ClientId, project: ProjectId, card: CardId, text: String },
+    /// `client`: who asked; `None`: TaskTrail did it by itself, and every window hears.
+    Progress { client: Option<ClientId>, project: ProjectId, card: CardId, text: String },
     Started {
-        client: ClientId,
+        client: Option<ClientId>,
         project: ProjectId,
         card: CardId,
         prefix: Option<String>,
@@ -121,7 +122,7 @@ impl Daemon {
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
             ClientMsg::OpenWorkspace { project, card, target } => self.open_workspace(client, &project, &card, target),
-            ClientMsg::RecreateWorktree { project, card } => self.remake(client, &project, &card, Remade::Missing),
+            ClientMsg::RecreateWorktree { project, card } => self.remake(Some(client), &project, &card, Remade::Missing),
             ClientMsg::RunChecks { project, card } => {
                 self.check_retries.remove(&format!("{project}/{card}"));
                 self.run_checks(Some(client), &project, &card, false)
@@ -273,7 +274,7 @@ impl Daemon {
             let _shell = tasktrail_core::proc::log_to(shell);
             let mut progress = |text: &str| {
                 let _ = events.blocking_send(Event::Work(WorkEvent::Progress {
-                    client,
+                    client: Some(client),
                     project: project.clone(),
                     card: card.clone(),
                     text: text.to_string(),
@@ -281,7 +282,7 @@ impl Daemon {
             };
             let result = make_workspace(&ctx, &choice, &destinations, &tasktrail_exe, worktree_card.as_ref(), &mut progress);
             let result = result.map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client, project, card, prefix, source, remade: None, stay, result }));
+            let _ = events.blocking_send(Event::Work(WorkEvent::Started { client: Some(client), project, card, prefix, source, remade: None, stay, result }));
         });
         Ok(())
     }
@@ -320,11 +321,12 @@ impl Daemon {
     /// Reopen: a merged card goes back to Work in Progress. Its worktree, removed after
     /// the first merge, is made again from the task branch; the fork point stays.
     pub(crate) fn reopen(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
-        self.remake(client, project, card, Remade::Reopen)
+        self.remake(Some(client), project, card, Remade::Reopen)
     }
 
-    /// Makes the card's worktree again from its branch (the fork point stays).
-    fn remake(&mut self, client: ClientId, project: &str, card: &str, why: Remade) -> Result<()> {
+    /// Makes the card's worktree again from its branch (the fork point stays). `client`:
+    /// who asked (`None`: an agent's start found the folder gone).
+    pub(crate) fn remake(&mut self, client: Option<ClientId>, project: &str, card: &str, why: Remade) -> Result<()> {
         let old = self.card_workspace(project, card)?;
         if !self.busy.insert(key(project, card)) {
             bail!("{card}'s workspace is already being made");
@@ -510,7 +512,7 @@ impl Daemon {
                 Err(message) => self.send(client, &DaemonMsg::Error { message }),
             },
             WorkEvent::Progress { client, project, card, text } => {
-                self.send(client, &DaemonMsg::WorkProgress { project, card, text })
+                self.tell(client, &DaemonMsg::WorkProgress { project, card, text })
             }
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
             WorkEvent::Started { client, project, card, prefix, source, remade, stay, result } => {
@@ -521,13 +523,21 @@ impl Daemon {
                 });
                 match outcome {
                     Ok(notes) => {
-                        self.send(client, &DaemonMsg::WorkDone { project: project.clone(), card: card.clone(), notes });
+                        self.tell(client, &DaemonMsg::WorkDone { project: project.clone(), card: card.clone(), notes });
                         // A clone's worktree is ready: Planning may start its Planner, there.
                         if stay {
                             self.created(&project, &card);
                         }
+                        // An agent that found the folder gone starts now.
+                        self.started_after_remake(&project, &card, Ok(()));
                     }
-                    Err(e) => self.send(client, &DaemonMsg::Error { message: format!("{e:#}") }),
+                    Err(e) => {
+                        let message = format!("{e:#}");
+                        if client.is_some() || !self.after_remake.contains_key(&key(&project, &card)) {
+                            self.tell(client, &DaemonMsg::Error { message: message.clone() });
+                        }
+                        self.started_after_remake(&project, &card, Err(format!("its worktree couldn't be made again: {message}")));
+                    }
                 }
             }
             WorkEvent::AutoStarted { project, card, prefix, source, result } => self.on_auto_workspace(project, card, prefix, source, result),
@@ -537,6 +547,14 @@ impl Daemon {
                     self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
                 }
             }
+        }
+    }
+
+    /// To the client that asked, or to every window when TaskTrail did it by itself.
+    fn tell(&mut self, client: Option<ClientId>, msg: &DaemonMsg) {
+        match client {
+            Some(client) => self.send(client, msg),
+            None => self.broadcast_ui(msg),
         }
     }
 
@@ -555,9 +573,13 @@ impl Daemon {
         );
         let mut meta = p.state.set_workspace(card, Some(ws), at)?;
         let mut moved = None;
+        let mut left = None;
         if meta.stage != CardStage::WorkInProgress && !stay {
             let (m, from) = p.state.move_card(card, WIP, None, at)?;
             meta = m;
+            if from != WIP {
+                left = p.state.board(&from).and_then(|b| AgentRole::of_kind(&b.kind));
+            }
             moved = Some(p.state.board(&from).map(|b| b.name.clone()).unwrap_or(from));
         }
         // A new branch's choices are offered first next time, and used by quick start.
@@ -593,7 +615,10 @@ impl Daemon {
         }
         self.notify(project, &msgs);
         if moved.is_some() {
-            self.hand_to_worker(project, card);
+            // The board it left keeps its agent no longer (PLAN.md 27): the Planner stops.
+            if let Some(role) = left {
+                self.leave_board(project, card, role);
+            }
             // Work in Progress may start its Worker by itself (PLAN.md, 23.1).
             self.arrived(project, card, WIP);
         }

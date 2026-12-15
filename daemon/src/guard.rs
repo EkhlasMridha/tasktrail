@@ -128,7 +128,7 @@ impl Daemon {
     pub(crate) fn stop_unchecked(&mut self, session: &SessionId, why: &str) {
         let Some(s) = self.sessions.get_mut(session) else { return };
         if let Some(pty) = s.pty.as_mut() {
-            let _ = pty.killer.kill();
+            pty.stop();
         }
         s.guard.on = false; // Said once.
         s.info.last_event = Some(format!("Stopped: {why}"));

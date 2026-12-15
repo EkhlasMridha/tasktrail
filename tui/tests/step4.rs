@@ -106,6 +106,8 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
     let fake = root.join("fake-claude.cmd");
     std::fs::write(&fake, "@echo off\r\n").unwrap();
     std::env::set_var("TASKTRAIL_CLAUDE", &fake);
+    // Claude Code's config (trust entries) stays in the test's folder, not in ~/.claude.json.
+    std::env::set_var("CLAUDE_CONFIG_DIR", root.join("claude-home"));
     std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");
 
     let tt = |args: &[&str]| {

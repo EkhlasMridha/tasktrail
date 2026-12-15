@@ -87,6 +87,8 @@ fn a_clone_gets_its_worktree_on_planning_and_the_originals_work_as_context() {
     std::env::set_var("TASKTRAIL_PORT_REGISTRY", root.join("port-blocks.txt"));
     std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", root.join("vivasync.json"));
     std::env::set_var("TASKTRAIL_CLAUDE", &fake);
+    // Claude Code's config (trust entries) stays in the test's folder, not in ~/.claude.json.
+    std::env::set_var("CLAUDE_CONFIG_DIR", root.join("claude-home"));
     std::env::set_var("TASKTRAIL_FAKE_LOG", &log);
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");

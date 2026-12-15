@@ -42,14 +42,6 @@ pub enum Effect {
     Quit,
 }
 
-/// What a new session runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NewSession {
-    Claude,
-    /// The user's shell, for trying the terminal without starting Claude.
-    Shell,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Screen {
     #[default]
@@ -110,9 +102,6 @@ pub enum Dialog {
     ConfirmAgentRemove { name: String },
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
-    /// Choosing the model of a card's agent.
-    /// `M`: the card's model, among its provider's (0 is the default).
-    PickModel { card: CardId, role: tasktrail_proto::AgentRole, provider: tasktrail_proto::Provider, options: Vec<String>, index: usize },
     /// Open the card's branch in other projects of the linked group (`A`).
     AlsoOpen { card: CardId, group: String, options: Vec<linked::AlsoOption>, index: usize },
     /// What cleaning up a card does (`D`); `blocked` stops it.
@@ -150,6 +139,9 @@ pub enum Dialog {
     CardAgents { card: CardId, index: usize },
     /// Stop the card's running agent (`Q`, ■ on its tile, `x` in its agents)?
     StopAgent { card: CardId, role: tasktrail_proto::AgentRole, session: SessionId },
+    /// Moving a card stops the agent of the board it leaves (PLAN.md 27): asked first while
+    /// that agent is working.
+    ConfirmMove { card: CardId, board: BoardId, index: Option<u32>, role: tasktrail_proto::AgentRole, to: String },
     /// A board event, new or changed (Settings → Board events, PLAN.md 26).
     MoveEvent(Box<board_events::MoveEventForm>),
     /// Removing a board event: asks first.
@@ -783,6 +775,34 @@ impl App {
         if needs_workspace {
             return self.open_work(card);
         }
+        // The agent of the board it leaves stops (PLAN.md 27): asked first while it works.
+        if let Some(role) = self.working_agent_leaving(&card, &board) {
+            let to = self.model().and_then(|m| m.boards.iter().find(|b| b.id == board)).map(|b| b.name.clone()).unwrap_or_else(|| board.clone());
+            self.dialog = Some(Dialog::ConfirmMove { card, board, index, role, to });
+            return vec![];
+        }
+        vec![Effect::Send(ClientMsg::MoveCard { project, card, board, index })]
+    }
+
+    /// The agent of the card's board, when it is working right now and the card would leave
+    /// that board for `board`.
+    fn working_agent_leaving(&self, card: &str, board: &str) -> Option<tasktrail_proto::AgentRole> {
+        let m = self.model()?;
+        let c = m.cards.get(card)?;
+        if c.home_board == board {
+            return None;
+        }
+        let role = m.boards.iter().find(|b| b.id == c.home_board).and_then(|b| tasktrail_proto::AgentRole::of_kind(&b.kind))?;
+        self.agent_sessions(card).iter().any(|s| s.role == Some(role) && s.status == tasktrail_proto::AgentStatus::Working).then_some(role)
+    }
+
+    fn on_key_confirm_move(&mut self, key: Key) -> Vec<Effect> {
+        let Some(Dialog::ConfirmMove { card, board, index, role, .. }) = self.dialog.take() else { return vec![] };
+        let Some(project) = self.project_id() else { return vec![] };
+        if !matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
+            return vec![];
+        }
+        self.message = Some(format!("The {} on {card} stops with the move (c resumes it once the card is back).", role.name()));
         vec![Effect::Send(ClientMsg::MoveCard { project, card, board, index })]
     }
 
@@ -837,7 +857,7 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpMwWrxovVREXCADTU!QY".contains(c) {
+        if !"cpwWrxovVREXCADTU!QY".contains(c) {
             return None;
         }
         let card = self.current_card()?;
@@ -846,7 +866,6 @@ impl App {
             'Q' => self.stop_key(card),
             'Y' => self.open_clone(card),
             'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
-            'M' => self.pick_model(card),
             'w' | 'W' | 'r' | 'x' | 'o' | 'v' | 'V' => self.on_key_workspace(key),
             'U' => self.open_log_work(card),
             'R' => self.open_resolver(card),
@@ -877,12 +896,6 @@ impl App {
             }
             // The dev server's output: `l` is "next column" on the board, so only here.
             KeyCode::Char('l') => return self.on_key_workspace(key),
-            KeyCode::Char('H') => {
-                if let Some(view) = &self.card {
-                    let id = view.id.clone();
-                    return self.open_sessions(id);
-                }
-            }
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Char('$') => {
                 if let Some(view) = &self.card {
@@ -985,9 +998,6 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Projects { .. })) {
             return self.on_key_projects(key);
         }
-        if matches!(self.dialog, Some(Dialog::PickModel { .. })) {
-            return self.on_key_model_dialog(key);
-        }
         if matches!(self.dialog, Some(Dialog::Agent(_))) {
             return self.on_key_agent_panel(key);
         }
@@ -1003,6 +1013,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::StopAgent { .. })) {
             return self.on_key_stop_agent(key);
         }
+        if matches!(self.dialog, Some(Dialog::ConfirmMove { .. })) {
+            return self.on_key_confirm_move(key);
+        }
         if matches!(self.dialog, Some(Dialog::MoveEvent(_))) {
             return self.on_key_move_event(key);
         }
@@ -1017,7 +1030,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::PickModel { .. } | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
+            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1203,8 +1216,8 @@ impl App {
                 }
                 None => vec![],
             },
-            KeyCode::Char('n') => self.start(NewSession::Claude),
-            KeyCode::Char('t') => self.start(NewSession::Shell),
+            // Agents run on cards, under their rules (PLAN.md 27): only a shell starts here.
+            KeyCode::Char('t') => self.start_shell(),
             KeyCode::Char('x') => match self.selected_session() {
                 Some(s) => vec![Effect::Send(ClientMsg::KillSession { session: s.id.clone() })],
                 None => vec![],
@@ -1271,17 +1284,14 @@ impl App {
         ]
     }
 
-    fn start(&mut self, kind: NewSession) -> Vec<Effect> {
+    /// The user's shell in the project's folder.
+    fn start_shell(&mut self) -> Vec<Effect> {
         let (cols, rows) = self.term_area;
-        let (cmd, title) = match kind {
-            NewSession::Claude => (None, "Claude".to_string()),
-            NewSession::Shell => (Some(vec![default_shell()]), "Shell".to_string()),
-        };
         let n = self.project_sessions().len() + 1;
         vec![Effect::Send(ClientMsg::StartSession {
-            cmd,
+            cmd: Some(vec![default_shell()]),
             cwd: self.path.clone(),
-            title: format!("{title} {n}"),
+            title: format!("Shell {n}"),
             cols: cols.max(20),
             rows: rows.max(5),
             project: self.project_id(),
@@ -1324,7 +1334,7 @@ impl App {
             Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
             Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
             Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · x stop it · H every session · Esc close",
-            Some(Dialog::StopAgent { .. }) => return "y yes · any other key no",
+            Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. }) => return "y yes · any other key no",
             Some(Dialog::ConfirmMoveEventRemove { .. }) => return "y remove · any other key keeps it",
             Some(Dialog::MoveEvent(_)) => return "↑↓ field · ←→ choose (Space too) · Enter save · Esc cancel",
             Some(Dialog::SessionLog { n: 0, .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc close",
@@ -1332,7 +1342,6 @@ impl App {
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
-            Some(Dialog::PickModel { .. }) => return "↑↓ choose · Enter use it (and make it the default) · Esc cancel",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
             Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
@@ -1372,8 +1381,8 @@ impl App {
         }
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
-            Screen::Sessions => "↑↓ select · Enter open · n Claude · t shell · x stop · P projects · Esc board · q quit",
-            Screen::Card => "p prompt · c agent · M model · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · H sessions · ? all keys · Esc back",
+            Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
+            Screen::Card => "p prompt · c agent · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
@@ -1423,17 +1432,16 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Agents", &[
         ("$", "the card's shell log: every git, merge and worktree command TaskTrail ran for it, with its output"),
         ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
-        ("c", "the card's agents, running ones first: Enter opens one (a stopped one resumes its session), n runs one from the Run agent panel (provider: Claude, opencode or Codex; model; prompt), x stops one"),
+        ("c", "the card's agents, running ones first: Enter opens one (a stopped one resumes its session), n runs one from the Run agent panel (provider: Claude, opencode or Codex; model; prompt), x stops one, H lists every earlier run (Enter shows its output, c goes back to it: that CLI, model and session). An agent works only on its own board: running one for another board moves the card there first"),
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
-        ("M", "the model of the card's agent, from its provider's list; it becomes that provider's default for the role"),
         ("!", "the card's priority: normal → high (▲) → low (▼); Workers waiting for a slot start by priority, then first come"),
         ("Workers at once", "Settings (all projects) sets how many Workers run at once (default 3); another waits on its card as queued, and an idle Worker nobody looks at closes after a minute to make room (c then Enter resumes it); Enter on a queued Worker in c takes it out of the queue"),
-        ("Review", "a Worker that finishes moves its card from Work in Progress to Review; prompting or starting it again moves it back"),
+        ("One board each", "the Planner works on Planning, the Worker on Work in Progress, the Reviewer on Review, your agents on their columns; a card leaving a board stops that board's agent (asked first while it works; c resumes it once the card is back)"),
+        ("Review", "the Worker says it is done: the checks run on Work in Progress, and when they pass the card moves to Review; a turn that ends without done waits for you (◆)"),
         ("◌ / ⚠ on a card", "starting: the agent runs but hasn't shown work yet; no activity: it didn't start or went quiet (c opens it)"),
-        ("V", "run the project's checks in the worktree (they also run when the Worker finishes; a failure goes back to it)"),
+        ("V", "run the project's checks in the worktree (they also run when the Worker says it is done; a failure goes back to it)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
-        ("L  (card view)", "Commit & log: the project's log action (/commit-log <task id>) in its own session on sonnet; it also runs by itself after a Worker turn that passes the checks"),
-        ("H  (card view)", "the card's agent sessions, every run kept: Enter shows one's output, c goes back to it (that CLI, model and session)"),
+        ("L  (card view)", "Commit & log: the project's log action (/commit-log <task id>) in its own session on sonnet; it also runs by itself when the Worker is done and the checks pass"),
         ("tasktrail team", "what agents run to see the others on their card: boards, jobs, rules, sessions, plan and commits (not sent with prompts)"),
         ("Ctrl+]", "leave an agent's terminal"),
     ]),
@@ -1661,10 +1669,7 @@ pub(crate) mod tests {
         with_workspace(&mut app, &mut p, &a);
         assert!(matches!(sent(&app.on_key(key('r')))[..], [ClientMsg::RunDev { card, .. }] if *card == a));
         assert!(matches!(sent(&app.on_key(key('x')))[..], [ClientMsg::StopDev { .. }]));
-        // M: the model list of the card's agent; C: an open merge, which it has none of.
-        app.on_key(key('M'));
-        assert!(matches!(app.dialog, Some(Dialog::PickModel { .. }) | Some(Dialog::Agent(_))), "{:?}", app.dialog);
-        app.dialog = None;
+        // C: an open merge, which it has none of.
         assert!(app.on_key(key('C')).is_empty());
         assert!(app.message.as_deref().is_some_and(|m| m.contains("no open merge")), "{:?}", app.message);
         // Ctrl+R is not r.

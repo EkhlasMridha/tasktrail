@@ -50,6 +50,39 @@ pub(crate) fn new_session_id(provider: Provider) -> String {
     }
 }
 
+/// Whether the CLI has a conversation to resume under `session_id`. Claude Code saves one
+/// only once it gets a prompt: an agent that stopped before (at a trust question, say) left
+/// nothing, and `--resume` then fails with "No conversation found". The other CLIs are
+/// taken at their word.
+pub(crate) fn can_resume(provider: Provider, session_id: &str) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    match provider {
+        Provider::Claude => claude_transcript_exists(&claude_home(), session_id),
+        Provider::Opencode | Provider::Codex => true,
+    }
+}
+
+/// Claude Code's folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
+fn claude_home() -> PathBuf {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => {
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
+            PathBuf::from(home).join(".claude")
+        }
+    }
+}
+
+/// `<id>.jsonl` in any of Claude Code's project folders (one per working folder).
+fn claude_transcript_exists(claude: &Path, session_id: &str) -> bool {
+    let file = format!("{session_id}.jsonl");
+    std::fs::read_dir(claude.join("projects"))
+        .map(|dirs| dirs.flatten().any(|d| d.path().join(&file).is_file()))
+        .unwrap_or(false)
+}
+
 /// The command for a card agent's session `session` (TaskTrail's id, for the hooks).
 pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuilder> {
     let argv = argv(launch.provider);
@@ -65,10 +98,13 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
         _ => launch.clone(),
     };
     write_guard(launch, session)?;
-    if let (Provider::Claude, Some(dir)) = (launch.provider, &launch.workdir) {
-        // A failure here only means the CLI asks the user once; it must not stop the agent.
-        if let Err(e) = trust_claude_folder(dir) {
-            tracing::warn!("could not pre-trust {}: {e:#}", dir.display());
+    if let (Provider::Claude, Some(_)) = (launch.provider, &launch.workdir) {
+        // Its working folder and the card folder it is given (`--add-dir`): Claude Code asks
+        // "do you trust this folder?" for each one it hasn't seen. A failure here only means
+        // the CLI asks the user once; it must not stop the agent.
+        let dirs: Vec<&Path> = launch.workdir.iter().chain(launch.add_dir.iter()).map(PathBuf::as_path).collect();
+        if let Err(e) = trust_claude_folders(&dirs) {
+            tracing::warn!("could not pre-trust {dirs:?}: {e:#}");
         }
     }
     if launch.guard.is_some() {
@@ -96,25 +132,52 @@ fn codex_trust(dir: &Path) -> String {
     format!("projects.\"{key}\".trust_level=\"trusted\"")
 }
 
-/// Marks the folder trusted in Claude Code's `~/.claude.json`, once, so a new worktree
-/// doesn't stop at the trust question. Changes nothing but that folder's entry.
-fn trust_claude_folder(dir: &Path) -> Result<()> {
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).context("no home folder")?;
-    let path = PathBuf::from(home).join(".claude.json");
+/// Claude Code's own config file: `.claude.json` in `CLAUDE_CONFIG_DIR` when that is set,
+/// else in the home folder.
+fn claude_config_file() -> Result<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join(".claude.json")),
+        _ => {
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).context("no home folder")?;
+            Ok(PathBuf::from(home).join(".claude.json"))
+        }
+    }
+}
+
+/// Marks the folders trusted in Claude Code's config (`claude_config_file`), once, so an
+/// agent doesn't stop at the trust question for a new worktree or card folder. Changes
+/// nothing but those folders' entries, and writes only when one wasn't trusted yet.
+fn trust_claude_folders(dirs: &[&Path]) -> Result<()> {
+    let path = claude_config_file()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("making {}", parent.display()))?;
+    }
     let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
         Ok(text) => serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    let key = trust_key(dir);
-    let projects = root.as_object_mut().context("not an object")?.entry("projects").or_insert_with(|| json!({}));
-    let entry = projects.as_object_mut().context("projects is not an object")?.entry(key).or_insert_with(|| json!({}));
-    let entry = entry.as_object_mut().context("project entry is not an object")?;
-    if entry.get("hasTrustDialogAccepted") == Some(&json!(true)) {
-        return Ok(());
+    if trust_in(&mut root, dirs)? {
+        tasktrail_core::store::write_atomic(&path, &serde_json::to_vec_pretty(&root)?)?;
     }
-    entry.insert("hasTrustDialogAccepted".into(), json!(true));
-    tasktrail_core::store::write_atomic(&path, &serde_json::to_vec_pretty(&root)?)
+    Ok(())
+}
+
+/// Sets `hasTrustDialogAccepted` on each folder's entry in Claude Code's config; true when
+/// something changed.
+fn trust_in(root: &mut serde_json::Value, dirs: &[&Path]) -> Result<bool> {
+    let projects = root.as_object_mut().context("not an object")?.entry("projects").or_insert_with(|| json!({}));
+    let projects = projects.as_object_mut().context("projects is not an object")?;
+    let mut changed = false;
+    for dir in dirs {
+        let entry = projects.entry(trust_key(dir)).or_insert_with(|| json!({}));
+        let entry = entry.as_object_mut().context("project entry is not an object")?;
+        if entry.get("hasTrustDialogAccepted") != Some(&json!(true)) {
+            entry.insert("hasTrustDialogAccepted".into(), json!(true));
+            changed = true;
+        }
+    }
+    Ok(changed)
 }
 
 /// Writes what `tasktrail hook` needs to check this agent's calls, or takes away what an
@@ -355,6 +418,20 @@ mod tests {
     }
 
     #[test]
+    fn claude_resumes_only_a_saved_conversation() {
+        let claude = std::env::temp_dir().join(format!("tasktrail-claude-home-{}", std::process::id()));
+        let project = claude.join("projects").join("D--work-TT-1");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("saved.jsonl"), "{}").unwrap();
+        assert!(claude_transcript_exists(&claude, "saved"));
+        assert!(!claude_transcript_exists(&claude, "never-prompted"), "no transcript: nothing to resume");
+        assert!(!claude_transcript_exists(&claude.join("nowhere"), "saved"));
+        assert!(!can_resume(Provider::Claude, ""));
+        assert!(can_resume(Provider::Codex, "id"));
+        let _ = std::fs::remove_dir_all(&claude);
+    }
+
+    #[test]
     fn codex_args_resume_by_its_own_id() {
         let a = strings(args(&launch(Provider::Codex, false), "s1").unwrap());
         assert!(!a.contains(&"resume".to_string()));
@@ -366,4 +443,13 @@ mod tests {
         assert_ne!(a.last().map(String::as_str), Some("do it & more"));
     }
 
+    #[test]
+    fn claude_trust_covers_the_worktree_and_the_card_folder() {
+        let mut root = json!({ "projects": { "C:/work/TT-1": { "hasTrustDialogAccepted": true, "keep": 1 } }, "other": 2 });
+        let dirs = [Path::new("C:/work/TT-1"), Path::new(r"C:\cards\TT-1\")];
+        assert!(trust_in(&mut root, &dirs).unwrap(), "the card folder was new");
+        assert_eq!(root["projects"]["C:/cards/TT-1"]["hasTrustDialogAccepted"], json!(true));
+        assert_eq!((root["projects"]["C:/work/TT-1"]["keep"].clone(), root["other"].clone()), (json!(1), json!(2)), "nothing else changes");
+        assert!(!trust_in(&mut root, &dirs).unwrap(), "trusted already: nothing to write");
+    }
 }

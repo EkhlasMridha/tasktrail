@@ -116,6 +116,8 @@ fn vivaos_adapter() {
     std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", &config);
     std::env::set_var("TASKTRAIL_VIVASYNC", &viva);
     std::env::set_var("TASKTRAIL_CLAUDE", &claude);
+    // Claude Code's config (trust entries) stays in the test's folder, not in ~/.claude.json.
+    std::env::set_var("CLAUDE_CONFIG_DIR", root.join("claude-home"));
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");
     std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");

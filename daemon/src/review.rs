@@ -1,4 +1,4 @@
-//! The Reviewer (PLAN.md, 23.1): when the Worker's turn ends and the checks pass, the
+//! The Reviewer (PLAN.md, 23.1): when the Worker says it is done and the checks pass, the
 //! Reviewer reviews the card's commits against the plan and the story, runs the tests,
 //! writes `review.md`, and approves the card (on to Ready to merge) or sends it back to
 //! the Worker with its findings, a few rounds at most.
