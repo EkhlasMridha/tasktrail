@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use anyhow::{Context, Result};
 use tasktrail_core::model::{now, BoardKind, ProjectMeta, TimelineEvent};
 use tasktrail_core::project::ProjectState;
-use tasktrail_core::{profiles, repo};
-use tasktrail_proto::{ClientMsg, DaemonMsg, ProfileInfo, ProjectId, ProjectView};
+use tasktrail_core::repo;
+use tasktrail_proto::{ClientMsg, DaemonMsg, ProjectId, ProjectView};
 use tracing::{info, warn};
 
 use crate::state::{ClientId, Daemon, Event};
@@ -33,15 +33,14 @@ impl Daemon {
     pub(crate) fn on_project_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::OpenProject { path } => {
-                self.find_project(client, path, None);
+                self.find_project(client, path, false);
                 Ok(())
             }
-            ClientMsg::InitProject { path, profile } => {
-                self.find_project(client, path, Some(profile));
+            ClientMsg::InitProject { path } => {
+                self.find_project(client, path, true);
                 Ok(())
             }
             ClientMsg::SetProjectSettings { project, settings } => self.set_settings(client, &project, *settings),
-            ClientMsg::ApplyProfile { project, profile } => self.apply_profile(&project, &profile),
             ClientMsg::GetConfig => self.send_config(Some(client)),
             ClientMsg::SetGlobalSettings { mut settings } => {
                 let folder = settings.data_folder.take();
@@ -167,8 +166,8 @@ impl Daemon {
     }
 
     /// Looks up the repo of `path` (git, disk) on a blocking thread. `init` is set for
-    /// `tasktrail init`, with the profile a new project starts from.
-    fn find_project(&mut self, client: ClientId, path: String, init: Option<Option<String>>) {
+    /// `tasktrail init`.
+    fn find_project(&mut self, client: ClientId, path: String, init: bool) {
         let store = self.store.clone();
         let events = self.events.clone();
         let loaded: HashSet<ProjectId> = self.projects.keys().cloned().collect();
@@ -183,20 +182,14 @@ impl Daemon {
                         store.load(&info.id)
                     };
                     match state {
-                        Ok(state) if init.is_some() => Found::Initialized { state: Box::new(state), created: false },
+                        Ok(state) if init => Found::Initialized { state: Box::new(state), created: false },
                         Ok(state) => Found::Project(Box::new(state)),
                         Err(e) => Found::Failed(format!("{e:#}")),
                     }
                 }
-                Ok(info) if init.is_some() => {
-                    let mut state = ProjectState::new(meta_of(&info));
-                    let profile = init.flatten().map(|name| profiles::find(store.data_dir(), &name));
-                    let applied = match profile {
-                        Some(Ok(p)) => state.apply_profile(&p).map(|_| ()),
-                        Some(Err(e)) => Err(e),
-                        None => Ok(()),
-                    };
-                    match applied.and_then(|()| store.create(&state)) {
+                Ok(info) if init => {
+                    let state = ProjectState::new(meta_of(&info));
+                    match store.create(&state) {
                         Ok(()) => Found::Initialized { state: Box::new(state), created: true },
                         Err(e) => Found::Failed(format!("{e:#}")),
                     }
@@ -453,23 +446,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn apply_profile(&mut self, project: &str, name: &str) -> Result<()> {
-        let store = self.store.clone();
-        let profile = profiles::find(store.data_dir(), name)?;
-        let p = self.project_mut(project)?;
-        let added = p.state.apply_profile(&profile)?;
-        store.save_meta(&p.state.meta)?;
-        store.save_boards(&p.state)?;
-        info!(project, profile = name, boards = added.len(), "profile applied");
-        let (meta, boards) = (p.state.meta.clone(), p.state.boards.clone());
-        self.notify(project, &[
-            DaemonMsg::ProjectChanged { project: meta },
-            DaemonMsg::BoardsChanged { project: project.into(), boards },
-        ]);
-        Ok(())
-    }
-
-    /// Sends global settings, groups and profiles to one client, or to every window
+    /// Sends global settings and groups to one client, or to every window
     /// after a change.
     /// The data folder chosen in the settings, for the next daemon start; empty: the
     /// default. The data moves there then (`paths::pin_data_dir`).
@@ -502,10 +479,6 @@ impl Daemon {
         let msg = DaemonMsg::Config {
             settings,
             groups: self.store.groups()?,
-            profiles: profiles::all(self.store.data_dir())
-                .into_iter()
-                .map(|p| ProfileInfo { name: p.name, description: p.description })
-                .collect(),
         };
         match to {
             Some(c) => self.send(c, &msg),
@@ -552,7 +525,6 @@ fn meta_of(info: &repo::RepoInfo) -> ProjectMeta {
         repo_path: info.primary.display().to_string(),
         origin: info.origin.clone(),
         created_at: now(),
-        profile: None,
         settings: Default::default(),
         last_prefix: None,
         last_source: None,

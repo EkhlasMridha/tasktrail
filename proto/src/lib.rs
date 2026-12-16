@@ -76,7 +76,7 @@ pub enum ClientMsg {
     /// Open the project of the repo `path` is in; the client then gets its changes.
     OpenProject { path: String },
     /// `tasktrail init`: register the repo `path` is in as a project.
-    InitProject { path: String, profile: Option<String> },
+    InitProject { path: String },
     CloseProject { project: ProjectId },
     /// Every registered project, to switch to another (answered with Projects).
     ListProjects,
@@ -98,11 +98,9 @@ pub enum ClientMsg {
     /// Change the project's shown name (its id stays).
     RenameProject { project: ProjectId, name: String },
 
-    // --- settings, profiles, groups (build step 3) ---
+    // --- settings, groups (build step 3) ---
     SetProjectSettings { project: ProjectId, settings: Box<ProjectSettings> },
-    /// Take a profile's settings and add its missing destination boards.
-    ApplyProfile { project: ProjectId, profile: String },
-    /// Global settings, linked groups and the profiles there are.
+    /// Global settings and linked groups.
     GetConfig,
     SetGlobalSettings { settings: Box<GlobalSettings> },
     /// Replace the linked groups (checked before saving).
@@ -292,7 +290,7 @@ pub enum DaemonMsg {
     /// The agents' rules (answer to GetRules, and to every window after a change).
     Rules(Box<RulesView>),
     /// Sent on GetConfig, and to every window when global settings or groups change.
-    Config { settings: GlobalSettings, groups: Groups, profiles: Vec<ProfileInfo> },
+    Config { settings: GlobalSettings, groups: Groups },
     CardChanged { project: ProjectId, card: CardMeta },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
@@ -357,12 +355,6 @@ pub enum WorkChoice {
 pub enum OpenTarget {
     Browser,
     Editor,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProfileInfo {
-    pub name: String,
-    pub description: String,
 }
 
 /// A registered project, as the project switcher lists it.

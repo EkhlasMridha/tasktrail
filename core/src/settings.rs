@@ -1,7 +1,7 @@
 //! Settings (PLAN.md, Step 11): nothing project-specific is built in, it all comes from here.
 //!
-//! - [`ProjectSettings`] live in each project's `project.json`; a new project starts from a
-//!   profile (`profiles`) or from these defaults.
+//! - [`ProjectSettings`] live in each project's `project.json`; a new project starts from
+//!   these defaults.
 //! - [`GlobalSettings`] live in `data\config.json`.
 //!
 //! Every field has a default, so older or hand-written files with missing keys still load.
@@ -350,8 +350,6 @@ pub struct GlobalSettings {
     pub codex: ProviderModels,
     /// "Open in editor": `{path}` is replaced.
     pub editor: String,
-    /// Opens a new terminal window; the command to run is appended.
-    pub terminal: String,
     pub ports: PortDefaults,
     /// The port block registry shared with Worktrunk's script; empty means
     /// `%APPDATA%\worktrunk\port-blocks.txt`.
@@ -539,7 +537,6 @@ impl Default for GlobalSettings {
             opencode: ProviderModels::default(),
             codex: ProviderModels::default(),
             editor: "code -n {path}".into(),
-            terminal: "wt.exe -w new --".into(),
             ports: PortDefaults::default(),
             port_registry: None,
             integrations: Integrations::default(),

@@ -1,10 +1,10 @@
 //! The settings screen's keys and dialogs: this project's settings, global settings,
-//! profiles and linked groups (PLAN.md, Steps 10 and 11).
+//! and linked groups (PLAN.md, Steps 10 and 11).
 
 use serde_json::Value;
 use tasktrail_proto::{ClientMsg, GlobalSettings, ProjectSettings};
 
-use super::{App, Dialog, Effect, InputPurpose, ProjectStatus, Screen};
+use super::{App, Dialog, Effect, InputPurpose, Screen};
 use crate::keys::{Key, KeyCode};
 use crate::settings::{self, FieldDef, GroupRow, Kind, Tab, GLOBAL_FIELDS, PROJECT_FIELDS};
 use crate::text::TextInput;
@@ -98,10 +98,6 @@ impl App {
     }
 
     fn on_key_fields(&mut self, tab: Tab, key: Key) -> Vec<Effect> {
-        if tab == Tab::Project && key.code == KeyCode::Char('p') {
-            self.dialog = Some(Dialog::PickProfile { index: 0, for_init: false });
-            return vec![];
-        }
         if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
             return vec![];
         }
@@ -226,36 +222,6 @@ impl App {
                     self.dialog = Some(Dialog::Input { purpose, title, input });
                 }
             },
-            Dialog::PickProfile { index, for_init } => {
-                let count = self.config.as_ref().map_or(0, |c| c.profiles.len());
-                match key.code {
-                    KeyCode::Esc => {}
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        self.dialog = Some(Dialog::PickProfile { index: index.saturating_sub(1), for_init })
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        self.dialog = Some(Dialog::PickProfile { index: (index + 1).min(count.saturating_sub(1)), for_init })
-                    }
-                    KeyCode::Enter => {
-                        let Some(name) = self.config.as_ref().and_then(|c| c.profiles.get(index)).map(|p| p.name.clone()) else {
-                            self.dialog = Some(Dialog::PickProfile { index, for_init });
-                            return vec![];
-                        };
-                        let msg = if for_init {
-                            match (&self.project, &self.path) {
-                                (ProjectStatus::Missing { .. }, Some(path)) => {
-                                    Some(ClientMsg::InitProject { path: path.clone(), profile: Some(name) })
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            self.project_id().map(|project| ClientMsg::ApplyProfile { project, profile: name })
-                        };
-                        return msg.map(|m| vec![Effect::Send(m)]).unwrap_or_default();
-                    }
-                    _ => self.dialog = Some(Dialog::PickProfile { index, for_init }),
-                }
-            }
             Dialog::ConfirmGroupRemove { group, project } => {
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
                     return self.change_groups(|g, _| match &project {
@@ -313,7 +279,7 @@ impl App {
 mod tests {
     use super::super::tests::open_app;
     use super::*;
-    use tasktrail_proto::{DaemonMsg, ProfileInfo};
+    use tasktrail_proto::DaemonMsg;
 
     fn sent(effects: &[Effect]) -> Vec<&ClientMsg> {
         effects.iter().filter_map(|e| if let Effect::Send(m) = e { Some(m) } else { None }).collect()
@@ -323,10 +289,6 @@ mod tests {
         app.on_daemon(DaemonMsg::Config {
             settings: GlobalSettings::default(),
             groups: Default::default(),
-            profiles: vec![
-                ProfileInfo { name: "default".into(), description: String::new() },
-                ProfileInfo { name: "financfy".into(), description: String::new() },
-            ],
         });
     }
 
@@ -365,12 +327,6 @@ mod tests {
         typing(&mut app, "TAG ");
         assert!(press(&mut app, KeyCode::Enter).is_empty());
         assert!(app.message.as_deref().unwrap().contains("{id}"));
-
-        // Applying a profile.
-        press(&mut app, KeyCode::Char('p'));
-        press(&mut app, KeyCode::Down);
-        let effects = press(&mut app, KeyCode::Enter);
-        assert!(matches!(sent(&effects)[..], [ClientMsg::ApplyProfile { profile, .. }] if profile == "financfy"));
     }
 
     #[test]
@@ -386,7 +342,7 @@ mod tests {
         let effects = press(&mut app, KeyCode::Enter);
         let [ClientMsg::SetGroups { groups }] = sent(&effects)[..] else { panic!() };
         let groups = groups.clone();
-        app.on_daemon(DaemonMsg::Config { settings: GlobalSettings::default(), groups, profiles: vec![] });
+        app.on_daemon(DaemonMsg::Config { settings: GlobalSettings::default(), groups });
 
         press(&mut app, KeyCode::Char('+'));
         let effects = press(&mut app, KeyCode::Enter);
@@ -395,19 +351,15 @@ mod tests {
         assert_eq!(shop.parent, "repo");
         assert_eq!(shop.repos.get("repo").unwrap().slot, Some(0));
         let groups = groups.clone();
-        app.on_daemon(DaemonMsg::Config { settings: GlobalSettings::default(), groups, profiles: vec![] });
+        app.on_daemon(DaemonMsg::Config { settings: GlobalSettings::default(), groups });
         assert!(matches!(&app.group_rows()[1], GroupRow::Project { this_repo: true, mother: true, .. }));
     }
 
     #[test]
-    fn init_asks_for_a_profile() {
+    fn init_sets_the_repo_up_at_once() {
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::NoProject { path: "/r".into(), repo_root: Some("/r".into()), reason: "x".into() });
         let effects = press(&mut app, KeyCode::Char('i'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig]));
-        config(&mut app);
-        press(&mut app, KeyCode::Down);
-        let effects = press(&mut app, KeyCode::Enter);
-        assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { profile: Some(p), .. }] if p == "financfy"));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { .. }]));
     }
 }

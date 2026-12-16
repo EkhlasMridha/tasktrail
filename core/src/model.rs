@@ -23,9 +23,6 @@ pub struct ProjectMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
     pub created_at: u64,
-    /// The profile the settings came from, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
     #[serde(default)]
     pub settings: crate::settings::ProjectSettings,
     /// The branch prefix picked last, offered first next time.

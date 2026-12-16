@@ -1058,7 +1058,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,

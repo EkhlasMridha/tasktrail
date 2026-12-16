@@ -1,4 +1,4 @@
-//! `tasktrail config ...`: settings, profiles and linked groups from the shell (PLAN.md,
+//! `tasktrail config ...`: settings and linked groups from the shell (PLAN.md,
 //! Steps 10 and 11). Every change goes through the daemon, which checks it and saves it.
 
 use anyhow::{bail, Context, Result};
@@ -6,20 +6,19 @@ use serde_json::Value;
 use tasktrail_client::conn::{self, Connected};
 use tasktrail_core::groups::{remote_name, GroupRepo, Groups};
 use tasktrail_core::settings::PortDefaults;
-use tasktrail_proto::{ClientKind, ClientMsg, DaemonMsg, GlobalSettings, ProfileInfo, ProjectSettings};
+use tasktrail_proto::{ClientKind, ClientMsg, DaemonMsg, GlobalSettings, ProjectSettings};
 
 use crate::project::{open, wait};
 
 struct Config {
     settings: GlobalSettings,
     groups: Groups,
-    profiles: Vec<ProfileInfo>,
 }
 
 async fn get_config(c: &mut Connected) -> Result<Config> {
     c.link.send(ClientMsg::GetConfig);
     wait(c, |m| match m {
-        DaemonMsg::Config { settings, groups, profiles } => Some(Config { settings, groups, profiles }),
+        DaemonMsg::Config { settings, groups } => Some(Config { settings, groups }),
         _ => None,
     })
     .await
@@ -37,8 +36,7 @@ pub fn show() -> Result<()> {
         let mut c = connect().await?;
         let config = get_config(&mut c).await?;
         if let Ok((_c, view)) = open().await {
-            let from = view.meta.profile.as_deref().unwrap_or("defaults");
-            println!("# {} ({}), from {from}", view.meta.name, view.meta.id);
+            println!("# {} ({})", view.meta.name, view.meta.id);
             println!("{}", serde_json::to_string_pretty(&view.meta.settings)?);
             println!();
         }
@@ -93,28 +91,6 @@ fn check(problems: Vec<String>) -> Result<()> {
     } else {
         bail!("not saved: {}", problems.join("; "))
     }
-}
-
-// --- profiles --------------------------------------------------------------------------
-
-pub fn profile_list() -> Result<()> {
-    crate::runtime()?.block_on(async {
-        let mut c = connect().await?;
-        for p in get_config(&mut c).await?.profiles {
-            println!("{:<14} {}", p.name, p.description);
-        }
-        Ok(())
-    })
-}
-
-pub fn profile_apply(name: &str) -> Result<()> {
-    crate::runtime()?.block_on(async {
-        let (mut c, view) = open().await?;
-        c.link.send(ClientMsg::ApplyProfile { project: view.meta.id.clone(), profile: name.into() });
-        wait(&mut c, |m| matches!(m, DaemonMsg::ProjectChanged { .. }).then_some(())).await?;
-        println!("{} now uses the {name} profile's settings; its destination boards were added.", view.meta.name);
-        Ok(())
-    })
 }
 
 // --- linked groups ---------------------------------------------------------------------

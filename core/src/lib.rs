@@ -7,7 +7,6 @@ pub mod naming;
 pub mod paths;
 pub mod permissions;
 pub mod proc;
-pub mod profiles;
 pub mod project;
 pub mod repo;
 pub mod rules;

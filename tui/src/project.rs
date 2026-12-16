@@ -31,28 +31,20 @@ pub(crate) async fn wait<T>(c: &mut Connected, mut pick: impl FnMut(DaemonMsg) -
     .context("the daemon did not answer")?
 }
 
-pub fn init(profile: Option<String>) -> Result<()> {
+pub fn init() -> Result<()> {
     let path = cwd()?;
     crate::runtime()?.block_on(async {
         let mut c = conn::connect(ClientKind::Tool, "init", true).await?;
-        c.link.send(ClientMsg::InitProject { path: path.clone(), profile: profile.clone() });
+        c.link.send(ClientMsg::InitProject { path: path.clone() });
         wait(&mut c, |m| match m {
             DaemonMsg::ProjectInitialized { project, created } => {
                 if created {
                     println!("{} is now a TaskTrail project ({}).", project.name, project.id);
-                    match &project.profile {
-                        Some(p) => println!("Settings and destination boards come from the {p} profile."),
-                        None => {
-                            println!("Boards: Planning, Work in Progress. Add a destination branch with");
-                            println!("  tasktrail board add <branch> --stage dev|staging|production|other");
-                        }
-                    }
+                    println!("Boards: Planning, Work in Progress. Add a destination branch with");
+                    println!("  tasktrail board add <branch> --stage dev|staging|production|other");
                     println!("Change settings with `tasktrail config ...` or s in the app.");
                 } else {
                     println!("{} is already a TaskTrail project ({}).", project.name, project.id);
-                    if profile.is_some() {
-                        println!("Its settings were kept; apply a profile with `tasktrail config profile apply <name>`.");
-                    }
                 }
                 Some(Ok(()))
             }

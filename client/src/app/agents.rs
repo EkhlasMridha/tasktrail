@@ -613,7 +613,7 @@ mod tests {
             default_story: default_story.map(str::to_string),
             ..Default::default()
         };
-        app.on_daemon(tasktrail_proto::DaemonMsg::Config { settings, groups: Default::default(), profiles: vec![] });
+        app.on_daemon(tasktrail_proto::DaemonMsg::Config { settings, groups: Default::default() });
     }
 
     fn panel(app: &App) -> &AgentForm {

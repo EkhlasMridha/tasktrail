@@ -156,7 +156,7 @@ mod tests {
         g.repos.insert("api".into(), GroupRepo { paths: vec!["/api".into()], ..Default::default() });
         let mut groups = Groups::default();
         groups.insert("fin".into(), g);
-        app.config = Some(ConfigView { settings: Default::default(), groups, profiles: vec![] });
+        app.config = Some(ConfigView { settings: Default::default(), groups });
         app.on_key(Key::plain(KeyCode::Char('A')));
         let Some(Dialog::AlsoOpen { options, .. }) = &app.dialog else { panic!("{:?}", app.dialog) };
         assert_eq!(options.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["inventory", "api"]);

@@ -204,23 +204,6 @@ impl ProjectState {
         Ok(())
     }
 
-    /// Takes a profile's settings and adds the destination boards it names that are
-    /// missing. Boards already there, and their cards, are kept.
-    pub fn apply_profile(&mut self, profile: &crate::profiles::Profile) -> Result<Vec<BoardId>> {
-        // The board events stay: they name this project's boards (PLAN.md 26).
-        let mut settings = profile.settings.clone();
-        settings.move_events = self.meta.settings.move_events.clone();
-        self.set_settings(settings)?;
-        self.meta.profile = Some(profile.name.clone());
-        let mut added = Vec::new();
-        for d in &profile.destinations {
-            if self.board(&Board::destination_id(&d.branch)).is_none() {
-                added.push(self.add_destination(&d.branch, d.stage)?);
-            }
-        }
-        Ok(added)
-    }
-
     /// Renames the project. Only the shown name changes: the id (and so the data folder)
     /// stays, since it comes from the repo's `origin`.
     pub fn rename(&mut self, name: &str) -> Result<()> {
@@ -484,7 +467,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -616,14 +598,8 @@ mod tests {
     }
 
     #[test]
-    fn profiles_set_settings_and_add_boards() {
+    fn settings_with_a_bad_commit_tag_are_refused() {
         let mut p = project();
-        p.add_destination("financfy", Stage::Staging).unwrap();
-        let profile = crate::profiles::find(std::path::Path::new("no-such-dir"), "financfy").unwrap();
-        let added = p.apply_profile(&profile).unwrap();
-        assert_eq!(added, ["dest:financfy-dev", "dest:production", "dest:enterprise"]);
-        assert_eq!(p.meta.profile.as_deref(), Some("financfy"));
-        assert_eq!(p.meta.settings.install.as_deref(), Some("yarn install"));
         let mut bad = p.meta.settings.clone();
         bad.commit.tag = "no id".into();
         assert!(p.set_settings(bad).is_err());

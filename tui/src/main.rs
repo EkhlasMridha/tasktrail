@@ -26,12 +26,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Make the git repo of the current folder a TaskTrail project.
-    Init {
-        /// Start from a profile's settings and destination boards (`config profile list`).
-        #[arg(long)]
-        profile: Option<String>,
-    },
-    /// Settings, profiles and linked groups.
+    Init,
+    /// Settings and linked groups.
     Config {
         #[command(subcommand)]
         action: ConfigAction,
@@ -106,23 +102,11 @@ enum ConfigAction {
         #[arg(long)]
         global: bool,
     },
-    /// Profiles: starting points for a project's settings.
-    Profile {
-        #[command(subcommand)]
-        action: ProfileAction,
-    },
     /// Linked groups: apps that call each other in local dev.
     Group {
         #[command(subcommand)]
         action: GroupAction,
     },
-}
-
-#[derive(Subcommand)]
-enum ProfileAction {
-    List,
-    /// Take a profile's settings for this project and add its destination boards.
-    Apply { name: String },
 }
 
 #[derive(Subcommand)]
@@ -245,7 +229,7 @@ fn main() {
     let cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
         None => tui::run(None),
-        Some(Command::Init { profile }) => project::init(profile),
+        Some(Command::Init) => project::init(),
         Some(Command::Config { action }) => run_config(action),
         Some(Command::Rename { name }) => project::rename(name),
         Some(Command::Board { action: BoardAction::List }) => project::board_list(),
@@ -298,8 +282,6 @@ fn run_config(action: ConfigAction) -> Result<()> {
     match action {
         ConfigAction::Show => config::show(),
         ConfigAction::Set { key, value, global } => config::set(&key, &value, global),
-        ConfigAction::Profile { action: ProfileAction::List } => config::profile_list(),
-        ConfigAction::Profile { action: ProfileAction::Apply { name } } => config::profile_apply(&name),
         ConfigAction::Group { action } => match action {
             GroupAction::List => config::group_list(),
             GroupAction::Add { group } => {

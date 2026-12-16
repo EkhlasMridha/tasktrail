@@ -5,7 +5,7 @@
 use serde_json::Value;
 use tasktrail_core::groups::{remote_name, GroupRepo, Groups};
 use tasktrail_core::settings::{Adapter, SetupProvider};
-use tasktrail_proto::{GlobalSettings, ProfileInfo, ProjectMeta, Provider};
+use tasktrail_proto::{GlobalSettings, ProjectMeta, Provider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -82,7 +82,6 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Notify: needs you", "/notifications/needs_you", Kind::Bool, "a Windows notification when an agent asks something or wants permission"),
     f("Notify: finished", "/notifications/finished", Kind::Bool, "when the Worker is done (with the checks' result)"),
     f("Notify: problems", "/notifications/problems", Kind::Bool, "when an agent doesn't start, goes quiet or fails, and when the checks fail"),
-    f("Terminal", "/terminal", Kind::Text, "opens a new terminal window; the command is appended"),
     f("Port base", "/ports/base", Kind::Number, "first port for groups that don't set their own"),
     f("Ports per group", "/ports/span", Kind::Number, "how many ports a group spans"),
     f("vivasync integration", "/integrations/vivasync", Kind::Bool, "VivaOS adapter: NV- ids in the work log, status rules and repos in vivasync's config"),
@@ -171,12 +170,11 @@ fn put(value: &mut Value, path: &str, new: Value) {
     }
 }
 
-/// Global settings, groups and profiles, as the daemon sent them.
+/// Global settings and groups, as the daemon sent them.
 #[derive(Debug, Clone, Default)]
 pub struct ConfigView {
     pub settings: GlobalSettings,
     pub groups: Groups,
-    pub profiles: Vec<ProfileInfo>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -306,7 +304,6 @@ mod tests {
             repo_path: "D:\\code\\my-app".into(),
             origin: Some("git@github.com:me/my-app.git".into()),
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,

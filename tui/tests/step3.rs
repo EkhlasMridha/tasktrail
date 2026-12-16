@@ -1,4 +1,4 @@
-//! Build step 3, end to end against a real daemon: profiles, per-project and global
+//! Build step 3, end to end against a real daemon: per-project and global
 //! settings, and linked groups, from the command line.
 //!
 //! Needs `tasktraild` built next to `tasktrail` (`cargo build` at the workspace root).
@@ -71,7 +71,7 @@ fn repo(root: &Path, name: &str, origin: &str) -> PathBuf {
 }
 
 #[test]
-fn profiles_settings_and_groups_from_the_command_line() {
+fn settings_and_groups_from_the_command_line() {
     let root = std::env::temp_dir().join(format!("tasktrail-step3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
@@ -87,18 +87,8 @@ fn profiles_settings_and_groups_from_the_command_line() {
     let app = repo(&root, "app", "git@github.com:someone/app.git");
     let other = repo(&root, "other", "https://gitlab.example.com/team/other-svc.git");
 
-    // Profiles.
-    let list = ok(&env, &app, &["config", "profile", "list"]);
-    assert!(list.contains("default") && list.contains("financfy"), "{list}");
-    assert!(fails(&env, &app, &["init", "--profile", "nope"]).contains("no profile 'nope'"));
-    let out = ok(&env, &app, &["init", "--profile", "financfy"]);
-    assert!(out.contains("from the financfy profile"), "{out}");
-    let boards = ok(&env, &app, &["board", "list"]);
-    for b in ["financfy-dev", "financfy ", "production", "enterprise"] {
-        assert!(boards.contains(b), "{b} missing: {boards}");
-    }
-    let show = ok(&env, &app, &["config", "show"]);
-    assert!(show.contains("from financfy") && show.contains("\"provider\": \"worktrunk\""), "{show}");
+    ok(&env, &app, &["init"]);
+    assert!(fails(&env, &app, &["config", "profile", "list"]).contains("profile"));
 
     // Project settings: any key, checked before saving.
     ok(&env, &app, &["config", "set", "dev.command", "npm run dev -- --port {port}"]);
@@ -109,11 +99,7 @@ fn profiles_settings_and_groups_from_the_command_line() {
     let show = ok(&env, &app, &["config", "show"]);
     assert!(show.contains("npm run dev -- --port {port}") && show.contains("dist/cache") && show.contains("\"install\": null"), "{show}");
 
-    // The default profile on another repo; then applying one later.
     ok(&env, &other, &["init"]);
-    assert!(!ok(&env, &other, &["board", "list"]).contains("financfy-dev"));
-    ok(&env, &other, &["config", "profile", "apply", "financfy"]);
-    assert!(ok(&env, &other, &["board", "list"]).contains("financfy-dev"));
 
     // Global settings.
     ok(&env, &app, &["config", "set", "--global", "models.worker", "opus"]);

@@ -1272,33 +1272,6 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("What should the merge bring?")), rect);
         }
-        Dialog::PickProfile { index, for_init } => {
-            let title = if *for_init { "Set this repo up from a profile" } else { "Apply a profile (replaces these settings)" };
-            let profiles = app.config.as_ref().map(|c| c.profiles.clone()).unwrap_or_default();
-            let rect = centered(area, 72, profiles.len().max(1) as u16 + 2);
-            hits.add(rect, Target::Dialog);
-            frame.render_widget(Clear, rect);
-            if profiles.is_empty() {
-                frame.render_widget(Paragraph::new(" Loading…").fg(DIM).block(dialog_block(title)), rect);
-                return;
-            }
-            let items: Vec<ListItem> = profiles
-                .iter()
-                .map(|p| {
-                    ListItem::new(Line::from(vec![
-                        Span::styled(format!(" {:<12}", p.name), Style::default().add_modifier(Modifier::BOLD)),
-                        Span::styled(p.description.clone(), Style::default().fg(DIM)),
-                    ]))
-                })
-                .collect();
-            let list = List::new(items)
-                .block(dialog_block(title))
-                .highlight_style(Style::default().bg(SELECTED_BG))
-                .highlight_symbol("▌");
-            let mut state = ListState::default().with_selected(Some(*index));
-            frame.render_stateful_widget(list, rect, &mut state);
-            hits.rows(rect.inner(Margin { horizontal: 1, vertical: 1 }), state.offset(), profiles.len(), Target::Row);
-        }
         Dialog::RenameProject { name } => {
             let rect = centered(area, 60, 5);
             hits.add(rect, Target::Dialog);
@@ -1868,12 +1841,6 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         tabs.push(Span::styled(format!(" {} ", tab.label()), style));
         tabs.push(Span::raw(" "));
     }
-    if app.settings.tab == Tab::Project {
-        if let Some(m) = app.model() {
-            let from = m.meta.profile.as_deref().unwrap_or("defaults");
-            tabs.push(Span::styled(format!("  profile: {from}"), Style::default().fg(DIM)));
-        }
-    }
     frame.render_widget(Paragraph::new(Line::from(tabs)), tabs_area);
 
     let loading = || Paragraph::new("  Loading…").fg(DIM);
@@ -2325,7 +2292,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2370,7 +2336,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2419,7 +2384,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2474,7 +2438,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2528,7 +2491,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2564,7 +2526,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2635,7 +2596,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: Some("fix".into()),
             last_source: None,
@@ -2746,7 +2706,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2788,7 +2747,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2827,7 +2785,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2844,7 +2801,7 @@ mod tests {
             templates: vec![tasktrail_proto::PromptTemplate { name: "Story plan".into(), text: "Plan it.".into(), kind: tasktrail_proto::TemplateKind::Story }],
             ..Default::default()
         };
-        app.on_daemon(DaemonMsg::Config { settings, groups: Default::default(), profiles: vec![] });
+        app.on_daemon(DaemonMsg::Config { settings, groups: Default::default() });
         let s = screen(&app, 110, 14);
         assert!(s.contains("● ready"), "{s}");
 
@@ -2862,7 +2819,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2905,7 +2861,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -2916,7 +2871,7 @@ mod tests {
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default(), profiles: vec![] });
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default() });
 
         // c: no agent has run yet, the list says so; n opens the Run agent panel, with
         // buttons that act as their keys.
@@ -2989,7 +2944,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -3000,7 +2954,7 @@ mod tests {
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
-        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default(), profiles: vec![] });
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default() });
         app.on_key(Key::plain(KeyCode::Char('p')));
         let text = "Production stage is already implemented, this feature is an addition and upgrade to it. \
                     Current production stage features are inside Production operations on the sidebar.";
@@ -3030,7 +2984,6 @@ mod tests {
             repo_path: "D:/financfy_frontend".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -3056,7 +3009,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -3109,7 +3061,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -3164,7 +3115,6 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -3213,14 +3163,13 @@ mod tests {
 
     #[test]
     fn draws_settings_and_groups() {
-        use tasktrail_proto::{GlobalSettings, Groups, ProfileInfo};
+        use tasktrail_proto::{GlobalSettings, Groups};
         let p = ProjectState::new(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "D:/my-repo".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -3233,7 +3182,6 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Char('s')));
         let s = screen(&app, 100, 30);
         assert!(s.contains("This project") && s.contains("Branch pattern") && s.contains("{prefix}/{env}@{feature}"), "{s}");
-        assert!(s.contains("profile: defaults"));
 
         let mut groups: Groups = serde_json::from_str(
             r#"{"shop":{"parent":"web","repos":{"web":{"slot":0,"remote":"w","paths":["D:/my-repo"],"selfKeys":[],"links":{}}}}}"#,
@@ -3243,7 +3191,6 @@ mod tests {
         app.on_daemon(DaemonMsg::Config {
             settings: GlobalSettings::default(),
             groups,
-            profiles: vec![ProfileInfo { name: "financfy".into(), description: "Financfy apps".into() }],
         });
         app.on_key(Key::plain(KeyCode::Right));
         assert!(screen(&app, 100, 30).contains("Worker model"));

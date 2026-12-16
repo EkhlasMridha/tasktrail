@@ -376,7 +376,7 @@ Several cards can work on one branch in one worktree, for example a feature spli
 
 ### VivaOS integration
 
-Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos` in the project settings, or start from the matching profile (see [Profiles](#profiles)). Fetching and creating cards uses a Claude session with the VivaOS MCP tools, so Claude Code must be set up with access to VivaOS.
+Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos` in the project settings, . Fetching and creating cards uses a Claude session with the VivaOS MCP tools, so Claude Code must be set up with access to VivaOS.
 
 - **`i`** searches VivaOS by code or title, then loads the chosen card onto Planning.
 - **`T`** turns a local task into a VivaOS story.
@@ -483,15 +483,13 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | Command | Description |
 |---|---|
 | `tasktrail` | Open the board for the current repository. |
-| `tasktrail init [--profile <name>]` | Make the current repository a TaskTrail project. |
+| `tasktrail init` | Make the current repository a TaskTrail project. |
 | `tasktrail rename <name>` | Rename the project. Only its displayed name changes. |
 | `tasktrail board list` | List the board's columns. |
 | `tasktrail board add <branch> [--stage dev\|staging\|production\|other]` | Add a destination branch column. The stage is guessed from the name when left out. |
 | `tasktrail board remove <branch>` | Remove an empty destination column. |
 | `tasktrail config show` | Print the project's and the global settings. |
 | `tasktrail config set <key> <value> [--global]` | Change a setting (see [Configuration](#configuration)). |
-| `tasktrail config profile list` | List profiles. |
-| `tasktrail config profile apply <name>` | Apply a profile's settings and destination columns. |
 | `tasktrail config group …` | Manage linked groups (`list`, `add`, `add-project`, `link`, `ports`, `import`, …). |
 | `tasktrail rules show` | Check the agent rules files and show each agent's rules. |
 | `tasktrail rules path` | Show where the agent rules files are. |
@@ -552,7 +550,6 @@ tasktrail config show
 | `opencode.planner` / `.worker` / `.reviewer` | empty | opencode's models (`provider/model`). Empty uses its default. |
 | `codex.planner` / `.worker` / `.reviewer` | empty | Codex's models. Empty uses its default. |
 | `editor` | `code -n {path}` | The command that opens a worktree. |
-| `terminal` | `wt.exe -w new --` | The command that opens a new terminal window. |
 | `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
 | `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. |
 | `agents.max_workers` | `3` | Workers and Reviewers that run at once, across all projects. More wait in a queue by card priority, then first come. `0` means no limit. |
@@ -568,17 +565,6 @@ tasktrail config set agents.max_workers 2 --global
 ```
 
 Values are text, or JSON for other types (`true`, `["a","b"]`, `null` to clear).
-
-### Profiles
-
-A profile is a starting point for a project's settings and destination columns:
-
-```powershell
-tasktrail config profile list
-tasktrail init --profile <name>
-```
-
-Profiles are JSON files. TaskTrail's own profiles are in the repository's `profiles/` folder.
 
 ## Files and data
 

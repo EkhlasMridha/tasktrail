@@ -92,8 +92,6 @@ pub enum Dialog {
     RenameProject { name: TextInput },
     /// Typing a value on the settings screen.
     Input { purpose: InputPurpose, title: String, input: TextInput },
-    /// Choosing a profile: to apply to this project, or to set the repo up with.
-    PickProfile { index: usize, for_init: bool },
     /// Removing a linked group, or one project from it.
     ConfirmGroupRemove { group: String, project: Option<String> },
     /// Removing an agent rule (the shown rule's place in its list).
@@ -217,7 +215,7 @@ pub struct App {
     /// A card held down with the mouse; dropping it on a column moves it there.
     drag: Option<mouse::Drag>,
     pub card: Option<CardView>,
-    /// Global settings, groups and profiles, once asked for.
+    /// Global settings and groups, once asked for.
     pub config: Option<ConfigView>,
     /// The agent CLIs installed here, once asked for (PLAN.md, section 19).
     pub providers: Option<Vec<tasktrail_proto::ProviderInfo>>,
@@ -516,9 +514,9 @@ impl App {
                 self.message = Some(format!("{card}: the Planner updated the plan"));
             }
             DaemonMsg::Rules(view) => self.on_rules(*view),
-            DaemonMsg::Config { settings, groups, profiles } => {
+            DaemonMsg::Config { settings, groups } => {
                 let first = self.config.is_none();
-                self.config = Some(ConfigView { settings, groups, profiles });
+                self.config = Some(ConfigView { settings, groups });
                 self.clamp_settings_row();
                 if first {
                     self.settings_came();
@@ -604,13 +602,7 @@ impl App {
             KeyCode::Char('s') => self.open_settings(),
             KeyCode::Char('i') => match (&self.project, &self.path) {
                 (ProjectStatus::Missing { repo_root: Some(_), .. }, Some(_)) => {
-                    // Pick a profile first.
-                    self.dialog = Some(Dialog::PickProfile { index: 0, for_init: true });
-                    if self.config.is_none() {
-                        vec![Effect::Send(ClientMsg::GetConfig)]
-                    } else {
-                        vec![]
-                    }
+                    vec![Effect::Send(ClientMsg::InitProject { path: self.path.clone().unwrap_or_default() })]
                 }
                 _ => vec![],
             },
@@ -985,7 +977,7 @@ impl App {
         let project = self.project_id();
         if matches!(
             self.dialog,
-            Some(Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. })
+            Some(Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. })
         ) {
             return self.on_key_settings_dialog(key);
         }
@@ -1030,7 +1022,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::PickProfile { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1340,7 +1332,6 @@ impl App {
             Some(Dialog::SessionLog { n: 0, .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc close",
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
-            Some(Dialog::PickProfile { .. }) => return "↑↓ choose · Enter use it · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
@@ -1384,7 +1375,7 @@ impl App {
             Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
             Screen::Card => "p prompt · c agent · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
-                Tab::Project => "←→ tab · ↑↓ field · Enter change · p apply a profile · Esc back",
+                Tab::Project => "←→ tab · ↑↓ field · Enter change · Esc back",
                 Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
                 Tab::Rules => self.rules_hints(),
@@ -1533,7 +1524,6 @@ pub(crate) mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            profile: None,
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
@@ -1803,7 +1793,7 @@ pub(crate) mod tests {
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::NoProject { path: "/r".into(), repo_root: Some("/r".into()), reason: "x".into() });
         let effects = app.on_key(key('i'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig]));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { .. }]));
     }
 
     #[test]
