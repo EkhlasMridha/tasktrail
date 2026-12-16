@@ -19,12 +19,26 @@ impl App {
         vec![Effect::Send(ClientMsg::GetConfig), Effect::Send(ClientMsg::GetRules { project: self.project_id() })]
     }
 
-    /// The fields of a settings tab (none for groups).
-    pub fn settings_fields(tab: Tab) -> &'static [FieldDef] {
-        match tab {
+    /// The fields of a settings tab (none for groups): the common ones, and the rarely
+    /// used ones too once `a` has shown them.
+    pub fn settings_fields(&self, tab: Tab) -> Vec<FieldDef> {
+        let all: &[FieldDef] = match tab {
             Tab::Project => PROJECT_FIELDS,
             Tab::Global => GLOBAL_FIELDS,
             Tab::Groups | Tab::Rules | Tab::Events => &[],
+        };
+        all.iter().filter(|f| self.settings.advanced || !f.advanced).copied().collect()
+    }
+
+    /// How many settings `a` keeps out of sight right now.
+    pub fn hidden_settings(&self, tab: Tab) -> usize {
+        if self.settings.advanced {
+            return 0;
+        }
+        match tab {
+            Tab::Project => PROJECT_FIELDS.iter().filter(|f| f.advanced).count(),
+            Tab::Global => GLOBAL_FIELDS.iter().filter(|f| f.advanced).count(),
+            Tab::Groups | Tab::Rules | Tab::Events => 0,
         }
     }
 
@@ -49,7 +63,7 @@ impl App {
             Tab::Groups => self.group_rows().len(),
             Tab::Rules => self.rules_rows().len(),
             Tab::Events => self.event_rows().len(),
-            tab => Self::settings_fields(tab).len(),
+            tab => self.settings_fields(tab).len(),
         }
     }
 
@@ -98,18 +112,23 @@ impl App {
     }
 
     fn on_key_fields(&mut self, tab: Tab, key: Key) -> Vec<Effect> {
+        if key.code == KeyCode::Char('a') {
+            self.settings.advanced = !self.settings.advanced;
+            self.clamp_settings_row();
+            return vec![];
+        }
         if !matches!(key.code, KeyCode::Enter | KeyCode::Char(' ')) {
             return vec![];
         }
-        let Some(def) = Self::settings_fields(tab).get(self.settings.row) else { return vec![] };
+        let Some(def) = self.settings_fields(tab).get(self.settings.row).copied() else { return vec![] };
         let Some(mut value) = self.settings_value(tab) else { return vec![] };
-        if settings::step(&mut value, def) {
+        if settings::step(&mut value, &def) {
             return self.save_settings(tab, value);
         }
         self.dialog = Some(Dialog::Input {
             purpose: InputPurpose::Field(tab, self.settings.row),
             title: def.label.to_string(),
-            input: TextInput::new(&settings::edit_text(&value, def)),
+            input: TextInput::new(&settings::edit_text(&value, &def)),
         });
         vec![]
     }
@@ -245,12 +264,81 @@ impl App {
         vec![]
     }
 
+    /// Ctrl+P: how many tasks from the top of To do to plan.
+    pub(super) fn open_plan_next(&mut self) -> Vec<Effect> {
+        if self.todo_cards().is_empty() {
+            self.message = Some("Nothing waits on To do".into());
+            return vec![];
+        }
+        self.dialog = Some(Dialog::Input {
+            purpose: InputPurpose::PlanNext,
+            title: format!("Plan how many tasks from To do? (the top ones, in order; {} wait, at most 10)", self.todo_cards().len()),
+            input: TextInput::new(&self.todo_cards().len().min(3).to_string()),
+        });
+        vec![]
+    }
+
+    /// The cards on To do, in order, that no agent is working on.
+    fn todo_cards(&self) -> Vec<tasktrail_proto::CardId> {
+        let Some(m) = self.model() else { return vec![] };
+        let Some(todo) = m.boards.iter().find(|b| b.kind == tasktrail_proto::BoardKind::Todo) else { return vec![] };
+        todo.card_ids.iter().filter(|c| self.agent_sessions(c).is_empty()).cloned().collect()
+    }
+
+    /// Starts the Planner on the top `text` tasks of To do; the daemon moves each onto
+    /// Planning first.
+    fn plan_next(&mut self, text: &str) -> Vec<Effect> {
+        let Ok(n) = text.trim().parse::<usize>() else {
+            return self.problem("type a number, like 3".into());
+        };
+        if n == 0 || n > 10 {
+            return self.problem("plan between 1 and 10 tasks at a time".into());
+        }
+        let (Some(project), cards) = (self.project_id(), self.todo_cards()) else { return vec![] };
+        if let Some(why) = self.provider_problem(self.default_provider()) {
+            self.message = Some(format!("The Planner can't start: {} is {why}", self.default_provider().name()));
+            return vec![];
+        }
+        let (cols, rows) = self.term_area;
+        let mut out = Vec::new();
+        for card in cards.into_iter().take(n) {
+            self.set_busy(&card, "starting the Planner…", super::busy::Until::Session);
+            out.push(Effect::Send(ClientMsg::StartAgent { project: project.clone(), card, role: tasktrail_proto::AgentRole::Planner, cols, rows }));
+        }
+        self.message = Some(format!("Planning {} task{}: each Planner moves its task onto Planning", out.len(), if out.len() == 1 { "" } else { "s" }));
+        out
+    }
+
+    /// `t`: the branch the task is heading to, picked while triaging.
+    pub(super) fn open_target(&mut self, card: tasktrail_proto::CardId) -> Vec<Effect> {
+        let Some(m) = self.model() else { return vec![] };
+        let branches: Vec<String> = m
+            .boards
+            .iter()
+            .filter_map(|b| match &b.kind {
+                tasktrail_proto::BoardKind::Destination { branch, .. } => Some(branch.clone()),
+                _ => None,
+            })
+            .collect();
+        if branches.is_empty() {
+            self.message = Some("Add a branch column first (b): that is where a task can head to".into());
+            return vec![];
+        }
+        let current = m.cards.get(&card).and_then(|c| c.target.clone()).unwrap_or_default();
+        self.dialog = Some(Dialog::Input {
+            purpose: InputPurpose::Target(card),
+            title: format!("Heading to ({}; empty clears)", branches.join(", ")),
+            input: TextInput::new(&current),
+        });
+        vec![]
+    }
+
     fn finish_input(&mut self, purpose: InputPurpose, text: &str) -> Vec<Effect> {
         match purpose {
             InputPurpose::Field(tab, index) => {
-                let Some(def) = Self::settings_fields(tab).get(index) else { return vec![] };
+                let Some(def) = self.settings_fields(tab).get(index).copied() else { return vec![] };
                 let Some(mut value) = self.settings_value(tab) else { return vec![] };
-                if let Err(e) = settings::set_text(&mut value, def, text) {
+                if let Err(e) = settings::set_text(&mut value, &def, text) {
                     return self.problem(e);
                 }
                 if def.kind == Kind::Text && text.trim().is_empty() {
@@ -258,6 +346,16 @@ impl App {
                 }
                 self.save_settings(tab, value)
             }
+            InputPurpose::Target(card) => {
+                let Some(project) = self.project_id() else { return vec![] };
+                let target = Some(text.trim().to_string()).filter(|t| !t.is_empty());
+                self.message = Some(match &target {
+                    Some(t) => format!("{card} is heading to {t}"),
+                    None => format!("{card} has no target branch"),
+                });
+                vec![Effect::Send(ClientMsg::SetCardTarget { project, card, target })]
+            }
+            InputPurpose::PlanNext => self.plan_next(text),
             InputPurpose::NewGroup => {
                 let name = text.trim().to_string();
                 self.change_groups(|g, _| g.add_group(&name).map(|()| vec![]))
@@ -309,6 +407,8 @@ mod tests {
         assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig, ClientMsg::GetRules { .. }]));
         config(&mut app);
         // "Ports per task branch" is a toggle.
+        press(&mut app, KeyCode::Char('a'));
+        assert!(app.settings.advanced);
         let row = PROJECT_FIELDS.iter().position(|f| f.path == "/ports/enabled").unwrap();
         for _ in 0..row {
             press(&mut app, KeyCode::Down);

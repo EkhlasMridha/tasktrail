@@ -82,6 +82,11 @@ pub enum ClientMsg {
     ListProjects,
     CreateCard { project: ProjectId, title: String, story: String },
     UpdateCard { project: ProjectId, card: CardId, title: Option<String>, story: Option<String> },
+    /// Plan again after the work has started: the Planner runs read-only in the card's
+    /// worktree, the card stays where it is, and the Worker is told the plan changed.
+    Replan { project: ProjectId, card: CardId, cols: u16, rows: u16 },
+    /// The branch the task is heading to (`None` clears it): a destination branch column.
+    SetCardTarget { project: ProjectId, card: CardId, target: Option<String> },
     /// Move to `board` at `index` (None: the bottom).
     MoveCard { project: ProjectId, card: CardId, board: BoardId, index: Option<u32> },
     DeleteCard { project: ProjectId, card: CardId },

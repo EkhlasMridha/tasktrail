@@ -49,6 +49,9 @@ pub struct WorkForm {
     pub list: Option<BranchList>,
     pub pattern: String,
     pub field: NewField,
+    /// The prefix and environment rows are open (↓ from the source list). Closed, the
+    /// dialog asks one thing: where the branch starts; the name follows last time's choices.
+    pub more: bool,
     /// Typing narrows the source branches; ←→ moves through the matches.
     pub source_filter: TextInput,
     pub source: usize,
@@ -96,6 +99,7 @@ impl WorkForm {
             list: None,
             pattern: pattern.to_string(),
             field: NewField::Source,
+            more: false,
             source_filter: TextInput::default(),
             source: 0,
             prefix: TextInput::new(last.prefix.unwrap_or("feature")),
@@ -266,10 +270,24 @@ impl WorkForm {
             KeyCode::Up if self.field == NewField::Source => self.source = self.source.saturating_sub(1),
             KeyCode::Down if self.field == NewField::Source && self.source + 1 < sources => self.source += 1,
             KeyCode::Up => self.field = FIELDS[at.saturating_sub(1)],
-            KeyCode::Down => self.field = FIELDS[(at + 1).min(FIELDS.len() - 1)],
+            // Past the end of the source list, ↓ opens the name's prefix and environment.
+            KeyCode::Down => {
+                self.more = true;
+                self.field = FIELDS[(at + 1).min(FIELDS.len() - 1)];
+            }
             KeyCode::Enter if self.field == NewField::Source && sources == 0 => {
                 self.problem = Some("no branch matches: Backspace widens the filter".into());
             }
+            // With the name closed, Enter on the source makes the branch. Only a name that
+            // can't be used (it exists already) opens the prefix, to be changed.
+            KeyCode::Enter if self.field == NewField::Source && !self.more => match self.new_problem() {
+                None => return FormResult::Submit(self.new_choice()),
+                Some(p) => {
+                    self.more = true;
+                    self.field = NewField::Prefix;
+                    self.problem = Some(p);
+                }
+            },
             // Enter steps on to the next field; on the last one (Env, or Prefix with no env
             // files to choose from) it creates the branch.
             KeyCode::Enter if self.field == NewField::Source || (self.field == NewField::Prefix && !self.environments().is_empty()) => {
@@ -366,15 +384,30 @@ mod tests {
         // ↓ picks the next source, the user's own checkout.
         press(&mut f, KeyCode::Down);
         assert_eq!(f.chosen_source().as_deref(), Some("main"));
-        // Enter steps Source → Prefix → Env; it doesn't create before the last field.
-        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
-        assert_eq!(f.field, NewField::Prefix);
+        // The source is the only question: Enter makes the branch with the prefix and
+        // the first environment, and the dialog shows only that name.
+        assert!(!f.more);
+        let FormResult::Submit(WorkChoice::New { source, branch, prefix }) = press(&mut f, KeyCode::Enter) else { panic!() };
+        assert_eq!((source.as_str(), branch.as_str(), prefix.as_str()), ("main", "fix/dev@tk-0084", "fix"));
+
+        // ↓ past the end of the list opens the prefix and environment, to change them.
+        let mut f = WorkForm::new("TT-1".into(), "TK-0084", LastChoice { prefix: Some("fix"), ..Default::default() }, "{prefix}/{env}@{feature}");
+        f.list = Some(list());
+        f.source = 2;
+        press(&mut f, KeyCode::Down);
+        assert!(f.more && f.field == NewField::Prefix);
+        // Enter steps Prefix → Env; it doesn't create before the last field.
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
         assert_eq!(f.field, NewField::Env);
-        // Env → stylent.
         press(&mut f, KeyCode::Right);
-        let FormResult::Submit(WorkChoice::New { source, branch, prefix }) = press(&mut f, KeyCode::Enter) else { panic!() };
-        assert_eq!((source.as_str(), branch.as_str(), prefix.as_str()), ("main", "fix/stylent@tk-0084", "fix"));
+        let FormResult::Submit(WorkChoice::New { branch, .. }) = press(&mut f, KeyCode::Enter) else { panic!() };
+        assert_eq!(branch, "fix/stylent@tk-0084");
+
+        // A name that exists already opens the prefix instead of making the branch.
+        let mut f = WorkForm::new("TT-1".into(), "old", LastChoice { prefix: Some("feature"), ..Default::default() }, "{prefix}/{env}@{feature}");
+        f.list = Some(list());
+        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
+        assert!(f.more && f.field == NewField::Prefix && f.problem.as_deref().is_some_and(|p| p.contains("already exists")), "{:?}", f.problem);
     }
 
     #[test]

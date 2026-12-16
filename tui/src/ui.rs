@@ -209,6 +209,7 @@ fn title(app: &App) -> String {
 /// Each kind of column has its own color, and each destination stage too.
 fn column_color(col: &Column) -> Color {
     match (col.kind, col.stage) {
+        (ColumnKind::Todo, _) => Color::Indexed(110),
         (ColumnKind::Planning, _) => Color::Indexed(75),
         (ColumnKind::WorkInProgress, _) => Color::Indexed(214),
         (ColumnKind::Review, _) => Color::Indexed(80),
@@ -363,6 +364,9 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     }
     title.push(Span::styled(format!(" {count} "), Style::default().fg(Color::Indexed(250)).bg(Color::Indexed(237))));
     title.push(Span::raw(" "));
+    if let Some(warn) = &col.warn {
+        title.push(Span::styled(format!("⚠ {warn} "), Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)));
+    }
     let border = if target {
         Style::default().fg(Color::Yellow)
     } else if selected {
@@ -389,6 +393,13 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         } else {
             match col.kind {
                 ColumnKind::Planning => vec![
+                    Line::raw(""),
+                    Line::styled("Nothing being planned.", dim),
+                    Line::raw(""),
+                    Line::styled("Press c on a To do task,", faint),
+                    Line::styled("or move one here.", faint),
+                ],
+                ColumnKind::Todo => vec![
                     Line::raw(""),
                     Line::styled("No tasks yet.", dim),
                     Line::raw(""),
@@ -701,6 +712,15 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
         Span::styled(prio, prio_style),
         Span::styled("  ! changes it", Style::default().fg(DIM)),
     ]));
+    // The branch the task is heading to, set while triaging.
+    lines.push(Line::from(vec![
+        Span::styled(format!(" {:<12}", "Heading to"), Style::default().fg(DIM)),
+        match &card.target {
+            Some(t) => Span::styled(t.clone(), Style::default().fg(Color::Indexed(114))),
+            None => Span::styled("not set", Style::default().fg(DIM)),
+        },
+        Span::styled("  t changes it", Style::default().fg(DIM)),
+    ]));
     let queued = app.queue_position(&card.id);
     let now_role = app.agent_role(&card.id);
     let mut roles = card.agent_roles();
@@ -973,6 +993,13 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let who = role.name();
             confirm(frame, area, "Move card", &format!("The {who} is working on {card}. Moving it to {to} stops the {who}: each agent works only on its own board. Move it?"), hits)
         }
+        Dialog::ConfirmPlan { card, .. } => confirm(
+            frame,
+            area,
+            "Plan this task",
+            &format!("Moving {card} to Planning starts the Planner. It reads the code and writes a plan, and changes nothing else. y plans it now, m only moves it."),
+            hits,
+        ),
         Dialog::LeaveQueue { card, position } => {
             let place = tasktrail_core::model::ordinal(*position);
             confirm(frame, area, "Waiting for a slot", &format!("{card}'s Worker is {place} in the queue. Take it out? It won't start by itself then."), hits)
@@ -1732,22 +1759,36 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                     Span::styled(format!("  {hint}"), Style::default().fg(DIM)),
                 ])
             };
+            // Closed: the name follows last time's choices, and ↓ opens its parts.
             let env = form.chosen_env().unwrap_or_else(|| "none".into());
-            let env_hint = if list.environments.is_empty() {
+            let env_hint = if !form.more {
+                String::new()
+            } else if list.environments.is_empty() {
                 "no env files in the primary checkout".to_string()
             } else {
                 format!("←→ {}", list.environments.join(" "))
             };
-            frame.render_widget(
-                Paragraph::new(vec![
-                    field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
-                    field(NewField::Env, "Env", env, &env_hint),
-                    field(NewField::Feature, "Feature", form.feature.text(), "the task number"),
-                ]),
-                fields,
-            );
-            for i in 0..2 {
-                hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
+            if form.more {
+                frame.render_widget(
+                    Paragraph::new(vec![
+                        field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
+                        field(NewField::Env, "Env", env, &env_hint),
+                        field(NewField::Feature, "Feature", form.feature.text(), "the task number"),
+                    ]),
+                    fields,
+                );
+                for i in 0..2 {
+                    hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
+                }
+            } else {
+                frame.render_widget(
+                    Paragraph::new(Line::from(vec![
+                        Span::raw("   "),
+                        Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled("   ↓ to change the prefix or environment", Style::default().fg(DIM)),
+                    ])),
+                    fields,
+                );
             }
 
             // What Enter does, in one sentence.
@@ -1889,7 +1930,7 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
 
     let tab = app.settings.tab;
     let Some(value) = app.settings_value(tab) else { return frame.render_widget(loading(), body) };
-    let fields = App::settings_fields(tab);
+    let fields = app.settings_fields(tab);
     let label_w = fields.iter().map(|f| f.label.len()).max().unwrap_or(10) + 3;
     let value_w = (body.width as usize).saturating_sub(label_w + 2);
     let items: Vec<ListItem> = fields
@@ -2255,6 +2296,14 @@ fn color(c: proto::Color) -> Option<Color> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project as drawn before the To do column existed: most tests are about the
+    /// columns after it, and their widths leave no room for one more.
+    fn project_without_todo(meta: ProjectMeta) -> ProjectState {
+        let mut p = ProjectState::new(meta);
+        p.boards.retain(|b| b.id != tasktrail_core::model::TODO);
+        p
+    }
     use ratatui::{backend::TestBackend, Terminal};
     use tasktrail_client::keys::{Key, KeyCode};
     use tasktrail_core::project::ProjectState;
@@ -2284,9 +2333,39 @@ mod tests {
     }
 
     #[test]
+    fn to_do_comes_first_and_says_how_to_plan() {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] },
+        });
+        let s = screen(&app, 160, 16);
+        assert!(s.contains("1. To do") && s.contains("2. Planning"), "{s}");
+        assert!(s.contains("No tasks yet.") && s.contains("Nothing being planned."), "{s}");
+
+        p.create_card("Login page", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 160, 16);
+        assert!(s.contains("Login page") && s.contains("plan it"), "a new task waits on To do, and says what comes next:\n{s}");
+    }
+
+    #[test]
     fn what_is_drawn_can_be_clicked() {
         use tasktrail_client::mouse::Mouse;
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2330,7 +2409,7 @@ mod tests {
     fn board_events_draw_as_a_list_a_form_and_a_mark_on_the_column() {
         use tasktrail_client::mouse::Mouse;
         use tasktrail_core::settings::{MoveAction, MoveEvent};
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2378,7 +2457,7 @@ mod tests {
     fn the_rules_tab_draws_checkboxes_and_choices_that_click() {
         use tasktrail_client::mouse::Mouse;
         use tasktrail_core::rules::RulesFile;
-        let p = ProjectState::new(ProjectMeta {
+        let p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2432,7 +2511,7 @@ mod tests {
 
     #[test]
     fn draws_the_board_dialogs_and_the_card() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2469,7 +2548,7 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Esc));
 
         app.on_key(Key::plain(KeyCode::Char('?')));
-        assert!(screen(&app, 100, 24).contains("move the card"));
+        assert!(screen(&app, 100, 24).contains("The basics"));
         app.on_key(Key::plain(KeyCode::Esc));
 
         app.on_key(Key::plain(KeyCode::Home));
@@ -2485,7 +2564,7 @@ mod tests {
 
     #[test]
     fn a_minimized_column_is_a_thin_strip_with_its_name_down_it() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2520,7 +2599,7 @@ mod tests {
 
     #[test]
     fn shows_how_to_add_a_column_and_what_empty_columns_are_for() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2542,7 +2621,7 @@ mod tests {
             println!("{s}");
         }
         assert!(s.contains("+ add column") && s.contains("Nothing in progress") && s.contains("Nothing merged into"), "{s}");
-        assert!(s.contains(" b  add column"), "the footer names the key: {s}");
+        assert!(!s.contains(" b  add column"), "the footer keeps to the essentials: {s}");
         assert!(s.contains("◆ TaskTrail") && s.contains("1 task"), "{s}");
         assert!(s.contains(&format!("◆ TaskTrail v{} │", tasktrail_core::version_number())), "{s}");
         // Too narrow for every column: no add slot, the footer still says how.
@@ -2601,7 +2680,7 @@ mod tests {
             last_source: None,
             last_env: None,
         };
-        let mut p = ProjectState::new(meta);
+        let mut p = project_without_todo(meta);
         let c = p.create_card("Login page", 0).unwrap();
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
@@ -2627,7 +2706,8 @@ mod tests {
         let s = screen(&app, 100, 24);
         let branch = format!("fix/dev@{}", c.code().to_lowercase());
         assert!(s.contains("New branch") && s.contains("develop") && s.contains(&format!("Creates {branch} from develop")), "{s}");
-        assert!(s.contains("main  your checkout") && s.contains("the task number") && s.contains("c then starts the Worker"), "{s}");
+        assert!(s.contains("main  your checkout") && s.contains(&branch) && s.contains("↓ to change the prefix or environment") && s.contains("c then starts the Worker"), "{s}");
+        assert!(!s.contains("the task number"), "the name's parts stay closed: {s}");
         app.on_key(Key::plain(KeyCode::Tab));
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 100, 24);
@@ -2700,7 +2780,7 @@ mod tests {
 
     #[test]
     fn draws_placements_and_the_progress_line() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2741,7 +2821,7 @@ mod tests {
 
     #[test]
     fn work_tiles_show_where_the_branch_came_from() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2779,7 +2859,7 @@ mod tests {
 
     #[test]
     fn a_ready_prompt_shows_on_the_tile_and_the_card() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2813,7 +2893,7 @@ mod tests {
 
     #[test]
     fn a_queued_worker_and_the_priority_show_on_the_tile_and_the_card() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2855,7 +2935,7 @@ mod tests {
     #[test]
     fn tiles_show_their_own_status_and_the_run_panel() {
         use tasktrail_client::app::agents::AgentForm;
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2938,7 +3018,7 @@ mod tests {
 
     #[test]
     fn typed_instructions_wrap_at_the_box_edge() {
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -2978,7 +3058,7 @@ mod tests {
 
     #[test]
     fn draws_the_project_switcher() {
-        let p = ProjectState::new(ProjectMeta {
+        let p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "financfy_frontend".into(),
             repo_path: "D:/financfy_frontend".into(),
@@ -3003,7 +3083,7 @@ mod tests {
     #[test]
     fn draws_vivaos_codes_and_the_status_rule() {
         use tasktrail_proto::{Adapter, StatusRule, StatusRules, TaskKind, Tracker, Workflow};
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -3055,7 +3135,7 @@ mod tests {
     #[test]
     fn draws_the_merge_choice() {
         use tasktrail_proto::CommitLine;
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -3109,7 +3189,7 @@ mod tests {
     fn draws_the_resolver_and_its_popups() {
         use tasktrail_proto::{ConflictSession, Placement};
         use tasktrail_resolver::conflict::parse;
-        let mut p = ProjectState::new(ProjectMeta {
+        let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "/r".into(),
@@ -3164,7 +3244,7 @@ mod tests {
     #[test]
     fn draws_settings_and_groups() {
         use tasktrail_proto::{GlobalSettings, Groups};
-        let p = ProjectState::new(ProjectMeta {
+        let p = project_without_todo(ProjectMeta {
             id: "p".into(),
             name: "my-repo".into(),
             repo_path: "D:/my-repo".into(),
@@ -3181,7 +3261,12 @@ mod tests {
         });
         app.on_key(Key::plain(KeyCode::Char('s')));
         let s = screen(&app, 100, 30);
-        assert!(s.contains("This project") && s.contains("Branch pattern") && s.contains("{prefix}/{env}@{feature}"), "{s}");
+        assert!(s.contains("This project") && s.contains("Default source branch") && s.contains("show all settings"), "{s}");
+        assert!(!s.contains("Branch pattern"), "rarely used settings stay hidden: {s}");
+        app.on_key(Key::plain(KeyCode::Char('a')));
+        let s = screen(&app, 100, 30);
+        assert!(s.contains("Branch pattern") && s.contains("{prefix}/{env}@{feature}") && s.contains("show fewer settings"), "{s}");
+        app.on_key(Key::plain(KeyCode::Char('a')));
 
         let mut groups: Groups = serde_json::from_str(
             r#"{"shop":{"parent":"web","repos":{"web":{"slot":0,"remote":"w","paths":["D:/my-repo"],"selfKeys":[],"links":{}}}}}"#,

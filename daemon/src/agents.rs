@@ -21,6 +21,9 @@ pub struct AgentLink {
     pub run: u32,
     /// What it asked for with `tasktrail agent …`, done when its turn ends (PLAN.md, 23.4).
     pub pending: Option<tasktrail_proto::AgentAction>,
+    /// A Planner started again after the work began: it updates the plan and tells the
+    /// Worker; the card stays on its board.
+    pub replan: bool,
 }
 
 /// What asking for an agent did: started it (or it was running), or queued it.
@@ -81,6 +84,20 @@ impl Daemon {
                         }
                         let text = format!("{card}'s worktree folder was gone: making it again from {branch}; the {} starts after", role.name());
                         self.send(client, &DaemonMsg::Notice { text });
+                    }
+                })
+            }
+            ClientMsg::Replan { project, card, cols, rows } => {
+                let started = self.begin_replan(&project, &card).and_then(|()| self.start_agent(&project, &card, AgentRole::Planner, cols, rows, false));
+                if started.is_err() {
+                    self.replans.remove(&(project.clone(), card.clone()));
+                }
+                started.map(|started| {
+                    if let Started::Session(id) = started {
+                        let info = self.sessions[&id].info.clone();
+                        self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
+                        let others: Vec<ClientId> = self.ui_clients().into_iter().filter(|c| *c != client).collect();
+                        self.send_to(&others, &DaemonMsg::SessionChanged { info });
                     }
                 })
             }
@@ -156,12 +173,16 @@ impl Daemon {
     /// over the limit waits in the queue instead (PLAN.md, section 22); `from_queue`: the
     /// queue starts it, its slot is already free.
     pub(crate) fn start_agent(&mut self, project: &str, card: &str, role: AgentRole, cols: u16, rows: u16, from_queue: bool) -> Result<Started> {
+        // A re-plan (`Replan`): the Planner runs once on a card that is past Planning.
+        let replan = role == AgentRole::Planner && self.replans.contains(&(project.to_string(), card.to_string()));
         let stage = self.project_mut(project)?.state.cards.get(card).map(|c| c.stage);
-        if role == AgentRole::Planner && stage.is_some_and(|s| s != CardStage::Planning) {
-            bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
+        if role == AgentRole::Planner && !replan && stage.is_some_and(|s| s != CardStage::Planning) {
+            bail!("planning is locked while {card} is past Planning: re-plan it from its agents (c, then p) to plan again from where the work is");
         }
         // Only on its own board: the queue, an arrival or a remake may come after a move.
-        self.agent_may_run(project, card, role)?;
+        if !replan {
+            self.agent_may_run(project, card, role)?;
+        }
         if let Some(id) = self.agent_session(card, role) {
             return Ok(Started::Session(id));
         }
@@ -187,13 +208,14 @@ impl Daemon {
         let checkout = repo.clone();
         let (cwd, prompt) = match role {
             AgentRole::Planner => {
-                if meta.stage != CardStage::Planning {
+                if meta.stage != CardStage::Planning && !replan {
                     bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
                 }
                 let story = store.read_story(project, card);
                 // Always in the card's worktree when it has one; before the branch, the checkout.
                 let cwd = meta.workspace.as_ref().filter(|w| std::path::Path::new(&w.worktree).exists()).map(|w| w.worktree.clone()).unwrap_or(repo);
-                (cwd, format!("{}\n\n---\n\n{}", story_part(&story, &dir), planner_prompt(&meta, &dir)))
+                let job = if replan { replan_prompt(&meta, &dir) } else { planner_prompt(&meta, &dir) };
+                (cwd, format!("{}\n\n---\n\n{}", story_part(&story, &meta.title, &dir), job))
             }
             AgentRole::Worker => {
                 let Some(ws) = meta.workspace.clone() else {
@@ -356,7 +378,8 @@ impl Daemon {
         let record = AgentRecord { role, provider, model, session_id, status, started_at: now() };
         // Every run is kept on the card, with its output (PLAN.md, 23.5).
         let run = self.begin_run(project, card, &id, &record, resume);
-        self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run, pending: None });
+        self.replans.remove(&(project.to_string(), card.to_string()));
+        self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run, pending: None, replan });
         let what = if resume { "resumed" } else { "started" };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
@@ -865,12 +888,25 @@ fn compose(instruction: Option<&str>, template: Option<&str>, rest: String) -> S
 /// Windows caps at 32K characters.
 const STORY_INLINE: usize = 8000;
 
-/// The story part of the Planner's prompt: the story itself, or where to read it.
-fn story_part(story: &str, dir: &std::path::Path) -> String {
+/// The story part of the Planner's prompt: the story itself, or where to read it. A task
+/// with no story is planned from its title, and the Planner is told how: read the code,
+/// ask what the title leaves open, and show what it assumed.
+fn story_part(story: &str, title: &str, dir: &std::path::Path) -> String {
     let file = dir.join("story.md");
     let story = story.trim();
     if story.is_empty() {
-        format!("## Story\n\n(The card has no story yet: {} is empty.)", file.display())
+        format!(
+            "## Story\n\nThis task has no written story, only a title:\n\n> {title}\n\n\
+             Treat the title as the whole request. Before you write the plan:\n\
+             1. Read the code the title points at, so the plan is concrete.\n\
+             2. If the title leaves out something you can't safely guess (what exactly to change, where, or what \"done\" looks like), \
+             ask the user in this terminal and wait for the answer. Don't invent requirements.\n\
+             3. Start the plan with an **Assumptions** list: everything you decided because the story didn't say. End it with \
+             **Open questions** for anything still unanswered.\n\n\
+             (If the user adds a story later, it will be in {}.)",
+            file.display(),
+            title = title.replace('\n', " ").trim(),
+        )
     } else if story.chars().count() > STORY_INLINE {
         format!("## Story\n\nThe story is long: read it in {}.", file.display())
     } else {
@@ -964,6 +1000,50 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
     )
 }
 
+/// The Planner's job when the work has begun: the plan changes, the code doesn't.
+fn replan_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
+    let plan = dir.join("plan.md");
+    let story = dir.join("story.md");
+    let work = card
+        .workspace
+        .as_ref()
+        .map(|w| format!(" The work is on branch {} in {}; read what was done so far with `git log` and `git diff` from where it started.", w.branch, w.worktree))
+        .unwrap_or_default();
+    format!(
+        "You are the Planner for task {id} \"{title}\", planning again: the work has already begun.{work} \
+         The current plan is in {plan} (the story is in {story}; leave that file unchanged). \
+         Read the plan and what was done, then ask the user what they want changed if they haven't said. \
+         Don't change any code. Replace the whole of {plan} with the updated plan: what is done, what remains, \
+         and what changed and why. When the plan is right, run `tasktrail agent done`: the Worker is then told to read it.{tracker}",
+        id = card.id,
+        title = card.title.replace('"', "'"),
+        plan = plan.display(),
+        story = story.display(),
+        tracker = tracker_part(card),
+    )
+}
+
+/// Whether a card's plan can be written again: the work has begun, with a worktree, and
+/// no agent is running on it. The Planner then starts once, past Planning.
+impl Daemon {
+    pub(crate) fn begin_replan(&mut self, project: &str, card: &str) -> Result<()> {
+        let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
+        let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+        if c.stage != CardStage::WorkInProgress {
+            bail!("{} isn't being worked on: on Planning its Planner just runs again (c)", c.code());
+        }
+        if c.workspace.is_none() {
+            bail!("{} has no worktree to plan from", c.code());
+        }
+        let busy = self.agent_links.iter().find(|(id, l)| l.project == project && l.card == card && self.sessions.get(*id).is_some_and(|s| s.pty.is_some())).map(|(_, l)| l.role);
+        if let Some(role) = busy {
+            bail!("the {} is working on {}: stop it first (c, then x), then plan again", role.name(), c.code());
+        }
+        self.replans.insert((project.to_string(), card.to_string()));
+        Ok(())
+    }
+}
+
 fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path, commit: &tasktrail_core::settings::CommitSettings, shared: &[String]) -> String {
     let mut run = String::new();
     if !shared.is_empty() {
@@ -1025,9 +1105,10 @@ mod tests {
     #[test]
     fn long_stories_stay_in_their_file() {
         let dir = std::path::Path::new("C:/cards/TT-1");
-        assert_eq!(story_part(" As a user I want X. ", dir), "## Story\n\nAs a user I want X.");
-        assert!(story_part(&"x".repeat(STORY_INLINE + 1), dir).contains("read it in"));
-        assert!(story_part("", dir).contains("no story yet"));
+        assert_eq!(story_part(" As a user I want X. ", "T", dir), "## Story\n\nAs a user I want X.");
+        assert!(story_part(&"x".repeat(STORY_INLINE + 1), "T", dir).contains("read it in"));
+        let none = story_part("", "Add CSV export", dir);
+        assert!(none.contains("only a title") && none.contains("> Add CSV export") && none.contains("**Assumptions**") && none.contains("ask the user"), "{none}");
     }
 
     #[test]

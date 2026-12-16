@@ -130,6 +130,9 @@ pub struct Daemon {
     pub(crate) busy: HashSet<String>,
     /// Sessions that are card agents.
     pub(crate) agent_links: HashMap<SessionId, crate::agents::AgentLink>,
+    /// Cards whose Planner is about to start as a re-plan (`project`, `card`): it may run
+    /// past Planning, once.
+    pub(crate) replans: HashSet<(String, String)>,
     /// The last plan seen per card (`project/card`), to announce only new ones.
     pub(crate) plans_seen: HashMap<String, String>,
     /// Agent sessions TaskTrail stopped itself (their exit is not a failure).
@@ -185,6 +188,7 @@ impl Daemon {
             store: tasktrail_core::store::Store::open_default(),
             busy: HashSet::new(),
             agent_links: HashMap::new(),
+            replans: HashSet::new(),
             plans_seen: HashMap::new(),
             stopped_agents: HashSet::new(),
             worktree_last: HashMap::new(),

@@ -2,7 +2,7 @@
 
 A terminal Kanban board for git repositories, with AI coding agents built in.
 
-TaskTrail keeps each task as a card that moves from **Planning** through **Work in Progress**, **Review** and **Ready to merge** to the branches it is merged into. Every task gets its own branch, worktree, ports and dev server. AI agents (Claude Code, opencode or Codex) plan and carry out the work in a live terminal inside the board. A background daemon keeps those agents running after you close the board.
+TaskTrail keeps each task as a card that moves from **To do** through **Planning**, **Work in Progress**, **Review** and **Ready to merge** to the branches it is merged into. Every task gets its own branch, worktree, ports and dev server. AI agents (Claude Code, opencode or Codex) plan and carry out the work in a live terminal inside the board. A background daemon keeps those agents running after you close the board.
 
 ---
 
@@ -38,7 +38,7 @@ TaskTrail keeps each task as a card that moves from **Planning** through **Work 
 
 ## Features
 
-- **A Kanban board for each repository.** Columns for Planning, Work in Progress, Review, Ready to merge, and one column for each destination branch (for example `dev`, `staging`, `production`).
+- **A Kanban board for each repository.** Columns for To do, Planning, Work in Progress, Review, Ready to merge, and one column for each destination branch (for example `dev`, `staging`, `production`).
 - **One workspace per task.** A branch and a git worktree for each task, with its own env file, port block and dev server. Tasks never get in each other's way.
 - **AI agents on the cards.** A *Planner* turns a story into a plan without changing code. A *Worker* then does the work in the task's worktree, and a *Reviewer* checks it against the plan and the story. Agents run in a real terminal you can watch and type into.
 - **Your choice of AI provider.** Claude Code, opencode or Codex, set as a default and changeable for each card and role. Different tasks can use different providers at the same time.
@@ -148,27 +148,38 @@ tasktrail                  # open the board
 
 On the board:
 
-1. Press **`n`** to create a task. Give it a title and a story.
-2. Press **`p`** to prepare its prompt, then **Ctrl+S**. The card shows **● ready**.
-3. Press **`c`** and **Enter** to run the **Planner**. It writes a plan for the task.
-4. Press **Shift+→** to move the card to **Work in Progress**. Choose the source branch, and TaskTrail creates the task's branch and worktree. Press **`c`** to start the **Worker** on the plan.
-5. When the Worker says it is done and the checks pass, the card moves to **Review** and the **Reviewer** checks it. Approved cards move to **Ready to merge**. Move the card onto a destination branch column to merge it.
+1. Press **`n`** to create a task. Give it a title and a story. It lands on **To do**.
+2. Press **`c`** and **Enter** to plan it. The card moves to **Planning** and the **Planner** writes a plan. (**`p`** is optional: it lets you add your own words or pick a template first.) A task with only a title can be planned too: the Planner reads the code, asks you what the title leaves open, and lists what it assumed.
+3. Read the plan, talk to the Planner to change it, then press **`W`** to **approve** it. TaskTrail makes the task's branch and worktree, moves the card to **Work in Progress**, and the **Worker** starts by itself.
+4. When the Worker says it is done and the checks pass, the card moves to **Review** and the **Reviewer** checks it. Approved cards move to **Ready to merge**. Move the card onto a destination branch column to merge it.
 
-Press **`?`** at any time for the full list of keys.
+Press **`?`** at any time for the full list of keys. You only need six of them to get started:
+
+| Key | What it does |
+|---|---|
+| `n` | New task |
+| `c` | Run an agent on the task |
+| `m` | Move the task to another column |
+| `Enter` | Open the task |
+| `s` | Settings |
+| `?` / `q` | Help / quit |
+
+The bar at the bottom of the screen always shows the keys that fit where you are, and keeps to the common ones. **`?`** lists the rest, starting with these basics. In **Settings**, rarely used options stay hidden until you press **`a`**.
 
 ## Usage guide
 
 ### The board
 
 ```
-┏ 1. Planning ━━━━━━━┓╭ 2. Work in Progress ─╮╭ 3. Review ───────────╮╭ develop ──────╮
-┃▌ TT-0DE1F5 ● ready ┃│ TT-7A21C4  ⟳ Worker  ││ TT-3B9F02 ○ Worker   ││ TT-118AD0     │
-┃▌ Login page        ┃│ Profile settings     ││ Password reset       ││ Sign-up form  │
-┃                    ┃│ ⎇ feature/profile    ││ ⎇ feature/reset      ││               │
-┃                    ┃│   ← develop          ││   ← develop          ││               │
+┏ 1. To do ━━━━━━━━━━┓╭ 2. Planning ─────────╮╭ 3. Work in Progress ─╮╭ 4. Review ───────────╮╭ develop ──────╮
+┃▌ TT-0DE1F5 ● ready ┃│ TT-5C80E2  ⟳ Planner ││ TT-7A21C4  ⟳ Worker  ││ TT-3B9F02 ○ Worker   ││ TT-118AD0     │
+┃▌ Login page        ┃│ Invoice export       ││ Profile settings     ││ Password reset       ││ Sign-up form  │
+┃                    ┃│                      ││ ⎇ feature/profile    ││ ⎇ feature/reset      ││               │
+┃                    ┃│                      ││   ← develop          ││   ← develop          ││               │
 ```
 
-- **Planning:** new tasks and tasks being planned.
+- **To do:** new tasks, made by hand or imported. Nothing runs here; it is your list of what is waiting.
+- **Planning:** tasks being planned. Running the Planner on a To do task (**`c`**) moves it here first.
 - **Work in Progress:** tasks that have a branch and worktree, with their Worker active.
 - **Review:** tasks whose Worker is done and whose checks passed, with their Reviewer active.
 - **Ready to merge:** tasks the Reviewer approved, waiting for you to merge them.
@@ -181,27 +192,29 @@ Each tile shows the task id, its title, the agent's status (`⟳ working`, `? wa
 ### The task workflow
 
 ```
-Planning ──► Work in Progress ◄──► Review ──► Ready to merge ──► destination branches
-   │               ▲                  │
-   └─ prompt,      └─ findings, or ───┘
-      Planner         work starts again
+To do ──► Planning ──► Work in Progress ◄──► Review ──► Ready to merge ──► destination branches
+  │          │                 ▲                  │
+  new or     └─ prompt,        └─ findings, or ───┘
+  imported      Planner           work starts again
 ```
 
 **Each agent works only on its own board.** The Planner runs on Planning, the Worker on Work in Progress, the Reviewer on Review, and each of your own agents on its column. Ready to merge, regular columns and destination columns have no agent. When a card leaves a board, that board's agent stops. Its conversation is kept, so **`c`** resumes it once the card is back. If the agent is working at that moment, TaskTrail asks before moving the card. Starting an agent from another board (for example, the Worker on a card in Review) moves the card to that agent's board first. The Run agent panel says so before you start.
 
-1. **Plan.** In Planning, prepare the card's prompt and run the **Planner**. The Planner reads the code and writes a plan without changing anything. Talk to it to refine the plan.
-2. **Start the work.** Moving the card to Work in Progress the first time asks where the task works:
-   - **New branch + worktree:** pick the branch to start from (your own checked-out branch is tagged *your checkout*), then the prefix and environment. The part after `@` is the task number, so TK-0084 becomes `feature/dev@tk-0084`. TaskTrail creates the branch and a worktree; your checkout is left as it is.
+1. **Plan.** New and imported tasks wait on **To do**. Press **`c`** on one and it moves to Planning and runs the **Planner**. Moving a To do card onto Planning by hand (drag, **`m`**, **Shift+→**) asks first: **`y`** moves it and starts the Planner, **`m`** only moves it. Preparing the card's prompt (**`p`**) is optional. The Planner reads the code and writes a plan without changing anything. Talk to it to refine the plan. To plan several tasks in a row, press **`Ctrl+P`** on the board: it asks how many tasks from the top of To do to plan (up to 10), and each gets its own Planner. When more plans wait for your approval than the **Plans waiting before a warning** setting allows (3 by default), the Planning column title shows a yellow warning. Cards show **no story** when they have only a title, and **→ branch** when you set where they are heading with **`t`**. New tasks get short numbers (`TT-1`, `TT-2`, …) that are never used twice. **`m`** on a Ready to merge card starts on the column of the branch it is heading to.
+2. **Approve the plan and start the work.** When the Planner is done, the card stays on Planning marked **plan ready** and waits for you. Press **`W`** to approve it. The first time a card goes to Work in Progress, TaskTrail asks where the task works:
+   - **New branch + worktree:** pick the branch to start from (your own checked-out branch is tagged *your checkout*) and press **Enter**. The name uses your last prefix and environment, and the dialog shows it. Press **↓** past the end of the list to change the prefix or environment. The part after `@` is the task number, so TK-0084 becomes `feature/dev@tk-0084`. TaskTrail creates the branch and a worktree; your checkout is left as it is.
    - **Existing branch:** pick a branch that already exists.
 
-   The Planner stops. The **Worker** doesn't start by itself: press **`c`** when you want it to work on the plan, inside the worktree. The card shows each step: creating the worktree, then *starting* until the Worker shows its first sign of work, then working.
+   The Planner stops and the **Worker** starts by itself on the plan, inside the worktree. The card shows each step: creating the worktree, then *starting* until the Worker shows its first sign of work, then working.
 
-   **`W`** (quick start) creates the branch and worktree in one key, with the source, prefix and environment you used last time. It asks only when it can't: the first time in a project, or when that branch name is taken.
+   **`W`** approves in one key: it makes the branch and worktree from the project's **Default source branch** (or, without one, the source you used last time), with your last prefix and environment. It asks only when it can't: the first time in a project, or when that branch name is taken. Turn on **Approve plans automatically** (**`s`**, then **`a`** for the advanced settings) to skip your look at the plan: with a default source branch set, the branch is made and the Worker starts as soon as the Planner is done.
 3. **Review.** When the Worker says it is done (`tasktrail agent done`, as its prompt tells it), the project's checks run in the worktree while the card is still in Work in Progress (see [Checks](#checks)). When they pass, the card moves to **Review** and the Worker stops. If the worktree has changes, **Commit & log** runs by itself (see [Committing](#committing)). Then the **Reviewer** reviews the work (see [The Reviewer](#the-reviewer)). A Worker turn that ends without *done* (for example, a question for you) leaves the card in Work in Progress, marked as waiting for you. Starting the Worker on a card in Review brings the card back to **Work in Progress**. You can also move cards between these columns yourself.
 4. **Ready to merge.** A card the Reviewer approved waits here.
 5. **Merge.** Move the card onto a destination branch column to merge its branch there.
 
 > **Note:** Once a task has its branch, it can't return to Planning. Move it to Review instead. A task that never got a branch can move anywhere.
+
+**Changing the plan after the work has started.** Press **`c`** on the card, then **`p`** (plan again), once its Worker is stopped. The Planner runs in the worktree and rewrites `plan.md` without touching the code. The card stays on Work in Progress. When the Planner is done, the Worker is started again and told to read the new plan.
 
 ### Preparing a card's prompt
 
@@ -282,8 +295,8 @@ Agents move cards between boards themselves, through TaskTrail, and your rules d
 
 - **The commands.** An agent runs `tasktrail agent done` when its work is finished (the Reviewer runs `tasktrail agent approve` instead), `tasktrail agent stay --reason "<why>"` when it needs you, or `tasktrail agent send-back --to <board> --findings <file>` to send the card back. Each agent is told about them in one line. TaskTrail checks the move against the rules at once, answers the agent, and carries the move out when the agent's turn ends.
 - **Allowed moves.** Each agent has a **Moves** setting: `next` (may it move the card on to the next board), `back` (the boards it may send a card back to) and `on_arrival` (`start`: the agent starts by itself when a card arrives on its board; `wait`: you start it). A refused move tells the agent why, and the card stays.
-- **Defaults.** The Planner moves its card on to Work in Progress and waits for you to start it. The Worker moves its card on to Review and starts by itself. The Reviewer starts by itself, moves an approved card on to Ready to merge, and may send a card back to Work in Progress.
-- **From the plan to the work.** When the Planner is done, its plan must exist. If the card has no branch yet and the project has a **Default source branch** (**`s`** → project settings), TaskTrail makes the branch from it, moves the card to Work in Progress and starts the Worker. Without one, the card waits on Planning for you to make its branch (**`W`**).
+- **Defaults.** The Planner's finished plan waits for you to approve it (**`W`**), and then the Worker starts by itself. The Worker moves its card on to Review and starts by itself. The Reviewer starts by itself, moves an approved card on to Ready to merge, and may send a card back to Work in Progress.
+- **From the plan to the work.** When the Planner is done, its plan must exist. The card then waits on Planning as **plan ready** until you approve it with **`W`**, which makes its branch (from the **Default source branch** when the project has one), moves the card to Work in Progress and starts the Worker. With **Approve plans automatically** on and a default source branch set, this happens as soon as the Planner is done.
 - **Waiting cards.** A card that waits for you shows **⏸** and the reason on the board and in the card view. It clears when the agent runs again or the card moves.
 - **Setting them.** In **Agent rules**, the **Moves** row (second row; third for your own agents) takes one line, for example `next = yes | back = wip | on arrival = start`. An empty line goes back to the default. In the rules files it is a `[worker.moves]` section with `next`, `back` and `on_arrival`. A project's section replaces the one for all projects.
 - Moves you make yourself are never limited, and an agent doesn't start when you drag a card.
@@ -376,9 +389,9 @@ Several cards can work on one branch in one worktree, for example a feature spli
 
 ### VivaOS integration
 
-Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos` in the project settings, . Fetching and creating cards uses a Claude session with the VivaOS MCP tools, so Claude Code must be set up with access to VivaOS.
+Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos` in the project settings. Fetching and creating cards uses a Claude session with the VivaOS MCP tools, so Claude Code must be set up with access to VivaOS.
 
-- **`i`** searches VivaOS by code or title, then loads the chosen card onto Planning.
+- **`i`** searches VivaOS by code or title, then loads the chosen card onto To do.
 - **`T`** turns a local task into a VivaOS story.
 - **`S`** on a destination column sets the status cards move to when work lands on that branch.
 - **`U`** logs time on the card's VivaOS task. TaskTrail adds up the time the card's agents spent working and suggests what isn't logged yet, rounded up to 5 minutes. Change the time or the note, then **Enter** logs it. The card view shows the agent time and how much is logged.
@@ -432,7 +445,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | Key | Action |
 |---|---|
 | `w` | The card's branch and worktree; makes a missing worktree again |
-| `W` | Quick start: new branch, worktree and Worker with last time's choices |
+| `W` | Approve the plan: new branch, worktree and Worker, from the default source branch or last time's choices |
 | `v` | Open the card's worktree in the editor |
 | `r` / `x` | Run / stop the task's dev server |
 | `o` | Open the task's dev server in the browser |
@@ -462,7 +475,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 
 | Key | Action |
 |---|---|
-| `i` | Import: search VivaOS and load a card onto Planning |
+| `i` | Import: search VivaOS and load a card onto To do |
 | `T` | Make the local task a VivaOS story |
 | `S` (destination column) | The status cards move to when work lands on this branch |
 

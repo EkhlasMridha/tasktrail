@@ -13,14 +13,33 @@ impl App {
         self.open_work_as(card, false)
     }
 
-    /// Quick start (`W`): a new branch with last time's source, prefix and environment,
-    /// the worktree made and the Worker started, with no questions. The dialog shows
-    /// only when something needs choosing.
+    /// A card whose Planner is done and whose plan waits for the user to approve it.
+    pub fn plan_ready(&self, card: &str) -> bool {
+        let Some(c) = self.model().and_then(|m| m.cards.get(card)) else { return false };
+        c.stage == tasktrail_proto::CardStage::Planning && c.waits.as_deref().is_some_and(|w| w.starts_with(tasktrail_core::model::PLAN_READY))
+    }
+
+    /// Quick start (`W`), and the approval of a plan: a new branch from the project's
+    /// default source (else last time's), with last time's prefix and environment, the
+    /// worktree made and the Worker started by itself, with no questions. The dialog shows
+    /// only when something needs choosing. A card that has its worktree already (a clone)
+    /// goes on to Work in Progress and its Worker starts.
     pub(super) fn quick_start(&mut self, card: CardId) -> Vec<Effect> {
         let has_ws = self.model().and_then(|m| m.cards.get(&card)).is_some_and(|c| c.workspace.is_some());
         if has_ws {
-            self.message = Some(format!("{card} has its worktree already: c starts its Worker"));
-            return vec![];
+            let Some(project) = self.project_id() else { return vec![] };
+            if !self.plan_ready(&card) {
+                self.message = Some(format!("{card} has its worktree already: c starts its Worker"));
+                return vec![];
+            }
+            if let Some(why) = self.provider_problem(self.default_provider()) {
+                self.message = Some(format!("The Worker can't start: {why}"));
+                return vec![];
+            }
+            let (cols, rows) = self.term_area;
+            self.set_busy(&card, "starting the Worker…", super::busy::Until::Session);
+            self.message = Some(format!("Plan approved: {card} goes on to Work in Progress"));
+            return vec![Effect::Send(ClientMsg::StartAgent { project, card, role: tasktrail_proto::AgentRole::Worker, cols, rows })];
         }
         self.open_work_as(card, true)
     }
@@ -47,7 +66,9 @@ impl App {
         // The branch's feature part is the task number (the tracker's code, else the local
         // id), so the branch names its task and commits on it get tagged (PLAN.md, Step 8).
         let code = m.cards.get(&card).map(|c| c.code().to_string()).unwrap_or_else(|| card.clone());
-        let last = LastChoice { prefix: m.meta.last_prefix.as_deref(), source: m.meta.last_source.as_deref(), env: m.meta.last_env.as_deref() };
+        // Quick start begins from the project's default source branch, when it has one.
+        let default_source = m.meta.settings.default_source.as_deref().map(str::trim).filter(|s| quick && !s.is_empty());
+        let last = LastChoice { prefix: m.meta.last_prefix.as_deref(), source: default_source.or(m.meta.last_source.as_deref()), env: m.meta.last_env.as_deref() };
         let mut form = WorkForm::new(card.clone(), &code, last, &m.meta.settings.branch_pattern);
         form.quick = quick;
         form.shares = share_options(m, &card);
@@ -237,9 +258,8 @@ mod tests {
             destinations: vec![],
         };
         app.on_daemon(DaemonMsg::Branches { project: "p".into(), card: card.clone(), list });
-        // Enter picks the source and goes to the prefix; with no env files to choose,
-        // Enter there creates it.
-        assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty());
+        // The only question is the source: Enter there creates the branch, named after
+        // last time's prefix (and environment, when there are env files).
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         let [ClientMsg::StartWork { choice: WorkChoice::New { branch, source, .. }, .. }] = sent(&effects)[..] else {
             panic!("{effects:?} {:?}", app.dialog)
@@ -271,12 +291,10 @@ mod tests {
         let Some(Dialog::Work(form)) = &app.dialog else { panic!("{:?}", app.dialog) };
         assert!(form.clone && form.shares.is_empty(), "a clone works on a branch of its own");
         branches(&mut app, &card);
-        // The source: main (typed to filter), then the prefix, then the environment.
+        // The source: main (typed to filter); Enter makes the clone's branch.
         for ch in "main".chars() {
             app.on_key(Key::plain(KeyCode::Char(ch)));
         }
-        app.on_key(Key::plain(KeyCode::Enter));
-        app.on_key(Key::plain(KeyCode::Enter));
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         let [ClientMsg::CloneCard { card: from, choice: WorkChoice::New { source, .. }, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.dialog) };
         assert_eq!((from, source.as_str()), (&card, "main"));

@@ -91,6 +91,7 @@ impl Daemon {
             | ClientMsg::ListProviders { .. }
             | ClientMsg::SetCardPrompt { .. }
             | ClientMsg::SetCardPriority { .. }
+            | ClientMsg::Replan { .. }
             | ClientMsg::LeaveQueue { .. }) => {
                 self.on_agent_message(client, msg);
                 Ok(())
@@ -121,6 +122,7 @@ impl Daemon {
             ClientMsg::UpdateCard { project, card, title, story } => {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
             }
+            ClientMsg::SetCardTarget { project, card, target } => self.set_card_target(&project, &card, target.as_deref()),
             ClientMsg::MoveCard { project, card, board, index } => {
                 // To a destination board: merge there (Step 6); elsewhere, or reordering
                 // on the board the card lives on: a move.
@@ -329,6 +331,7 @@ impl Daemon {
         let p = self.project_mut(project)?;
         let at = now();
         let card = p.state.create_card(title, at)?;
+        let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
         store.save_card(project, &card)?;
         store.write_story(project, &card.id, story)?;
         store.save_boards(&p.state)?;
@@ -341,6 +344,21 @@ impl Daemon {
         ]);
         // Planning may start its Planner by itself (PLAN.md, 23.1).
         self.created(project, &id);
+        Ok(())
+    }
+
+    fn set_card_target(&mut self, project: &str, card: &str, target: Option<&str>) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let before = p.state.cards.get(card).and_then(|c| c.target.clone());
+        let meta = p.state.set_target(card, target)?;
+        if meta.target == before {
+            return Ok(());
+        }
+        store.save_card(project, &meta)?;
+        let detail = meta.target.as_deref().map(|t| format!("heading to {t}")).unwrap_or_else(|| "no target branch".into());
+        timeline(&store, project, card, now(), "target", &detail);
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         Ok(())
     }
 
@@ -357,6 +375,7 @@ impl Daemon {
         }
         if let Some(story) = story {
             store.write_story(project, card, story)?;
+            meta = p.state.set_has_story(card, !story.trim().is_empty())?;
             timeline(&store, project, card, at, "story edited", "");
         }
         store.save_card(project, &meta)?;

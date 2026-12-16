@@ -228,9 +228,24 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         push_all(vec![Span::styled("c n", key), Span::styled(" run Worker", bg.fg(FAINT))]);
     }
     // The next step, on the selected card that has no agent yet.
-    if parts.is_empty() && selected && card.agent.is_none() && ctx.col.kind == ColumnKind::Planning {
+    if parts.is_empty() && selected && card.agent.is_none() && matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning) {
         let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
-        return Some(vec![Span::styled("c n", key), Span::styled(" run Planner · ", bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
+        let step = if ctx.col.kind == ColumnKind::Todo { " plan it · " } else { " run Planner · " };
+        return Some(vec![Span::styled("c n", key), Span::styled(step, bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
+    }
+    // Where the task is heading, and (before it is planned) that it has no story.
+    let sep = |parts: &mut Vec<Span<'static>>| {
+        if !parts.is_empty() {
+            parts.push(Span::styled(" · ", bg.fg(FAINT)));
+        }
+    };
+    if let Some(t) = card.target.as_ref().filter(|_| ctx.col.kind != ColumnKind::Destination) {
+        sep(&mut parts);
+        parts.push(Span::styled(format!("→ {t}"), bg.fg(Color::Indexed(114))));
+    }
+    if card.no_story && card.agent.is_none() && matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning) {
+        sep(&mut parts);
+        parts.push(Span::styled("no story", dim));
     }
     (!parts.is_empty()).then_some(parts)
 }

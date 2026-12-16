@@ -15,6 +15,9 @@ pub struct ProjectState {
     pub meta: ProjectMeta,
     pub boards: Vec<Board>,
     pub cards: HashMap<CardId, CardMeta>,
+    /// The highest task number given so far (`TT-12`): kept across deletions, so a number
+    /// is never used for two tasks (commits are tagged with it).
+    pub last_task: u32,
 }
 
 /// Longest card title kept; the story holds the details.
@@ -27,9 +30,11 @@ pub const MAX_NAME: usize = 80;
 pub const MAX_COLUMN_NAME: usize = 40;
 
 impl ProjectState {
-    /// A new project with the Planning, Work in Progress and Review boards (`tasktrail init`).
+    /// A new project with the To do, Planning, Work in Progress, Review and Ready to merge
+    /// boards (`tasktrail init`).
     pub fn new(meta: ProjectMeta) -> Self {
         let boards = vec![
+            Board { id: TODO.into(), name: "To do".into(), kind: BoardKind::Todo, card_ids: vec![], minimized: false },
             Board { id: PLANNING.into(), name: "Planning".into(), kind: BoardKind::Planning, card_ids: vec![], minimized: false },
             Board {
                 id: WIP.into(),
@@ -41,7 +46,7 @@ impl ProjectState {
             Board { id: REVIEW.into(), name: "Review".into(), kind: BoardKind::Review, card_ids: vec![], minimized: false },
             Board { id: READY.into(), name: "Ready to merge".into(), kind: BoardKind::ReadyToMerge, card_ids: vec![], minimized: false },
         ];
-        ProjectState { meta, boards, cards: HashMap::new() }
+        ProjectState { meta, boards, cards: HashMap::new(), last_task: 0 }
     }
 
     pub fn board(&self, id: &str) -> Option<&Board> {
@@ -56,13 +61,17 @@ impl ProjectState {
         self.cards.get_mut(id).with_context(|| format!("no card {id}"))
     }
 
-    /// Adds a local task at the bottom of Planning.
+    /// Adds a local task at the bottom of To do, numbered after the last one: `TT-1`,
+    /// `TT-2`, … Short enough to say aloud and to find in a commit log.
     pub fn create_card(&mut self, title: &str, at: u64) -> Result<CardMeta> {
-        let mut id = new_task_id();
-        while self.cards.contains_key(&id) {
-            id = new_task_id();
+        let seen = self.cards.values().flat_map(|c| std::iter::once(&c.id).chain(&c.aliases)).filter_map(|id| task_number(id)).max().unwrap_or(0);
+        let mut n = self.last_task.max(seen) + 1;
+        while self.cards.contains_key(&format!("TT-{n}")) || self.cards.values().any(|c| c.tags().contains(&format!("TT-{n}"))) {
+            n += 1;
         }
-        self.create_card_with_id(&id, title, at, None)
+        let card = self.create_card_with_id(&format!("TT-{n}"), title, at, None)?;
+        self.last_task = n;
+        Ok(card)
     }
 
     /// A card with a given id: an `NV-` id from vivasync, or a tracker card's code.
@@ -75,11 +84,14 @@ impl ProjectState {
         if self.cards.contains_key(&id) || self.cards.values().any(|c| c.tags().contains(&id)) {
             anyhow::bail!("{id} is already on the board");
         }
+        // To do, or Planning in a project that has no To do column.
+        let first = if self.board(TODO).is_some() { TODO } else { PLANNING };
+        let i = self.board_index(first)?;
         let card = CardMeta {
             id: id.clone(),
             title,
             stage: CardStage::Planning,
-            home_board: PLANNING.into(),
+            home_board: first.into(),
             created_at: at,
             updated_at: at,
             aliases: vec![],
@@ -102,8 +114,9 @@ impl ProjectState {
             waits: None,
             review_rounds: 0,
             cloned_from: None,
+            has_story: false,
+            target: None,
         };
-        let i = self.board_index(PLANNING)?;
         self.boards[i].card_ids.push(id.clone());
         self.cards.insert(id, card.clone());
         Ok(card)
@@ -124,14 +137,19 @@ impl ProjectState {
         card.providers = original.providers.clone();
         card.priority = original.priority;
         self.cards.insert(card.id.clone(), card.clone());
-        // Right below the original when it is on Planning, so the two are seen together.
-        if let Some(i) = self.boards.iter().position(|b| b.id == PLANNING) {
-            let ids = &mut self.boards[i].card_ids;
-            if let Some(at) = ids.iter().position(|c| *c == original.id) {
-                ids.retain(|c| *c != card.id);
-                ids.insert(at + 1, card.id.clone());
-            }
+        // A clone is planned already: it goes on Planning, right below the original when
+        // that is there, so the two are seen together.
+        for b in &mut self.boards {
+            b.card_ids.retain(|c| *c != card.id);
         }
+        let i = self.board_index(PLANNING)?;
+        let ids = &mut self.boards[i].card_ids;
+        let at = ids.iter().position(|c| *c == original.id).map_or(ids.len(), |at| at + 1);
+        ids.insert(at, card.id.clone());
+        let mut moved = card.clone();
+        moved.home_board = PLANNING.into();
+        self.cards.insert(moved.id.clone(), moved.clone());
+        let card = moved;
         Ok(card)
     }
 
@@ -157,6 +175,26 @@ impl ProjectState {
         self.cards.values().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want))
     }
 
+    /// Records whether the card's story file has text.
+    pub fn set_has_story(&mut self, id: &str, has: bool) -> Result<CardMeta> {
+        let card = self.card_mut(id)?;
+        card.has_story = has;
+        Ok(card.clone())
+    }
+
+    /// Sets (or clears) the branch the task is heading to; it must be a destination branch.
+    pub fn set_target(&mut self, id: &str, target: Option<&str>) -> Result<CardMeta> {
+        let target = target.map(str::trim).filter(|t| !t.is_empty());
+        if let Some(t) = target {
+            if !self.boards.iter().any(|b| matches!(&b.kind, BoardKind::Destination { branch, .. } if branch == t)) {
+                bail!("{t} isn't a branch column on this board: b adds one");
+            }
+        }
+        let card = self.card_mut(id)?;
+        card.target = target.map(str::to_string);
+        Ok(card.clone())
+    }
+
     /// Marks a card changed (its story was edited).
     pub fn touch_card(&mut self, id: &str, at: u64) -> Result<CardMeta> {
         let card = self.card_mut(id)?;
@@ -172,8 +210,8 @@ impl ProjectState {
         let from = card.home_board.clone();
         // A card that went to Work in Progress has its branch: it doesn't go back to
         // planning, it goes to Review (PLAN.md, section 21).
-        if self.boards[to_i].kind == BoardKind::Planning && from != to && card.workspace.is_some() {
-            bail!("{id} has been in Work in Progress (it has its branch): it can't go back to Planning; move it to Review instead");
+        if matches!(self.boards[to_i].kind, BoardKind::Planning | BoardKind::Todo) && from != to && card.workspace.is_some() {
+            bail!("{id} has been in Work in Progress (it has its branch): it can't go back to {}; move it to Review instead", self.boards[to_i].name);
         }
         for b in &mut self.boards {
             b.card_ids.retain(|c| c != id);
@@ -280,7 +318,7 @@ impl ProjectState {
             if matches!(self.boards[i].kind, BoardKind::Agent { .. }) {
                 bail!("{} belongs to an agent: remove the agent in Settings → Agent rules", self.boards[i].name);
             }
-            bail!("Planning, Work in Progress, Review and Ready to merge can't be removed (z minimizes a column)");
+            bail!("To do, Planning, Work in Progress, Review and Ready to merge can't be removed (z minimizes a column)");
         }
         if !self.boards[i].card_ids.is_empty() {
             bail!("{} still has {} card(s); move them first", self.boards[i].name, self.boards[i].card_ids.len());
@@ -292,18 +330,19 @@ impl ProjectState {
     /// (PLAN.md, Step 9). Boards of the same kind and stage keep the order they were added in.
     fn sort_boards(&mut self) {
         self.boards.sort_by_key(|b| match &b.kind {
-            BoardKind::Planning => 0,
-            BoardKind::WorkInProgress => 1,
-            BoardKind::Agent { after, .. } if after == WIP => 2,
-            BoardKind::Review => 3,
-            BoardKind::Agent { .. } => 4,
-            BoardKind::ReadyToMerge => 5,
-            BoardKind::Regular => 6,
+            BoardKind::Todo => 0,
+            BoardKind::Planning => 1,
+            BoardKind::WorkInProgress => 2,
+            BoardKind::Agent { after, .. } if after == WIP => 3,
+            BoardKind::Review => 4,
+            BoardKind::Agent { .. } => 5,
+            BoardKind::ReadyToMerge => 6,
+            BoardKind::Regular => 7,
             BoardKind::Destination { stage, .. } => match stage {
-                Stage::Dev => 7,
-                Stage::Staging => 8,
-                Stage::Production => 9,
-                Stage::Other => 10,
+                Stage::Dev => 8,
+                Stage::Staging => 9,
+                Stage::Production => 10,
+                Stage::Other => 11,
             },
         });
     }
@@ -410,7 +449,7 @@ impl ProjectState {
             }
         }
         // Projects made before the Ready to merge board get it after Review (PLAN.md, 23.7).
-        if [PLANNING, WIP, REVIEW, READY].iter().any(|id| self.board(id).is_none()) {
+        if [TODO, PLANNING, WIP, REVIEW, READY].iter().any(|id| self.board(id).is_none()) {
             let fresh = ProjectState::new(self.meta.clone());
             for b in fresh.boards {
                 if self.board(&b.id).is_none() {
@@ -483,7 +522,7 @@ mod tests {
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
 
         let (moved, from) = p.move_card(&b.id, WIP, None, 3).unwrap();
-        assert_eq!(from, PLANNING);
+        assert_eq!(from, TODO, "new tasks come in on To do");
         assert_eq!(moved.stage, CardStage::WorkInProgress);
         p.move_card(&a.id, WIP, Some(0), 4).unwrap();
         assert_eq!(p.board(WIP).unwrap().card_ids, vec![a.id.clone(), b.id.clone()]);
@@ -515,7 +554,14 @@ mod tests {
         assert_eq!(c.models.get(&crate::model::AgentRole::Worker).map(String::as_str), Some("opus"));
         assert!(c.tracker.is_none() && c.workspace.is_none() && c.agents.is_empty() && c.review_rounds == 0);
         assert_eq!(p.cards[&c.id], c);
-        assert_eq!(p.boards[0].card_ids, vec![a.id.clone(), c.id.clone(), b.id], "right below the original");
+        // The original is on To do: the clone is planned already, so it goes on Planning.
+        assert_eq!((p.cards[&c.id].home_board.as_str(), p.board(TODO).unwrap().card_ids.clone()), (PLANNING, vec![a.id.clone(), b.id.clone()]));
+        assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![c.id.clone()]);
+        // Cloning a card that is on Planning puts the clone right below it.
+        p.move_card(&a.id, PLANNING, Some(0), 6).unwrap();
+        p.move_card(&b.id, PLANNING, None, 6).unwrap();
+        let d = p.clone_card(&a.id, 7).unwrap();
+        assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![a.id.clone(), d.id, c.id.clone(), b.id], "right below the original");
         assert!(p.clone_card("TT-NONE", 6).is_err());
     }
 
@@ -553,7 +599,7 @@ mod tests {
         p.add_destination("financfy", Stage::Staging).unwrap();
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
         let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge", "financfy-dev", "financfy", "production"]);
+        assert_eq!(names, ["To do", "Planning", "Work in Progress", "Review", "Ready to merge", "financfy-dev", "financfy", "production"]);
         assert!(p.add_destination("financfy", Stage::Staging).is_err());
         assert!(p.remove_board(PLANNING).is_err());
         let c = p.create_card("x", 1).unwrap();
@@ -571,7 +617,7 @@ mod tests {
         assert_eq!(review, "col:code-review");
         p.add_regular("QA").unwrap();
         let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge", "Code review", "QA", "develop"]);
+        assert_eq!(names, ["To do", "Planning", "Work in Progress", "Review", "Ready to merge", "Code review", "QA", "develop"]);
         assert!(p.add_regular("code REVIEW").is_err(), "names are unique, any case");
         assert!(p.add_regular("planning").is_err());
         assert!(p.add_regular("  ").is_err() && p.add_regular("!!").is_err());
@@ -631,7 +677,7 @@ mod tests {
         p.boards.retain(|b| b.id != REVIEW);
         p.reconcile();
         let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge"]);
+        assert_eq!(names, ["To do", "Planning", "Work in Progress", "Review", "Ready to merge"]);
 
         // A regular column called review becomes it, with its cards.
         let mut p = project();
@@ -640,7 +686,7 @@ mod tests {
         let c = p.create_card("x", 1).unwrap();
         p.move_card(&c.id, &col, None, 2).unwrap();
         p.reconcile();
-        assert_eq!(p.boards.len(), 4);
+        assert_eq!(p.boards.len(), 5);
         assert_eq!(p.board(REVIEW).unwrap().card_ids, vec![c.id.clone()]);
         assert_eq!(p.cards[&c.id].home_board, REVIEW);
     }
@@ -652,7 +698,7 @@ mod tests {
         p.add_destination("main", Stage::Production).unwrap();
         p.reconcile();
         let names: Vec<&str> = p.boards.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["Planning", "Work in Progress", "Review", "Ready to merge", "main"]);
+        assert_eq!(names, ["To do", "Planning", "Work in Progress", "Review", "Ready to merge", "main"]);
         assert!(p.remove_board(READY).is_err());
 
         // A column the user made for it becomes it, with its cards.
@@ -664,7 +710,7 @@ mod tests {
         p.move_card(&c.id, &col, None, 3).unwrap();
         p.reconcile();
         assert_eq!(p.board(READY).unwrap().card_ids, vec![c.id.clone()]);
-        assert_eq!((p.cards[&c.id].home_board.as_str(), p.boards.len()), (READY, 4));
+        assert_eq!((p.cards[&c.id].home_board.as_str(), p.boards.len()), (READY, 5));
         let (m, _) = p.move_card(&c.id, READY, None, 4).unwrap();
         assert_eq!(m.stage, CardStage::WorkInProgress);
     }
@@ -676,7 +722,7 @@ mod tests {
         let b = p.create_card("b", 2).unwrap();
         p.boards[0].card_ids = vec!["TT-GHOST".into(), a.id.clone(), a.id.clone()];
         p.reconcile();
-        assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![a.id, b.id]);
+        assert_eq!(p.board(TODO).unwrap().card_ids, vec![a.id, b.id]);
     }
 
     #[test]
@@ -686,7 +732,7 @@ mod tests {
         assert!(p.sync_agent_boards(&agents));
         assert!(!p.sync_agent_boards(&agents), "nothing changes the second time");
         let ids: Vec<&str> = p.boards.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["planning", "wip", "agent:docs", "review", "agent:security", "ready"]);
+        assert_eq!(ids, ["todo", "planning", "wip", "agent:docs", "review", "agent:security", "ready"]);
         assert_eq!(p.board("agent:security").unwrap().name, "Security check");
         assert_eq!(p.flow(), ["planning", "wip", "agent:docs", "review", "agent:security", "ready"]);
         assert_eq!(p.next_in_flow(WIP).as_deref(), Some("agent:docs"));
@@ -717,5 +763,73 @@ mod tests {
         assert!(p.board(&qa).is_none(), "the column became the agent's");
         assert_eq!(p.cards[&c.id].home_board, "agent:tester");
         assert_eq!(p.flow(), ["planning", "wip", "agent:tester", "review", "ready"]);
+    }
+
+    #[test]
+    fn new_tasks_come_in_on_to_do_and_are_planned_from_there() {
+        let mut p = project();
+        assert_eq!(p.boards[0].id, TODO);
+        let a = p.create_card("a", 1).unwrap();
+        assert_eq!((a.home_board.as_str(), a.stage), (TODO, CardStage::Planning));
+        // To do has no agent; moving to Planning (where the Planner works) is free.
+        assert_eq!(crate::model::AgentRole::of_kind(&BoardKind::Todo), None);
+        let (m, from) = p.move_card(&a.id, PLANNING, None, 2).unwrap();
+        assert_eq!((from.as_str(), m.stage), (TODO, CardStage::Planning));
+        p.move_card(&a.id, TODO, None, 3).unwrap();
+        // Once it has its branch, it can't go back to To do either.
+        let c = p.card_mut(&a.id).unwrap();
+        c.workspace = Some(Workspace {
+            branch: "feature/a".into(),
+            worktree: "/w".into(),
+            origin: WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+        });
+        p.move_card(&a.id, WIP, None, 4).unwrap();
+        let e = p.move_card(&a.id, TODO, None, 5).unwrap_err();
+        assert!(e.to_string().contains("To do"), "{e}");
+        assert!(p.remove_board(TODO).is_err());
+    }
+
+    #[test]
+    fn older_projects_get_a_to_do_column_in_front() {
+        let mut p = project();
+        let a = p.create_card("a", 1).unwrap();
+        p.move_card(&a.id, PLANNING, None, 2).unwrap();
+        p.boards.retain(|b| b.id != TODO);
+        p.reconcile();
+        let ids: Vec<&str> = p.boards.iter().map(|b| b.id.as_str()).collect();
+        assert_eq!(ids, ["todo", "planning", "wip", "review", "ready"]);
+        assert_eq!(p.cards[&a.id].home_board, PLANNING, "their tasks stay where they were");
+        assert!(p.board(TODO).unwrap().card_ids.is_empty());
+    }
+
+    #[test]
+    fn task_numbers_count_up_and_are_never_reused() {
+        let mut p = project();
+        let a = p.create_card("a", 1).unwrap();
+        let b = p.create_card("b", 2).unwrap();
+        assert_eq!((a.id.as_str(), b.id.as_str()), ("TT-1", "TT-2"));
+        p.delete_card(&b.id).unwrap();
+        let c = p.create_card("c", 3).unwrap();
+        assert_eq!(c.id, "TT-3", "a deleted number isn't given out again: its commits are tagged with it");
+    }
+
+    #[test]
+    fn a_task_heads_only_to_a_branch_column() {
+        let mut p = project();
+        let a = p.create_card("a", 1).unwrap();
+        assert!(p.set_target(&a.id, Some("develop")).is_err(), "no such column yet");
+        p.add_destination("develop", Stage::Dev).unwrap();
+        assert_eq!(p.set_target(&a.id, Some(" develop ")).unwrap().target.as_deref(), Some("develop"));
+        assert_eq!(p.set_target(&a.id, Some("")).unwrap().target, None, "empty clears it");
+        assert!(p.set_has_story(&a.id, true).unwrap().has_story);
     }
 }

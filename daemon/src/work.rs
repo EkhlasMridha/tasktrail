@@ -227,9 +227,11 @@ impl Daemon {
         let at = now();
         let card = p.state.clone_card(&from, at)?;
         let id = card.id.clone();
+        let story = store.read_story(&project, &from);
+        let card = p.state.set_has_story(&id, !story.trim().is_empty())?;
         store.save_card(&project, &card)?;
         store.save_boards(&p.state)?;
-        store.write_story(&project, &id, &store.read_story(&project, &from))?;
+        store.write_story(&project, &id, &story)?;
         // The original's plan is the clone's first draft: its Planner adapts it.
         if let Some(plan) = store.read_plan(&project, &from).filter(|p| !p.trim().is_empty()) {
             tasktrail_core::store::write_atomic(&store.card_dir(&project, &id).join("plan.md"), plan.as_bytes())?;

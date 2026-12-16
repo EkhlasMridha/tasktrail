@@ -113,7 +113,7 @@ impl Daemon {
         let role = link.role;
         let code = meta.code().to_string();
         let own_board = role.board();
-        if meta.home_board != own_board {
+        if meta.home_board != own_board && !link.replan {
             bail!(
                 "{code} is on {} now, not on {}: only the user moves it from there. End your turn and tell them.",
                 name(&meta.home_board),
@@ -173,8 +173,18 @@ impl Daemon {
                         bail!("There is no plan yet: write it to {} first, then run done again.", plan.display().to_string().replace('\\', "/"));
                     }
                 }
-                timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} is done: the card moves on when its turn ends"));
-                format!("Noted: when your turn ends, TaskTrail moves {code} on to {}. End your turn now.", name(&next_board))
+                // The Planner's plan waits for the user to approve it, unless the project approves by itself.
+                let waits_for_approval = role == AgentRole::Planner && !self.projects.get(&link.project).is_some_and(|p| p.state.meta.settings.auto_approve_plan);
+                if link.replan {
+                    timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} is done: the plan is updated and the Worker is told"));
+                    format!("Noted: when your turn ends, the new plan for {code} is saved and the Worker is told to read it. End your turn now.")
+                } else if waits_for_approval {
+                    timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} is done: the plan waits for your approval"));
+                    format!("Noted: when your turn ends, the plan for {code} waits for the user to approve it; then TaskTrail makes the branch and starts the Worker. End your turn now.")
+                } else {
+                    timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} is done: the card moves on when its turn ends"));
+                    format!("Noted: when your turn ends, TaskTrail moves {code} on to {}. End your turn now.", name(&next_board))
+                }
             }
             AgentAction::Stay { reason } => {
                 let reason = reason.trim();
@@ -277,7 +287,7 @@ impl Daemon {
         let Some(link) = self.agent_links.get(session).cloned() else { return false };
         let Some(action) = self.agent_links.get_mut(session).and_then(|l| l.pending.take()) else { return false };
         let home = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).map(|c| c.home_board.clone());
-        if home.as_deref() != Some(link.role.board()) {
+        if home.as_deref() != Some(link.role.board()) && !link.replan {
             // The user moved it meanwhile: their move stands.
             return true;
         }
@@ -307,13 +317,26 @@ impl Daemon {
         }
     }
 
-    /// The Planner is done: the card goes to Work in Progress, with a branch made from the
-    /// project's default source; without one it waits on Planning for the user to make it.
+    /// The Planner is done. The card waits on Planning as "plan ready" until the user
+    /// approves the plan (`W`): that makes its branch and the Worker starts by itself. With
+    /// the project's "approve plans automatically" on, it goes on at once instead: to Work
+    /// in Progress, with a branch made from the default source.
     fn planner_done(&mut self, link: &AgentLink) {
+        if link.replan {
+            self.replan_done(link);
+            return;
+        }
         let store = self.store.clone();
         let Some(p) = self.projects.get(&link.project) else { return };
         let Some(meta) = p.state.cards.get(&link.card).cloned() else { return };
         let source = p.state.meta.settings.default_source.clone().filter(|s| !s.trim().is_empty());
+        if !p.state.meta.settings.auto_approve_plan {
+            timeline(&store, &link.project, &link.card, now(), "agent", "the plan is ready: waiting for your approval");
+            let wait = format!("{}: W approves it and starts the Worker", tasktrail_core::model::PLAN_READY);
+            self.set_waits(&link.project, &link.card, Some(wait));
+            self.toast(crate::watch::Toast::Finished, &self.agent_session_of(link).unwrap_or_default(), "The plan is ready: look at it, then press W to approve it and start the work");
+            return;
+        }
         if meta.workspace.is_some() {
             if let Err(e) = self.move_card(&link.project, &link.card, WIP, None) {
                 warn!(card = link.card, "not moved: {e:#}");
@@ -336,6 +359,22 @@ impl Daemon {
                 self.toast(crate::watch::Toast::Finished, &self.agent_session_of(link).unwrap_or_default(), "The plan is ready: make its branch (W) to start the work");
             }
         }
+    }
+
+    /// The Planner updated the plan of a card whose work has begun: the card stays where it
+    /// is, and the Worker is told to read the new plan (it starts by itself if its rules say
+    /// so). Its brief is written again from the new plan when it next starts.
+    fn replan_done(&mut self, link: &AgentLink) {
+        let store = self.store.clone();
+        let dir = store.card_dir(&link.project, &link.card);
+        let _ = std::fs::remove_file(dir.join("brief.md"));
+        let plan = dir.join("plan.md").display().to_string().replace('\\', "/");
+        timeline(&store, &link.project, &link.card, now(), "agent", "the plan was updated: the Worker is told to read it");
+        let text = format!("The user changed the plan. Read {plan} again before you go on, and follow it where it differs from what you had.");
+        self.toast(crate::watch::Toast::Finished, &self.agent_session_of(link).unwrap_or_default(), "The plan is updated: the Worker will read it");
+        // Its job is done: it stops, so one agent works on the card at a time again.
+        self.leave_board(&link.project, &link.card, AgentRole::Planner);
+        self.arrived_with(&link.project, &link.card, WIP, Some(text));
     }
 
     fn agent_session_of(&self, link: &AgentLink) -> Option<SessionId> {

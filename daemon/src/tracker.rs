@@ -430,6 +430,7 @@ impl Daemon {
         let p = self.project_mut(project)?;
         let at = now();
         let card = p.state.create_card_with_id(id, title, at, tracker)?;
+        let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
         store.save_card(project, &card)?;
         store.write_story(project, &card.id, story)?;
         store.save_boards(&p.state)?;

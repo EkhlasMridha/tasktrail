@@ -39,6 +39,13 @@ pub struct ProjectSettings {
     /// to Work in Progress by itself (PLAN.md, 23.1). None: the card waits for the user to
     /// make its branch.
     pub default_source: Option<String>,
+    /// Approve plans without waiting: when the Planner is done and the project has a
+    /// default source branch, the branch is made and the Worker starts by itself. Off: the
+    /// card waits on Planning as "plan ready" until the user approves it (W).
+    pub auto_approve_plan: bool,
+    /// How many plans may wait for approval on Planning before its title warns (0: never).
+    /// Plans nobody reads are where the flow stops.
+    pub planning_limit: u32,
     /// How many times the Reviewer may send a card back to the Worker before the card
     /// waits in Review for the user (PLAN.md, 23.1). 0: the Reviewer never sends it back.
     pub review_rounds: u32,
@@ -274,6 +281,8 @@ impl Default for ProjectSettings {
             adapter: Adapter::None,
             checks: CheckSettings::default(),
             default_source: None,
+            auto_approve_plan: false,
+            planning_limit: 3,
             review_rounds: 3,
             move_events: vec![],
         }

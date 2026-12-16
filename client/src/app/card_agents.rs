@@ -119,9 +119,40 @@ impl App {
                 None => {}
             },
             KeyCode::Char('H') => return self.open_sessions(card),
+            KeyCode::Char('p') => return self.replan(card),
             _ => self.dialog = None,
         }
         vec![]
+    }
+
+    /// `p` in the card's agents: plan again once the work has begun. The Planner runs
+    /// read-only in the worktree, the card stays where it is, and the Worker is told the
+    /// plan changed.
+    fn replan(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        let Some(meta) = self.model().and_then(|m| m.cards.get(&card)) else { return vec![] };
+        if meta.stage == tasktrail_proto::CardStage::Planning {
+            self.message = Some(format!("{card} is still on Planning: n runs its Planner"));
+            return vec![];
+        }
+        if meta.workspace.is_none() || meta.stage != tasktrail_proto::CardStage::WorkInProgress {
+            self.message = Some(format!("{card} has no work going on to plan again"));
+            return vec![];
+        }
+        if !self.agent_sessions(&card).is_empty() {
+            self.message = Some(format!("An agent is working on {card}: stop it first (x), then plan again"));
+            return vec![];
+        }
+        if let Some(why) = self.provider_problem(self.default_provider()) {
+            self.message = Some(format!("The Planner can't start: {} is {why}", self.default_provider().name()));
+            return vec![];
+        }
+        self.dialog = None;
+        let (cols, rows) = self.term_area;
+        self.focus = Some(card.clone());
+        self.set_busy(&card, "starting the Planner…", super::busy::Until::Session);
+        self.message = Some(format!("Planning {card} again: the Worker is told when the plan changes"));
+        vec![Effect::Send(ClientMsg::Replan { project, card, cols, rows })]
     }
 
     /// Enter on an agent: open it, take it out of the queue, or go back to its session.

@@ -54,6 +54,9 @@ pub struct RegisteredProject {
 #[derive(Serialize, Deserialize)]
 struct BoardsFile {
     boards: Vec<Board>,
+    /// The highest task number given (`TT-12`).
+    #[serde(default)]
+    last_task: u32,
 }
 
 impl Store {
@@ -108,20 +111,22 @@ impl Store {
     pub fn load(&self, id: &str) -> Result<ProjectState> {
         let dir = self.project_dir(id);
         let meta: ProjectMeta = read_json(&dir.join("project.json"))?;
-        let boards = match read_json::<BoardsFile>(&dir.join("boards.json")) {
-            Ok(f) => f.boards,
-            Err(_) => ProjectState::new(meta.clone()).boards,
+        let (boards, last_task) = match read_json::<BoardsFile>(&dir.join("boards.json")) {
+            Ok(f) => (f.boards, f.last_task),
+            Err(_) => (ProjectState::new(meta.clone()).boards, 0),
         };
         let mut cards = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("cards")) {
             for entry in entries.flatten() {
                 // One unreadable card must not hide the whole project.
-                if let Ok(card) = read_json::<CardMeta>(&entry.path().join("card.json")) {
+                if let Ok(mut card) = read_json::<CardMeta>(&entry.path().join("card.json")) {
+                    // The story file says whether there is a story: older cards don't record it.
+                    card.has_story = !self.read_story(id, &card.id).trim().is_empty();
                     cards.insert(card.id.clone(), card);
                 }
             }
         }
-        let mut state = ProjectState { meta, boards, cards };
+        let mut state = ProjectState { meta, boards, cards, last_task };
         state.reconcile();
         Ok(state)
     }
@@ -133,7 +138,7 @@ impl Store {
     }
 
     pub fn save_boards(&self, state: &ProjectState) -> Result<()> {
-        let file = BoardsFile { boards: state.boards.clone() };
+        let file = BoardsFile { boards: state.boards.clone(), last_task: state.last_task };
         write_json(&self.project_dir(&state.meta.id).join("boards.json"), &file)
     }
 
@@ -339,6 +344,7 @@ mod tests {
         assert_eq!(store.projects()[0].repo_path, "D:/b");
 
         let card = p.create_card("Login page", 2).unwrap();
+        let card = p.set_has_story(&card.id, true).unwrap();
         store.save_card("host-a-b", &card).unwrap();
         store.write_story("host-a-b", &card.id, "As a user...").unwrap();
         store.append_timeline("host-a-b", &card.id, &TimelineEvent { at: 2, kind: "created".into(), detail: String::new() }).unwrap();

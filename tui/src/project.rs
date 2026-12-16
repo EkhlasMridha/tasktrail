@@ -79,6 +79,7 @@ pub fn board_list() -> Result<()> {
         for (i, b) in view.boards.iter().enumerate() {
             let kind = match &b.kind {
                 BoardKind::Destination { stage, .. } => stage.label(),
+                BoardKind::Todo => "to do",
                 BoardKind::Planning => "planning",
                 BoardKind::WorkInProgress => "work in progress",
                 BoardKind::Review => "review",

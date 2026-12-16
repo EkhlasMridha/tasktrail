@@ -140,6 +140,9 @@ pub enum Dialog {
     /// Moving a card stops the agent of the board it leaves (PLAN.md 27): asked first while
     /// that agent is working.
     ConfirmMove { card: CardId, board: BoardId, index: Option<u32>, role: tasktrail_proto::AgentRole, to: String },
+    /// Moving a To do card onto Planning starts the Planner: asked first (y plans it now,
+    /// m only moves it).
+    ConfirmPlan { card: CardId, board: BoardId, index: Option<u32> },
     /// A board event, new or changed (Settings → Board events, PLAN.md 26).
     MoveEvent(Box<board_events::MoveEventForm>),
     /// Removing a board event: asks first.
@@ -165,6 +168,10 @@ pub enum InputPurpose {
     RuleTest,
     /// The name of a new agent with a board of its own.
     NewAgent,
+    /// The branch a task is heading to; empty clears it.
+    Target(CardId),
+    /// How many tasks from the top of To do to plan at once (Ctrl+P).
+    PlanNext,
     /// The name of the shown agent's own column.
     AgentBoard,
 }
@@ -178,6 +185,8 @@ pub struct SettingsView {
     pub rules_here: bool,
     /// The agent the Rules tab shows.
     pub rules_role: tasktrail_proto::RulesRole,
+    /// The project and global tabs also list the rarely used settings (`a`).
+    pub advanced: bool,
 }
 
 /// Picking a board for the selected card (`m`).
@@ -225,7 +234,7 @@ pub struct App {
     pub quick_form: Option<Box<crate::work::WorkForm>>,
     /// Work in flight per card, shown on its tile.
     pub busy: std::collections::HashMap<CardId, busy::Busy>,
-    /// VivaOS cards being loaded onto Planning.
+    /// VivaOS cards being loaded onto To do.
     pub fetching: Vec<crate::board::PendingTile>,
     pub settings: SettingsView,
     /// The built-in conflict resolver, while it is open.
@@ -294,8 +303,10 @@ impl App {
             row.busy = self.busy_text(&row.id);
             row.queued = self.queue_position(&row.id);
         }
-        if let Some(planning) = cols.iter_mut().find(|c| c.kind == ColumnKind::Planning) {
-            planning.pending = self.fetching.clone();
+        // Imported cards load onto To do (Planning, in a project made before it).
+        let entry = cols.iter().position(|c| c.kind == ColumnKind::Todo).or_else(|| cols.iter().position(|c| c.kind == ColumnKind::Planning));
+        if let Some(todo) = entry.map(|i| &mut cols[i]) {
+            todo.pending = self.fetching.clone();
         }
         cols
     }
@@ -622,6 +633,9 @@ impl App {
         if key.code == KeyCode::Char('S') && cols[self.col].kind == ColumnKind::Destination {
             return self.open_status_rule();
         }
+        if key.mods.ctrl && key.code == KeyCode::Char('p') {
+            return self.open_plan_next();
+        }
         if let Some(out) = self.on_key_card_action(key) {
             return out;
         }
@@ -670,7 +684,8 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
             KeyCode::Char('m') => {
                 if let Some(card) = self.selected_card() {
-                    self.moving = Some(Moving { card, target: self.col });
+                    let target = self.move_start(&card);
+                    self.moving = Some(Moving { card, target });
                 }
             }
             KeyCode::Char('/') => self.filtering = true,
@@ -687,7 +702,7 @@ impl App {
                 if matches!(col.kind, ColumnKind::Destination | ColumnKind::Regular) {
                     self.dialog = Some(Dialog::ConfirmRemoveBoard { board: col.board_id.clone(), name: col.name.clone() });
                 } else {
-                    self.message = Some("Planning, Work in Progress and Review always stay (z minimizes one): only columns you added can be removed.".into());
+                    self.message = Some("To do, Planning, Work in Progress and Review always stay (z minimizes one): only columns you added can be removed.".into());
                 }
             }
             KeyCode::Char('N') => {
@@ -751,7 +766,7 @@ impl App {
         // A card with its branch doesn't go back to Planning (PLAN.md, section 21); the
         // daemon refuses it too, this just says so at once.
         let back_to_planning = self.model().is_some_and(|m| {
-            m.boards.iter().any(|b| b.id == board && b.kind == tasktrail_proto::BoardKind::Planning)
+            m.boards.iter().any(|b| b.id == board && matches!(b.kind, tasktrail_proto::BoardKind::Planning | tasktrail_proto::BoardKind::Todo))
                 && m.cards.get(&card).is_some_and(|c| c.workspace.is_some() && c.home_board != board)
         });
         if back_to_planning {
@@ -766,6 +781,11 @@ impl App {
         });
         if needs_workspace {
             return self.open_work(card);
+        }
+        // To do → Planning: the Planner is what Planning is for, so ask whether to start it.
+        if self.is_todo_to_planning(&card, &board) {
+            self.dialog = Some(Dialog::ConfirmPlan { card, board, index });
+            return vec![];
         }
         // The agent of the board it leaves stops (PLAN.md 27): asked first while it works.
         if let Some(role) = self.working_agent_leaving(&card, &board) {
@@ -786,6 +806,46 @@ impl App {
         }
         let role = m.boards.iter().find(|b| b.id == c.home_board).and_then(|b| tasktrail_proto::AgentRole::of_kind(&b.kind))?;
         self.agent_sessions(card).iter().any(|s| s.role == Some(role) && s.status == tasktrail_proto::AgentStatus::Working).then_some(role)
+    }
+
+    /// Where the board picker (`m`) starts: the card's own column, except that a task that
+    /// is ready to merge starts on the branch it is heading to.
+    fn move_start(&self, card: &str) -> usize {
+        let Some(m) = self.model() else { return self.col };
+        let Some(c) = m.cards.get(card) else { return self.col };
+        if c.home_board != tasktrail_core::model::READY {
+            return self.col;
+        }
+        let Some(target) = c.target.as_deref() else { return self.col };
+        m.columns("").iter().position(|col| matches!(m.boards.iter().find(|b| b.id == col.board_id).map(|b| &b.kind), Some(tasktrail_proto::BoardKind::Destination { branch, .. }) if branch == target)).unwrap_or(self.col)
+    }
+
+    fn is_todo_to_planning(&self, card: &str, board: &str) -> bool {
+        use tasktrail_proto::BoardKind;
+        let Some(m) = self.model() else { return false };
+        let kind = |id: &str| m.boards.iter().find(|b| b.id == id).map(|b| b.kind.clone());
+        m.cards.get(card).is_some_and(|c| c.home_board != board && kind(&c.home_board) == Some(BoardKind::Todo)) && kind(board) == Some(BoardKind::Planning)
+    }
+
+    /// `y` moves the card onto Planning and starts its Planner; `m` only moves it.
+    fn on_key_confirm_plan(&mut self, key: Key) -> Vec<Effect> {
+        let Some(Dialog::ConfirmPlan { card, board, index }) = self.dialog.take() else { return vec![] };
+        let Some(project) = self.project_id() else { return vec![] };
+        let move_only = vec![Effect::Send(ClientMsg::MoveCard { project: project.clone(), card: card.clone(), board, index })];
+        match key.code {
+            KeyCode::Char('m') => move_only,
+            KeyCode::Char('y') | KeyCode::Enter => {
+                if let Some(why) = self.provider_problem(self.default_provider()) {
+                    self.message = Some(format!("The Planner can't start: {} is {why}. {card} was moved only.", self.default_provider().name()));
+                    return move_only;
+                }
+                // The daemon brings the card onto the Planner's board, then starts it.
+                let (cols, rows) = self.term_area;
+                self.set_busy(&card, "starting the Planner…", busy::Until::Session);
+                vec![Effect::Send(ClientMsg::StartAgent { project, card, role: tasktrail_proto::AgentRole::Planner, cols, rows })]
+            }
+            _ => vec![],
+        }
     }
 
     fn on_key_confirm_move(&mut self, key: Key) -> Vec<Effect> {
@@ -849,7 +909,7 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpwWrxovVREXCADTU!QY".contains(c) {
+        if !"cpwWrxovVREXCADTU!QYt".contains(c) {
             return None;
         }
         let card = self.current_card()?;
@@ -857,6 +917,7 @@ impl App {
             'c' => self.open_card_agents(card),
             'Q' => self.stop_key(card),
             'Y' => self.open_clone(card),
+            't' => self.open_target(card),
             'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
             'w' | 'W' | 'r' | 'x' | 'o' | 'v' | 'V' => self.on_key_workspace(key),
             'U' => self.open_log_work(card),
@@ -883,7 +944,8 @@ impl App {
             KeyCode::Char('m') => {
                 if let Some(view) = self.card.take() {
                     self.screen = Screen::Board;
-                    self.moving = Some(Moving { card: view.id, target: self.col });
+                    let target = self.move_start(&view.id);
+                    self.moving = Some(Moving { card: view.id, target });
                 }
             }
             // The dev server's output: `l` is "next column" on the board, so only here.
@@ -1008,6 +1070,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::ConfirmMove { .. })) {
             return self.on_key_confirm_move(key);
         }
+        if matches!(self.dialog, Some(Dialog::ConfirmPlan { .. })) {
+            return self.on_key_confirm_plan(key);
+        }
         if matches!(self.dialog, Some(Dialog::MoveEvent(_))) {
             return self.on_key_move_event(key);
         }
@@ -1022,7 +1087,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
             Dialog::Help { scroll } => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
@@ -1325,9 +1390,10 @@ impl App {
             }
             Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
             Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
-            Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · x stop it · H every session · Esc close",
+            Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · p plan again · x stop it · H every session · Esc close",
             Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. }) => return "y yes · any other key no",
             Some(Dialog::ConfirmMoveEventRemove { .. }) => return "y remove · any other key keeps it",
+            Some(Dialog::ConfirmPlan { .. }) => return "y plan it now · m only move it · any other key cancels",
             Some(Dialog::MoveEvent(_)) => return "↑↓ field · ←→ choose (Space too) · Enter save · Esc cancel",
             Some(Dialog::SessionLog { n: 0, .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc close",
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
@@ -1352,7 +1418,7 @@ impl App {
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter next · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter create the branch and start · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.clone => "←→ env · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::New => "←→ env · Enter create the worktree (c then starts the Worker) · ↑↓ field · Esc cancel",
@@ -1373,20 +1439,20 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
-            Screen::Card => "p prompt · c agent · e edit · m move · w branch · v editor · r run · x stop · o browser · l dev output · R resolve · L commit & log · ? all keys · Esc back",
+            Screen::Card => "c agent · p prompt · e edit · m move · v editor · r run app · o open app · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
-                Tab::Project => "←→ tab · ↑↓ field · Enter change · Esc back",
-                Tab::Global => "←→ tab · ↑↓ field · Enter change · Esc back",
+                Tab::Project | Tab::Global if self.settings.advanced => "←→ tab · ↑↓ field · Enter change · a show fewer settings · Esc back",
+                Tab::Project | Tab::Global => "←→ tab · ↑↓ field · Enter change · a show all settings · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
                 Tab::Rules => self.rules_hints(),
                 Tab::Events => "↑↓ select · n new event · Enter change · Space on/off · d remove · ←→ tab · Esc back",
             },
             Screen::Board => match self.project {
                 ProjectStatus::Open(_) if self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos) => {
-                    "←→↑↓ move · Enter open · n new task · i import from VivaOS · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · P projects · s settings · ? help · q quit"
+                    "n new task · Enter open · c agent · m move · i import · / filter · s settings · ? all keys · q quit"
                 }
                 ProjectStatus::Open(_) => {
-                    "←→↑↓ move · Enter open · n new task · c agent · p prompt · e edit · m move card · v editor · b add column · z minimize · / filter · P projects · s settings · ? help · q quit"
+                    "n new task · Enter open · c agent · m move · / filter · s settings · ? all keys · q quit"
                 }
                 ProjectStatus::Missing { repo_root: Some(_), .. } => {
                     "i set up this repo · P open a project · s settings · a agent sessions · q quit"
@@ -1399,14 +1465,22 @@ impl App {
 
 /// Every key, for the help screen (PLAN.md, section 7), grouped as the help shows it.
 pub const HELP: &[(&str, &[(&str, &str)])] = &[
+    ("The basics  (everything below is optional)", &[
+        ("n", "new task: a title and what you want done"),
+        ("c", "run an agent on the task: it plans first, then does the work, then a reviewer checks it"),
+        ("m", "move the task to another column (or drag it with the mouse)"),
+        ("Enter", "open the task to see its plan, changes and status"),
+        ("s", "settings"),
+        ("?  /  q", "this help  /  quit (agents keep running)"),
+    ]),
     ("Getting around", &[
         ("← → / h l", "previous / next column"),
         ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
         ("Enter", "open the card"),
         ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
-        ("a", "agent sessions of this project, live (the others are a P away)"),
-        ("P", "projects: switch this window to another project; agents everywhere keep running"),
-        ("s", "settings: this project, all projects, linked groups, agent rules (per agent: its board, job, permissions as checkboxes, card moves), board events (remove a card's worktree or branch when it moves between boards; ⚡ on a column)"),
+        ("a", "every running agent in this project"),
+        ("P", "switch to another project (agents keep running)"),
+        ("s", "settings: this project, all projects, linked groups, agent rules, board events. Rarely used settings stay hidden until you press a"),
         ("?", "this help"),
         ("q", "quit (agents keep running)"),
     ]),
@@ -1416,54 +1490,56 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("m, then ← → and Enter", "move the card to another column (or m then 1-9)"),
         ("Shift+← → / H L", "move the card to the previous / next column"),
         ("Shift+↑ ↓ / K J", "move the card up / down in its column"),
+        ("t", "the branch the task is heading to (shown as → branch; m starts there once it is ready to merge)"),
+        ("Ctrl+P", "plan the next few tasks from To do at once (it asks how many; each gets its own Planner)"),
         ("d", "delete the card"),
         ("D", "clean up a finished task: worktrees, local branches, port block"),
-        ("Y", "clone the task onto Planning, to do it again on another source branch (another client's version): pick the clone's source branch and environment as usual; its worktree is made at once, and its agents read how the original was done (its commits, plan and agent sessions)"),
+        ("Y", "copy the task onto Planning to do it again on another branch; its agents can read how the first one was done"),
     ]),
     ("Agents", &[
-        ("$", "the card's shell log: every git, merge and worktree command TaskTrail ran for it, with its output"),
-        ("p", "prepare the card's prompt: [your instruction (optional)][template][story]; Ctrl+S saves it and the card shows ready; Ctrl+T / Ctrl+E write templates, Ctrl+D makes one the default for stories or issues"),
-        ("c", "the card's agents, running ones first: Enter opens one (a stopped one resumes its session), n runs one from the Run agent panel (provider: Claude, opencode or Codex; model; prompt), x stops one, H lists every earlier run (Enter shows its output, c goes back to it: that CLI, model and session). An agent works only on its own board: running one for another board moves the card there first"),
+        ("$", "everything TaskTrail ran for the task (git commands and their output), for when something goes wrong"),
+        ("p", "write what the agent is told: your own words, a template and the story. Ctrl+S saves it (the task shows ● ready); Ctrl+T / Ctrl+E write templates"),
+        ("c", "the task's agents: Enter opens one (a stopped one carries on), n runs a new one, p plans again once the work has started (the Worker must be stopped), x stops one, H lists earlier runs. An agent works only on its own column, so running one for another column moves the task there"),
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
-        ("!", "the card's priority: normal → high (▲) → low (▼); Workers waiting for a slot start by priority, then first come"),
-        ("Workers at once", "Settings (all projects) sets how many Workers run at once (default 3); another waits on its card as queued, and an idle Worker nobody looks at closes after a minute to make room (c then Enter resumes it); Enter on a queued Worker in c takes it out of the queue"),
-        ("One board each", "the Planner works on Planning, the Worker on Work in Progress, the Reviewer on Review, your agents on their columns; a card leaving a board stops that board's agent (asked first while it works; c resumes it once the card is back)"),
-        ("Review", "the Worker says it is done: the checks run on Work in Progress, and when they pass the card moves to Review; a turn that ends without done waits for you (◆)"),
-        ("◌ / ⚠ on a card", "starting: the agent runs but hasn't shown work yet; no activity: it didn't start or went quiet (c opens it)"),
-        ("V", "run the project's checks in the worktree (they also run when the Worker says it is done; a failure goes back to it)"),
+        ("!", "the task's priority: normal → high (▲) → low (▼); a high one is first in the queue"),
+        ("Workers at once", "only 3 run together by default (Settings → All projects); the rest wait in a queue and start when there is room"),
+        ("One column each", "the Planner works on Planning, the Worker on Work in Progress, the Reviewer on Review; moving a task away stops that agent (c resumes it)"),
+        ("Review", "when the Worker says it is done, the checks run; if they pass, the task moves to Review"),
+        ("◌ / ⚠ on a task", "◌ starting up · ⚠ nothing happening, press c to look"),
+        ("V", "run the project's checks now (they also run when the Worker is done)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
-        ("L  (card view)", "Commit & log: the project's log action (/commit-log <task id>) in its own session on sonnet; it also runs by itself when the Worker is done and the checks pass"),
-        ("tasktrail team", "what agents run to see the others on their card: boards, jobs, rules, sessions, plan and commits (not sent with prompts)"),
+        ("L  (task view)", "save the Worker's changes as a commit (also done by itself when the Worker is done)"),
+        ("tasktrail team", "the command agents use to see who else worked on their task"),
         ("Ctrl+]", "leave an agent's terminal"),
     ]),
     ("Branch & dev server", &[
-        ("w", "the card's branch and worktree (moving to Work in Progress asks for the source branch and environment); a worktree whose folder is gone is made again"),
-        ("W", "quick start: a new branch with last time's source, prefix and environment, and its worktree, at once (c then starts the Worker)"),
+        ("w", "the task's branch and workspace folder (made when it moves to Work in Progress; made again if the folder is gone)"),
+        ("W", "approve the plan and start the work: makes the branch (from the default source branch when there is one) and the Worker starts by itself"),
         ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
         ("r / x", "run / stop the task's dev server"),
         ("o", "open the task's dev server in the browser"),
         ("l  (card view)", "show the dev server's output"),
-        ("A", "also open the branch in other projects of the linked group (same ports)"),
+        ("A", "also open the branch in the other linked projects"),
     ]),
     ("Merging", &[
-        ("move to a destination", "merges the task branch there (locally, never pushed)"),
-        ("move a merged card to WiP", "reopen: its worktree is made again from the task branch"),
-        ("R", "resolve an open merge's conflicts in the built-in resolver (1-4 keep a side, v lines, e edit, c Claude, s commit)"),
-        ("E / C / X", "an open merge: open it in the editor / commit it / cancel it"),
-        ("F", "fetch, then check which branches each task is in (pushed, found)"),
-        ("f  (destination column)", "what is in this branch but not yet in the next stage's (again: clear)"),
+        ("move to a branch column", "merges the task there (on your computer only, never pushed)"),
+        ("move a merged task back to Work in Progress", "reopens it"),
+        ("R", "fix a merge's conflicts (1-4 keep a side, v lines, e edit, c ask Claude, s commit)"),
+        ("E / C / X", "a merge in progress: open in editor / finish it / cancel it"),
+        ("F", "fetch, then check which branches each task has reached"),
+        ("f  (branch column)", "what this branch has that the next one doesn't (again: clear)"),
     ]),
     ("Columns & project", &[
-        ("b / +", "add a column: a branch of the repo (moving a card there merges it) or a regular one"),
+        ("b / +", "add a column: a branch (moving a task there merges it) or a plain one"),
         ("B", "remove the selected column (only ones you added, and only when empty)"),
         ("z", "minimize the selected column to a thin strip, or open it again (Enter opens it too)"),
         ("N", "rename the project"),
         ("F5", "reload the project"),
     ]),
     ("VivaOS", &[
-        ("i", "import: search VivaOS by code or title, then load the card you pick onto Planning"),
+        ("i", "import: search VivaOS by code or title, then load the card you pick onto To do"),
         ("T", "make the local task a VivaOS story"),
-        ("S  (destination column)", "the status cards move to when work lands on this branch"),
+        ("S  (branch column)", "the VivaOS status tasks get when they land on this branch"),
     ]),
     ("Mouse", &[
         ("click", "select a card, column, row, tab or field; key chips in the bars act as their key"),
@@ -1529,6 +1605,9 @@ pub(crate) mod tests {
             last_source: None,
             last_env: None,
         });
+        // Most tests are about what comes after To do: their project has no To do column
+        // (as one made before it was added), so their cards start on Planning.
+        p.boards.retain(|b| b.id != tasktrail_core::model::TODO);
         for c in cards {
             p.create_card(c, 0).unwrap();
         }
@@ -1585,6 +1664,126 @@ pub(crate) mod tests {
         };
         let meta = p.set_workspace(card, Some(ws), 0).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
+    }
+
+    /// A project with its To do column, as a new one has: the tasks start there.
+    fn open_app_with_todo(cards: &[&str]) -> (App, ProjectState) {
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        for c in cards {
+            p.create_card(c, 0).unwrap();
+        }
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        (app, p)
+    }
+
+    #[test]
+    fn moving_a_to_do_card_to_planning_asks_before_starting_the_planner() {
+        let shift_right = Key { code: KeyCode::Right, mods: crate::keys::Mods { shift: true, ..Default::default() } };
+        // y: the Planner starts (the daemon brings the card onto Planning first).
+        let (mut app, _) = open_app_with_todo(&["a"]);
+        let card = app.selected_card().unwrap();
+        assert!(app.on_key(shift_right).is_empty());
+        assert!(matches!(&app.dialog, Some(Dialog::ConfirmPlan { board, .. }) if board == "planning"), "{:?}", app.dialog);
+        assert!(app.hints().contains("y plan it now"));
+        let effects = app.on_key(key('y'));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: tasktrail_proto::AgentRole::Planner, card: c, .. }] if *c == card), "{effects:?}");
+
+        // m: only moves it.
+        let (mut app, _) = open_app_with_todo(&["a"]);
+        app.on_key(shift_right);
+        let effects = app.on_key(key('m'));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::MoveCard { board, .. }] if board == "planning"), "{effects:?}");
+
+        // Anything else cancels: nothing is sent, nothing moves.
+        let (mut app, _) = open_app_with_todo(&["a"]);
+        app.on_key(shift_right);
+        assert!(app.on_key(Key::plain(KeyCode::Esc)).is_empty() && app.dialog.is_none());
+
+        // Moving on from Planning, or between other columns, doesn't ask.
+        let (mut app, _) = open_app_with_todo(&["a"]);
+        let effects = app.on_key(key('m'));
+        assert!(effects.is_empty());
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn ctrl_p_plans_the_top_tasks_of_to_do() {
+        let ctrl_p = Key { code: KeyCode::Char('p'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
+        let (mut app, _) = open_app_with_todo(&["a", "b", "c", "d"]);
+        assert!(app.on_key(ctrl_p).is_empty());
+        assert!(matches!(&app.dialog, Some(Dialog::Input { purpose: InputPurpose::PlanNext, .. })), "{:?}", app.dialog);
+        // Not a number, or too many: it says so and sends nothing.
+        for text in ["x", "0", "11"] {
+            let Some(Dialog::Input { input, .. }) = &mut app.dialog else { panic!("{text}: {:?}", app.dialog) };
+            *input = crate::text::TextInput::new(text);
+            assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty(), "{text}");
+            assert!(app.message.as_deref().is_some_and(|m| m.starts_with("Not saved")), "{text}: {:?}", app.message);
+            app.on_key(ctrl_p);
+        }
+        let Some(Dialog::Input { input, .. }) = &mut app.dialog else { panic!() };
+        *input = crate::text::TextInput::new("2");
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let planners = sent(&effects).iter().filter(|m| matches!(m, ClientMsg::StartAgent { role: tasktrail_proto::AgentRole::Planner, .. })).count();
+        assert_eq!(planners, 2, "{effects:?}");
+        // With nothing on To do it only says so.
+        let (mut app, _) = open_app(&["a"]);
+        assert!(app.on_key(ctrl_p).is_empty() && app.dialog.is_none());
+    }
+
+    #[test]
+    fn t_sets_the_branch_a_task_is_heading_to() {
+        let (mut app, mut p) = open_app_with_todo(&["a"]);
+        let card = app.selected_card().unwrap();
+        // No branch column yet: it says what to do first.
+        app.on_key(key('t'));
+        assert!(app.dialog.is_none() && app.message.as_deref().is_some_and(|m| m.contains("branch column")), "{:?}", app.message);
+        p.add_destination("develop", tasktrail_core::model::Stage::Dev).unwrap();
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        app.on_key(key('t'));
+        assert!(matches!(&app.dialog, Some(Dialog::Input { purpose: InputPurpose::Target(c), .. }) if *c == card), "{:?}", app.dialog);
+    }
+
+    #[test]
+    fn approving_a_plan_starts_the_worker_of_a_card_that_has_its_worktree() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        with_workspace(&mut app, &mut p, &card);
+        // Without a plan waiting, W only says what to do.
+        assert!(app.on_key(Key::plain(KeyCode::Char('W'))).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("c starts its Worker")));
+        // The Planner is done: the card waits as "plan ready", and W approves it.
+        p.cards.get_mut(&card).unwrap().waits = Some(format!("{}: W approves it", tasktrail_core::model::PLAN_READY));
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        assert!(app.plan_ready(&card));
+        let effects = app.on_key(Key::plain(KeyCode::Char('W')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: tasktrail_proto::AgentRole::Worker, .. }]), "{effects:?}");
+    }
+
+    #[test]
+    fn approving_makes_the_branch_from_the_default_source() {
+        let (mut app, _) = open_app(&["a"]);
+        if let Some(m) = app.model_mut("p") {
+            m.meta.last_prefix = Some("feature".into());
+            m.meta.last_source = Some("main".into());
+            m.meta.last_env = Some("dev".into());
+            m.meta.settings.default_source = Some("develop".into());
+        }
+        app.on_key(Key::plain(KeyCode::Char('W')));
+        let Some(form) = app.quick_form.as_ref() else { panic!("quick start is waiting for the branches") };
+        assert_eq!(form.last_source.as_deref(), Some("develop"), "the default source comes before last time's");
     }
 
     #[test]

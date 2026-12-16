@@ -199,6 +199,8 @@ mod tests {
             waits: None,
             review_rounds: 0,
             cloned_from: None,
+            has_story: false,
+            target: None,
         }
     }
 

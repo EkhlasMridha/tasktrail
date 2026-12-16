@@ -15,6 +15,8 @@ pub struct ProjectModel {
 /// What a column is: it decides what moving a card there does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnKind {
+    /// Where tasks come in, before they are planned.
+    Todo,
     Planning,
     WorkInProgress,
     /// The Worker finished; the Reviewer (or the user) reviews the work.
@@ -45,6 +47,8 @@ pub struct Column {
     /// Cards on their way to this column (VivaOS cards being loaded): drawn as tiles
     /// after the cards, not selectable.
     pub pending: Vec<PendingTile>,
+    /// A warning for the column title: too many plans wait on Planning.
+    pub warn: Option<String>,
 }
 
 /// A card still loading, shown as a tile until it arrives.
@@ -88,6 +92,10 @@ pub struct CardRow {
     /// Its prompt is ready: saved with a template, and the card has a story (PLAN.md,
     /// section 20).
     pub ready: bool,
+    /// The card has no story: the Planner works from its title alone.
+    pub no_story: bool,
+    /// The branch it is heading to (`develop`): `→ develop` on the tile.
+    pub target: Option<String>,
     /// Something the front end is doing for this card right now ("starting the Planner").
     pub busy: Option<String>,
     /// What its live agent did last ("Edit src/main.rs").
@@ -118,6 +126,21 @@ impl ProjectModel {
             boards: view.boards,
             cards: view.cards.into_iter().map(|c| (c.id.clone(), c)).collect(),
         }
+    }
+
+    /// Planning's warning when more plans wait for approval than the project's limit.
+    fn too_many_plans(&self, board: &tasktrail_proto::Board) -> Option<String> {
+        let limit = self.meta.settings.planning_limit as usize;
+        if limit == 0 || board.kind != BoardKind::Planning {
+            return None;
+        }
+        let waiting = board
+            .card_ids
+            .iter()
+            .filter_map(|id| self.cards.get(id))
+            .filter(|c| c.waits.as_deref().is_some_and(|w| w.starts_with(tasktrail_core::model::PLAN_READY)))
+            .count();
+        (waiting > limit).then(|| format!("{waiting} plans wait for you"))
     }
 
     /// The columns to draw, with `filter` applied (see [`Filter`]).
@@ -168,6 +191,8 @@ impl ProjectModel {
                         clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
                         prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
                         ready: c.prompt_ready,
+                        no_story: !c.has_story,
+                        target: c.target.clone(),
                         busy: None,
                         activity: None,
                         checks: c.checks.clone(),
@@ -181,6 +206,7 @@ impl ProjectModel {
                     board_id: b.id.clone(),
                     name: b.name.clone(),
                     kind: match &b.kind {
+                        BoardKind::Todo => ColumnKind::Todo,
                         BoardKind::Planning => ColumnKind::Planning,
                         BoardKind::WorkInProgress => ColumnKind::WorkInProgress,
                         BoardKind::Review => ColumnKind::Review,
@@ -197,6 +223,7 @@ impl ProjectModel {
                     total,
                     minimized: b.minimized,
                     pending: Vec::new(),
+                    warn: self.too_many_plans(b),
                 }
             })
             .collect()
@@ -273,9 +300,12 @@ mod tests {
     fn columns_and_filter() {
         let m = sample(6);
         let cols = m.columns("");
-        assert_eq!(cols.len(), 5);
-        assert_eq!(cols[0].cards.len() + cols[1].cards.len(), 6);
-        assert_eq!((cols[2].kind, cols[3].kind, cols[4].stage), (ColumnKind::Review, ColumnKind::ReadyToMerge, Some("dev")));
+        assert_eq!(cols.len(), 6);
+        // New tasks come in on To do; Planning is empty until one is planned.
+        assert_eq!((cols[0].kind, cols[1].kind), (ColumnKind::Todo, ColumnKind::Planning));
+        assert_eq!(cols[0].cards.len() + cols[2].cards.len(), 6);
+        assert!(cols[1].cards.is_empty());
+        assert_eq!((cols[3].kind, cols[4].kind, cols[5].stage), (ColumnKind::Review, ColumnKind::ReadyToMerge, Some("dev")));
         let cols = m.columns("NUMBER 4");
         assert_eq!(cols.iter().map(|c| c.cards.len()).sum::<usize>(), 1);
         assert_eq!(cols[0].total, 4);

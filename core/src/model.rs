@@ -9,6 +9,9 @@ pub type ProjectId = String;
 pub type BoardId = String;
 pub type CardId = String;
 
+pub const TODO: &str = "todo";
+/// What a Planning card waits with once its plan is written, until the user approves it.
+pub const PLAN_READY: &str = "plan ready";
 pub const PLANNING: &str = "planning";
 pub const WIP: &str = "wip";
 pub const REVIEW: &str = "review";
@@ -39,6 +42,9 @@ pub struct ProjectMeta {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum BoardKind {
+    /// Where tasks come in, made by hand or imported, before anyone plans them. No agent
+    /// works here; a task still counts as being at the planning stage.
+    Todo,
     Planning,
     WorkInProgress,
     /// After Work in Progress: the Worker finished and the work waits for the user to look
@@ -175,7 +181,7 @@ impl CardStage {
     /// keeps the stage it had.
     pub fn of(kind: &BoardKind) -> Option<CardStage> {
         match kind {
-            BoardKind::Planning => Some(CardStage::Planning),
+            BoardKind::Todo | BoardKind::Planning => Some(CardStage::Planning),
             BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge | BoardKind::Agent { .. } => Some(CardStage::WorkInProgress),
             BoardKind::Regular => None,
             BoardKind::Destination { .. } => Some(CardStage::Merged),
@@ -265,6 +271,15 @@ pub struct CardMeta {
     /// work as context.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloned_from: Option<CardId>,
+    /// The card has a story written (its story file isn't empty). The tile says "no story"
+    /// otherwise: the Planner then works from the title alone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_story: bool,
+    /// The branch the task is heading to (`develop`, `staging`…), set while triaging on To
+    /// do. It shows as `→ develop` on the tile and is where `m` starts when the task is
+    /// ready to merge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -1020,10 +1035,17 @@ pub fn now() -> u64 {
         .unwrap_or(0)
 }
 
-/// A new local task id, `TT-` and six hex digits.
+/// A random local task id, `TT-` and six hex digits. New tasks get `TT-<number>` instead
+/// (`ProjectState::create_card`); this is the fallback and what older projects have.
 pub fn new_task_id() -> CardId {
     let hex = uuid::Uuid::new_v4().simple().to_string();
     format!("TT-{}", hex[..6].to_ascii_uppercase())
+}
+
+/// The number in a short task id (`TT-12` → 12). Older random ids (`TT-0DE1F5`) have none.
+pub fn task_number(id: &str) -> Option<u32> {
+    let n = id.strip_prefix("TT-")?;
+    (n.len() <= 5 && n.chars().all(|c| c.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 }
 
 #[cfg(test)]

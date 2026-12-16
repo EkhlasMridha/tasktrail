@@ -117,7 +117,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         assert!(out.contains("Renamed my-app to Billing app"), "{out}");
         let list = tasktrail(&repo, &["board", "list"]);
         assert!(list.starts_with("Billing app (github.com-someone-my-app)"), "{list}");
-        let order: Vec<&str> = ["Planning", "Work in Progress", "Review", "develop", "main"].to_vec();
+        let order: Vec<&str> = ["To do", "Planning", "Work in Progress", "Review", "develop", "main"].to_vec();
         let pos: Vec<usize> = order.iter().map(|b| list.find(b).unwrap_or_else(|| panic!("{b} missing: {list}"))).collect();
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{list}");
 
@@ -134,7 +134,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         else {
             unreachable!()
         };
-        assert!(card.id.starts_with("TT-") && card.home_board == "planning");
+        assert!(card.id.starts_with("TT-") && card.home_board == "todo");
 
         // Free moves: Planning → Work in Progress → Planning → Work in Progress. (Onto a
         // destination board a card merges, which needs its branch: step 6.)
@@ -184,7 +184,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         assert_eq!((card.title.as_str(), story.as_str()), ("Login page v2", "New story"));
         let kinds: Vec<&str> = timeline.iter().map(|e| e.kind.as_str()).collect();
         assert_eq!(kinds, ["created", "moved", "moved", "moved", "renamed", "story edited"]);
-        assert_eq!(timeline[1].detail, "Planning → Work in Progress");
+        assert_eq!(timeline[1].detail, "To do → Work in Progress");
 
         // A new column: the branch list leaves out branches with a column already.
         let p = view.meta.id.clone();
@@ -203,7 +203,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
             unreachable!()
         };
         let ids: Vec<&str> = boards.iter().map(|b| b.id.as_str()).collect();
-        assert_eq!(ids, ["planning", "wip", "review", "ready", "col:qa", "dest:develop", "dest:main"]);
+        assert_eq!(ids, ["todo", "planning", "wip", "review", "ready", "col:qa", "dest:develop", "dest:main"]);
         c.link.send(ClientMsg::MoveCard { project: p.clone(), card: card_id.clone(), board: "col:qa".into(), index: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "moved to QA", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.home_board == "col:qa")).await
         else {
