@@ -400,6 +400,7 @@ impl Daemon {
             }
             MergeEvent::Done { client, project, card, branch, home, picked, result } => {
                 self.busy.remove(&busy_key(&project, &card));
+                self.send(client, &DaemonMsg::MergeDone { project: project.clone(), card: card.clone() });
                 if let Err(e) = self.merge_done(client, &project, &card, &branch, home, picked, result) {
                     self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
                 }

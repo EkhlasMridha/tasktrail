@@ -496,7 +496,7 @@ impl App {
     }
 
     /// Saves what changed in the panel and, with `run`, starts the agent.
-    fn finish_agent_panel(&mut self, run: bool) -> Vec<Effect> {
+    pub(super) fn finish_agent_panel(&mut self, run: bool) -> Vec<Effect> {
         let Some(Dialog::Agent(f)) = &self.dialog else { return vec![] };
         let Some(project) = self.project_id() else { return vec![] };
         if run {
@@ -572,16 +572,19 @@ mod tests {
         effects.iter().filter_map(|e| if let Effect::Send(m) = e { Some(m) } else { None }).collect()
     }
 
+    /// The Run agent panel on the selected card (what `n` in the card's agent list opens).
+    fn open_panel(app: &mut App) -> Vec<Effect> {
+        let card = app.selected_card().unwrap();
+        app.open_agent_panel(card, PANEL_PROVIDER)
+    }
+
     #[test]
     fn c_starts_the_planner_then_opens_it() {
         let (mut app, _) = open_app(&["a"]);
         let card = app.selected_card().unwrap();
-        // c lists the card's agents: none yet, so n opens the Run agent panel; Enter runs it.
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        assert!(matches!(&app.dialog, Some(Dialog::CardAgents { .. })), "{:?}", app.dialog);
-        app.on_key(Key::plain(KeyCode::Char('n')));
-        assert!(matches!(&app.dialog, Some(Dialog::Agent(f)) if f.role == AgentRole::Planner));
-        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        // c on a card no agent has worked on starts its Planner at once.
+        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(app.dialog.is_none(), "{:?}", app.dialog);
         assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: AgentRole::Planner, .. }]), "{effects:?}");
         assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("starting the Planner…"), "on the tile, not the status bar");
         assert!(app.message.is_none());
@@ -722,8 +725,7 @@ mod tests {
     fn a_sentence_is_not_a_model() {
         let (mut app, _) = open_app(&["a"]);
         config(&mut app, &[], None);
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        app.on_key(Key::plain(KeyCode::Char('n')));
+        open_panel(&mut app);
         app.on_key(Key::plain(KeyCode::Down)); // model
         for ch in "Keep the API".chars() {
             app.on_key(Key::plain(KeyCode::Char(ch)));
@@ -755,8 +757,7 @@ mod tests {
         let card = app.selected_card().unwrap();
         p.cards.get_mut(&card).unwrap().stage = CardStage::WorkInProgress;
         app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        app.on_key(Key::plain(KeyCode::Char('n')));
+        open_panel(&mut app);
         assert_eq!(panel(&app).role, AgentRole::Worker);
         assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty());
         assert!(app.message.as_deref().unwrap().contains("no workspace"));
@@ -780,8 +781,7 @@ mod tests {
     #[test]
     fn the_panel_picks_a_provider_and_searches_its_models() {
         let (mut app, _) = open_app(&["a"]);
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        let effects = app.on_key(Key::plain(KeyCode::Char('n')));
+        let effects = open_panel(&mut app);
         assert!(sent(&effects).iter().any(|m| matches!(m, ClientMsg::ListProviders { refresh: false })), "asks once what is installed");
         providers(&mut app, false);
         assert_eq!((panel(&app).field, panel(&app).provider), (PANEL_PROVIDER, Provider::Claude));
@@ -804,8 +804,7 @@ mod tests {
     #[test]
     fn a_missing_cli_cant_run_and_codex_takes_a_typed_model() {
         let (mut app, _) = open_app(&["a"]);
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        app.on_key(Key::plain(KeyCode::Char('n')));
+        open_panel(&mut app);
         providers(&mut app, true);
         app.on_key(Key::plain(KeyCode::Left)); // Codex (← from Claude wraps)
         assert_eq!(panel(&app).provider, Provider::Codex);
@@ -829,8 +828,7 @@ mod tests {
         let card = app.selected_card().unwrap();
         p.cards.get_mut(&card).unwrap().providers.insert(AgentRole::Planner, Provider::Opencode);
         app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        app.on_key(Key::plain(KeyCode::Char('n')));
+        open_panel(&mut app);
         assert_eq!(panel(&app).provider, Provider::Opencode, "the card's own");
         app.on_key(Key::plain(KeyCode::Left)); // Claude, the default
         let effects = app.on_key(AgentForm::SAVE);

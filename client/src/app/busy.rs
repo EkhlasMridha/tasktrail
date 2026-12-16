@@ -66,7 +66,7 @@ impl App {
             DaemonMsg::WorkProgress { card, text, .. } => {
                 self.busy.insert(card.clone(), Busy { text: text.clone(), until: Until::WorkDone });
             }
-            DaemonMsg::WorkDone { card, .. } => {
+            DaemonMsg::WorkDone { card, .. } | DaemonMsg::MergeDone { card, .. } => {
                 self.busy.retain(|c, b| !(c == card && b.until == Until::WorkDone));
             }
             DaemonMsg::FetchFailed { code, message, .. } => {

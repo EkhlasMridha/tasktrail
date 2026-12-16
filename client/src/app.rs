@@ -251,6 +251,15 @@ pub struct App {
     pub selected: usize,
     /// The session whose live window is open, if any.
     pub attached: Option<SessionId>,
+    /// How far the help can scroll, as the last drawing found (it wraps to the width).
+    pub help_max: std::cell::Cell<u16>,
+    /// The line each help section starts on, as the last drawing found (Tab jumps).
+    pub help_groups: std::cell::RefCell<Vec<u16>>,
+    /// The screen the live window was opened from: leaving it (Ctrl+]) goes back there.
+    return_to: Option<Screen>,
+    /// Cards whose agent was started in a batch: its session opens in the background,
+    /// and the board stays in front.
+    stay_on_board: std::collections::HashSet<CardId>,
     pub term: TermView,
     /// Size the front end can give the live window: (cols, rows).
     term_area: (u16, u16),
@@ -419,9 +428,13 @@ impl App {
             }
             DaemonMsg::SessionStarted { info } => {
                 let id = info.id.clone();
+                let card = info.card.clone();
                 self.upsert(info);
-                // A session this front end just asked for: open it.
-                effects.extend(self.open_session(id));
+                // A session this front end just asked for: open it, unless it came from a batch.
+                let batch = card.as_ref().is_some_and(|c| self.stay_on_board.remove(c));
+                if !batch {
+                    effects.extend(self.open_session(id));
+                }
             }
             DaemonMsg::SessionChanged { info } => self.upsert(info),
             DaemonMsg::SessionGone { session } => {
@@ -447,6 +460,8 @@ impl App {
             DaemonMsg::Error { message } => {
                 self.message = Some(message);
                 self.setting_up = None;
+                self.quick_form = None;
+                self.stay_on_board.clear();
                 if let Some(Dialog::Task(form)) = &mut self.dialog {
                     form.loading = false;
                 }
@@ -461,7 +476,7 @@ impl App {
             }
             DaemonMsg::Branches { card, list, .. } => effects.extend(self.on_branches(card, list)),
             // Shown on the card's tile.
-            DaemonMsg::WorkProgress { .. } => {}
+            DaemonMsg::WorkProgress { .. } | DaemonMsg::MergeDone { .. } => {}
             DaemonMsg::WorkDone { card, notes, .. } => {
                 self.setting_up = None;
                 let ws = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.clone());
@@ -580,6 +595,17 @@ impl App {
         }
         if self.dialog.is_some() {
             return self.on_key_dialog(key);
+        }
+        // W is reading the branches: its dialog may open any moment, so a key typed now
+        // must not move the board under it. Esc gives up.
+        if let Some(form) = &self.quick_form {
+            if key.code == KeyCode::Esc {
+                let card = form.card.clone();
+                self.quick_form = None;
+                self.busy.remove(&card);
+                self.message = Some("Cancelled".into());
+            }
+            return vec![];
         }
         if self.filtering {
             return self.on_key_filter(key);
@@ -1088,14 +1114,26 @@ impl App {
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
             Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
-            Dialog::Help { scroll } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(help_lines()),
-                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
-                KeyCode::PageDown | KeyCode::Char(' ') => *scroll = (*scroll + 10).min(help_lines()),
-                KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
-                _ => self.dialog = None,
-            },
+            // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
+            // last drawing had says how far it scrolls.
+            Dialog::Help { scroll } => {
+                let max = match self.help_max.get() {
+                    0 => help_lines(),
+                    m => m,
+                };
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => *scroll = (*scroll + 1).min(max),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                    KeyCode::PageDown | KeyCode::Char(' ') => *scroll = (*scroll + 10).min(max),
+                    KeyCode::Home | KeyCode::Char('g') => *scroll = 0,
+                    KeyCode::End | KeyCode::Char('G') => *scroll = max,
+                    KeyCode::Tab => *scroll = self.help_groups.borrow().iter().copied().find(|g| *g > *scroll).unwrap_or(*scroll).min(max),
+                    KeyCode::BackTab => *scroll = self.help_groups.borrow().iter().copied().rev().find(|g| *g < *scroll).unwrap_or(0),
+                    KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => self.dialog = None,
+                    _ => {}
+                }
+            }
             Dialog::ConfirmDelete { card, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     let card = card.clone();
@@ -1315,6 +1353,9 @@ impl App {
         }
         if let Some(old) = self.attached.take() {
             effects.push(Effect::Send(ClientMsg::Detach { session: old }));
+        } else {
+            // From the board or a card: Ctrl+] comes back there, not to the session list.
+            self.return_to = Some(self.screen).filter(|s| matches!(s, Screen::Board | Screen::Card) && matches!(self.project, ProjectStatus::Open(_)));
         }
         if let Some(i) = self.sessions.iter().position(|s| s.id == id) {
             self.selected = i;
@@ -1335,6 +1376,9 @@ impl App {
     fn close_session(&mut self) -> Vec<Effect> {
         let Some(id) = self.attached.take() else { return vec![] };
         self.term = TermView::default();
+        if let Some(back) = self.return_to.take() {
+            self.screen = back;
+        }
         vec![
             Effect::Send(ClientMsg::Detach { session: id }),
             Effect::Send(ClientMsg::Focus { session: None }),
@@ -1388,7 +1432,7 @@ impl App {
             Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) | Some(Dialog::LeaveQueue { .. }) => {
                 return "y yes · any other key no"
             }
-            Some(Dialog::Help { .. }) => return "↑↓ scroll · any other key closes",
+            Some(Dialog::Help { .. }) => return "↑↓ PgUp PgDn scroll · Tab next section · Esc close",
             Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
             Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · p plan again · x stop it · H every session · Esc close",
             Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. }) => return "y yes · any other key no",
@@ -1397,6 +1441,8 @@ impl App {
             Some(Dialog::MoveEvent(_)) => return "↑↓ field · ←→ choose (Space too) · Enter save · Esc cancel",
             Some(Dialog::SessionLog { n: 0, .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc close",
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
+            Some(Dialog::Input { purpose: InputPurpose::PlanNext, .. }) => return "type a number · Enter start the Planners · Esc cancel",
+            Some(Dialog::Input { purpose: InputPurpose::Target(_), .. }) => return "type a branch (empty clears) · Enter set it · Esc cancel",
             Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
@@ -1465,29 +1511,27 @@ impl App {
 
 /// Every key, for the help screen (PLAN.md, section 7), grouped as the help shows it.
 pub const HELP: &[(&str, &[(&str, &str)])] = &[
-    ("The basics  (everything below is optional)", &[
-        ("n", "new task: a title and what you want done"),
-        ("c", "run an agent on the task: it plans first, then does the work, then a reviewer checks it"),
-        ("m", "move the task to another column (or drag it with the mouse)"),
+    ("Start here  (everything below is optional)", &[
+        ("The usual order", "n new task → c plan it → W approve the plan and start the work → the agents work and review → m move it to a branch column to merge it"),
+        ("n", "new task: a title is enough, the story is optional"),
+        ("c", "run an agent on the task. On a new task it starts the Planner, which reads your code and writes a plan"),
+        ("W", "approve the plan: makes the task's branch and worktree, and the Worker starts coding"),
+        ("m", "move the task to another column (or drag it with the mouse); a branch column merges it there"),
         ("Enter", "open the task to see its plan, changes and status"),
-        ("s", "settings"),
+        ("s", "settings: this project, all projects, linked groups, agent rules, board events. Rarely used settings stay hidden until you press a"),
         ("?  /  q", "this help  /  quit (agents keep running)"),
     ]),
     ("Getting around", &[
         ("← → / h l", "previous / next column"),
         ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
-        ("Enter", "open the card"),
         ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
         ("a", "every running agent in this project"),
         ("P", "switch to another project (agents keep running)"),
-        ("s", "settings: this project, all projects, linked groups, agent rules, board events. Rarely used settings stay hidden until you press a"),
-        ("?", "this help"),
-        ("q", "quit (agents keep running)"),
+        ("Esc", "close a dialog, or go back one screen"),
     ]),
     ("Tasks  (the selected card, on the board or in its view)", &[
-        ("n", "new local task"),
         ("e", "edit the card's title and story"),
-        ("m, then ← → and Enter", "move the card to another column (or m then 1-9)"),
+        ("m, then ← → and Enter", "pick the column to move the card to (or m then 1-9)"),
         ("Shift+← → / H L", "move the card to the previous / next column"),
         ("Shift+↑ ↓ / K J", "move the card up / down in its column"),
         ("t", "the branch the task is heading to (shown as → branch; m starts there once it is ready to merge)"),
@@ -1496,21 +1540,23 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("D", "clean up a finished task: worktrees, local branches, port block"),
         ("Y", "copy the task onto Planning to do it again on another branch; its agents can read how the first one was done"),
     ]),
+    ("How the agents work", &[
+        ("One column each", "the Planner works on Planning, the Worker on Work in Progress, the Reviewer on Review; moving a task away stops that agent (c resumes it)"),
+        ("Workers at once", "only 3 run together by default (Settings → All projects); the rest wait in a queue and start when there is room"),
+        ("Review", "when the Worker says it is done, the checks run; if they pass, the task moves to Review"),
+        ("◌ / ⚠ on a task", "◌ starting up · ⚠ nothing happening, press c to look"),
+    ]),
     ("Agents", &[
         ("$", "everything TaskTrail ran for the task (git commands and their output), for when something goes wrong"),
         ("p", "write what the agent is told: your own words, a template and the story. Ctrl+S saves it (the task shows ● ready); Ctrl+T / Ctrl+E write templates"),
-        ("c", "the task's agents: Enter opens one (a stopped one carries on), n runs a new one, p plans again once the work has started (the Worker must be stopped), x stops one, H lists earlier runs. An agent works only on its own column, so running one for another column moves the task there"),
+        ("c  (again)", "once a task has had an agent, c lists them: Enter opens one (a stopped one carries on), n opens the run panel to change provider or model, p plans again once the work has started (stop the Worker first), x stops one, H lists earlier runs"),
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
         ("!", "the task's priority: normal → high (▲) → low (▼); a high one is first in the queue"),
-        ("Workers at once", "only 3 run together by default (Settings → All projects); the rest wait in a queue and start when there is room"),
-        ("One column each", "the Planner works on Planning, the Worker on Work in Progress, the Reviewer on Review; moving a task away stops that agent (c resumes it)"),
-        ("Review", "when the Worker says it is done, the checks run; if they pass, the task moves to Review"),
-        ("◌ / ⚠ on a task", "◌ starting up · ⚠ nothing happening, press c to look"),
         ("V", "run the project's checks now (they also run when the Worker is done)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
         ("L  (task view)", "save the Worker's changes as a commit (also done by itself when the Worker is done)"),
         ("tasktrail team", "the command agents use to see who else worked on their task"),
-        ("Ctrl+]", "leave an agent's terminal"),
+        ("Ctrl+]", "leave an agent's terminal and go back to where you were (inside it, every other key goes to the agent)"),
     ]),
     ("Branch & dev server", &[
         ("w", "the task's branch and workspace folder (made when it moves to Work in Progress; made again if the folder is gone)"),
@@ -1741,6 +1787,109 @@ pub(crate) mod tests {
         // With nothing on To do it only says so.
         let (mut app, _) = open_app(&["a"]);
         assert!(app.on_key(ctrl_p).is_empty() && app.dialog.is_none());
+    }
+
+    fn planner_info(id: &str, card: &str) -> SessionInfo {
+        SessionInfo {
+            id: id.into(),
+            title: card.into(),
+            status: tasktrail_proto::AgentStatus::Starting,
+            last_event: None,
+            agent_session_id: None,
+            provider: None,
+            card: Some(card.into()),
+            role: Some(tasktrail_proto::AgentRole::Planner),
+            project: Some("p".into()),
+        }
+    }
+
+    #[test]
+    fn leaving_an_agents_window_goes_back_to_the_board() {
+        let ctrl_close = Key { code: KeyCode::Char(']'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
+        let (mut app, _) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s1", &card) });
+        assert!(app.attached.is_some() && app.screen == Screen::Sessions);
+        app.on_key(ctrl_close);
+        assert!(app.attached.is_none());
+        assert_eq!(app.screen, Screen::Board, "back where it was opened from, not the session list");
+
+        // Opened from the session list: it stays there.
+        app.on_key(key('a'));
+        assert_eq!(app.screen, Screen::Sessions);
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert!(app.attached.is_some());
+        app.on_key(ctrl_close);
+        assert_eq!(app.screen, Screen::Sessions);
+    }
+
+    #[test]
+    fn a_batch_of_planners_leaves_the_board_in_front() {
+        let ctrl_p = Key { code: KeyCode::Char('p'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
+        let (mut app, _) = open_app_with_todo(&["a", "b"]);
+        app.on_key(ctrl_p);
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let cards: Vec<String> = sent(&effects).iter().filter_map(|m| if let ClientMsg::StartAgent { card, .. } = m { Some(card.clone()) } else { None }).collect();
+        assert_eq!(cards.len(), 2, "{effects:?}");
+        for (i, c) in cards.iter().enumerate() {
+            app.on_daemon(DaemonMsg::SessionStarted { info: planner_info(&format!("s{i}"), c) });
+        }
+        assert!(app.attached.is_none() && app.screen == Screen::Board, "neither window opened");
+        // A single `c` afterwards still opens its agent.
+        app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s9", &cards[0]) });
+        assert!(app.attached.is_some());
+    }
+
+    #[test]
+    fn a_finished_merge_clears_its_progress_text() {
+        let (mut app, _) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        app.on_daemon(DaemonMsg::WorkProgress { project: "p".into(), card: card.clone(), text: "Merging feature/a…".into() });
+        assert_eq!(app.busy_text(&card).as_deref(), Some("Merging feature/a…"));
+        app.on_daemon(DaemonMsg::MergeDone { project: "p".into(), card: card.clone() });
+        assert_eq!(app.busy_text(&card), None);
+    }
+
+    #[test]
+    fn keys_wait_while_w_reads_the_branches() {
+        let (mut app, _) = open_app(&["a", "b"]);
+        let first = app.selected_card().unwrap();
+        app.quick_start(first.clone());
+        assert!(app.busy_text(&first).is_some());
+        // The board does not move under the dialog that is about to open.
+        assert!(app.on_key(key('j')).is_empty());
+        assert_eq!(app.selected_card().as_deref(), Some(first.as_str()));
+        // Esc gives up.
+        app.on_key(Key::plain(KeyCode::Esc));
+        assert!(app.busy_text(&first).is_none());
+        app.on_key(key('j'));
+        assert_ne!(app.selected_card().as_deref(), Some(first.as_str()));
+    }
+
+    #[test]
+    fn the_help_closes_only_on_esc_and_stops_scrolling_at_its_end() {
+        let (mut app, _) = open_app(&["a"]);
+        app.on_key(key('?'));
+        app.help_max.set(30);
+        *app.help_groups.borrow_mut() = vec![0, 10, 25];
+        for k in ['x', 'z', 'n', 'c'] {
+            app.on_key(key(k));
+            assert!(matches!(app.dialog, Some(Dialog::Help { .. })), "{k} must not close it");
+        }
+        for _ in 0..50 {
+            app.on_key(Key::plain(KeyCode::Down));
+        }
+        assert!(matches!(app.dialog, Some(Dialog::Help { scroll: 30 })), "{:?}", app.dialog);
+        app.on_key(Key::plain(KeyCode::Up));
+        assert!(matches!(app.dialog, Some(Dialog::Help { scroll: 29 })), "no dead presses past the end: {:?}", app.dialog);
+        app.on_key(Key::plain(KeyCode::Home));
+        app.on_key(Key::plain(KeyCode::Tab));
+        app.on_key(Key::plain(KeyCode::Tab));
+        assert!(matches!(app.dialog, Some(Dialog::Help { scroll: 25 })), "{:?}", app.dialog);
+        app.on_key(Key::plain(KeyCode::BackTab));
+        assert!(matches!(app.dialog, Some(Dialog::Help { scroll: 10 })), "{:?}", app.dialog);
+        app.on_key(Key::plain(KeyCode::Esc));
+        assert!(app.dialog.is_none());
     }
 
     #[test]

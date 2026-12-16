@@ -42,7 +42,7 @@ enum Command {
         #[command(subcommand)]
         action: BoardAction,
     },
-    /// The agents' rules: their jobs and what they may do (PLAN.md, section 23).
+    /// The agents' rules: their jobs and what they may do
     Rules {
         #[command(subcommand)]
         action: RulesAction,
@@ -59,7 +59,7 @@ enum Command {
         project: Option<String>,
     },
     /// For agents TaskTrail started: say the card's work is done, that it needs the user,
-    /// or send the card back (PLAN.md, 23.4). The user's rules decide what moves.
+    /// or send the card back. The user's rules decide what moves.
     Agent {
         #[command(subcommand)]
         action: AgentCmd,
@@ -80,7 +80,8 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Measure the step 1 performance targets against a running or new daemon.
+    /// Measure the daemon's speed (for developers)
+    #[command(hide = true)]
     Bench {
         /// Lines printed to fill the session's scrollback.
         #[arg(long, default_value_t = 3000)]

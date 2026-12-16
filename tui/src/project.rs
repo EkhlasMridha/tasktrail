@@ -40,7 +40,8 @@ pub fn init() -> Result<()> {
             DaemonMsg::ProjectInitialized { project, created } => {
                 if created {
                     println!("{} is now a TaskTrail project ({}).", project.name, project.id);
-                    println!("Boards: Planning, Work in Progress. Add a destination branch with");
+                    println!("Boards: To do, Planning, Work in Progress, Review, Ready to merge. Run `tasktrail` to open them.");
+                    println!("To merge into a branch, add a column for it:");
                     println!("  tasktrail board add <branch> --stage dev|staging|production|other");
                     println!("Change settings with `tasktrail config ...` or s in the app.");
                 } else {

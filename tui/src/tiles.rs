@@ -182,6 +182,11 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
     }
     // An agent asked for the user, or may not move the card on (PLAN.md, 23.4).
     if let Some(why) = &card.waits {
+        // A finished plan says its one next step in the room a tile has.
+        if why.starts_with(tasktrail_core::model::PLAN_READY) {
+            let warn = bg.fg(Color::Yellow);
+            return Some(vec![Span::styled("plan ready · ", warn), Span::styled("W", warn.add_modifier(Modifier::BOLD)), Span::styled(" approves", warn)]);
+        }
         return Some(vec![Span::styled(format!("⏸ {why}"), bg.fg(Color::Yellow))]);
     }
     if card.missing {
@@ -225,13 +230,13 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
     let no_worker = !matches!(card.agent, Some((AgentRole::Worker, _)));
     if selected && no_worker && ctx.col.kind == ColumnKind::WorkInProgress && card.busy.is_none() {
         let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
-        push_all(vec![Span::styled("c n", key), Span::styled(" run Worker", bg.fg(FAINT))]);
+        push_all(vec![Span::styled("c", key), Span::styled(" run Worker", bg.fg(FAINT))]);
     }
     // The next step, on the selected card that has no agent yet.
     if parts.is_empty() && selected && card.agent.is_none() && matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning) {
         let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
         let step = if ctx.col.kind == ColumnKind::Todo { " plan it · " } else { " run Planner · " };
-        return Some(vec![Span::styled("c n", key), Span::styled(step, bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
+        return Some(vec![Span::styled("c", key), Span::styled(step, bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
     }
     // Where the task is heading, and (before it is planned) that it has no story.
     let sep = |parts: &mut Vec<Span<'static>>| {

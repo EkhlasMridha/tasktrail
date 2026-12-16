@@ -113,6 +113,25 @@ fn header(app: &App, area: Rect, hits: &mut Hits) -> Line<'static> {
     if working > 0 {
         right.push(Span::styled(format!("● {working} working  "), Style::default().fg(Color::Green)));
     }
+    // Columns that don't fit are off the edge of the board: say how many, and where.
+    if app.screen == Screen::Board && app.dialog.is_none() {
+        let columns = app.columns();
+        if !columns.is_empty() {
+            let widths: Vec<u16> = columns.iter().map(|c| if c.minimized { MINIMIZED_COLUMN } else { MIN_COLUMN }).collect();
+            let focus = app.moving.as_ref().map(|m| m.target).unwrap_or(app.col).min(columns.len() - 1);
+            let shown = visible_columns(&widths, focus, width);
+            let (before, after) = (shown.start, columns.len() - shown.end);
+            if before > 0 || after > 0 {
+                let text = match (before, after) {
+                    (b, 0) => format!("‹ {b} more column{} ", if b == 1 { "" } else { "s" }),
+                    (0, a) => format!("{a} more column{} › ", if a == 1 { "" } else { "s" }),
+                    (b, a) => format!("‹ {b} · {a} › more columns "),
+                };
+                right.push(Span::styled(text, Style::default().fg(Color::Yellow)));
+                right.push(Span::raw(" "));
+            }
+        }
+    }
     if let Some(m) = app.model() {
         let n = m.cards.len();
         right.push(Span::styled(format!("{n} task{}  ", if n == 1 { "" } else { "s" }), Style::default().fg(DIM)));
@@ -146,12 +165,22 @@ fn footer(app: &App, width: u16) -> Line<'static> {
     }
     let budget = (width as usize).saturating_sub(2);
     let mut used: usize = spans.iter().map(|s| s.width()).sum();
-    for part in app.hints().split(" · ") {
+    // On a narrow terminal the other hints give way: "? all keys" and "q quit" stay, so
+    // someone who is lost can always find the help and the way out.
+    let hints = app.hints();
+    let parts: Vec<&str> = hints.split(" · ").collect();
+    let essential = |p: &str| p.starts_with("? ") || p.starts_with("q ");
+    let reserve: usize = parts.iter().filter(|p| essential(p)).map(|p| hint_spans(p).iter().map(|s| s.width()).sum::<usize>()).sum();
+    let mut cut = false;
+    for part in parts {
         let chip = hint_spans(part);
         let w: usize = chip.iter().map(|s| s.width()).sum();
-        if used + w > budget {
-            spans.push(Span::styled("…", Style::default().fg(DIM)));
-            break;
+        if !essential(part) && used + w + reserve > budget {
+            cut = true;
+            continue;
+        }
+        if cut && essential(part) && !spans.last().is_some_and(|s| s.content.as_ref() == "… ") {
+            spans.push(Span::styled("… ", Style::default().fg(DIM)));
         }
         used += w;
         spans.extend(chip);
@@ -950,7 +979,7 @@ pub(crate) fn dialog_block(title: &str) -> Block<'_> {
 
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: &mut Hits) {
     match dialog {
-        Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits),
+        Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits, &app.help_max, &app.help_groups),
         Dialog::ConfirmDelete { card, title } => {
             confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too."), hits)
         }
@@ -1567,25 +1596,45 @@ pub(crate) fn choice_hits(hits: &mut Hits, rect: Rect, choices: &[(usize, u16, u
 }
 
 /// The keys, grouped, in a scrollable box.
-fn draw_help(frame: &mut Frame, scroll: u16, area: Rect, hits: &mut Hits) {
-    let key_w = HELP.iter().flat_map(|(_, keys)| keys.iter()).map(|(k, _)| k.chars().count()).max().unwrap_or(10) + 3;
+fn draw_help(frame: &mut Frame, scroll: u16, area: Rect, hits: &mut Hits, help_max: &std::cell::Cell<u16>, groups_at: &std::cell::RefCell<Vec<u16>>) {
+    // Keys stay in a narrow column, and a long description wraps under itself instead of
+    // running off the edge of the box.
+    let key_w = 20usize;
+    let box_w = area.width.saturating_sub(4).min(110);
+    let text_w = (box_w as usize).saturating_sub(key_w + 8).max(20);
     let mut lines: Vec<Line> = Vec::new();
+    let mut starts = Vec::new();
     for (group, keys) in HELP {
+        starts.push(lines.len() as u16);
         lines.push(Line::styled(format!(" {group}"), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
         for (k, what) in keys.iter() {
-            lines.push(Line::from(vec![Span::styled(format!("   {k:<key_w$}"), Style::default().fg(KEY_FG)), Span::raw(*what)]));
+            let mut rows = wrap_words(what, text_w).into_iter();
+            // A key too long for its column gets the line to itself.
+            if k.chars().count() > key_w - 1 {
+                lines.push(Line::styled(format!("   {k}"), Style::default().fg(KEY_FG)));
+                for r in rows {
+                    lines.push(Line::raw(format!("   {:<key_w$}{r}", "")));
+                }
+                continue;
+            }
+            lines.push(Line::from(vec![Span::styled(format!("   {k:<key_w$}"), Style::default().fg(KEY_FG)), Span::raw(rows.next().unwrap_or_default())]));
+            for r in rows {
+                lines.push(Line::raw(format!("   {:<key_w$}{r}", "")));
+            }
         }
         lines.push(Line::raw(""));
     }
-    let rect = centered(area, area.width.saturating_sub(4).min(110), area.height.saturating_sub(2).min(lines.len() as u16 + 2));
+    let rect = centered(area, box_w, area.height.saturating_sub(2).min(lines.len() as u16 + 2));
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let visible = rect.height.saturating_sub(2);
     let max = (lines.len() as u16).saturating_sub(visible);
+    help_max.set(max);
+    *groups_at.borrow_mut() = starts;
     let scroll = scroll.min(max);
     let block = dialog_block("Keys")
         .title(Line::styled(format!(" TaskTrail {} ", tasktrail_core::version()), Style::default().fg(DIM)).right_aligned())
-        .title_bottom(Line::styled(" ↑↓ scroll · any other key closes ", Style::default().fg(DIM)).right_aligned());
+        .title_bottom(Line::styled(" ↑↓ PgUp PgDn scroll · Tab next section · Esc close ", Style::default().fg(DIM)).right_aligned());
     frame.render_widget(Paragraph::new(lines.clone()).block(block).scroll((scroll, 0)), rect);
     if max > 0 {
         let mut state = ScrollbarState::new(max as usize).position(scroll as usize);
@@ -1595,6 +1644,21 @@ fn draw_help(frame: &mut Frame, scroll: u16, area: Rect, hits: &mut Hits) {
             &mut state,
         );
     }
+}
+
+/// `text` broken into lines of at most `width` characters, at spaces.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match out.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => out.push(word.to_string()),
+        }
+    }
+    out
 }
 
 /// A short placement badge for a destination board row.
@@ -2548,7 +2612,7 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Esc));
 
         app.on_key(Key::plain(KeyCode::Char('?')));
-        assert!(screen(&app, 100, 24).contains("The basics"));
+        assert!(screen(&app, 100, 24).contains("Start here"));
         app.on_key(Key::plain(KeyCode::Esc));
 
         app.on_key(Key::plain(KeyCode::Home));
@@ -2658,8 +2722,8 @@ mod tests {
         if std::env::var("SHOW_SCREEN").is_ok() {
             println!("{s}");
         }
-        assert!(s.contains("Getting around") && !s.contains("VivaOS"), "{s}");
-        for _ in 0..60 {
+        assert!(s.contains("Start here") && !s.contains("VivaOS"), "{s}");
+        for _ in 0..300 {
             app.on_key(Key::plain(KeyCode::Down));
         }
         assert!(screen(&app, 120, 20).contains("make the local task a VivaOS story"));
@@ -2953,17 +3017,15 @@ mod tests {
         });
         app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default() });
 
-        // c: no agent has run yet, the list says so; n opens the Run agent panel, with
-        // buttons that act as their keys.
-        app.on_key(Key::plain(KeyCode::Char('c')));
-        let (s, hits) = drawn(&app, 110, 30);
-        assert!(s.contains("No agents available") && s.contains("run an agent"), "{s}");
-        let (x, y) = find(&s, " n  run an agent");
-        assert_eq!(hits.at(x + 1, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('n')))), "{s}");
-        app.on_key(Key::plain(KeyCode::Char('n')));
+        // c: no agent has run yet, so the Planner starts at once; p opens the Run agent
+        // panel to change what it runs with, with buttons that act as their keys.
+        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(effects.iter().any(|e| matches!(e, tasktrail_client::app::Effect::Send(tasktrail_proto::ClientMsg::StartAgent { .. }))), "{effects:?}");
+        assert!(screen(&app, 110, 30).contains("starting the Planner"));
+        app.on_key(Key::plain(KeyCode::Char('p')));
         let (s, hits) = drawn(&app, 110, 30);
         assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("[instruction] [template] [story]"), "{s}");
-        assert!(s.contains("1 Instruction") && s.contains("2 Template") && s.contains("3 Story") && s.contains("Not ready: choose a template"), "{s}");
+        assert!(s.contains("1 Instruction") && s.contains("2 Template") && s.contains("3 Story") && s.contains("A template is optional"), "{s}");
         let (x, y) = find(&s, "▶ Run the Planner");
         assert_eq!(hits.at(x + 1, y).map(|(_, t)| t), Some(Target::Key(AgentForm::RUN)), "{s}");
         let (x, y) = find(&s, "New template");
@@ -3313,5 +3375,45 @@ mod tests {
         });
         let text = screen(&app, 80, 6);
         assert!(text.contains("hello agent") && text.contains("Ctrl+]"));
+    }
+
+    #[test]
+    fn a_narrow_terminal_keeps_help_and_quit_and_says_columns_are_hidden() {
+        let p = ProjectState::new(ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
+        let s = screen(&app, 80, 24);
+        let last = s.lines().last().unwrap();
+        assert!(last.contains("all keys") && last.contains("quit") && last.contains("new task"), "{s}");
+        assert!(s.lines().next().unwrap().contains("more column"), "{s}");
+        // Wide enough for every column: nothing is hidden.
+        let s = screen(&app, 200, 24);
+        assert!(!s.lines().next().unwrap().contains("more column"), "{s}");
+    }
+
+    #[test]
+    fn the_help_starts_with_the_usual_order_and_is_easy_to_move_around_in() {
+        let p = ProjectState::new(ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
+        app.on_key(Key::plain(KeyCode::Char('?')));
+        let s = screen(&app, 80, 24);
+        assert!(s.contains("The usual order") && s.contains("approve the plan"), "the first thing is the order of work:\n{s}");
+        assert!(s.contains("Tab next section"), "{s}");
+        // A key the help doesn't use leaves it open.
+        app.on_key(Key::plain(KeyCode::Char('x')));
+        assert!(app.dialog.is_some());
+        // Tab jumps to the next section.
+        app.on_key(Key::plain(KeyCode::Tab));
+        let s = screen(&app, 80, 24);
+        assert!(s.lines().nth(3).is_some_and(|l| l.contains("Getting around")), "the section is at the top:\n{s}");
+        // G is the end, with the last section in view; Shift+Tab goes back a section.
+        app.on_key(Key::plain(KeyCode::Char('G')));
+        assert!(screen(&app, 80, 24).contains("Shift+drag"));
+        app.on_key(Key::plain(KeyCode::BackTab));
+        let s = screen(&app, 80, 24);
+        assert!(s.lines().nth(3).is_some_and(|l| l.contains("VivaOS")), "{s}");
+        app.on_key(Key::plain(KeyCode::Esc));
+        assert!(app.dialog.is_none());
     }
 }

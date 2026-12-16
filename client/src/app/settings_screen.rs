@@ -301,8 +301,10 @@ impl App {
         }
         let (cols, rows) = self.term_area;
         let mut out = Vec::new();
+        self.stay_on_board.clear();
         for card in cards.into_iter().take(n) {
             self.set_busy(&card, "starting the Planner…", super::busy::Until::Session);
+            self.stay_on_board.insert(card.clone());
             out.push(Effect::Send(ClientMsg::StartAgent { project: project.clone(), card, role: tasktrail_proto::AgentRole::Planner, cols, rows }));
         }
         self.message = Some(format!("Planning {} task{}: each Planner moves its task onto Planning", out.len(), if out.len() == 1 { "" } else { "s" }));

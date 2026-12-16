@@ -95,8 +95,21 @@ impl App {
         rows
     }
 
-    /// `c`: the card's agents (an empty list says so, and offers to run one).
+    /// `c`: the card's agents. A card no agent has worked on yet starts its own agent
+    /// straight away (the Planner on To do), with the card's provider and model; the panel
+    /// only opens when it can't start, to say why. `n` in the list opens it to change them.
     pub(super) fn open_card_agents(&mut self, card: CardId) -> Vec<Effect> {
+        if self.card_agents(&card).is_empty() {
+            let effects = self.open_agent_panel(card.clone(), super::agents::PANEL_PROVIDER);
+            let stuck = match &self.dialog {
+                Some(Dialog::Agent(f)) => f.blocked.is_some() || self.provider_problem(f.provider).is_some(),
+                _ => true,
+            };
+            if !stuck {
+                return self.finish_agent_panel(true);
+            }
+            return effects;
+        }
         self.dialog = Some(Dialog::CardAgents { card, index: 0 });
         vec![]
     }
@@ -333,17 +346,16 @@ mod tests {
     }
 
     #[test]
-    fn c_on_a_card_without_agents_says_so_and_n_runs_one() {
+    fn c_on_a_card_without_agents_starts_its_agent_and_n_in_the_list_opens_the_panel() {
         let (mut app, card) = {
             let (app, _) = open_app(&["a"]);
             let card = app.selected_card().unwrap();
             (app, card)
         };
-        assert!(app.on_key(Key::plain(KeyCode::Char('c'))).is_empty());
-        assert!(matches!(&app.dialog, Some(Dialog::CardAgents { card: c, .. }) if *c == card));
-        assert!(app.card_agents(&card).is_empty());
-        app.on_key(Key::plain(KeyCode::Enter));
-        assert!(matches!(&app.dialog, Some(Dialog::Agent(f)) if f.role == AgentRole::Planner), "{:?}", app.dialog);
+        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: AgentRole::Planner, card: ref c, .. }] if *c == card), "{effects:?}");
+        assert!(app.dialog.is_none());
+        assert!(app.card_agents(&card).is_empty(), "nothing is listed until it is running");
     }
 
     #[test]

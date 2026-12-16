@@ -271,6 +271,8 @@ pub enum DaemonMsg {
     WorkProgress { project: ProjectId, card: CardId, text: String },
     /// A workspace is ready (the card itself comes as CardChanged); notes to show.
     WorkDone { project: ProjectId, card: CardId, notes: Vec<String> },
+    /// A merge ran to its end (merged, conflicts or failed): its progress text goes.
+    MergeDone { project: ProjectId, card: CardId },
     /// Something worth a line in the status bar.
     Notice { text: String },
     /// The agent CLIs, on ListProviders.

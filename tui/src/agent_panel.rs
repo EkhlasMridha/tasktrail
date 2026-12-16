@@ -229,7 +229,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
         (Some(why), _) => Line::styled(format!(" ⚠ The {} can't start: {why}", f.role.name()), Style::default().fg(Color::Yellow)),
         (None, _) if ready_now => Line::styled(" ● Ready: the prompt is saved", Style::default().fg(READY).add_modifier(Modifier::BOLD)),
         (None, Some(_)) => Line::styled(" ○ Ctrl+S saves the prompt and marks the card ready", Style::default().fg(ACCENT)),
-        (None, None) => Line::styled(" ○ Not ready: choose a template (← → on Template, or Ctrl+T to write one)", Style::default().fg(DIM)),
+        (None, None) => Line::styled(" ○ A template is optional: Ctrl+R runs with the story as it is", Style::default().fg(DIM)),
     };
     frame.render_widget(Paragraph::new(line), note);
 
