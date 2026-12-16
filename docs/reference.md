@@ -1,4 +1,6 @@
-# TaskTrail
+# TaskTrail reference
+
+The full manual. New here? Start with the [README](../README.md), which covers installing and your first task in a few minutes.
 
 A terminal Kanban board for git repositories, with AI coding agents built in.
 

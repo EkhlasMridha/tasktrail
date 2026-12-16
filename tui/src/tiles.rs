@@ -146,14 +146,14 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     }
 
     // 4: what is going on, or where the work is.
-    if let Some(context) = context_line(ctx, card, selected, bg) {
+    if let Some(context) = context_line(ctx, card, selected, bg, inner) {
         lines.push(row(bar, context, vec![], inner, bg));
     }
     (lines, right)
 }
 
 /// The tile's last line: work in flight, the agent's latest step, or the workspace.
-fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Option<Vec<Span<'static>>> {
+fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner: usize) -> Option<Vec<Span<'static>>> {
     let dim = bg.fg(DIM);
     if let Some(busy) = &card.busy {
         return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled(busy.clone(), bg.fg(Color::Yellow))]);
@@ -185,7 +185,9 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style) -> Opt
         // A finished plan says its one next step in the room a tile has.
         if why.starts_with(tasktrail_core::model::PLAN_READY) {
             let warn = bg.fg(Color::Yellow);
-            return Some(vec![Span::styled("plan ready · ", warn), Span::styled("W", warn.add_modifier(Modifier::BOLD)), Span::styled(" approves", warn)]);
+            // "approves" goes first when the tile is narrow.
+            let end = if inner >= 25 { " approves" } else { "" };
+            return Some(vec![Span::styled("plan ready · ", warn), Span::styled("W", warn.add_modifier(Modifier::BOLD)), Span::styled(end, warn)]);
         }
         return Some(vec![Span::styled(format!("⏸ {why}"), bg.fg(Color::Yellow))]);
     }
