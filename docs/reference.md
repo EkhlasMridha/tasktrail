@@ -140,6 +140,30 @@ Your data is kept. The running daemon is stopped before the files are replaced, 
 
 This removes the programs, the `PATH` entry and the `tasktrail://` registration. It asks before deleting the `data\` folder.
 
+## Command line for scripts and AI agents
+
+`tasktrail task <command>` does what the board does, without a window. Run it in the project's folder, or give `--project <id|name|path>` (or set `TASKTRAIL_PROJECT`). `--json` prints JSON; errors go to stderr with exit code 1, and `wait` exits 2 on a timeout. A task is its id (`TT-4`) or number (`4`); a board is its name or id (`review`, `wip`, `develop`).
+
+| Command | What it does |
+|---|---|
+| `task list [--board B]` | The tasks, board by board. |
+| `task show <task>` | Board, story, plan, branch, agents, checks, merges and history. |
+| `task add <title> [--story S \| --story-file F] [--plan]` | A new task on To do; `--plan` also starts its Planner. |
+| `task edit <task> [--title T] [--story S \| --story-file F]` | Change the title or story. |
+| `task move <task> <board> [--index N] [--merge whole\|own] [--with TASK] [--yes]` | Move it. Into a branch column it merges locally (never pushed). `--yes` allows stopping a working agent; `--merge` answers "whole branch or own commits". A task with no branch can't go to Work in Progress or Review: approve it first. |
+| `task plan <task>` | Start the Planner. |
+| `task approve <task> [--from B] [--branch N] [--prefix P] [--existing B]` | Make the branch and worktree; the Worker starts. The source is `--from`, else the project's default source branch, else last time's. |
+| `task agent <task> planner\|worker\|reviewer` | Start or resume an agent. |
+| `task checks <task>` | Run the checks and wait; exit 1 if they fail. |
+| `task dev <task> start\|stop` | The task's dev server. |
+| `task priority <task> low\|normal\|high` | Worker queue priority. |
+| `task target <task> <branch\|none>` | The branch it is heading to. |
+| `task log <task> [N]` | An agent session's output (latest by default). |
+| `task wait <task> [--until plan-ready\|idle\|waiting\|<board>] [--timeout S]` | Block until it is true. |
+| `task delete <task> --yes` | Delete it (no undo). |
+
+Merge conflicts are resolved in the app (open the card, `C`): the command reports them and exits 1.
+
 ## Quick start
 
 ```powershell

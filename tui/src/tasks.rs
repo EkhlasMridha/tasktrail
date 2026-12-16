@@ -1,0 +1,997 @@
+//! `tasktrail task ...`: drive the board from the command line, for scripts and for AI
+//! agents that have no terminal UI. Every command talks to the daemon, the only writer of
+//! project data, and does what the same key does in the board: nothing is asked, so a
+//! step that needs a decision says what to add (`--yes`, `--merge whole`) and stops.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Subcommand, ValueEnum};
+use serde_json::{json, Value};
+use tasktrail_client::conn::{self, Connected};
+use tasktrail_core::model::PLAN_READY;
+use tasktrail_proto::{
+    AgentRole, AgentStatus, Board, BoardKind, BranchList, CardMeta, CardStage, CheckState, ClientKind, ClientMsg, DaemonMsg, MergeMode,
+    PlacementState, Priority, ProjectView, TimelineEvent, WorkChoice,
+};
+
+/// How long a quick change may take to be confirmed.
+const QUICK: u64 = 30;
+/// A merge or a checkout with an install step may take a while.
+const SLOW: u64 = 900;
+
+#[derive(Args)]
+pub struct TaskArgs {
+    /// The project: its id, its name, or a folder in it (default: $TASKTRAIL_PROJECT, else
+    /// the project of the current folder).
+    #[arg(long, global = true, value_name = "ID|NAME|PATH")]
+    project: Option<String>,
+    /// Print JSON instead of text (for scripts and agents).
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    action: TaskCmd,
+}
+
+#[derive(Subcommand)]
+pub enum TaskCmd {
+    /// List the tasks, board by board.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Only this board (name, id or branch; for example "wip" or develop).
+        #[arg(long)]
+        board: Option<String>,
+    },
+    /// Everything about one task: its board, story, plan, branch, agents, checks and history.
+    Show {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+    },
+    /// Add a task to the To do board.
+    Add {
+        title: String,
+        /// What to build and why: the more you say, the better the plan.
+        #[arg(long)]
+        story: Option<String>,
+        /// Read the story from a file ("-" is standard input).
+        #[arg(long, value_name = "FILE", conflicts_with = "story")]
+        story_file: Option<PathBuf>,
+        /// Also start its Planner (the same as `task plan` after it).
+        #[arg(long)]
+        plan: bool,
+    },
+    /// Change a task's title or story.
+    Edit {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        story: Option<String>,
+        /// Read the story from a file ("-" is standard input).
+        #[arg(long, value_name = "FILE", conflicts_with = "story")]
+        story_file: Option<PathBuf>,
+    },
+    /// Move a task to another board (the same as moving it in the app).
+    ///
+    /// A board is named by its name ("Review"), its id (review) or, for a branch column,
+    /// the branch (develop). Moving into a branch column merges the task's work into that
+    /// branch on this computer; nothing is pushed.
+    Move {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        board: String,
+        /// Place it at this position on the board (0 is the top).
+        #[arg(long)]
+        index: Option<u32>,
+        /// When the task's branch holds other work too: bring the whole branch, or only
+        /// the task's own commits.
+        #[arg(long, value_enum)]
+        merge: Option<MergeHow>,
+        /// With --merge own: other tasks sharing the branch whose commits come along.
+        #[arg(long = "with", value_name = "CARD")]
+        with: Vec<String>,
+        /// Go ahead although an agent is working on the task and would be stopped.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Start the Planner on a task: it writes the plan, and the task waits for approval.
+    Plan {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+    },
+    /// Approve the plan: make the task's branch and worktree, and the Worker starts there.
+    ///
+    /// The branch starts from --from, else the project's default source branch, else the
+    /// one used last time, and is named as the app names it (the project's pattern).
+    Approve {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        /// The branch to start from.
+        #[arg(long, value_name = "BRANCH")]
+        from: Option<String>,
+        /// Name the new branch yourself.
+        #[arg(long, value_name = "NAME", conflicts_with = "existing")]
+        branch: Option<String>,
+        /// The branch prefix instead of last time's (for example fix).
+        #[arg(long, conflicts_with = "existing")]
+        prefix: Option<String>,
+        /// Work on a branch that exists already instead of making one.
+        #[arg(long, value_name = "BRANCH")]
+        existing: Option<String>,
+    },
+    /// Start or resume one of the task's agents (the same as `c` in the app).
+    Agent {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        role: Role,
+    },
+    /// Run the project's checks (tests, lint) in the task's worktree and wait for them.
+    Checks {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+    },
+    /// Start or stop the task's dev server.
+    Dev {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        what: DevWhat,
+    },
+    /// Set how soon a task's Worker gets a free slot.
+    Priority {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        level: PriorityArg,
+    },
+    /// Set the branch a task is heading to (or "none").
+    Target {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        branch: String,
+    },
+    /// Print an agent session's output (the latest by default).
+    Log {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        /// The session number, as `task show` lists them.
+        n: Option<u32>,
+    },
+    /// Wait until something is true of the task, then print it. Exits 2 on a timeout.
+    Wait {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        /// plan-ready, idle (no agent is working on it), waiting (it needs you), or a
+        /// board (for example review).
+        #[arg(long, default_value = "idle")]
+        until: String,
+        /// Seconds to wait.
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
+    },
+    /// Delete a task and its history. There is no undo.
+    Delete {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        /// Needed: there is no undo.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum MergeHow {
+    /// The whole task branch, with any other work on it.
+    Whole,
+    /// Only the task's own commits.
+    Own,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Role {
+    Planner,
+    Worker,
+    Reviewer,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum DevWhat {
+    Start,
+    Stop,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum PriorityArg {
+    Low,
+    Normal,
+    High,
+}
+
+pub fn run(args: TaskArgs) -> Result<()> {
+    let TaskArgs { project, json, action } = args;
+    crate::runtime()?.block_on(async move {
+        let mut s = Session::open(project.as_deref(), json).await?;
+        s.run(action).await
+    })
+}
+
+/// An open project and its connection.
+struct Session {
+    c: Connected,
+    view: ProjectView,
+    project: String,
+    json: bool,
+}
+
+impl Session {
+    async fn open(project: Option<&str>, json: bool) -> Result<Session> {
+        let given = project.map(str::to_string).or_else(|| std::env::var("TASKTRAIL_PROJECT").ok()).filter(|p| !p.trim().is_empty());
+        let (c, view) = match given {
+            None => crate::project::open().await?,
+            Some(p) => {
+                let path = if std::path::Path::new(&p).is_dir() { p.clone() } else { project_path(&p).await? };
+                crate::project::open_at(path).await?
+            }
+        };
+        let project = view.meta.id.clone();
+        Ok(Session { c, view, project, json })
+    }
+
+    /// The first message `pick` takes, or the daemon's error, or a timeout.
+    async fn wait<T>(&mut self, secs: u64, what: &str, mut pick: impl FnMut(DaemonMsg) -> Option<T>) -> Result<T> {
+        let deadline = Duration::from_secs(secs);
+        tokio::time::timeout(deadline, async {
+            while let Some(msg) = self.c.inbox.recv().await {
+                if let DaemonMsg::Error { message } = msg {
+                    bail!("{message}");
+                }
+                if let Some(t) = pick(msg) {
+                    return Ok(t);
+                }
+            }
+            bail!("the daemon closed the connection")
+        })
+        .await
+        .with_context(|| format!("the daemon did not confirm {what} in {secs}s"))?
+    }
+
+    fn send(&self, msg: ClientMsg) {
+        self.c.link.send(msg);
+    }
+
+    fn card_id(&self, input: &str) -> Result<String> {
+        resolve_card(&self.view, input)
+    }
+
+    fn board_name(&self, id: &str) -> String {
+        self.view.boards.iter().find(|b| b.id == id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string())
+    }
+
+    /// The card as the daemon has it now, with its story, plan and history.
+    async fn fetch(&mut self, card: &str) -> Result<Detail> {
+        self.send(ClientMsg::GetCard { project: self.project.clone(), card: card.to_string() });
+        let id = card.to_string();
+        self.wait(QUICK, "the task", move |m| match m {
+            DaemonMsg::CardDetail { card, story, plan, timeline, .. } if card.id == id => Some(Detail { card, story, plan, timeline }),
+            _ => None,
+        })
+        .await
+    }
+
+    /// Prints the task as it is now (a line, or its JSON).
+    async fn report(&mut self, card: &str, what: &str) -> Result<()> {
+        let d = self.fetch(card).await?;
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "done": what, "task": self.card_json(&d.card) }))?);
+        } else {
+            println!("{what}");
+            println!("  {}", self.line(&d.card));
+        }
+        Ok(())
+    }
+
+    async fn run(&mut self, action: TaskCmd) -> Result<()> {
+        match action {
+            TaskCmd::List { board } => self.list(board.as_deref()),
+            TaskCmd::Show { card } => {
+                let id = self.card_id(&card)?;
+                let d = self.fetch(&id).await?;
+                self.show(&d)
+            }
+            TaskCmd::Add { title, story, story_file, plan } => self.add(title, read_story(story, story_file)?, plan).await,
+            TaskCmd::Edit { card, title, story, story_file } => {
+                let id = self.card_id(&card)?;
+                let story = read_story(story, story_file)?;
+                if title.is_none() && story.is_none() {
+                    bail!("nothing to change: give --title, --story or --story-file");
+                }
+                self.send(ClientMsg::UpdateCard { project: self.project.clone(), card: id.clone(), title, story });
+                self.confirm_card(&id, "the change").await?;
+                self.report(&id, &format!("{id} updated.")).await
+            }
+            TaskCmd::Move { card, board, index, merge, with, yes } => self.move_card(&card, &board, index, merge, &with, yes).await,
+            TaskCmd::Plan { card } => {
+                let id = self.card_id(&card)?;
+                self.start_agent(&id, AgentRole::Planner).await
+            }
+            TaskCmd::Approve { card, from, branch, prefix, existing } => self.approve(&card, from, branch, prefix, existing).await,
+            TaskCmd::Agent { card, role } => {
+                let id = self.card_id(&card)?;
+                let role = match role {
+                    Role::Planner => AgentRole::Planner,
+                    Role::Worker => AgentRole::Worker,
+                    Role::Reviewer => AgentRole::Reviewer,
+                };
+                self.start_agent(&id, role).await
+            }
+            TaskCmd::Checks { card } => self.checks(&card).await,
+            TaskCmd::Dev { card, what } => self.dev(&card, what).await,
+            TaskCmd::Priority { card, level } => {
+                let id = self.card_id(&card)?;
+                let priority = match level {
+                    PriorityArg::Low => Priority::Low,
+                    PriorityArg::Normal => Priority::Normal,
+                    PriorityArg::High => Priority::High,
+                };
+                self.send(ClientMsg::SetCardPriority { project: self.project.clone(), card: id.clone(), priority });
+                self.confirm_card(&id, "the priority").await?;
+                self.report(&id, &format!("{id} has {} priority.", priority.label())).await
+            }
+            TaskCmd::Target { card, branch } => {
+                let id = self.card_id(&card)?;
+                let target = (!branch.eq_ignore_ascii_case("none")).then(|| branch.clone());
+                self.send(ClientMsg::SetCardTarget { project: self.project.clone(), card: id.clone(), target: target.clone() });
+                self.confirm_card(&id, "the target").await?;
+                let said = match target {
+                    Some(t) => format!("{id} is heading to {t}."),
+                    None => format!("{id} is heading nowhere in particular."),
+                };
+                self.report(&id, &said).await
+            }
+            TaskCmd::Log { card, n } => self.log(&card, n).await,
+            TaskCmd::Wait { card, until, timeout } => self.until(&card, &until, timeout).await,
+            TaskCmd::Delete { card, yes } => {
+                let id = self.card_id(&card)?;
+                if !yes {
+                    bail!("deleting {id} can't be undone: add --yes to do it");
+                }
+                self.send(ClientMsg::DeleteCard { project: self.project.clone(), card: id.clone() });
+                let gone = id.clone();
+                self.wait(QUICK, "the delete", move |m| matches!(m, DaemonMsg::CardRemoved { card, .. } if card == gone).then_some(())).await?;
+                self.say(json!({ "ok": true, "done": format!("{id} deleted") }), &format!("{id} deleted."))
+            }
+        }
+    }
+
+    /// Prints text, or the JSON when asked for.
+    fn say(&self, value: Value, text: &str) -> Result<()> {
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        } else {
+            println!("{text}");
+        }
+        Ok(())
+    }
+
+    // --- reading -------------------------------------------------------------------------
+
+    fn list(&self, only: Option<&str>) -> Result<()> {
+        let only = only.map(|b| resolve_board(&self.view, b)).transpose()?.map(|b| b.id.clone());
+        let boards: Vec<&Board> = self.view.boards.iter().filter(|b| only.as_ref().is_none_or(|o| *o == b.id)).collect();
+        let cards_of = |b: &Board| -> Vec<&CardMeta> { b.card_ids.iter().filter_map(|id| self.view.cards.iter().find(|c| c.id == *id)).collect() };
+        if self.json {
+            let out: Vec<Value> = boards.iter().flat_map(|b| cards_of(b)).map(|c| self.card_json(c)).collect();
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
+        let total: usize = boards.iter().map(|b| b.card_ids.len()).sum();
+        println!("{} · {total} task{}", self.view.meta.name, if total == 1 { "" } else { "s" });
+        for b in boards {
+            let cards = cards_of(b);
+            println!("\n{} ({}) [{}]", b.name, cards.len(), b.id);
+            for c in cards {
+                println!("  {}", self.line(c));
+            }
+        }
+        Ok(())
+    }
+
+    fn show(&self, d: &Detail) -> Result<()> {
+        let c = &d.card;
+        if self.json {
+            let mut v = self.card_json(c);
+            v["story"] = json!(d.story);
+            v["plan"] = json!(d.plan);
+            v["timeline"] = json!(d.timeline.iter().map(|t| json!({ "at": t.at, "kind": t.kind, "detail": t.detail })).collect::<Vec<_>>());
+            v["sessions"] = json!(c.sessions.iter().map(|s| json!({ "n": s.n, "role": s.role.key(), "model": s.model, "started_at": s.started_at, "ended_at": s.ended_at })).collect::<Vec<_>>());
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            return Ok(());
+        }
+        println!("{} {}", c.code(), c.title);
+        println!("board     {} [{}]", self.board_name(&c.home_board), c.home_board);
+        if let Some(w) = &c.waits {
+            println!("waiting   {w}");
+        }
+        if c.priority != Priority::Normal {
+            println!("priority  {}", c.priority.label());
+        }
+        if let Some(t) = &c.target {
+            println!("heading   {t}");
+        }
+        if let Some(w) = &c.workspace {
+            println!("branch    {}", w.branch);
+            println!("worktree  {}", w.worktree);
+            if let Some(u) = w.url() {
+                println!("dev url   {u}");
+            }
+        }
+        for a in &c.agents {
+            println!("{:<9} {} · {}", a.role.name().to_lowercase(), status_label(&a.status), if a.model.is_empty() { "default model" } else { &a.model });
+        }
+        if let Some(k) = &c.checks {
+            println!("checks    {}", checks_label(k));
+        }
+        for p in &c.placements {
+            println!("merge     {}: {}", p.branch, placement_label(&p.state));
+        }
+        for s in &c.sessions {
+            println!("session   {} {} · {}", s.n, s.role.key(), if s.ended_at.is_some() { "ended" } else { "running" });
+        }
+        println!("\nStory\n{}", if d.story.trim().is_empty() { "(none)" } else { d.story.trim() });
+        if let Some(p) = d.plan.as_deref().filter(|p| !p.trim().is_empty()) {
+            println!("\nPlan\n{}", p.trim());
+        }
+        if !d.timeline.is_empty() {
+            println!("\nHistory");
+            for t in d.timeline.iter().rev().take(10).rev() {
+                println!("  {:<10} {}: {}", ago(t.at), t.kind, t.detail);
+            }
+        }
+        Ok(())
+    }
+
+    fn card_json(&self, c: &CardMeta) -> Value {
+        let ws = c.workspace.as_ref();
+        json!({
+            "id": c.id,
+            "code": c.code(),
+            "title": c.title,
+            "board": { "id": c.home_board, "name": self.board_name(&c.home_board) },
+            "stage": format!("{:?}", c.stage).to_lowercase(),
+            "waits": c.waits,
+            "plan_ready": plan_ready(c),
+            "priority": c.priority.label(),
+            "target": c.target,
+            "branch": ws.map(|w| w.branch.clone()),
+            "worktree": ws.map(|w| w.worktree.clone()),
+            "port": ws.and_then(|w| w.port),
+            "url": ws.and_then(|w| w.url()),
+            "agents": c.agents.iter().map(|a| json!({ "role": a.role.key(), "status": status_label(&a.status), "model": a.model })).collect::<Vec<_>>(),
+            "checks": c.checks.as_ref().map(|k| json!({ "state": format!("{:?}", k.state).to_lowercase(), "files": k.files, "added": k.added, "removed": k.removed, "summary": k.summary })),
+            "merges": c.placements.iter().map(|p| json!({ "branch": p.branch, "state": placement_label(&p.state) })).collect::<Vec<_>>(),
+        })
+    }
+
+    /// One line for a task: its code, title, and what matters about it now.
+    fn line(&self, c: &CardMeta) -> String {
+        format!("{:<8} {}{}", c.code(), c.title, note(c).map(|n| format!("  · {n}")).unwrap_or_default())
+    }
+
+    // --- changing ------------------------------------------------------------------------
+
+    /// The daemon says the card changed (after an edit that sends nothing else).
+    async fn confirm_card(&mut self, id: &str, what: &str) -> Result<()> {
+        let id = id.to_string();
+        self.wait(QUICK, what, move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == id).then_some(())).await
+    }
+
+    async fn add(&mut self, title: String, story: Option<String>, plan: bool) -> Result<()> {
+        if title.trim().is_empty() {
+            bail!("a task needs a title");
+        }
+        let known: Vec<String> = self.view.cards.iter().map(|c| c.id.clone()).collect();
+        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default() });
+        let made = self
+            .wait(QUICK, "the new task", move |m| match m {
+                DaemonMsg::CardChanged { card, .. } if !known.contains(&card.id) => Some(card),
+                _ => None,
+            })
+            .await?;
+        if plan {
+            // Say the new task first; the Planner's own message follows.
+            if !self.json {
+                println!("{} added: {}", made.code(), made.title);
+            }
+            return self.start_agent(&made.id, AgentRole::Planner).await;
+        }
+        let id = made.id.clone();
+        self.report(&id, &format!("{} added to {}.", made.code(), self.board_name(&made.home_board))).await
+    }
+
+    async fn move_card(&mut self, card: &str, board: &str, index: Option<u32>, merge: Option<MergeHow>, with: &[String], yes: bool) -> Result<()> {
+        let id = self.card_id(card)?;
+        let to = resolve_board(&self.view, board)?.clone();
+        let d = self.fetch(&id).await?;
+        let c = d.card;
+        let name = c.code().to_string();
+        let leaving = c.home_board != to.id;
+        // What the app asks first, or will not do.
+        if leaving && to.kind.is_work() && c.workspace.is_none() {
+            bail!("{name} has no branch yet: `tasktrail task approve {name}` makes it and starts the Worker (it also moves the card)");
+        }
+        if leaving {
+            let home = self.view.boards.iter().find(|b| b.id == c.home_board).map(|b| b.kind.clone());
+            if let Some(role) = home.as_ref().and_then(AgentRole::of_kind) {
+                if c.agent(role).is_some_and(|a| a.status == AgentStatus::Working) && !yes {
+                    bail!("the {} is working on {name}: moving it stops the {}. Add --yes to do it", role.name(), role.name());
+                }
+            }
+        }
+        let into = matches!(to.kind, BoardKind::Destination { .. }) && leaving;
+        let msg = match (into, merge) {
+            (true, Some(how)) => {
+                let with = with.iter().map(|w| self.card_id(w)).collect::<Result<Vec<_>>>()?;
+                let mode = if matches!(how, MergeHow::Whole) { MergeMode::Whole } else { MergeMode::OwnCommits };
+                ClientMsg::MergeCard { project: self.project.clone(), card: id.clone(), board: to.id.clone(), mode, with }
+            }
+            _ => ClientMsg::MoveCard { project: self.project.clone(), card: id.clone(), board: to.id.clone(), index },
+        };
+        self.send(msg);
+        if into {
+            return self.merging(&id, &to).await;
+        }
+        let (wanted, home) = (id.clone(), to.id.clone());
+        // A move shows as the card changing; a reorder on its own board only as the boards.
+        self.wait(QUICK, "the move", move |m| match m {
+            DaemonMsg::CardChanged { card, .. } if card.id == wanted && card.home_board == home => Some(()),
+            DaemonMsg::BoardsChanged { boards, .. } if boards.iter().any(|b| b.id == home && b.card_ids.contains(&wanted)) => Some(()),
+            _ => None,
+        })
+        .await?;
+        let mut said = format!("{name} moved to {}.", to.name);
+        if matches!(to.kind, BoardKind::Planning) && leaving {
+            said.push_str(&format!(" The Planner has not started: `tasktrail task plan {name}` starts it."));
+        }
+        self.report(&id, &said).await
+    }
+
+    /// A move into a branch column: the merge runs; its result is the placement.
+    async fn merging(&mut self, id: &str, to: &Board) -> Result<()> {
+        let BoardKind::Destination { branch, .. } = &to.kind else { return Ok(()) };
+        let (wanted, into) = (id.to_string(), branch.clone());
+        enum Step {
+            Choice(DaemonMsg),
+            Done,
+        }
+        let step = self
+            .wait(SLOW, "the merge", {
+                let wanted = wanted.clone();
+                move |m| match m {
+                    DaemonMsg::MergeChoice { ref card, .. } if *card == wanted => Some(Step::Choice(m)),
+                    DaemonMsg::MergeDone { card, .. } if card == wanted => Some(Step::Done),
+                    _ => None,
+                }
+            })
+            .await?;
+        if let Step::Choice(DaemonMsg::MergeChoice { own, other, sharing, .. }) = step {
+            let list = |v: &[tasktrail_proto::CommitLine]| v.iter().take(8).map(|c| format!("    {} {}", &c.hash[..c.hash.len().min(8)], c.subject)).collect::<Vec<_>>().join("\n");
+            let mut text = format!(
+                "merging {id} into {into} would bring more than its own work.\n  its own commits ({}):\n{}\n  other commits on the branch ({}):\n{}",
+                own.len(),
+                list(&own),
+                other.len(),
+                list(&other)
+            );
+            if !sharing.is_empty() {
+                text.push_str(&format!("\n  tasks sharing the branch: {}", sharing.iter().map(|s| s.code.clone()).collect::<Vec<_>>().join(", ")));
+            }
+            text.push_str(&format!("\nrun it again with --merge whole (the whole branch) or --merge own (only its own commits; --with <task> adds a sharing task's)."));
+            bail!("{text}");
+        }
+        // The merge ran; a failure follows as an error, the result as the card.
+        let quiet = Duration::from_secs(3);
+        let id = wanted.clone();
+        if let Ok(Some(DaemonMsg::Error { message })) = tokio::time::timeout(quiet, async {
+            while let Some(m) = self.c.inbox.recv().await {
+                if matches!(m, DaemonMsg::Error { .. }) {
+                    return Some(m);
+                }
+            }
+            None
+        })
+        .await
+        {
+            bail!("{message}");
+        }
+        let d = self.fetch(&id).await?;
+        let state = d.card.placements.iter().find(|p| p.branch == into).map(|p| p.state.clone());
+        let said = match &state {
+            Some(s) if s.is_in() => format!("{} merged into {into} on this computer (nothing is pushed).", d.card.code()),
+            Some(PlacementState::Conflicts { count }) => format!("{} has {count} conflict(s) merging into {into}: resolve them in TaskTrail (open the card and press C).", d.card.code()),
+            Some(s) => format!("{} → {into}: {}", d.card.code(), placement_label(s)),
+            None => format!("{} was not merged into {into}.", d.card.code()),
+        };
+        self.report(&id, &said).await?;
+        match state {
+            Some(s) if s.is_in() => Ok(()),
+            _ => std::process::exit(1),
+        }
+    }
+
+    async fn start_agent(&mut self, id: &str, role: AgentRole) -> Result<()> {
+        self.send(ClientMsg::StartAgent { project: self.project.clone(), card: id.to_string(), role, cols: 120, rows: 30 });
+        enum Got {
+            Running,
+            Queued(u32),
+            Remaking,
+        }
+        let (wanted, code) = (id.to_string(), id.to_string());
+        let got = self
+            .wait(QUICK, &format!("the {}", role.name()), move |m| match m {
+                DaemonMsg::SessionStarted { info } if info.card.as_deref() == Some(wanted.as_str()) && info.role == Some(role) => Some(Got::Running),
+                DaemonMsg::AgentQueued { card, position, .. } if card == wanted => Some(Got::Queued(position)),
+                DaemonMsg::Notice { text } if text.contains(&code) && text.contains("making it again") => Some(Got::Remaking),
+                _ => None,
+            })
+            .await?;
+        let who = role.name();
+        let said = match got {
+            Got::Running => format!("The {who} started on {id}. It keeps working without a window: `tasktrail task wait {id}` waits for it."),
+            Got::Queued(n) => format!("The {who} for {id} waits for a free slot (place {n})."),
+            Got::Remaking => format!("{id}'s worktree folder was gone: made again, then the {who} starts."),
+        };
+        self.report(id, &said).await
+    }
+
+    async fn approve(&mut self, card: &str, from: Option<String>, branch: Option<String>, prefix: Option<String>, existing: Option<String>) -> Result<()> {
+        let id = self.card_id(card)?;
+        let d = self.fetch(&id).await?;
+        let c = d.card;
+        let code = c.code().to_string();
+        if c.workspace.is_some() {
+            // Its branch is made: approving is starting the Worker.
+            if c.stage == CardStage::Planning && !plan_ready(&c) {
+                bail!("{code} has its branch already, but no plan is waiting for approval: `tasktrail task agent {code} worker` starts the Worker anyway");
+            }
+            return self.start_agent(&id, AgentRole::Worker).await;
+        }
+        let choice = match existing {
+            Some(branch) => WorkChoice::Existing { branch, use_primary: false },
+            None => {
+                self.send(ClientMsg::GetBranches { project: self.project.clone(), card: id.clone() });
+                let wanted = id.clone();
+                let list: BranchList = self.wait(QUICK, "the branch list", move |m| match m {
+                    DaemonMsg::Branches { card, list, .. } if card == wanted => Some(list),
+                    _ => None,
+                })
+                .await?;
+                let meta = &self.view.meta;
+                let default_source = meta.settings.default_source.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let source = from.or_else(|| default_source.map(str::to_string)).or_else(|| meta.last_source.clone());
+                let Some(source) = source else {
+                    bail!("which branch should {code} start from? give --from <branch> (one of: {})", list.sources.join(", "));
+                };
+                if !list.sources.iter().any(|s| *s == source) {
+                    bail!("{source} is not a branch to start from here (one of: {})", list.sources.join(", "));
+                }
+                let prefix = prefix.or_else(|| meta.last_prefix.clone()).unwrap_or_else(|| "feature".into());
+                let name = match branch {
+                    Some(b) => b,
+                    None => {
+                        let env = meta.last_env.clone().filter(|e| list.environments.contains(e)).or_else(|| list.environments.first().cloned());
+                        tasktrail_core::naming::build(
+                            &meta.settings.branch_pattern,
+                            &tasktrail_core::naming::BranchParts { prefix: prefix.clone(), env, feature: tasktrail_core::naming::feature_from(&code) },
+                        )
+                    }
+                };
+                if let Some(p) = tasktrail_core::naming::branch_problem(&name) {
+                    bail!("{name}: {p}");
+                }
+                WorkChoice::New { source, branch: name, prefix }
+            }
+        };
+        self.send(ClientMsg::StartWork { project: self.project.clone(), card: id.clone(), choice });
+        let wanted = id.clone();
+        let notes = self
+            .wait(SLOW, "the workspace", move |m| match m {
+                DaemonMsg::WorkDone { card, notes, .. } if card == wanted => Some(notes),
+                _ => None,
+            })
+            .await?;
+        let d = self.fetch(&id).await?;
+        let ws = d.card.workspace.as_ref();
+        let mut said = format!(
+            "{code} approved: it works on {}{}, and its Worker is starting.",
+            ws.map(|w| w.branch.as_str()).unwrap_or("its new branch"),
+            ws.and_then(|w| w.port).map(|p| format!(" (port {p})")).unwrap_or_default()
+        );
+        for n in notes {
+            said.push_str(&format!("\n  {n}"));
+        }
+        self.report(&id, &said).await
+    }
+
+    async fn checks(&mut self, card: &str) -> Result<()> {
+        let id = self.card_id(card)?;
+        let since = now().saturating_sub(2);
+        self.send(ClientMsg::RunChecks { project: self.project.clone(), card: id.clone() });
+        let wanted = id.clone();
+        let mut running = false;
+        let state = self
+            .wait(SLOW, "the checks", move |m| match m {
+                DaemonMsg::CardChanged { card, .. } if card.id == wanted => match card.checks {
+                    Some(k) if k.state == CheckState::Running => {
+                        running = true;
+                        None
+                    }
+                    Some(k) if running || k.at >= since => Some(k),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .await?;
+        let said = format!("{id} checks: {}", checks_label(&state));
+        self.report(&id, &said).await?;
+        if state.state == CheckState::Failed {
+            std::process::exit(1);
+        }
+        Ok(())
+    }
+
+    async fn dev(&mut self, card: &str, what: DevWhat) -> Result<()> {
+        let id = self.card_id(card)?;
+        let wanted = id.clone();
+        match what {
+            DevWhat::Start => {
+                self.send(ClientMsg::RunDev { project: self.project.clone(), card: id.clone() });
+                let text = self
+                    .wait(SLOW, "the dev server", move |m| match m {
+                        DaemonMsg::Notice { text } if text.contains(&wanted) => Some(text),
+                        _ => None,
+                    })
+                    .await?;
+                let d = self.fetch(&id).await?;
+                let url = d.card.workspace.as_ref().and_then(|w| w.url());
+                self.say(json!({ "ok": true, "done": text, "url": url }), &format!("{text}{}", url.map(|u| format!(" · {u}")).unwrap_or_default()))
+            }
+            DevWhat::Stop => {
+                self.send(ClientMsg::StopDev { project: self.project.clone(), card: id.clone() });
+                let text = self
+                    .wait(QUICK, "the dev server to stop", move |m| match m {
+                        DaemonMsg::Notice { text } if text.contains(&wanted) => Some(text),
+                        _ => None,
+                    })
+                    .await?;
+                self.say(json!({ "ok": true, "done": text }), &text)
+            }
+        }
+    }
+
+    async fn log(&mut self, card: &str, n: Option<u32>) -> Result<()> {
+        let id = self.card_id(card)?;
+        let d = self.fetch(&id).await?;
+        let n = match n.or_else(|| d.card.sessions.last().map(|s| s.n)) {
+            Some(n) => n,
+            None => bail!("no agent has run on {} yet", d.card.code()),
+        };
+        self.send(ClientMsg::GetSessionLog { project: self.project.clone(), card: id.clone(), n });
+        let wanted = id.clone();
+        let text = self
+            .wait(QUICK, "the log", move |m| match m {
+                DaemonMsg::SessionLog { card, n: got, text, .. } if card == wanted && got == n => Some(text),
+                _ => None,
+            })
+            .await?;
+        match text {
+            Ok(text) if self.json => self.say(json!({ "ok": true, "session": n, "log": text }), ""),
+            Ok(text) => {
+                print!("{text}");
+                if !text.ends_with('\n') {
+                    println!();
+                }
+                Ok(())
+            }
+            Err(why) => bail!("{why}"),
+        }
+    }
+
+    async fn until(&mut self, card: &str, until: &str, timeout: u64) -> Result<()> {
+        let id = self.card_id(card)?;
+        let board = match until {
+            "plan-ready" | "idle" | "waiting" => None,
+            b => Some(resolve_board(&self.view, b).map_err(|e| anyhow::anyhow!("--until is plan-ready, idle, waiting or a board: {e}"))?.id.clone()),
+        };
+        let done = |c: &CardMeta| match until {
+            "plan-ready" => plan_ready(c),
+            "waiting" => c.waits.is_some(),
+            "idle" => !c.agents.iter().any(|a| matches!(a.status, AgentStatus::Queued | AgentStatus::Starting | AgentStatus::Working)),
+            _ => board.as_deref() == Some(c.home_board.as_str()),
+        };
+        let start = Instant::now();
+        let mut d = self.fetch(&id).await?;
+        while !done(&d.card) {
+            let left = timeout.saturating_sub(start.elapsed().as_secs());
+            let wanted = id.clone();
+            let woke = tokio::time::timeout(Duration::from_secs(left.max(1)), async {
+                while let Some(m) = self.c.inbox.recv().await {
+                    match m {
+                        DaemonMsg::CardChanged { card, .. } if card.id == wanted => return Ok(()),
+                        DaemonMsg::Error { message } => return Err(anyhow::anyhow!(message)),
+                        _ => {}
+                    }
+                }
+                Err(anyhow::anyhow!("the daemon closed the connection"))
+            })
+            .await;
+            match woke {
+                Ok(r) => r?,
+                Err(_) => {
+                    eprintln!("tasktrail: {id} is not {until} after {timeout}s");
+                    std::process::exit(2);
+                }
+            }
+            d = self.fetch(&id).await?;
+        }
+        let said = format!("{} is {until}.", d.card.code());
+        self.report(&id, &said).await
+    }
+}
+
+struct Detail {
+    card: CardMeta,
+    story: String,
+    plan: Option<String>,
+    timeline: Vec<TimelineEvent>,
+}
+
+/// The folder of a project known by its id or name.
+async fn project_path(given: &str) -> Result<String> {
+    let mut c = conn::connect(ClientKind::Tool, "task", true).await?;
+    c.link.send(ClientMsg::ListProjects);
+    let list = crate::project::wait(&mut c, |m| match m {
+        DaemonMsg::Projects { list } => Some(list),
+        _ => None,
+    })
+    .await?;
+    let hit = list.iter().find(|p| p.id == given).or_else(|| list.iter().find(|p| p.name.eq_ignore_ascii_case(given)));
+    match hit {
+        Some(p) => Ok(p.repo_path.clone()),
+        None => bail!("no project '{given}' (known: {})", list.iter().map(|p| p.name.clone()).collect::<Vec<_>>().join(", ")),
+    }
+}
+
+fn read_story(story: Option<String>, file: Option<PathBuf>) -> Result<Option<String>> {
+    match file {
+        None => Ok(story),
+        Some(p) if p.as_os_str() == "-" => {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut s)?;
+            Ok(Some(s))
+        }
+        Some(p) => Ok(Some(std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?)),
+    }
+}
+
+/// A task by its id (`TT-3`), code, an older id, or just its number (`3`).
+pub fn resolve_card(view: &ProjectView, input: &str) -> Result<String> {
+    let q = input.trim();
+    let hit = |c: &&CardMeta| c.id.eq_ignore_ascii_case(q) || c.code().eq_ignore_ascii_case(q) || c.aliases.iter().any(|a| a.eq_ignore_ascii_case(q));
+    if let Some(c) = view.cards.iter().find(hit) {
+        return Ok(c.id.clone());
+    }
+    if let Ok(n) = q.parse::<u64>() {
+        let number = |c: &&CardMeta| c.id.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()) == Some(n);
+        let mut hits = view.cards.iter().filter(number);
+        if let (Some(c), None) = (hits.next(), hits.next()) {
+            return Ok(c.id.clone());
+        }
+    }
+    bail!("no task '{q}' in {}: `tasktrail task list` shows them", view.meta.name)
+}
+
+fn slug(s: &str) -> String {
+    s.trim().to_lowercase().replace(['_', ' '], "-")
+}
+
+/// A board by its id, its name, a short name (todo, plan, wip, review, ready), or the
+/// branch of a branch column.
+pub fn resolve_board<'a>(view: &'a ProjectView, input: &str) -> Result<&'a Board> {
+    let q = slug(input);
+    let short = |b: &Board| -> &'static [&'static str] {
+        match b.kind {
+            BoardKind::Todo => &["todo", "to-do", "backlog"],
+            BoardKind::Planning => &["planning", "plan"],
+            BoardKind::WorkInProgress => &["wip", "work", "doing", "in-progress", "work-in-progress"],
+            BoardKind::Review => &["review"],
+            BoardKind::ReadyToMerge => &["ready", "ready-to-merge"],
+            _ => &[],
+        }
+    };
+    let by = |f: &dyn Fn(&Board) -> bool| view.boards.iter().find(|b| f(b));
+    let found = by(&|b| slug(&b.id) == q || slug(&b.name) == q)
+        .or_else(|| by(&|b| short(b).contains(&q.as_str())))
+        .or_else(|| by(&|b| matches!(&b.kind, BoardKind::Destination { branch, .. } if slug(branch) == q)))
+        .or_else(|| {
+            let hits: Vec<&Board> = view.boards.iter().filter(|b| slug(&b.name).starts_with(&q)).collect();
+            (hits.len() == 1).then(|| hits[0])
+        });
+    found.with_context(|| {
+        format!(
+            "no board '{}' here. The boards are: {}",
+            input.trim(),
+            view.boards.iter().map(|b| format!("{} ({})", b.name, b.id)).collect::<Vec<_>>().join(", ")
+        )
+    })
+}
+
+fn plan_ready(c: &CardMeta) -> bool {
+    c.stage == CardStage::Planning && c.waits.as_deref().is_some_and(|w| w.starts_with(PLAN_READY))
+}
+
+/// What matters about a task right now, in a few words.
+fn note(c: &CardMeta) -> Option<String> {
+    if plan_ready(c) {
+        return Some(format!("plan ready: `tasktrail task approve {}`", c.code()));
+    }
+    if let Some(w) = &c.waits {
+        return Some(w.clone());
+    }
+    // The latest to start: an earlier agent's record may not have caught up with its stop.
+    let active = |a: &&tasktrail_proto::AgentRecord| matches!(a.status, AgentStatus::Working | AgentStatus::Starting | AgentStatus::Queued);
+    if let Some(a) = c.agents.iter().filter(active).max_by_key(|a| a.started_at) {
+        return Some(format!("{} {}", a.role.name().to_lowercase(), status_label(&a.status)));
+    }
+    c.workspace.as_ref().map(|w| w.branch.clone())
+}
+
+fn status_label(s: &AgentStatus) -> String {
+    match s {
+        AgentStatus::Queued => "queued".into(),
+        AgentStatus::Starting => "starting".into(),
+        AgentStatus::Stalled => "stalled".into(),
+        AgentStatus::Idle => "idle".into(),
+        AgentStatus::Working => "working".into(),
+        AgentStatus::WaitingForInput => "waiting for input".into(),
+        AgentStatus::Done => "done".into(),
+        AgentStatus::Failed => "failed".into(),
+        AgentStatus::Interrupted => "interrupted".into(),
+        AgentStatus::Exited { code } => format!("exited ({code})"),
+    }
+}
+
+fn checks_label(k: &tasktrail_proto::Checks) -> String {
+    let size = format!("{} file(s), +{} -{}", k.files, k.added, k.removed);
+    match k.state {
+        CheckState::Running => "running".into(),
+        CheckState::Passed => format!("passed · {size}"),
+        CheckState::Failed => format!("FAILED · {size}{}", if k.summary.is_empty() { String::new() } else { format!("\n{}", k.summary) }),
+        CheckState::None => format!("no check command · {size}"),
+    }
+}
+
+fn placement_label(s: &PlacementState) -> String {
+    match s {
+        PlacementState::Merging => "merging".into(),
+        PlacementState::Conflicts { count } => format!("{count} conflict(s) to resolve"),
+        PlacementState::HookFailed { output } => format!("a git hook stopped it: {}", output.lines().next().unwrap_or("")),
+        PlacementState::Blocked { reason } => format!("blocked: {reason}"),
+        PlacementState::Merged { commit } => format!("merged ({}), not pushed", &commit[..commit.len().min(8)]),
+        PlacementState::Pushed { commit } => format!("merged and pushed ({})", &commit[..commit.len().min(8)]),
+        PlacementState::Found => "already in the branch".into(),
+    }
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+fn ago(at: u64) -> String {
+    let s = now().saturating_sub(at);
+    match s {
+        0..=59 => format!("{s}s ago"),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86400),
+    }
+}

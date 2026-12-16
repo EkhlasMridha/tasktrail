@@ -6,6 +6,7 @@ mod hits;
 mod input;
 mod markdown;
 mod project;
+mod tasks;
 mod resolve_ui;
 mod tools;
 mod agent_panel;
@@ -17,7 +18,18 @@ use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "tasktrail", about = "Kanban task tracker for git repos, with live Claude agents")]
+#[command(
+    name = "tasktrail",
+    about = "Kanban task tracker for git repos, with live AI agents",
+    after_help = "Run with no command to open the board.\n\n\
+For scripts and AI agents (no window needed; add --json for machine-readable output):\n  \
+tasktrail task list                       every task, board by board\n  \
+tasktrail task add \"Fix login\" --story \"...\" --plan\n  \
+tasktrail task move TT-3 review           move a task to another board\n  \
+tasktrail task approve TT-3 --from develop   approve the plan: branch + Worker\n  \
+tasktrail task wait TT-3 --until plan-ready\n  \
+tasktrail task --help                     all task commands"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -37,6 +49,25 @@ enum Command {
         #[arg(required = true, num_args = 1..)]
         name: Vec<String>,
     },
+    /// Work with tasks from the command line: list, add, move, plan, approve, run agents.
+    ///
+    /// The same things the board does, without opening it, so scripts and AI agents can
+    /// drive TaskTrail. Run it in the project's folder (or give --project). A task is named
+    /// by its id (TT-3) or number (3); a board by its name or id (review, wip, develop).
+    /// Nothing is asked: steps that need a decision say what to add and stop. Errors go to
+    /// stderr with exit code 1; `wait` exits 2 on a timeout. With --json, output is JSON.
+    #[command(visible_aliases = ["tasks", "card"], after_help = "Examples:\n  \
+tasktrail task list --board wip\n  \
+tasktrail task add \"Export orders to CSV\" --story-file story.md --plan\n  \
+tasktrail task wait 4 --until plan-ready --timeout 900\n  \
+tasktrail task show 4 --json\n  \
+tasktrail task approve 4 --from develop\n  \
+tasktrail task move 4 review\n  \
+tasktrail task move 4 develop --merge own\n  \
+tasktrail task checks 4\n\n\
+A normal run: add (or add --plan) → wait --until plan-ready → show (read the plan) →\n\
+approve → wait --until review (or idle) → checks → move to the branch.")]
+    Task(tasks::TaskArgs),
     /// The project's destination branch boards.
     Board {
         #[command(subcommand)]
@@ -231,6 +262,7 @@ fn main() {
     let result = match cli.command {
         None => tui::run(None),
         Some(Command::Init) => project::init(),
+        Some(Command::Task(args)) => tasks::run(args),
         Some(Command::Config { action }) => run_config(action),
         Some(Command::Rename { name }) => project::rename(name),
         Some(Command::Board { action: BoardAction::List }) => project::board_list(),

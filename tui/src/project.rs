@@ -58,7 +58,11 @@ pub fn init() -> Result<()> {
 
 /// Opens the project of the current folder.
 pub(crate) async fn open() -> Result<(Connected, ProjectView)> {
-    let path = cwd()?;
+    open_at(cwd()?).await
+}
+
+/// Opens the project of a folder.
+pub(crate) async fn open_at(path: String) -> Result<(Connected, ProjectView)> {
     let mut c = conn::connect(ClientKind::Tool, "board", true).await?;
     c.link.send(ClientMsg::OpenProject { path });
     let view = wait(&mut c, |m| match m {

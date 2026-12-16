@@ -125,6 +125,23 @@ Press **`?`** inside TaskTrail for the full list. The bar at the bottom always s
 
 The mouse works too: click to select, double-click to open, and drag cards between columns.
 
+## Use it from scripts and AI agents
+
+Everything on the board also works from the command line, with no window. An AI agent (or a script) can add tasks, move them, approve plans and run checks:
+
+```powershell
+tasktrail task list                                  # every task, board by board
+tasktrail task add "Export orders to CSV" --story "Add a Download button" --plan
+tasktrail task wait 4 --until plan-ready             # wait for the Planner
+tasktrail task show 4                                # read the plan
+tasktrail task approve 4 --from develop              # branch + worktree, the Worker starts
+tasktrail task wait 4 --until review                 # wait for the Worker
+tasktrail task checks 4                              # run tests and lint
+tasktrail task move 4 develop                        # merge into the develop column
+```
+
+A task is its id (`TT-4`) or just its number (`4`). A board is its name or id (`review`, `wip`, `develop`). Nothing is ever asked: if a step needs a decision, the command says what to add (`--yes`, `--merge whole`) and stops. Add `--json` for output a program can read; errors go to stderr with exit code 1, and `wait` exits 2 on a timeout. Run `tasktrail --help` and `tasktrail task --help` for all commands.
+
 ## Settings worth knowing
 
 Press **`s`**. Settings are in tabs: **This project** and **All projects**. Rarely used ones are hidden until you press **`a`**.
