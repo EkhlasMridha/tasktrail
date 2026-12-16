@@ -177,6 +177,39 @@ pub fn set_domain(url: &str, local_hosts: &[String], domain: &str) -> Option<Str
     Some(format!("{scheme}://{sub}{domain}{port}{rest}"))
 }
 
+/// What is wrong with env keys that should hold a local URL on a given port: a key no env
+/// file in `dir` sets, or a value that is not a local URL on that port (after a rewrite,
+/// that means it isn't a local URL at all, so it was left alone).
+pub fn check_ports(dir: &Path, patterns: &[String], local_hosts: &[String], expected: &BTreeMap<String, u32>) -> Vec<String> {
+    let mut seen: BTreeMap<String, bool> = expected.keys().map(|k| (k.clone(), false)).collect();
+    let mut problems = Vec::new();
+    for name in matching_files(dir, patterns) {
+        let Ok(text) = std::fs::read_to_string(dir.join(&name)) else { continue };
+        for line in text.lines() {
+            let line = line.trim_start();
+            if line.starts_with('#') {
+                continue;
+            }
+            let line = line.strip_prefix("export ").unwrap_or(line);
+            let Some((key, value)) = line.split_once('=') else { continue };
+            let key = key.trim();
+            let Some(port) = expected.get(key) else { continue };
+            seen.insert(key.to_string(), true);
+            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+            let ok = split_url(value).is_some_and(|(_, host, p, _)| is_local(host, local_hosts) && p.and_then(|p| p.parse::<u32>().ok()) == Some(*port));
+            if !ok {
+                problems.push(format!("{key} in {name} is {value}, not a local URL on port {port}"));
+            }
+        }
+    }
+    for (key, found) in seen {
+        if !found {
+            problems.push(format!("{key} isn't set in any env file of {}", dir.display()));
+        }
+    }
+    problems
+}
+
 /// Applies a rewrite to every env file in `dir` that matches the patterns; returns the
 /// names changed.
 pub fn rewrite_dir(dir: &Path, patterns: &[String], r: &Rewrite) -> Result<Vec<String>> {
@@ -221,5 +254,19 @@ mod tests {
         assert_eq!(rewrite(&out, &r), None, "a second run changes nothing");
         assert_eq!(set_domain("http://financfydev.com", &hosts(), "finqadev.com").as_deref(), Some("http://finqadev.com"));
         assert!(glob(".env.local.*", ".env.local.dev") && glob(".env*", ".env") && !glob(".env.local.*", ".env"));
+    }
+
+    #[test]
+    fn linked_keys_are_checked_against_their_port() {
+        let dir = std::env::temp_dir().join(format!("tt-envcheck-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env.local"), "A=http://localhost:20001/x\nB=\"https://api.example.com\"\nC=http://localhost:9\n# D=http://localhost:20002\n").unwrap();
+        let want: BTreeMap<String, u32> = [("A", 20001), ("B", 20002), ("C", 20003), ("D", 20004)].map(|(k, p)| (k.to_string(), p)).into();
+        let problems = check_ports(&dir, &[".env*".into()], &hosts(), &want);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|p| p.starts_with("B in .env.local is https://api.example.com")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.starts_with("C in .env.local") && p.contains("20003")), "{problems:?}");
+        assert!(problems.iter().any(|p| p.starts_with("D isn't set")), "a commented key is not set: {problems:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

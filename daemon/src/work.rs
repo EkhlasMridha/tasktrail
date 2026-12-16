@@ -103,7 +103,11 @@ fn mother_plan(ctx: &Ctx, ws: &Workspace, name: &str, mctx: &Ctx, destinations: 
     notes.extend(mother::sync_ports(ctx, ws, mctx, &mws)?);
     let command = match mws.port.is_some_and(dev::is_listening) {
         true => None,
-        false => Some(with_install(mctx, &mws, dev::command(mctx, &mws)?)),
+        false => Some(with_install(
+            mctx,
+            &mws,
+            dev::command(mctx, &mws).with_context(|| format!("{name} (the mother) has no way to start: give it a dev command in its own project settings, or as its dev command in the linked group"))?,
+        )),
     };
     Ok((MotherPlan { name: name.to_string(), repo: mctx.primary.display().to_string().replace('\\', "/"), ws: mws, command }, notes))
 }

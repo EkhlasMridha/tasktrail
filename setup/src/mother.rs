@@ -67,7 +67,8 @@ pub fn sync_ports(cctx: &Ctx, cws: &Workspace, mctx: &Ctx, mws: &Workspace) -> R
         (mctx, mws, &mother.self_keys, mport, mother.links.get(&m.child), cport, &m.name, &m.child),
     ];
     for (ctx, ws, own_keys, own, link_keys, other, me, to) in sides {
-        let mut r = Rewrite { local_hosts: ctx.settings.local_hosts.clone(), ..Default::default() };
+        // Its own PORT and domain follow its slot too, not only the links.
+        let mut r = Rewrite { local_hosts: ctx.settings.local_hosts.clone(), port: Some(own), domain: ws.domain.clone(), ..Default::default() };
         for k in own_keys {
             r.ports.insert(k.clone(), own);
         }
@@ -76,6 +77,10 @@ pub fn sync_ports(cctx: &Ctx, cws: &Workspace, mctx: &Ctx, mws: &Workspace) -> R
         }
         if !envfiles::rewrite_dir(Path::new(&ws.worktree), &ctx.settings.env.copy, &r)?.is_empty() {
             notes.push(format!("{me} now points at {to}'s port {other}"));
+        }
+        // Whatever could not be pointed there is said, not left to be found later.
+        for p in envfiles::check_ports(Path::new(&ws.worktree), &ctx.settings.env.copy, &ctx.settings.local_hosts, &r.ports) {
+            notes.push(format!("{me}: {p}"));
         }
     }
     Ok(notes)

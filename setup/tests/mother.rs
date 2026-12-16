@@ -71,14 +71,23 @@ fn a_child_runs_with_its_mother_on_the_same_block() {
     // pointed at each other's port.
     let api_env = Path::new(&ws_api.worktree).join(".env.local.stylent");
     let web_env = Path::new(&ws_web.worktree).join(".env.local.stylent");
-    std::fs::write(&api_env, "SELF=http://localhost:1\nWEB=http://localhost:3000\n").unwrap();
-    std::fs::write(&web_env, "BASE_URL=http://localhost:2\nAPI_URL=http://localhost:4000\n").unwrap();
+    std::fs::write(&api_env, "PORT=1\nSELF=http://localhost:1\nWEB=http://localhost:3000\n").unwrap();
+    std::fs::write(&web_env, "PORT=2\nBASE_URL=http://localhost:2\nAPI_URL=http://localhost:4000\n").unwrap();
     let notes = mother::sync_ports(&api_ctx, &ws_api, &web_ctx, &ws_web).unwrap();
     assert_eq!(notes.len(), 2, "{notes:?}");
-    assert_eq!(std::fs::read_to_string(&api_env).unwrap(), format!("SELF=http://localhost:{}\nWEB=http://localhost:{start}\n", start + 1));
-    assert_eq!(std::fs::read_to_string(&web_env).unwrap(), format!("BASE_URL=http://localhost:{start}\nAPI_URL=http://localhost:{}\n", start + 1));
+    // Each one's own PORT follows its slot too, not only the links.
+    assert_eq!(std::fs::read_to_string(&api_env).unwrap(), format!("PORT={}\nSELF=http://localhost:{}\nWEB=http://localhost:{start}\n", start + 1, start + 1));
+    assert_eq!(std::fs::read_to_string(&web_env).unwrap(), format!("PORT={start}\nBASE_URL=http://localhost:{start}\nAPI_URL=http://localhost:{}\n", start + 1));
     // Nothing left to change.
     assert!(mother::sync_ports(&api_ctx, &ws_api, &web_ctx, &ws_web).unwrap().is_empty());
+
+    // What can't be pointed there is said: a link that is not a local URL, and a key that
+    // isn't in any env file.
+    std::fs::write(&api_env, "SELF=http://localhost:1\nWEB=https://web.example.com\n").unwrap();
+    std::fs::write(&web_env, "BASE_URL=http://localhost:2\n").unwrap();
+    let notes = mother::sync_ports(&api_ctx, &ws_api, &web_ctx, &ws_web).unwrap();
+    assert!(notes.iter().any(|n| n.starts_with("api:") && n.contains("WEB") && n.contains("not a local URL")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with("web:") && n.contains("API_URL") && n.contains("isn't set")), "{notes:?}");
 
     for w in [&ws_api.worktree, &ws_web.worktree] {
         let _ = git(Path::new(w), &["worktree", "remove", "--force", w]);
