@@ -403,6 +403,22 @@ mod tests {
     }
 
     #[test]
+    fn the_data_folder_is_a_normal_setting_and_shows_where_the_data_is() {
+        let (mut app, _) = open_app(&[]);
+        press(&mut app, KeyCode::Char('s'));
+        config(&mut app);
+        assert!(!app.settings.advanced);
+        let fields = app.settings_fields(Tab::Global);
+        let f = fields.iter().find(|f| f.path == "/data_folder").expect("shown without the advanced settings");
+        assert!(f.help.contains("any drive") && f.help.contains("restarts"), "{}", f.help);
+        // The daemon sends the folder in use, so the row isn't empty by default.
+        let settings = tasktrail_proto::GlobalSettings { data_folder: Some("C:\\TaskTrail\\data".into()), ..Default::default() };
+        app.on_daemon(DaemonMsg::Config { settings, groups: Default::default() });
+        let value = app.config.as_ref().and_then(|c| c.settings.data_folder.clone());
+        assert_eq!(value.as_deref(), Some("C:\\TaskTrail\\data"));
+    }
+
+    #[test]
     fn project_fields_toggle_edit_and_refuse_bad_values() {
         let (mut app, _) = open_app(&[]);
         let effects = press(&mut app, KeyCode::Char('s'));

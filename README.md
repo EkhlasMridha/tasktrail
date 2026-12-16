@@ -581,7 +581,9 @@ Values are text, or JSON for other types (`true`, `["a","b"]`, `null` to clear).
 
 ## Files and data
 
-All of TaskTrail's data is kept next to the programs, in `%LOCALAPPDATA%\Programs\tasktrail\data\`:
+By default, all of TaskTrail's data is kept next to the programs, in `%LOCALAPPDATA%\Programs\tasktrail\data\`. To keep it somewhere else, for example on another drive, press **`s`**, open **All projects** and change **Data folder** to a full path such as `D:\tasktrail-data`. The current folder is shown there. The data is copied to the new folder when the daemon restarts (close every TaskTrail window, or run `tasktrail daemon stop`). The old folder is left as it was, so you can delete it yourself once the new one works. Agents then read plans and write their sessions in the new folder. Clear the field to go back to the default. The file that remembers your choice, `data-folder.json`, stays next to the programs.
+
+The folder holds:
 
 | Path | Contents |
 |---|---|

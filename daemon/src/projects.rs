@@ -473,7 +473,8 @@ impl Daemon {
         use tasktrail_core::paths;
         let folder = folder.map(|f| f.trim().trim_matches('"').to_string()).filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
         let target = folder.clone().unwrap_or_else(paths::default_data_dir);
-        let chosen = paths::read_choice().map(|c| c.folder).unwrap_or_else(paths::default_data_dir);
+        // The folder chosen for the next start, else the one in use now.
+        let chosen = paths::read_choice().map(|c| c.folder).unwrap_or_else(paths::data_dir);
         if paths::same_dir(&target, &chosen) {
             return Ok(());
         }
@@ -494,7 +495,9 @@ impl Daemon {
 
     pub(crate) fn send_config(&mut self, to: Option<ClientId>) -> Result<()> {
         let mut settings = self.store.global_settings();
-        settings.data_folder = tasktrail_core::paths::read_choice().map(|c| c.folder.display().to_string());
+        // The folder chosen for the next start, else the one in use: so the setting says
+        // where the data is, also when nobody has chosen.
+        settings.data_folder = Some(tasktrail_core::paths::read_choice().map(|c| c.folder).unwrap_or_else(tasktrail_core::paths::data_dir).display().to_string());
         let msg = DaemonMsg::Config {
             settings,
             groups: self.store.groups()?,
