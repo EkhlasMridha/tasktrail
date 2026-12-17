@@ -301,6 +301,33 @@ impl Default for EnvSettings {
 
 impl ProjectSettings {
     /// Problems that make the settings unusable; empty when they are fine.
+    /// The subdomain as set, from whatever was typed or pasted: `http://invoice.finstylentdev.com:3000/x`,
+    /// `invoice.financfydev.com` and `invoice` all give `invoice`. `None`: not set;
+    /// `Some("")`: only a domain was given.
+    pub fn subdomain(&self) -> Option<String> {
+        let raw = self.domain.subdomain.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let raw = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
+        let host = raw.split([':', '/', '?', '#']).next().unwrap_or("").trim_matches('.').to_ascii_lowercase();
+        // The domains a host may end in: the pattern's (any environment), the overrides and
+        // the local wildcard hosts (`*.fin*dev.com`).
+        let mut domains: Vec<String> = self.domain.pattern.iter().filter(|p| !p.trim().is_empty()).map(|p| p.replace("{env}", "*")).collect();
+        domains.extend(self.domain.overrides.values().cloned());
+        domains.extend(self.local_hosts.iter().filter_map(|h| h.strip_prefix("*.")).map(String::from));
+        let is_domain = |s: &str| domains.iter().any(|d| crate::rules::text_matches(d, s));
+        if is_domain(&host) {
+            return Some(String::new());
+        }
+        let cut = host.char_indices().filter(|(_, c)| *c == '.').map(|(i, _)| i).find(|i| is_domain(&host[i + 1..]));
+        Some(cut.map(|i| host[..i].to_string()).unwrap_or(host))
+    }
+
+    /// Tidies what was typed before saving: the subdomain keeps only its name.
+    pub fn tidy(&mut self) {
+        if let Some(sub) = self.subdomain().filter(|s| !s.is_empty()) {
+            self.domain.subdomain = Some(sub);
+        }
+    }
+
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
         if !self.branch_pattern.contains("{feature}") {
@@ -320,10 +347,12 @@ impl ProjectSettings {
                 out.push("the domain pattern needs {env}".into());
             }
         }
-        if let Some(sub) = self.domain.subdomain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if !sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') || sub.starts_with(['.', '-']) || sub.ends_with(['.', '-']) {
-                out.push("the subdomain takes letters, digits, - and . only, like invoice".into());
+        match self.subdomain().as_deref() {
+            Some("") => out.push("that is the domain itself: give only the part before it, like invoice".into()),
+            Some(sub) if !sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') || sub.starts_with(['.', '-']) || sub.ends_with(['.', '-']) => {
+                out.push("the subdomain takes letters, digits, - and . only, like invoice".into())
             }
+            _ => {}
         }
         if let Some(c) = &self.dev.command {
             if !c.trim().is_empty() && !c.contains("{port}") {
@@ -708,6 +737,31 @@ impl GlobalSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_address_gives_its_subdomain() {
+        let mut s = ProjectSettings::default();
+        s.local_hosts.push("*.fin*dev.com".into());
+        s.domain.pattern = Some("fin{env}dev.com".into());
+        s.domain.overrides.insert("dev".into(), "financfydev.com".into());
+        let sub = |v: &str| {
+            let mut s = s.clone();
+            s.domain.subdomain = Some(v.into());
+            (s.subdomain(), s.problems())
+        };
+        for v in ["invoice", " Invoice ", "http://invoice.finstylentdev.com:3000/login", "invoice.financfydev.com", "https://invoice.finpathaodev.com"] {
+            assert_eq!(sub(v), (Some("invoice".into()), vec![]), "{v}");
+        }
+        assert_eq!(sub("a.b").0.as_deref(), Some("a.b"), "a dotted name of its own stays");
+        let (got, problems) = sub("http://finstylentdev.com:3000");
+        assert_eq!(got.as_deref(), Some(""));
+        assert!(problems[0].contains("the domain itself"), "{problems:?}");
+        assert!(!sub("in voice").1.is_empty());
+        let mut t = s.clone();
+        t.domain.subdomain = Some("http://invoice.finstylentdev.com:3000".into());
+        t.tidy();
+        assert_eq!(t.domain.subdomain.as_deref(), Some("invoice"));
+    }
 
     #[test]
     fn missing_keys_take_defaults() {

@@ -947,6 +947,9 @@ pub struct Workspace {
     /// (`invoice.finstylentdev.com`); the domain alone without a subdomain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// The hosts file lacks the host (checked at setup): the browser gets localhost.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host_unlisted: bool,
     pub provider: crate::settings::SetupProvider,
     /// The install command has run (or the setup provider does it).
     #[serde(default)]
@@ -971,7 +974,8 @@ impl Workspace {
     /// The dev server's address.
     pub fn url(&self) -> Option<String> {
         let port = self.port?;
-        Some(format!("http://{}:{port}", self.host.as_deref().or(self.domain.as_deref()).unwrap_or("localhost")))
+        let host = self.host.as_deref().or(self.domain.as_deref()).filter(|_| !self.host_unlisted);
+        Some(format!("http://{}:{port}", host.unwrap_or("localhost")))
     }
 }
 

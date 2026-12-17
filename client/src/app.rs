@@ -1437,7 +1437,10 @@ impl App {
 
     /// The key hints for the status bar.
     pub fn hints(&self) -> &'static str {
-        if self.attached.is_some() {
+        if let Some(s) = self.attached_info() {
+            if s.role.is_none() && s.title.starts_with(tasktrail_proto::DEV_TITLE) {
+                return "Ctrl+] back · x (on the board) stops it · every other key goes to the dev server";
+            }
             return "Ctrl+] back · every other key goes to the agent";
         }
         match &self.dialog {
@@ -1463,7 +1466,7 @@ impl App {
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { purpose: InputPurpose::PlanNext, .. }) => return "type a number · Enter start the Planners · Esc cancel",
             Some(Dialog::Input { purpose: InputPurpose::Target(_), .. }) => return "type a branch (empty clears) · Enter set it · Esc cancel",
-            Some(Dialog::Input { .. }) => return "type · Enter save · Esc cancel",
+            Some(Dialog::Input { .. }) => return "type · Ctrl+U clear · Enter save · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",
@@ -1724,6 +1727,7 @@ pub(crate) mod tests {
             port: Some(20010),
             domain: None,
             host: None,
+            host_unlisted: false,
             provider: Default::default(),
             installed: false,
             in_primary: false,
@@ -2006,6 +2010,7 @@ pub(crate) mod tests {
             port: None,
             domain: None,
             host: None,
+            host_unlisted: false,
             provider: Default::default(),
             installed: false,
             in_primary: false,

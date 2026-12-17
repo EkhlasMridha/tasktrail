@@ -138,6 +138,7 @@ pub fn start(
         port: None,
         domain: None,
         host: None,
+        host_unlisted: false,
         provider,
         installed: provider == SetupProvider::Worktrunk,
         in_primary,
@@ -265,7 +266,7 @@ pub fn refresh(ctx: &Ctx, ws: &mut Workspace) -> Result<Vec<String>> {
         .as_ref()
         .and_then(|(group, me)| ctx.groups.get(group)?.repos.get(me).map(|r| r.self_keys.clone()))
         .unwrap_or_default();
-    let set_sub = s.domain.subdomain.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+    let set_sub = s.subdomain().filter(|x| !x.is_empty());
     ws.host = ws.domain.as_ref().and_then(|domain| {
         let sub = set_sub.clone().or_else(|| {
             let mut files: Vec<String> = ws.env.iter().map(|e| s.env.file.replace("{env}", e)).collect();
@@ -332,9 +333,13 @@ pub fn refresh(ctx: &Ctx, ws: &mut Workspace) -> Result<Vec<String>> {
         }
         envfiles::rewrite_dir(&worktree, &s.env.copy, &rewrite)?;
     }
-    if let Some(d) = ws.host.as_ref().or(ws.domain.as_ref()) {
-        if s.domain.hosts_check && !crate::dev::hosts_has(d) {
-            notes.push(format!("{d} is not in the hosts file; add \"127.0.0.1 {d}\" to open it by name"));
+    ws.host_unlisted = false;
+    if let Some(d) = ws.host.clone().or(ws.domain.clone()) {
+        if !crate::dev::hosts_has(&d) {
+            ws.host_unlisted = true;
+            if s.domain.hosts_check {
+                notes.push(format!("opens localhost until the hosts file has \"127.0.0.1 {d}\""));
+            }
         }
     }
     Ok(notes)

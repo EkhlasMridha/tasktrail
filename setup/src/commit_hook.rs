@@ -176,6 +176,7 @@ mod tests {
                 port: None,
                 domain: None,
                 host: None,
+                host_unlisted: false,
                 provider: SetupProvider::Builtin,
                 installed: false,
                 in_primary: false,

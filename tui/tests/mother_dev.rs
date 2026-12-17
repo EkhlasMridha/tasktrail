@@ -164,7 +164,7 @@ fn a_childs_dev_server_starts_its_mother_first() {
         let DaemonMsg::SessionChanged { info } = next(&mut c, "a dev session", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.title.starts_with("dev · "))).await else { unreachable!() };
         assert_eq!(info.title, mother_title, "the mother starts first");
         next(&mut c, "the child's dev session", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.title == own_title)).await;
-        let DaemonMsg::Notice { text } = next(&mut c, "starting notice", |m| matches!(m, DaemonMsg::Notice { text } if text.starts_with("Starting"))).await else { unreachable!() };
+        let DaemonMsg::Notice { text } = next(&mut c, "starting notice", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("dev server: "))).await else { unreachable!() };
         assert!(text.contains(&format!("app (the mother project) started first on {start}")), "{text}");
         wait_port(start, true).await;
         wait_port(start + 1, true).await;

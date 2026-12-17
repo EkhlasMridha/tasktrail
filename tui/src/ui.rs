@@ -203,7 +203,10 @@ fn key_chip(key: &str) -> Span<'static> {
 
 fn title(app: &App) -> String {
     if let Some(s) = app.attached_info() {
-        return format!("{} · {}", s.title, s.status.label());
+        // A dev server isn't an agent: it runs, it doesn't work.
+        let dev = s.role.is_none() && s.title.starts_with(tasktrail_proto::DEV_TITLE);
+        let status = if dev && s.status.is_running() { "running".to_string() } else { s.status.label().to_string() };
+        return format!("{} · {status}", s.title);
     }
     let project = app.model().map(|m| m.meta.name.clone());
     let project = project.as_deref().unwrap_or("");
@@ -462,6 +465,8 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
                     Line::raw(""),
                     Line::styled("Your agent for this board", faint),
                     Line::styled("works on the cards that land here.", faint),
+                    Line::raw(""),
+                    Line::styled("B removes it and its agent.", faint),
                 ],
                 ColumnKind::ReadyToMerge => vec![
                     Line::raw(""),
@@ -622,7 +627,14 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
                     Span::styled(format!(" {:<12}", "dev server"), Style::default().fg(DIM)),
                     Span::raw(url),
                     state,
+                    Span::styled(if app.dev_session(&card.id).is_some() { "  l output · x stops it" } else { "  r runs it" }, Style::default().fg(DIM)),
                 ]));
+                if let Some(host) = w.host.as_ref().or(w.domain.as_ref()).filter(|_| w.host_unlisted) {
+                    lines.push(Line::styled(
+                        format!(" {:<12}{host} isn't in the hosts file: add \"127.0.0.1 {host}\" to open it by name", ""),
+                        Style::default().fg(Color::Yellow),
+                    ));
+                }
             }
         }
     }
@@ -2801,6 +2813,7 @@ mod tests {
             port: Some(20210),
             domain: None,
             host: None,
+            host_unlisted: false,
             provider: Default::default(),
             installed: false,
             in_primary: false,
@@ -2912,6 +2925,7 @@ mod tests {
             port: None,
             domain: None,
             host: None,
+            host_unlisted: false,
             provider: Default::default(),
             installed: false,
             in_primary: false,

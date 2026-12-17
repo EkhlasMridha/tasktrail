@@ -168,7 +168,7 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
         // Run: a dev session for the card, answering on the port.
         c.link.send(ClientMsg::RunDev { project: p.clone(), card: id.clone() });
         next(&mut c, "dev session", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.card.as_deref() == Some(&id))).await;
-        next(&mut c, "starting notice", |m| matches!(m, DaemonMsg::Notice { text } if text.starts_with("Starting"))).await;
+        next(&mut c, "starting notice", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("dev server: "))).await;
         let deadline = Instant::now() + Duration::from_secs(30);
         while !tasktrail_setup::dev::is_listening(port) {
             assert!(Instant::now() < deadline, "the dev server never listened on {port}");

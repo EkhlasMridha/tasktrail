@@ -202,6 +202,10 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
         }
         parts.extend(s);
     };
+    // A running dev server first: the branch name is long and would push it off the tile.
+    if card.running {
+        push_all(vec![Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green))]);
+    }
     if let Some(b) = &card.branch {
         let style = if ctx.col.kind.is_work() && context_shows_branch(card) { dim.add_modifier(Modifier::UNDERLINED) } else { dim };
         let mut spans = vec![Span::styled(format!("⎇ {b}"), style)];
@@ -212,9 +216,6 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
         push_all(spans);
     }
     let mut push = |s: Span<'static>| push_all(vec![s]);
-    if card.running {
-        push(Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green)));
-    }
     if let Some(c) = card.checks.as_ref().filter(|_| ctx.col.kind.is_work()) {
         let size = format!("{}f +{} −{}", c.files, c.added, c.removed);
         let (text, style) = match c.state {

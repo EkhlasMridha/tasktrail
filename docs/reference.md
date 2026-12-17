@@ -494,7 +494,8 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | Key | Action |
 |---|---|
 | `b` / `+` | Add a column: a branch (moving cards there merges them) or a regular one |
-| `B` | Remove the selected column (only columns you added, and only when empty; an agent's board goes when you remove the agent) |
+| `B` | Remove the selected column (only columns you added, and only when empty). On an agent's column it removes the agent too (only for this project when all projects have it), so cards go straight on to the next board |
+| Ctrl+U (in a text box) | Clear what is before the cursor: all of it, to type a new value |
 | `z` | Minimize or restore the selected column |
 | `N` | Rename the project |
 | `F5` | Reload the project |

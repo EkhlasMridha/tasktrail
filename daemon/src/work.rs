@@ -492,9 +492,12 @@ impl Daemon {
             OpenTarget::Browser => {
                 let url = dev::browse_url(&ws).context("this task has no port")?;
                 dev::open_url(&url)?;
-                if !ws.port.is_some_and(dev::is_listening) {
-                    self.send(client, &DaemonMsg::Notice { text: format!("{url} opened; its dev server isn't running (r starts it)") });
-                }
+                let text = if ws.port.is_some_and(dev::is_listening) {
+                    format!("{url} opened in the browser")
+                } else {
+                    format!("{url} opened; its dev server isn't running (r starts it)")
+                };
+                self.send(client, &DaemonMsg::Notice { text });
             }
             OpenTarget::Editor => {
                 let editor = self.store.global_settings().editor;
@@ -674,7 +677,8 @@ impl Daemon {
         ws.installed = true;
         let port = ws.port;
         self.save_workspace(project, card, ws)?;
-        let mut text = format!("Starting the dev server: {command}");
+        // Shown over the terminal's key hints: the way back goes first.
+        let mut text = format!("Ctrl+] back to the board · starting {card}'s dev server: {command}");
         if !notes.is_empty() {
             text = format!("{text} ({})", notes.join("; "));
         }
@@ -688,7 +692,7 @@ impl Daemon {
                 while start.elapsed() < DEV_START_WAIT {
                     if dev::is_listening(port) {
                         let _ = dev::open_url(&url);
-                        let text = format!("Dev server up: {url}");
+                        let text = format!("Dev server up: {url} · Ctrl+] back to the board");
                         let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
                         return;
                     }

@@ -36,10 +36,15 @@ impl TextInput {
 
     /// Handles an editing key. Returns false for keys it doesn't use.
     pub fn on_key(&mut self, key: &Key) -> bool {
-        if key.mods.ctrl && !matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Backspace) {
+        if key.mods.ctrl && !matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Backspace | KeyCode::Char('u')) {
             return false;
         }
         match key.code {
+            // As in a shell: everything before the cursor goes (all of it from the end).
+            KeyCode::Char('u') if key.mods.ctrl => {
+                self.chars.drain(..self.cursor);
+                self.cursor = 0;
+            }
             KeyCode::Char(c) => self.insert_str(&c.to_string()),
             KeyCode::Backspace if key.mods.ctrl => {
                 let start = word_start(&self.chars, self.cursor);
@@ -265,6 +270,10 @@ mod tests {
     fn single_line_editing() {
         let mut t = TextInput::new("hello world");
         t.on_key(&Key { code: KeyCode::Backspace, mods: Mods { ctrl: true, ..Mods::default() } });
+        let mut u = TextInput::default();
+        u.insert_str("shop");
+        assert!(u.on_key(&Key::ctrl('u')));
+        assert_eq!(u.text(), "", "Ctrl+U clears what is before the cursor");
         assert_eq!(t.text(), "hello ");
         t.on_key(&k(KeyCode::Home));
         t.on_key(&k(KeyCode::Char('¡')));

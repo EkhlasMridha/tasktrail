@@ -233,7 +233,8 @@ impl ProjectState {
     }
 
     /// Replaces the project's settings, if they are usable.
-    pub fn set_settings(&mut self, settings: crate::settings::ProjectSettings) -> Result<()> {
+    pub fn set_settings(&mut self, mut settings: crate::settings::ProjectSettings) -> Result<()> {
+        settings.tidy();
         let problems = settings.problems();
         if !problems.is_empty() {
             bail!("{}", problems.join("; "));
@@ -579,6 +580,7 @@ mod tests {
             port: None,
             domain: None,
             host: None,
+            host_unlisted: false,
             provider: Default::default(),
             installed: false,
             in_primary: false,
@@ -788,6 +790,7 @@ mod tests {
             port: None,
             domain: None,
             host: None,
+            host_unlisted: false,
             provider: Default::default(),
             installed: false,
             in_primary: false,
