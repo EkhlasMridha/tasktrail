@@ -187,6 +187,24 @@ impl ProjectState {
         self.cards.values().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want))
     }
 
+    /// The cards an id names (29.3a): any of a card's tags, case ignored; a bare number
+    /// (`3`) is `TT-3`. Sorted by id, so the order is the same each time.
+    pub fn find_tasks(&self, asked: &str) -> Vec<&CardMeta> {
+        let asked = asked.trim();
+        if asked.is_empty() {
+            return Vec::new();
+        }
+        let want = if asked.chars().all(|c| c.is_ascii_digit()) { format!("TT-{}", asked.trim_start_matches('0')) } else { asked.to_string() };
+        let mut out: Vec<&CardMeta> = self.cards.values().filter(|c| c.tags().iter().any(|t| t.eq_ignore_ascii_case(&want))).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// The name of the board a card shows on.
+    pub fn board_name(&self, card: &CardMeta) -> String {
+        self.board(&card.home_board).map(|b| b.name.clone()).unwrap_or_else(|| card.home_board.clone())
+    }
+
     /// Records whether the card's story file has text.
     pub fn set_has_story(&mut self, id: &str, has: bool) -> Result<CardMeta> {
         let card = self.card_mut(id)?;
@@ -842,6 +860,23 @@ mod tests {
         assert_eq!(p.create_card_typed("TT-3", "e", 5).unwrap().id, "TT-3");
         assert_eq!(p.last_task, 46, "a lower typed number keeps the count");
         assert_eq!(p.create_card("f", 6).unwrap().id, "TT-47");
+    }
+
+    #[test]
+    fn find_tasks_matches_any_tag_and_bare_numbers() {
+        let mut p = project();
+        p.create_card("a", 1).unwrap();
+        p.create_card("b", 2).unwrap();
+        p.create_card_typed("tk-0084", "c", 3).unwrap();
+        p.cards.get_mut("TT-2").unwrap().aliases.push("OLD-9".into());
+        assert_eq!(p.find_tasks("3").len(), 0);
+        assert_eq!(p.find_tasks("2")[0].id, "TT-2", "a bare number is TT-n");
+        assert_eq!(p.find_tasks("tt-1")[0].id, "TT-1", "case is ignored");
+        assert_eq!(p.find_tasks("old-9")[0].id, "TT-2", "an alias is a tag");
+        assert_eq!(p.find_tasks(" TK-0084 ")[0].id, "TK-0084");
+        assert!(p.find_tasks("").is_empty());
+        let c = p.find_tasks("TT-1")[0].clone();
+        assert_eq!(p.board_name(&c), p.board(&c.home_board).unwrap().name);
     }
 
     #[test]

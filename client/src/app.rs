@@ -308,6 +308,8 @@ pub struct App {
     term_area: (u16, u16),
     /// Session to open as soon as the session list arrives (`tasktrail open <link>`).
     pending_open: Option<SessionId>,
+    /// Card to open once its project is open (`tasktrail://card/...`, `tasktrail -f`).
+    pending_card: Option<CardId>,
     /// `r` asked for this card's dev server: its terminal opens when it starts.
     pub(crate) dev_open: Option<CardId>,
 
@@ -319,6 +321,11 @@ pub struct App {
 impl App {
     pub fn new(path: Option<String>, open: Option<SessionId>) -> Self {
         App { path, pending_open: open, ..App::default() }
+    }
+
+    /// Opens the board on a card of the project at `path` (PLAN-29, 29.3a).
+    pub fn on_card(path: String, card: CardId) -> Self {
+        App { path: Some(path), pending_card: Some(card), ..App::default() }
     }
 
     /// Messages to send right after connecting.
@@ -408,6 +415,9 @@ impl App {
             DaemonMsg::Projects { list } => self.on_projects(list),
             DaemonMsg::ProjectOpened { project } => {
                 self.project = ProjectStatus::Open(Box::new(ProjectModel::new(project)));
+                if let Some(card) = self.pending_card.take() {
+                    effects.extend(self.open_pending_card(card));
+                }
                 self.fix_selection();
                 // The board and card view show prompt templates: the settings come now.
                 if self.config.is_none() {
@@ -442,7 +452,7 @@ impl App {
                 m.cards.insert(card.id.clone(), card);
             }
             // Its tile went in settle_busy; the card itself comes as CardChanged.
-            DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } => {}
+            DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } => {}
             DaemonMsg::CardRemoved { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.cards.remove(&card);
@@ -945,6 +955,20 @@ impl App {
 
     fn open_card(&mut self) -> Vec<Effect> {
         let (Some(card), Some(project)) = (self.selected_card(), self.project_id()) else { return vec![] };
+        self.card = Some(CardView { id: card.clone(), ..CardView::default() });
+        self.screen = Screen::Card;
+        vec![Effect::Send(ClientMsg::GetCard { project, card })]
+    }
+
+    /// The card the board was opened on: selected, and its card view open.
+    fn open_pending_card(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        if !self.model().is_some_and(|m| m.cards.contains_key(&card)) {
+            self.message = Some(format!("{card} is not on this board any more."));
+            return vec![];
+        }
+        self.focus = Some(card.clone());
+        self.fix_selection();
         self.card = Some(CardView { id: card.clone(), ..CardView::default() });
         self.screen = Screen::Card;
         vec![Effect::Send(ClientMsg::GetCard { project, card })]
@@ -1754,6 +1778,18 @@ pub fn parse_link(link: &str) -> Option<SessionId> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+/// `tasktrail://card/<project>/<id>` → the project id and the card id (PLAN-29, 29.3a).
+pub fn parse_card_link(link: &str) -> Option<(String, CardId)> {
+    let rest = link.strip_prefix("tasktrail://")?.strip_prefix("card/")?.trim_end_matches('/');
+    let (project, card) = rest.split_once('/')?;
+    (!project.is_empty() && !card.is_empty() && !card.contains('/')).then(|| (project.to_string(), card.to_string()))
+}
+
+/// The link that opens the board on a card.
+pub fn card_link(project: &str, card: &str) -> String {
+    format!("tasktrail://card/{project}/{card}")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2404,5 +2440,35 @@ pub(crate) mod tests {
         let (effects, _) = app.on_daemon(DaemonMsg::Sessions { list: vec![info("s1"), info("s2")] });
         assert!(effects.contains(&Effect::Send(ClientMsg::Attach { session: "s2".into() })));
         assert_eq!(parse_link("https://x"), None);
+    }
+
+    #[test]
+    fn a_card_link_opens_the_board_on_that_card() {
+        let mut p = ProjectState::new(ProjectMeta { id: "p".into(), name: "repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        for c in ["a", "b", "c"] {
+            p.create_card(c, 0).unwrap();
+        }
+        let view = ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() };
+        let mut app = App::on_card("/r".into(), "TT-2".into());
+        assert!(matches!(sent(&app.on_connect())[..], [ClientMsg::ListSessions, ClientMsg::OpenProject { path }] if path == "/r"));
+        let (effects, _) = app.on_daemon(DaemonMsg::ProjectOpened { project: view.clone() });
+        assert_eq!(app.screen, Screen::Card);
+        assert_eq!(app.card.as_ref().map(|c| c.id.as_str()), Some("TT-2"));
+        assert_eq!(app.selected_card().as_deref(), Some("TT-2"));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetCard { card, .. }, ..] if card == "TT-2"));
+        let mut gone = App::on_card("/r".into(), "TT-9".into());
+        gone.on_daemon(DaemonMsg::ProjectOpened { project: view });
+        assert_eq!(gone.screen, Screen::Board);
+        assert!(gone.message.as_deref().unwrap_or("").contains("TT-9"));
+    }
+
+    #[test]
+    fn card_links_read_back() {
+        assert_eq!(parse_card_link(&card_link("p1", "TK-0084")), Some(("p1".into(), "TK-0084".into())));
+        assert_eq!(parse_card_link("tasktrail://card/p1/TT-3/"), Some(("p1".into(), "TT-3".into())));
+        assert_eq!(parse_card_link("tasktrail://card/p1"), None);
+        assert_eq!(parse_card_link("tasktrail://card//TT-3"), None);
+        assert_eq!(parse_card_link("tasktrail://session/s1"), None);
+        assert_eq!(parse_link("tasktrail://card/p1/TT-3"), None);
     }
 }

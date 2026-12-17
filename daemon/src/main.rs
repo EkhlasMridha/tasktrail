@@ -31,6 +31,7 @@ mod sendback;
 mod devurl;
 mod shared;
 mod board_events;
+mod find;
 
 use std::time::Duration;
 

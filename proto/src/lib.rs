@@ -205,6 +205,9 @@ pub enum ClientMsg {
     /// Several VivaOS cards onto To do at once: each lands (CardChanged) or fails
     /// (FetchFailed) by itself (PLAN-29, 29.2).
     FetchCards { project: ProjectId, codes: Vec<String> },
+    /// Where tasks are, across projects (`tasktrail -f`; PLAN-29, 29.3a). `projects` are
+    /// project ids to search; empty: every project the daemon knows. Answered with Found.
+    FindCards { ids: Vec<String>, projects: Vec<ProjectId> },
     /// Make a local task a VivaOS story in that project, at that status.
     MakeTrackerTask { project: ProjectId, card: CardId, tracker_project: String, status: String },
     /// "Commit & log": the project's log action, in the card's Worker or a short session.
@@ -347,6 +350,9 @@ pub enum DaemonMsg {
     /// One header per code of a LookupCards, in its order (`missing`: VivaOS doesn't know
     /// it), or why the lookup failed.
     LookupResults { project: ProjectId, codes: Vec<String>, result: Result<Vec<CardHit>, String> },
+    /// The answer to FindCards: a row per card found, in the order of the ids asked, and a
+    /// row with no card for an id found nowhere. `searched`: how many projects were read.
+    Found { hits: Vec<FoundCard>, searched: u32 },
     /// The VivaOS status rules (answer to GetStatusRules, and after a save).
     StatusRules { project: ProjectId, rules: StatusRules },
     /// A move to a destination would bring other tasks' commits too: choose the whole
@@ -411,6 +417,32 @@ pub struct ProjectEntry {
     /// Its sessions running now, and how many of them wait for the user.
     pub running: u32,
     pub waiting: u32,
+}
+
+/// One row of `tasktrail -f`: the id asked and the card it named, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundCard {
+    pub asked: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<FoundIn>,
+}
+
+/// Where a found card is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundIn {
+    pub project: ProjectId,
+    pub project_name: String,
+    pub repo_path: String,
+    pub id: CardId,
+    /// What the board shows: the tracker's code, else the id.
+    pub code: String,
+    pub title: String,
+    pub board: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Destination branches the work is in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

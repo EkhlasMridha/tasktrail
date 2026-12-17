@@ -2,6 +2,7 @@
 
 mod bench;
 mod config;
+mod find;
 mod hits;
 mod input;
 mod markdown;
@@ -20,6 +21,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "tasktrail",
+    args_conflicts_with_subcommands = true,
     about = "Kanban task tracker for git repos, with live AI agents",
     after_help = "Run with no command to open the board.\n\n\
 For scripts and AI agents (no window needed; add --json for machine-readable output):\n  \
@@ -28,9 +30,22 @@ tasktrail task add \"Fix login\" --story \"...\" --plan\n  \
 tasktrail task move TT-3 review           move a task to another board\n  \
 tasktrail task approve TT-3 --from develop   approve the plan: branch + Worker\n  \
 tasktrail task wait TT-3 --until plan-ready\n  \
-tasktrail task --help                     all task commands"
+tasktrail task --help                     all task commands\n\n\
+Where are tasks? Across every project:\n  \
+tasktrail -f TK-0084,TT-3                 board, branch and merges of each\n  \
+tasktrail -f 3 -p financfy                only in that project"
 )]
 struct Cli {
+    /// Find tasks across every project: where each is (its project, board, branch and the
+    /// branches it was merged into). Comma separated: -f TK-0084,TT-3.
+    #[arg(short = 'f', long = "find", value_name = "TASKS", value_delimiter = ',')]
+    find: Option<Vec<String>>,
+    /// With -f: only these projects (by name or folder name; comma separated or repeated).
+    #[arg(short = 'p', long = "project", value_name = "PROJECT", value_delimiter = ',', requires = "find")]
+    project: Vec<String>,
+    /// With -f: print JSON instead of drawing the table.
+    #[arg(long, requires = "find")]
+    json: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -286,6 +301,7 @@ fn main() {
     );
     let cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
+        None if cli.find.is_some() => find::run(cli.find.unwrap_or_default(), cli.project, cli.json),
         None => tui::run(None),
         Some(Command::Init) => project::init(),
         Some(Command::Task(args)) => tasks::run(args),
@@ -298,9 +314,10 @@ fn main() {
             println!("tasktrail {}", tasktrail_core::version());
             Ok(())
         }
-        Some(Command::Open { link }) => match tasktrail_client::app::parse_link(&link) {
-            Some(session) => tui::run(Some(session)),
-            None => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),
+        Some(Command::Open { link }) => match (tasktrail_client::app::parse_link(&link), tasktrail_client::app::parse_card_link(&link)) {
+            (Some(session), _) => tui::run(Some(session)),
+            (None, Some((project, card))) => find::open_card_link(project, card),
+            (None, None) => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),
         },
         Some(Command::Rules { action: RulesAction::Path }) => tools::rules_path(),
         Some(Command::Rules { action: RulesAction::Show }) => tools::rules_show(),
@@ -390,4 +407,25 @@ fn run_config(action: ConfigAction) -> Result<()> {
 /// A single-thread runtime: the front end does little work itself (PLAN.md, section 2).
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread().enable_all().build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_reads_its_arguments() {
+        // PLAN-29, 29.3a: -f beside no command; -p only with -f.
+        let cli = Cli::try_parse_from(["tasktrail", "-f", "TK-0084, TT-3", "-f", "ST-0050", "-p", "financfy,shop", "--json"]).unwrap();
+        assert_eq!(cli.find.unwrap(), ["TK-0084", " TT-3", "ST-0050"]);
+        assert_eq!(cli.project, ["financfy", "shop"]);
+        assert!(cli.json && cli.command.is_none());
+        let cli = Cli::try_parse_from(["tasktrail", "--find", "3"]).unwrap();
+        assert_eq!(cli.find.unwrap(), ["3"]);
+        assert!(Cli::try_parse_from(["tasktrail", "-p", "financfy"]).is_err(), "-p needs -f");
+        assert!(Cli::try_parse_from(["tasktrail", "-f", "3", "task", "list"]).is_err());
+        let cli = Cli::try_parse_from(["tasktrail"]).unwrap();
+        assert!(cli.find.is_none() && cli.command.is_none(), "no arguments still opens the board");
+        assert!(Cli::try_parse_from(["tasktrail", "task", "list", "--project", "x"]).is_ok());
+    }
 }

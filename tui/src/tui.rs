@@ -24,11 +24,19 @@ const FRAME: Duration = Duration::from_millis(16);
 const SPIN: Duration = Duration::from_millis(100);
 
 pub fn run(open: Option<SessionId>) -> Result<()> {
+    let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
+    run_app(App::new(cwd, open))
+}
+
+/// The board of the project at `path`, opened on a card (PLAN-29, 29.3a).
+pub fn run_on_card(path: String, card: String) -> Result<()> {
+    run_app(App::on_card(path, card))
+}
+
+fn run_app(mut app: App) -> Result<()> {
     let rt = crate::runtime()?;
     rt.block_on(async move {
         let connected = conn::connect(ClientKind::Ui, "tui", true).await?;
-        let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
-        let mut app = App::new(cwd, open);
         if connected.started_daemon {
             app.message = Some("Started the TaskTrail daemon.".into());
         }

@@ -116,6 +116,10 @@ impl Daemon {
                 self.unsubscribe(client, &project);
                 Ok(())
             }
+            ClientMsg::FindCards { ids, projects } => {
+                self.find_cards(client, &ids, &projects);
+                Ok(())
+            }
             ClientMsg::ListProjects => {
                 let list = self.project_entries();
                 self.send(client, &DaemonMsg::Projects { list });

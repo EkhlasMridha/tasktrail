@@ -75,6 +75,14 @@ pub enum TaskCmd {
         #[arg(required = true, value_delimiter = ',', num_args = 1..)]
         codes: Vec<String>,
     },
+    /// Where tasks are, across every project (the same as `tasktrail -f`, always as text):
+    /// project, board, branch and merges. --project keeps the search to those projects
+    /// (comma separated). Exit code 3 when some were not found, 2 for an unknown project.
+    Find {
+        /// The tasks, comma separated (or several arguments): TK-0084,TT-3.
+        #[arg(required = true, value_delimiter = ',', num_args = 1..)]
+        ids: Vec<String>,
+    },
     /// Change a task's title or story.
     Edit {
         /// The task: its id (TT-3) or number (3).
@@ -229,6 +237,10 @@ pub enum PriorityArg {
 
 pub fn run(args: TaskArgs) -> Result<()> {
     let TaskArgs { project, json, action } = args;
+    if let TaskCmd::Find { ids } = action {
+        // --project filters here instead of picking the one project (PLAN-29, 29.3a).
+        return crate::find::run_plain(ids, project.into_iter().collect(), json);
+    }
     crate::runtime()?.block_on(async move {
         let mut s = Session::open(project.as_deref(), json).await?;
         s.run(action).await
@@ -337,6 +349,7 @@ impl Session {
             }
             TaskCmd::Add { title, story, story_file, plan, id } => self.add(title, read_story(story, story_file)?, plan, id).await,
             TaskCmd::Import { codes } => self.import(&codes).await,
+            TaskCmd::Find { .. } => unreachable!("find runs before a project is opened"),
             TaskCmd::Edit { card, title, story, story_file } => {
                 let id = self.card_id(&card)?;
                 let story = read_story(story, story_file)?;
@@ -1147,6 +1160,12 @@ mod tests {
             _ => panic!("not import"),
         }
         assert!(w.task.json);
+        let w = Wrap::try_parse_from(["task", "find", "TK-0084,TT-3", "--project", "financfy"]).unwrap();
+        assert_eq!(w.task.project.as_deref(), Some("financfy"));
+        match w.task.action {
+            TaskCmd::Find { ids } => assert_eq!(ids, ["TK-0084", "TT-3"]),
+            _ => panic!("not find"),
+        }
         assert!(Wrap::try_parse_from(["task", "import"]).is_err(), "at least one code");
         let w = Wrap::try_parse_from(["task", "add", "Crash on save", "--id", "BUG-12"]).unwrap();
         assert!(matches!(w.task.action, TaskCmd::Add { id: Some(id), .. } if id == "BUG-12"));
