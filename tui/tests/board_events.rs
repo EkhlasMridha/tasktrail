@@ -114,7 +114,7 @@ fn moving_a_card_removes_its_worktree_then_its_branch() {
         next(&mut c, "ProjectChanged", |m| matches!(m, DaemonMsg::ProjectChanged { project } if project.settings.move_events.len() == 2)).await;
 
         // A card with a worktree on Planning, no agent running: a clone gets one at once.
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Invoice export".into(), story: "Export invoices.".into() });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Invoice export".into(), story: "Export invoices.".into(), request: None });
         let DaemonMsg::CardChanged { card: original, .. } = next(&mut c, "the card", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/b".into(), prefix: "feature".into() };
         c.link.send(ClientMsg::CloneCard { project: p.clone(), card: original.id.clone(), choice });

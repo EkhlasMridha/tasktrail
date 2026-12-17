@@ -501,7 +501,7 @@ impl Session {
             bail!("a task needs a title");
         }
         let known: Vec<String> = self.view.cards.iter().map(|c| c.id.clone()).collect();
-        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default() });
+        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default(), request: None });
         let made = self
             .wait(QUICK, "the new task", move |m| match m {
                 DaemonMsg::CardChanged { card, .. } if !known.contains(&card.id) => Some(card),

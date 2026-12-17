@@ -18,7 +18,7 @@ use crate::state::{ClientId, Daemon, Event, SessionExtra};
 
 pub enum TrackerEvent {
     /// A local task's id came back (from vivasync, or made here when it failed).
-    LocalId { client: ClientId, project: ProjectId, title: String, story: String, id: String, note: Option<String> },
+    LocalId { client: ClientId, project: ProjectId, title: String, story: String, id: String, note: Option<String>, request: Option<String> },
     /// Headers of the cards a search found.
     Found { client: ClientId, project: ProjectId, query: String, result: Result<Vec<Hit>, String> },
     Fetched { client: ClientId, project: ProjectId, code: String, result: Result<(Fetched, Vec<String>), String> },
@@ -88,7 +88,7 @@ impl Daemon {
     }
 
     /// A new local task with the adapter: its `NV-` id comes from vivasync's work log.
-    pub(crate) fn create_vivaos_card(&mut self, client: ClientId, project: &str, title: &str, story: &str) -> Result<()> {
+    pub(crate) fn create_vivaos_card(&mut self, client: ClientId, project: &str, title: &str, story: &str, request: Option<String>) -> Result<()> {
         if title.trim().is_empty() {
             bail!("a card needs a title");
         }
@@ -102,7 +102,7 @@ impl Daemon {
                 Some(Err(e)) => (local_task_id(), Some(format!("not in the work log ({e:#}); the id was made here"))),
                 None => (local_task_id(), None),
             };
-            let _ = events.blocking_send(Event::Tracker(TrackerEvent::LocalId { client, project, title, story, id, note }));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::LocalId { client, project, title, story, id, note, request }));
         });
         Ok(())
     }
@@ -357,8 +357,12 @@ impl Daemon {
                 self.send(client, &DaemonMsg::SearchResults { project, query, result });
                 return;
             }
-            TrackerEvent::LocalId { client, project, title, story, id, note } => {
+            TrackerEvent::LocalId { client, project, title, story, id, note, request } => {
                 let r = self.add_card(&project, &id, &title, &story, None, "local task").map(|()| note.into_iter().collect());
+                // The window's "creating the task…" tile goes (PLAN-29, 29.5).
+                if let (Ok(_), Some(request)) = (&r, request) {
+                    self.send(client, &DaemonMsg::CardCreated { project: project.clone(), request, card: id.clone() });
+                }
                 (Some(client), r)
             }
             TrackerEvent::Fetched { client, project, code, result } => {

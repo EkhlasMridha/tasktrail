@@ -17,7 +17,7 @@ pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -80,7 +80,15 @@ pub enum ClientMsg {
     CloseProject { project: ProjectId },
     /// Every registered project, to switch to another (answered with Projects).
     ListProjects,
-    CreateCard { project: ProjectId, title: String, story: String },
+    /// `request`: a client-made id, echoed back in `CardCreated`, so the window can match
+    /// its "creating the task…" tile to the card (PLAN-29, 29.5).
+    CreateCard {
+        project: ProjectId,
+        title: String,
+        story: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+    },
     UpdateCard { project: ProjectId, card: CardId, title: Option<String>, story: Option<String> },
     /// Plan again after the work has started: the Planner runs read-only in the card's
     /// worktree, the card stays where it is, and the Worker is told the plan changed.
@@ -305,6 +313,9 @@ pub enum DaemonMsg {
     /// Sent on GetConfig, and to every window when global settings or groups change.
     Config { settings: GlobalSettings, groups: Groups },
     CardChanged { project: ProjectId, card: CardMeta },
+    /// The card a `CreateCard` with this `request` made (sent after its CardChanged, to the
+    /// window that asked).
+    CardCreated { project: ProjectId, request: String, card: CardId },
     CardRemoved { project: ProjectId, card: CardId },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
     /// What TaskTrail did with an agent's event, as the agent is told it.

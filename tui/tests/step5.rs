@@ -143,7 +143,7 @@ fn planner_and_worker_run_as_card_agents() {
     let (p, id, worker_uuid) = rt.block_on(async {
         let mut c = connect().await;
         let p = open(&mut c, &repo).await.meta.id;
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Plan me".into(), story: "As a user I want X.".into() });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Plan me".into(), story: "As a user I want X.".into(), request: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else {
             unreachable!()
         };

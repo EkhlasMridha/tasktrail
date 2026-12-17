@@ -54,8 +54,26 @@ pub struct Column {
 /// A card still loading, shown as a tile until it arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTile {
+    /// The VivaOS code being imported, or the `request` id of a new task.
     pub code: String,
     pub title: String,
+    pub kind: PendingKind,
+}
+
+/// Why a tile waits (PLAN-29, 29.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingKind {
+    /// A VivaOS card being read (`i`).
+    #[default]
+    Import,
+    /// A new task (`n`) waiting on vivasync's work log for its id.
+    New,
+}
+
+impl PendingTile {
+    pub fn import(code: impl Into<String>, title: impl Into<String>) -> Self {
+        PendingTile { code: code.into(), title: title.into(), kind: PendingKind::Import }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

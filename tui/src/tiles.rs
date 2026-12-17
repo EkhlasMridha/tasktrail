@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use tasktrail_client::app::App;
-use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingTile};
+use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingKind, PendingTile};
 use tasktrail_client::keys::{Key, KeyCode};
 use tasktrail_client::mouse::Target;
 use tasktrail_proto::{AgentRole, AgentStatus, CheckState, Placement, PlacementState, Provider};
@@ -344,16 +344,20 @@ fn placement_chip(p: &Placement, short: bool) -> (String, Style) {
     (text, Style::default().fg(color))
 }
 
-/// A VivaOS card on its way: its header, and a spinner.
+/// A VivaOS card on its way, or a new task waiting for its id: its header, and a spinner.
 fn pending_tile(p: &PendingTile, width: usize) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(3);
     let bar = Span::raw(" ");
-    let chip = vec![Span::styled(format!("{} loading", spinner()), Style::default().fg(Color::Yellow))];
-    let mut lines = vec![row(bar.clone(), vec![Span::styled(p.code.clone(), Style::default().fg(DIM).add_modifier(Modifier::BOLD))], chip, inner, Style::default())];
+    let (head, what, note) = match p.kind {
+        PendingKind::Import => (p.code.clone(), "loading", "reading the story from VivaOS…"),
+        PendingKind::New => ("new task".to_string(), "creating", "creating the task…"),
+    };
+    let chip = vec![Span::styled(format!("{} {what}", spinner()), Style::default().fg(Color::Yellow))];
+    let mut lines = vec![row(bar.clone(), vec![Span::styled(head, Style::default().fg(DIM).add_modifier(Modifier::BOLD))], chip, inner, Style::default())];
     for text in wrap(&p.title, inner, TITLE_LINES) {
         lines.push(row(bar.clone(), vec![Span::styled(text, Style::default().fg(DIM).add_modifier(Modifier::ITALIC))], vec![], inner, Style::default()));
     }
-    lines.push(row(bar, vec![Span::styled("reading the story from VivaOS…", Style::default().fg(FAINT))], vec![], inner, Style::default()));
+    lines.push(row(bar, vec![Span::styled(note, Style::default().fg(FAINT))], vec![], inner, Style::default()));
     lines
 }
 

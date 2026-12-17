@@ -132,7 +132,7 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
         };
         let ProjectView { meta, .. } = project;
         let p = meta.id.clone();
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Step four".into(), story: String::new() });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Step four".into(), story: String::new(), request: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else {
             unreachable!()
         };

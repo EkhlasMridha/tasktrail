@@ -11,7 +11,7 @@ use tasktrail_core::model::{now, AgentRole, BoardKind, ProjectMeta, TimelineEven
 use tasktrail_core::project::ProjectState;
 use tasktrail_core::repo;
 use tasktrail_core::rules::{self, CustomAgent};
-use tasktrail_proto::{ClientMsg, DaemonMsg, ProjectId, ProjectView};
+use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, ProjectView};
 use tracing::{info, warn};
 
 use crate::state::{ClientId, Daemon, Event};
@@ -118,8 +118,16 @@ impl Daemon {
                 self.send(client, &DaemonMsg::Projects { list });
                 Ok(())
             }
-            ClientMsg::CreateCard { project, title, story } if self.uses_vivaos(&project) => self.create_vivaos_card(client, &project, &title, &story),
-            ClientMsg::CreateCard { project, title, story } => self.create_card(&project, &title, &story),
+            ClientMsg::CreateCard { project, title, story, request } if self.uses_vivaos(&project) => {
+                self.create_vivaos_card(client, &project, &title, &story, request)
+            }
+            ClientMsg::CreateCard { project, title, story, request } => {
+                self.create_card(&project, &title, &story).map(|card| {
+                    if let Some(request) = request {
+                        self.send(client, &DaemonMsg::CardCreated { project, request, card });
+                    }
+                })
+            }
             ClientMsg::UpdateCard { project, card, title, story } => {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
             }
@@ -325,7 +333,7 @@ impl Daemon {
         }
     }
 
-    fn create_card(&mut self, project: &str, title: &str, story: &str) -> Result<()> {
+    fn create_card(&mut self, project: &str, title: &str, story: &str) -> Result<CardId> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
@@ -343,7 +351,7 @@ impl Daemon {
         ]);
         // Planning may start its Planner by itself (PLAN.md, 23.1).
         self.created(project, &id);
-        Ok(())
+        Ok(id)
     }
 
     fn set_card_target(&mut self, project: &str, card: &str, target: Option<&str>) -> Result<()> {

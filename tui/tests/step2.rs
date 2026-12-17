@@ -129,7 +129,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         open(&mut b, &repo.display().to_string()).await;
         let p = view.meta.id.clone();
 
-        a.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login page".into(), story: "As a user…".into() });
+        a.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login page".into(), story: "As a user…".into(), request: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut b, "CardChanged in B", |m| matches!(m, DaemonMsg::CardChanged { .. })).await
         else {
             unreachable!()
@@ -153,7 +153,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         a.link.send(ClientMsg::UpdateCard { project: p.clone(), card: card.id.clone(), title: Some("Login page v2".into()), story: Some("New story".into()) });
         next(&mut b, "renamed", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.title == "Login page v2")).await;
         let doomed = {
-            a.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Throwaway".into(), story: String::new() });
+            a.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Throwaway".into(), story: String::new(), request: None });
             let DaemonMsg::CardChanged { card, .. } = next(&mut a, "second card", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.title == "Throwaway")).await
             else {
                 unreachable!()

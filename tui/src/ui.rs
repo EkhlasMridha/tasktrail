@@ -373,11 +373,15 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     let selected = index == app.col && app.moving.is_none();
     let target = app.moving.as_ref().is_some_and(|m| m.target == index);
     let color = column_color(col);
-    let count = if col.cards.len() == col.total {
+    let mut count = if col.cards.len() == col.total {
         format!("{}", col.total)
     } else {
         format!("{}/{}", col.cards.len(), col.total)
     };
+    // Cards on their way count too, as "+1" (PLAN-29, 29.5).
+    if !col.pending.is_empty() {
+        count.push_str(&format!(" +{}", col.pending.len()));
+    }
     let name_style = if selected || target {
         Style::default().fg(color).add_modifier(Modifier::BOLD)
     } else {
@@ -417,7 +421,8 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         block = block.title_bottom(Line::styled(" ⏎ move here ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)).centered());
     }
 
-    if col.cards.is_empty() {
+    // A tile on its way is drawn by draw_tiles, even on an empty column (PLAN-29, 29.5).
+    if col.cards.is_empty() && col.pending.is_empty() {
         let dim = Style::default().fg(DIM);
         let faint = Style::default().fg(FAINT);
         let lines: Vec<Line> = if col.total > 0 {
@@ -3117,9 +3122,41 @@ mod tests {
         assert!(s.contains("↳ Read src/login.rs") && s.contains(" Planner") && !s.contains("starting the"), "{s}");
 
         // A VivaOS card being loaded is a tile of its own.
-        app.fetching.push(tasktrail_client::board::PendingTile { code: "ST-0050".into(), title: "GRN filter".into() });
+        app.fetching.push(tasktrail_client::board::PendingTile::import("ST-0050", "GRN filter"));
         let s = screen(&app, 170, 16);
         assert!(s.contains("ST-0050") && s.contains("loading") && s.contains("reading the story from VivaOS"), "{s}");
+    }
+
+    #[test]
+    fn an_empty_to_do_draws_its_loading_tile() {
+        // PLAN-29, 29.5: the tile shows before the first card lands.
+        let p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] },
+        });
+        let s = screen(&app, 170, 16);
+        assert!(s.contains("No tasks yet."), "{s}");
+        app.fetching.push(tasktrail_client::board::PendingTile::import("ST-0050", "GRN filter"));
+        let s = screen(&app, 170, 16);
+        assert!(!s.contains("No tasks yet.") && s.contains("ST-0050") && s.contains("loading") && s.contains("0 +1"), "{s}");
+        app.fetching.push(tasktrail_client::board::PendingTile {
+            code: "new-1".into(),
+            title: "Fix login".into(),
+            kind: tasktrail_client::board::PendingKind::New,
+        });
+        let s = screen(&app, 170, 20);
+        assert!(s.contains("new task") && s.contains("creating the task…") && s.contains("Fix login") && s.contains("0 +2"), "{s}");
     }
 
     #[test]

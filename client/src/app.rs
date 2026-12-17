@@ -243,6 +243,8 @@ pub struct App {
     pub busy: std::collections::HashMap<CardId, busy::Busy>,
     /// VivaOS cards being loaded onto To do.
     pub fetching: Vec<crate::board::PendingTile>,
+    /// Counts `CreateCard` requests, for their `request` ids.
+    requests: u64,
     pub settings: SettingsView,
     /// The built-in conflict resolver, while it is open.
     pub resolver: Option<Box<ResolverView>>,
@@ -292,6 +294,11 @@ impl App {
             out.push(Effect::Send(ClientMsg::OpenProject { path: path.clone() }));
         }
         out
+    }
+
+    /// The open project uses the VivaOS adapter.
+    pub fn uses_vivaos(&self) -> bool {
+        self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos)
     }
 
     pub fn model(&self) -> Option<&ProjectModel> {
@@ -400,6 +407,8 @@ impl App {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.cards.insert(card.id.clone(), card);
             }
+            // Its tile went in settle_busy; the card itself comes as CardChanged.
+            DaemonMsg::CardCreated { .. } => {}
             DaemonMsg::CardRemoved { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.cards.remove(&card);
@@ -1250,7 +1259,17 @@ impl App {
                     self.dialog = None;
                     let Some(project) = project else { return vec![] };
                     let msg = match editing {
-                        None => ClientMsg::CreateCard { project, title, story },
+                        None => {
+                            // With VivaOS the id comes from vivasync's work log, which takes
+                            // a moment: a tile shows the task is on its way (PLAN-29, 29.5).
+                            let request = self.uses_vivaos().then(|| {
+                                self.requests += 1;
+                                let r = format!("new-{}-{}", std::process::id(), self.requests);
+                                self.add_creating(r.clone(), title.trim().to_string());
+                                r
+                            });
+                            ClientMsg::CreateCard { project, title, story, request }
+                        }
                         Some(card) => {
                             if let Some(v) = self.card.as_mut().filter(|v| v.id == card) {
                                 v.story = Some(story.clone());
@@ -1773,6 +1792,47 @@ pub(crate) mod tests {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
         (app, p)
+    }
+
+    #[test]
+    fn an_empty_to_do_shows_the_task_on_its_way() {
+        // PLAN-29, 29.5: with VivaOS, a new task waits on vivasync for its id.
+        let (mut app, mut p) = open_app_with_todo(&[]);
+        p.meta.settings.adapter = tasktrail_proto::Adapter::Vivaos;
+        app.on_daemon(DaemonMsg::ProjectChanged { project: p.meta.clone() });
+        app.on_key(key('n'));
+        for c in "Fix login".chars() {
+            app.on_key(key(c));
+        }
+        let effects = app.on_key(Key::ctrl('s'));
+        let [ClientMsg::CreateCard { request: Some(request), .. }] = &sent(&effects)[..] else { panic!("{effects:?}") };
+        let request = request.clone();
+        let todo = app.columns().into_iter().find(|c| c.kind == crate::board::ColumnKind::Todo).unwrap();
+        assert!(todo.cards.is_empty());
+        assert_eq!(todo.pending.len(), 1, "the empty To do has the tile");
+        assert_eq!((todo.pending[0].kind, todo.pending[0].title.as_str()), (crate::board::PendingKind::New, "Fix login"));
+        assert!(app.animating());
+        // Another window's answer doesn't take it; this one's does.
+        app.on_daemon(DaemonMsg::CardCreated { project: "p".into(), request: "other".into(), card: "TT-9".into() });
+        assert_eq!(app.fetching.len(), 1);
+        app.on_daemon(DaemonMsg::CardCreated { project: "p".into(), request, card: "TT-1".into() });
+        assert!(app.fetching.is_empty());
+
+        // An error ends a New tile; an import keeps waiting for its FetchFailed.
+        app.on_key(key('n'));
+        app.on_key(key('x'));
+        app.on_key(Key::ctrl('s'));
+        app.fetching.push(crate::board::PendingTile::import("ST-0050", "GRN filter"));
+        app.on_daemon(DaemonMsg::Error { message: "vivasync failed".into() });
+        assert_eq!(app.fetching.iter().map(|t| t.code.as_str()).collect::<Vec<_>>(), ["ST-0050"]);
+
+        // Without the adapter the card is made at once: no tile, no request.
+        let (mut app, _) = open_app_with_todo(&[]);
+        app.on_key(key('n'));
+        app.on_key(key('y'));
+        let effects = app.on_key(Key::ctrl('s'));
+        assert!(matches!(&sent(&effects)[..], [ClientMsg::CreateCard { request: None, .. }]));
+        assert!(app.fetching.is_empty());
     }
 
     #[test]
