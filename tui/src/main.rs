@@ -3,6 +3,7 @@
 mod bench;
 mod clipboard;
 mod config;
+mod editor;
 mod find;
 mod hits;
 mod input;
@@ -50,6 +51,27 @@ struct Cli {
     json: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum EditorCmd {
+    /// Install the extension (built next to the binaries) with the editor command from
+    /// Settings → Editor: VS Code, Cursor or VSCodium.
+    Install {
+        /// Another .vsix file.
+        #[arg(long)]
+        vsix: Option<String>,
+    },
+    /// Run by the extension for each folder a window opens: tells TaskTrail the window has
+    /// it, reads `focus` / `blur` lines, and prints the card as JSON lines (internal).
+    #[command(hide = true)]
+    Attach {
+        #[arg(long)]
+        path: String,
+        /// The editor's name (VS Code's `vscode.env.appName`).
+        #[arg(long, default_value = "VS Code")]
+        editor: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -116,6 +138,11 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
     Agent {
         #[command(subcommand)]
         action: AgentCmd,
+    },
+    /// The TaskTrail extension for VS Code: install it (PLAN-29, 29.7 C).
+    Editor {
+        #[command(subcommand)]
+        action: EditorCmd,
     },
     /// Show the version and build (the same as --version).
     Version,
@@ -335,6 +362,8 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
+        Some(Command::Editor { action: EditorCmd::Attach { path, editor } }) => editor::attach(path, editor),
+        Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),
         Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
         Some(Command::Dev { action: DevCmd::Start { card, project } }) => tools::dev_start(card, project),
         Some(Command::Agent { action }) => (|| {

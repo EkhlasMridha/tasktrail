@@ -508,6 +508,9 @@ impl Session {
         if let Some(w) = &c.workspace {
             println!("branch    {}", w.branch);
             println!("worktree  {}", w.worktree);
+            if let Some(e) = tasktrail_core::tasktime::editor_note(c) {
+                println!("editor    {e}");
+            }
             match &d.urls {
                 Some(u) => u.lines().iter().for_each(|l| println!("dev       {l}")),
                 None => {
@@ -587,6 +590,7 @@ impl Session {
             "agents": c.agents.iter().map(|a| json!({ "role": a.role.key(), "status": status_label(&a.status), "model": a.model })).collect::<Vec<_>>(),
             "checks": c.checks.as_ref().map(|k| json!({ "state": format!("{:?}", k.state).to_lowercase(), "files": k.files, "added": k.added, "removed": k.removed, "summary": k.summary })),
             "merges": c.placements.iter().map(|p| json!({ "branch": p.branch, "state": placement_label(&p.state) })).collect::<Vec<_>>(),
+            "editor": c.editor.as_ref().map(|e| json!({ "editor": e.editor, "since": e.since, "windows": e.windows })),
             "time": tasktrail_core::tasktime::TaskTime::of(c, &self.view.meta.settings.worklog.buffer, tasktrail_core::model::now()),
         })
     }

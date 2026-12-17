@@ -466,7 +466,7 @@ impl App {
                 m.cards.insert(card.id.clone(), card);
             }
             // Its tile went in settle_busy; the card itself comes as CardChanged.
-            DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } => {}
+            DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } | DaemonMsg::EditorCard { .. } => {}
             DaemonMsg::CardRemoved { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.cards.remove(&card);

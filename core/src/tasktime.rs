@@ -371,8 +371,26 @@ pub fn panel_lines(card: &CardMeta, table: &BufferTable, now: u64, notes: &[Stri
     out.push(("Logged", span_text(t.logged)));
     out.push(("To log", span_text(t.to_log)));
     out.push(agents);
+    if let Some(e) = editor_line(card, now) {
+        out.push(("Editor", e));
+    }
     out.extend(notes.iter().map(|n| ("", n.clone())));
     out
+}
+
+/// The editor's focused time on the panel (PLAN-29, 29.7 C): "VS Code · 12 m focused"
+/// while a window is open, "12 m focused" once it closed. Nothing before any window.
+pub fn editor_line(card: &CardMeta, now: u64) -> Option<String> {
+    match &card.editor {
+        Some(e) => Some(format!("{} · {} focused", e.editor, span_text(e.focused_secs(card.editor_secs, now)))),
+        None if card.editor_secs > 0 => Some(format!("{} focused", span_text(card.editor_secs))),
+        None => None,
+    }
+}
+
+/// Where its worktree is open now: "open in VS Code since Dec 17 12:30".
+pub fn editor_note(card: &CardMeta) -> Option<String> {
+    card.editor.as_ref().map(|e| format!("open in {} since {}", e.editor, short_time(e.since)))
 }
 
 /// The panel's notes about other cards: a clone's time isn't logged (its original logs
@@ -602,4 +620,19 @@ mod tests {
         assert_eq!(TaskSize::S.up(), TaskSize::M);
         assert_eq!(TaskSize::Xl.next(), TaskSize::S);
     }
+
+    #[test]
+    fn the_panel_and_the_card_say_where_the_worktree_is_open() {
+        let mut c = card();
+        assert_eq!(editor_line(&c, 0), None);
+        assert_eq!(editor_note(&c), None);
+        c.editor = Some(crate::model::EditorOpen { editor: "VS Code".into(), since: 0, focused_since: Some(600), windows: 1 });
+        c.editor_secs = 300;
+        // 5 m counted, 10 m in the window that has the focus now.
+        assert_eq!(editor_line(&c, 1_200).as_deref(), Some("VS Code · 15 m focused"));
+        assert_eq!(editor_note(&c).as_deref(), Some("open in VS Code since Thu 1 Jan 00:00"));
+        c.editor = None;
+        assert_eq!(editor_line(&c, 1_200).as_deref(), Some("5 m focused"));
+    }
+
 }

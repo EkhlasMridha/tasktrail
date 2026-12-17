@@ -146,6 +146,11 @@ pub struct Daemon {
     pub(crate) git_pending: HashSet<String>,
     /// When each project was last fetched in the background.
     pub(crate) git_fetched: HashMap<String, std::time::Instant>,
+    /// Editor windows on a card's worktree, by their `editor attach` connection (29.7 C).
+    pub(crate) editors: HashMap<ClientId, crate::editor::EditorLink>,
+    /// When `v` opened a card in the editor (`project/card`), so the window's own entry
+    /// isn't written twice.
+    pub(crate) editor_launched: HashMap<String, u64>,
     /// "Resolve with Claude" runs, by project/card/branch.
     pub(crate) resolve_runs: HashMap<String, std::sync::Arc<tasktrail_resolver::claude::Control>>,
     /// The agent CLIs found, once checked.
@@ -195,6 +200,8 @@ impl Daemon {
             git_watchers: HashMap::new(),
             git_pending: HashSet::new(),
             git_fetched: HashMap::new(),
+            editors: HashMap::new(),
+            editor_launched: HashMap::new(),
             resolve_runs: HashMap::new(),
             providers: None,
             providers_waiting: None,
@@ -762,6 +769,8 @@ impl Daemon {
     }
 
     fn drop_client(&mut self, client: ClientId) {
+        // An editor window's connection: the window closed.
+        self.editor_closed(client);
         self.leave_projects(client);
         if let Some(c) = self.clients.remove(&client) {
             for session in c.attached {

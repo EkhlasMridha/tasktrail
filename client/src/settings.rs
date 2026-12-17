@@ -87,7 +87,7 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Workers at once", "/agents/max_workers", Kind::Number, "how many Workers and Reviewers run together, across all projects; the rest wait their turn (0: no limit)"),
     adv("Fetcher model · Claude", "/models/fetcher", Kind::Text, "reads a tracker card (always Claude)"),
     adv("Resolver model · Claude", "/models/resolver", Kind::Text, "helps with merge conflicts (always Claude)"),
-    f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced"),
+    f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced. `tasktrail editor install` adds TaskTrail for VS Code"),
     f("Data folder", "/data_folder", Kind::OptText, "where TaskTrail keeps projects, tasks, plans and agent sessions: any full path, on any drive, e.g. D:\\tasktrail-data. The data is copied there when TaskTrail restarts (close every window, or run `tasktrail daemon stop`); the old folder is left as it was"),
     f("Copy on select", "/copy_on_select", Kind::Bool, "in the task view, a mouse selection is copied when you let go (off: right-click, y, Enter or Ctrl+C copies it)"),
     f("Notify: needs you", "/notifications/needs_you", Kind::Bool, "a Windows notification when an agent asks you something"),

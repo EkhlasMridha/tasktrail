@@ -239,6 +239,26 @@ DESKTOP
   ok 'tasktrail:// links open TaskTrail'
 fi
 
+# TaskTrail for VS Code (PLAN-29, 29.7 C): built from editors/vscode when Node is here.
+if [ -f "$HERE/editors/vscode/package.json" ]; then
+  step 'TaskTrail for VS Code'
+  if have node && have npm; then
+    if (cd "$HERE/editors/vscode" && npm ci --no-audit --no-fund >/dev/null 2>&1 && npm run -s compile >/dev/null 2>&1 \
+        && npx --no-install vsce package --no-dependencies --skip-license --allow-missing-repository -o "$INSTALL_DIR/tasktrail-vscode.vsix" >/dev/null 2>&1); then
+      ok "built $INSTALL_DIR/tasktrail-vscode.vsix"
+      if "$INSTALL_DIR/tasktrail" editor install --vsix "$INSTALL_DIR/tasktrail-vscode.vsix"; then
+        ok 'installed in your editor'
+      else
+        warn 'not installed in an editor: run "tasktrail editor install" once VS Code is set as the editor (Settings → Editor).'
+      fi
+    else
+      warn "VS Code extension not built: npm failed in $HERE/editors/vscode. Run 'npm ci && npx vsce package' there to see why."
+    fi
+  else
+    warn "VS Code extension not built: Node and npm weren't found. Install Node, then run the installer again."
+  fi
+fi
+
 case ":$PATH:" in
   *":$BIN_DIR:"*) ;;
   *) warn "$BIN_DIR is not on your PATH. Add this to your shell profile:  export PATH=\"$BIN_DIR:\$PATH\"" ;;

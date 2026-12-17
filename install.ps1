@@ -452,6 +452,34 @@ if (-not $NoProtocol) { Register-Protocol $exe }
 $version = Invoke-Tool { & $exe --version }
 Write-Ok "$version installed (data\ kept)"
 
+# TaskTrail for VS Code (PLAN-29, 29.7 C): built from editors\vscode when Node is here.
+$vscodeDir = Join-Path $PSScriptRoot 'editors\vscode'
+if (Test-Path (Join-Path $vscodeDir 'package.json')) {
+    Write-Step 'TaskTrail for VS Code'
+    if ((Get-Command node -ErrorAction SilentlyContinue) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+        $vsix = Join-Path $InstallDir 'tasktrail-vscode.vsix'
+        Push-Location $vscodeDir
+        try {
+            npm ci --no-audit --no-fund *> $null
+            if ($LASTEXITCODE -eq 0) { npm run -s compile *> $null }
+            if ($LASTEXITCODE -eq 0) { npx --no-install vsce package --no-dependencies --skip-license --allow-missing-repository -o $vsix *> $null }
+            $built = ($LASTEXITCODE -eq 0)
+        } finally {
+            Pop-Location
+        }
+        if ($built) {
+            Write-Ok "built $vsix"
+            & $exe editor install --vsix $vsix
+            if ($LASTEXITCODE -eq 0) { Write-Ok 'installed in your editor' }
+            else { Write-Warn 'not installed in an editor: run "tasktrail editor install" once VS Code is set as the editor (Settings -> Editor).' }
+        } else {
+            Write-Warn "VS Code extension not built: npm failed in $vscodeDir. Run 'npm ci; npx vsce package' there to see why."
+        }
+    } else {
+        Write-Warn "VS Code extension not built: Node and npm weren't found. Install Node, then run the installer again."
+    }
+}
+
 Write-Host ''
 Write-Host ' Done! ' -ForegroundColor Black -BackgroundColor Green
 Write-Host '  1. Open a NEW terminal so PATH is refreshed.'

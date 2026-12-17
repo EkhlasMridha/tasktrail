@@ -25,6 +25,7 @@ pub(crate) fn found_rows(states: &[&ProjectState], ids: &[String]) -> Vec<FoundC
                         board: state.board_name(card),
                         branch: card.workspace.as_ref().map(|w| w.branch.clone()),
                         merged: card.placements.iter().filter(|p| p.state.is_in()).map(|p| p.branch.clone()).collect(),
+                        editor: card.editor.as_ref().map(|e| e.editor.clone()),
                     }),
                 });
             }

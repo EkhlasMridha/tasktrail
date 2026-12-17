@@ -614,6 +614,9 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
                 place.push_str("  (your primary checkout)");
             }
             lines.push(row("worktree", place));
+            if let Some(e) = tasktrail_core::tasktime::editor_note(card) {
+                lines.push(Line::from(vec![Span::styled(format!(" {:<13}", "editor"), Style::default().fg(DIM)), Span::styled(e, Style::default().fg(Color::Indexed(75)))]));
+            }
             if let Some(f) = &w.fork_point {
                 lines.push(row("started from", format!("{} at {}", f.branch, &f.commit[..f.commit.len().min(10)])));
             }
@@ -3416,6 +3419,31 @@ mod tests {
         });
         let s = screen(&app, 170, 16);
         assert!(s.contains("↻ round 2/3"), "{s}");
+    }
+
+    #[test]
+    fn a_card_open_in_vs_code_says_so_on_its_tile() {
+        // PLAN-29, 29.7 C: the extension tells the daemon; the tile and card show it.
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        p.move_card(&c.id, tasktrail_core::model::WIP, None, 0).unwrap();
+        p.cards.get_mut(&c.id).unwrap().editor = Some(tasktrail_core::model::EditorOpen { editor: "VS Code".into(), since: 0, focused_since: None, windows: 1 });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 170, 16);
+        assert!(s.contains("⌨ VS Code"), "{s}");
     }
 
     #[test]

@@ -120,6 +120,14 @@ impl Daemon {
                 self.on_time_message(client, msg);
                 Ok(())
             }
+            ClientMsg::EditorOpened { path, editor } => {
+                self.editor_opened(client, &path, &editor);
+                Ok(())
+            }
+            ClientMsg::EditorFocus { focused } => {
+                self.editor_focus(client, focused);
+                Ok(())
+            }
             ClientMsg::FindCards { ids, projects } => {
                 self.find_cards(client, &ids, &projects);
                 Ok(())
@@ -300,7 +308,7 @@ impl Daemon {
     }
 
     /// Keeps the copy already in memory, if there is one.
-    fn adopt(&mut self, state: ProjectState) -> &Loaded {
+    pub(crate) fn adopt(&mut self, state: ProjectState) -> &Loaded {
         let id = state.meta.id.clone();
         if !self.projects.contains_key(&id) {
             self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new() });
@@ -344,6 +352,12 @@ impl Daemon {
         let subscribers: Vec<ClientId> = p.subscribers.iter().copied().collect();
         for m in &msgs {
             self.send_to(&subscribers, m);
+        }
+        // An editor window on a changed card hears its new column (29.7 C).
+        for m in &msgs {
+            if let DaemonMsg::CardChanged { card, .. } = m {
+                self.tell_editors(project, &card.id);
+            }
         }
         for card in ended {
             self.on_task_ended(project, &card);

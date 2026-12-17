@@ -209,6 +209,11 @@ pub enum ClientMsg {
     /// Where tasks are, across projects (`tasktrail -f`; PLAN-29, 29.3a). `projects` are
     /// project ids to search; empty: every project the daemon knows. Answered with Found.
     FindCards { ids: Vec<String>, projects: Vec<ProjectId> },
+    /// `tasktrail editor attach` (PLAN-29, 29.7 C): an editor window opened this folder.
+    /// Answered with EditorCard; while the connection stays, the window stays open.
+    EditorOpened { path: String, editor: String },
+    /// The attached window took or lost the focus.
+    EditorFocus { focused: bool },
     /// Make a local task a VivaOS story in that project, at that status.
     MakeTrackerTask { project: ProjectId, card: CardId, tracker_project: String, status: String },
     /// "Commit & log": the project's log action, in the card's Worker or a short session.
@@ -363,6 +368,9 @@ pub enum DaemonMsg {
     /// The answer to FindCards: a row per card found, in the order of the ids asked, and a
     /// row with no card for an id found nowhere. `searched`: how many projects were read.
     Found { hits: Vec<FoundCard>, searched: u32 },
+    /// The answer to EditorOpened, and again when that card changes: the card whose
+    /// worktree the window has, or None when the folder isn't a TaskTrail worktree.
+    EditorCard { card: Option<EditorCardInfo> },
     /// The VivaOS status rules (answer to GetStatusRules, and after a save).
     StatusRules { project: ProjectId, rules: StatusRules },
     /// A move to a destination would bring other tasks' commits too: choose the whole
@@ -437,6 +445,17 @@ pub struct FoundCard {
     pub card: Option<FoundIn>,
 }
 
+/// What an editor's status bar shows about its card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorCardInfo {
+    pub project: ProjectId,
+    pub repo_path: String,
+    pub id: CardId,
+    pub code: String,
+    pub title: String,
+    pub board: String,
+}
+
 /// Where a found card is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoundIn {
@@ -453,6 +472,9 @@ pub struct FoundIn {
     /// Destination branches the work is in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merged: Vec<String>,
+    /// Its worktree is open in this editor now (PLAN-29, 29.7 C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

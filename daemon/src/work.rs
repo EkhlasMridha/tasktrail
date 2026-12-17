@@ -558,6 +558,7 @@ impl Daemon {
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
             WorkEvent::EditorOpened { project, card, editor } => {
                 timeline(&self.store, &project, &card, now(), "editor", &format!("opened in {editor}"));
+                self.editor_launched_here(&project, &card);
             }
             WorkEvent::Started { client, project, card, prefix, source, remade, stay, result } => {
                 self.busy.remove(&key(&project, &card));

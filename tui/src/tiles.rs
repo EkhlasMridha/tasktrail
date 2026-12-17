@@ -256,6 +256,10 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     if let Some((round, max)) = card.round.filter(|_| ctx.col.kind.is_work()) {
         push(Span::styled(format!("↻ round {round}/{max}"), bg.fg(Color::Indexed(180))));
     }
+    // Its worktree is open in VS Code (PLAN-29, 29.7 C).
+    if let Some(e) = &card.editor {
+        push(Span::styled(format!("⌨ {e}"), bg.fg(Color::Indexed(75))));
+    }
     if card.prompt && !card.ready && card.agent.is_none() {
         push(Span::styled("✎ prompt", dim));
     }

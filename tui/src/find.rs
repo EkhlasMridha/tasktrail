@@ -187,6 +187,9 @@ fn cells(hit: &FoundCard) -> [String; 5] {
             if !c.merged.is_empty() {
                 branch = format!("{branch} · ✓ {}", c.merged.join(", "));
             }
+            if let Some(e) = &c.editor {
+                branch = format!("{branch} · open in {e}");
+            }
             [c.code.clone(), c.title.clone(), c.project_name.clone(), c.board.clone(), branch]
         }
     }
@@ -375,6 +378,7 @@ mod tests {
                 board: "Work in Progress".into(),
                 branch: Some(format!("feature/{code}")),
                 merged: merged.iter().map(|s| s.to_string()).collect(),
+                editor: None,
             }),
         }
     }

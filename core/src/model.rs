@@ -309,6 +309,35 @@ pub struct CardMeta {
     /// The buffer in minutes, typed by the user: wins over the size's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub buffer_override: Option<u32>,
+    /// A VS Code window has the card's worktree open (PLAN-29, 29.7 C), from the
+    /// TaskTrail extension. Gone when the last such window closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorOpen>,
+    /// Seconds a VS Code window on the card's worktree had the focus. Shown in the time
+    /// panel; not added to the worklog (the task's span covers it).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub editor_secs: u64,
+}
+
+/// An editor window on a card's worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorOpen {
+    /// "VS Code", "Cursor", …
+    pub editor: String,
+    /// When the first window opened.
+    pub since: u64,
+    /// When a window took the focus, while one has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_since: Option<u64>,
+    /// How many windows have it open.
+    pub windows: u32,
+}
+
+impl EditorOpen {
+    /// The focused seconds up to `now`, counted ones and the running one.
+    pub fn focused_secs(&self, counted: u64, now: u64) -> u64 {
+        counted + self.focused_since.map(|f| now.saturating_sub(f)).unwrap_or(0)
+    }
 }
 
 fn is_zero_u32(n: &u32) -> bool {
