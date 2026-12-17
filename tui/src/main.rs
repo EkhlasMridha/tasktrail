@@ -173,6 +173,15 @@ enum AgentCmd {
         #[arg(long)]
         reason: String,
     },
+    /// Rate the task's size (s, m, l, xl), for the buffer of its logged time: the
+    /// Planner when the plan is written, the Worker when nobody did, the Reviewer one step up.
+    Size {
+        /// s, m, l or xl.
+        size: String,
+        /// Why, in a few words.
+        #[arg(default_value = "")]
+        why: String,
+    },
     /// Send the card back to an earlier board (only where the user's rules allow it).
     SendBack {
         /// The board, by name or id (e.g. "Work in Progress" or wip).
@@ -331,6 +340,7 @@ fn main() {
                 AgentCmd::Done => tasktrail_proto::AgentAction::Done,
                 AgentCmd::Approve => tasktrail_proto::AgentAction::Approve,
                 AgentCmd::Stay { reason } => tasktrail_proto::AgentAction::Stay { reason },
+                AgentCmd::Size { size, why } => tasktrail_proto::AgentAction::Size { size, why },
                 AgentCmd::SendBack { to, findings } => {
                     let findings = match findings {
                         Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?),
@@ -427,5 +437,7 @@ mod tests {
         let cli = Cli::try_parse_from(["tasktrail"]).unwrap();
         assert!(cli.find.is_none() && cli.command.is_none(), "no arguments still opens the board");
         assert!(Cli::try_parse_from(["tasktrail", "task", "list", "--project", "x"]).is_ok());
+        let cli = Cli::try_parse_from(["tasktrail", "agent", "size", "m", "two files, one new message"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Agent { action: AgentCmd::Size { size, why } }) if size == "m" && why == "two files, one new message"));
     }
 }

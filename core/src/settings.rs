@@ -52,6 +52,17 @@ pub struct ProjectSettings {
     /// What TaskTrail does when a card moves from one board to another (PLAN.md 26).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub move_events: Vec<MoveEvent>,
+    /// How the task's time is logged (PLAN-29, 29.8).
+    pub worklog: WorklogSettings,
+}
+
+/// The task's time for the worklog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorklogSettings {
+    /// The buffer added to the span, by size: a share (%), at least `min`, at most `max`
+    /// minutes.
+    pub buffer: crate::tasktime::BufferTable,
 }
 
 /// What a board event does.
@@ -289,6 +300,7 @@ impl Default for ProjectSettings {
             planning_limit: 3,
             review_rounds: 3,
             move_events: vec![],
+            worklog: WorklogSettings::default(),
         }
     }
 }

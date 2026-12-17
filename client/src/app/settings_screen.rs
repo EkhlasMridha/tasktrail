@@ -357,6 +357,23 @@ impl App {
                 });
                 vec![Effect::Send(ClientMsg::SetCardTarget { project, card, target })]
             }
+            InputPurpose::Buffer(card) => {
+                let Some(project) = self.project_id() else { return vec![] };
+                let text = text.trim();
+                let minutes = if text.is_empty() {
+                    None
+                } else {
+                    match text.trim_end_matches('m').trim().parse::<u32>() {
+                        Ok(n) => Some(n),
+                        Err(_) => return self.problem(format!("\"{text}\" isn't a number of minutes")),
+                    }
+                };
+                self.message = Some(match minutes {
+                    Some(n) => format!("{card}: buffer {n} m"),
+                    None => format!("{card}: buffer from the size's table"),
+                });
+                vec![Effect::Send(ClientMsg::SetCardBuffer { project, card, minutes })]
+            }
             InputPurpose::PlanNext => self.plan_next(text),
             InputPurpose::NewGroup => {
                 let name = text.trim().to_string();

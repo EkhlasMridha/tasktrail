@@ -572,6 +572,22 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Indexed(141)),
         ));
     }
+    // The task's time (29.8): a panel on the right when there is room, else at the top.
+    let time = time_panel(app, card);
+    let (area, side) = if area.width >= 100 {
+        let [main, side] = Layout::horizontal([Constraint::Min(60), Constraint::Length(30)]).areas(area);
+        (main, Some(side))
+    } else {
+        lines.push(Line::raw(""));
+        lines.extend(time.iter().cloned());
+        (area, None)
+    };
+    if let Some(side) = side {
+        let block = Block::default().borders(Borders::LEFT).border_style(Style::default().fg(DIM));
+        let inner = block.inner(side);
+        frame.render_widget(block, side);
+        frame.render_widget(Paragraph::new(time).wrap(Wrap { trim: false }), inner);
+    }
     lines.extend([Line::raw(""), Line::styled(" Story", heading)]);
     match &view.story {
         None => lines.push(Line::styled(" loading…", Style::default().fg(DIM))),
@@ -874,6 +890,24 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     }
     let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((view.scroll, 0));
     frame.render_widget(p, area);
+}
+
+/// The time panel's lines: a heading with its keys, then label and value rows.
+fn time_panel(app: &App, card: &tasktrail_core::model::CardMeta) -> Vec<Line<'static>> {
+    let heading = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let Some(m) = app.model() else { return vec![] };
+    let notes = tasktrail_core::tasktime::time_notes(card, &m.cards);
+    let rows = tasktrail_core::tasktime::panel_lines(card, &m.meta.settings.worklog.buffer, tasktrail_core::model::now(), &notes);
+    let mut out = vec![Line::from(vec![Span::styled(" Time", heading), Span::styled("  z size · b buffer", Style::default().fg(DIM))])];
+    for (label, value) in rows {
+        let style = if label == "Total" || label == "To log" { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+        if label.is_empty() {
+            out.push(Line::styled(format!(" {value}"), Style::default().fg(DIM)));
+        } else {
+            out.push(Line::from(vec![Span::styled(format!(" {label:<8}"), Style::default().fg(DIM)), Span::styled(value, style)]));
+        }
+    }
+    out
 }
 
 /// One session in a line: "#3 Worker · Claude opus · 2026-12-14 12:30 · done".
@@ -1287,7 +1321,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                     Span::styled(format!(" {value}{} ", if on { "▏" } else { "" }), if on { Style::default().bg(SELECTED_BG) } else { Style::default() }),
                 ])
             };
-            let agents = if f.suggested == 0 {
+            let agents = if let Some(sum) = &f.sum {
+                format!("The task's time: {sum}; rounded up below.")
+            } else if f.suggested == 0 {
                 "No agent time is unlogged on this card: type the time you spent.".to_string()
             } else {
                 format!("Its agents worked {} that isn't logged yet; rounded up below.", tasktrail_client::worklog::duration_text(f.suggested))
@@ -2739,6 +2775,59 @@ mod tests {
     }
 
     #[test]
+    fn the_time_panel_is_on_the_right_when_wide_and_at_the_top_when_narrow() {
+        // PLAN-29, 29.8: the task's time beside the card from 100 columns, above it below that.
+        let mut p = project_without_todo(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        let now = tasktrail_core::model::now();
+        {
+            let card = p.cards.get_mut(&c.id).unwrap();
+            card.started_at = Some(now - 4 * 3600);
+            card.size = Some(tasktrail_core::tasktime::SizeSet { size: tasktrail_core::tasktime::TaskSize::L, by: "you".into(), why: String::new() });
+        }
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_key(Key::plain(KeyCode::Home));
+        for _ in 0..4 {
+            app.on_key(Key::plain(KeyCode::Left));
+        }
+        app.on_key(Key::plain(KeyCode::Enter));
+        let card = p.cards[&c.id].clone();
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "Orders as CSV.".into(), plan: None, timeline: vec![] });
+
+        let wide = screen(&app, 100, 24);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{wide}");
+        }
+        let (x, y) = find(&wide, "Time  z size · b buffer");
+        assert!(x >= 70, "the panel is the right 30 columns: {x}\n{wide}");
+        assert_eq!(find(&wide, " on Planning").1, y + 1, "level with the card's heading: {wide}");
+        for text in ["Span", "4 h", "L · by you", "Buffer", "Total", "To log"] {
+            assert!(find(&wide, text).0 >= 70, "{text}\n{wide}");
+        }
+
+        let narrow = screen(&app, 80, 30);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{narrow}");
+        }
+        let (x, y) = find(&narrow, "Time  z size · b buffer");
+        assert!(x < 3 && y < find(&narrow, "Story").1, "the panel is above the story: {x},{y}\n{narrow}");
+        assert!(narrow.contains("L · by you") && narrow.contains("To log"), "{narrow}");
+    }
+
+    #[test]
     fn a_minimized_column_is_a_thin_strip_with_its_name_down_it() {
         let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),
@@ -3102,7 +3191,7 @@ mod tests {
 
         app.on_key(Key::plain(KeyCode::Enter));
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });
-        let s = screen(&app, 110, 40);
+        let s = screen(&app, 140, 40);
         assert!(s.contains("▲ high") && s.contains("queued (2nd): waits for a free slot") && s.contains("c ↵ leaves the queue"), "{s}");
         app.on_key(Key::plain(KeyCode::Char('c')));
         let s = screen(&app, 110, 40);

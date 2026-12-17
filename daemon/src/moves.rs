@@ -112,6 +112,10 @@ impl Daemon {
         let name = |id: &str| boards.iter().find(|(b, _)| b == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.to_string());
         let role = link.role;
         let code = meta.code().to_string();
+        // A size goes on the card wherever it is (PLAN-29, 29.8).
+        if let AgentAction::Size { size, why } = &action {
+            return self.agent_set_size(&link.project, &link.card, role, size, why);
+        }
         let own_board = role.board();
         if meta.home_board != own_board && !link.replan {
             bail!(
@@ -128,6 +132,7 @@ impl Daemon {
         let review_file = store.card_dir(&link.project, &link.card).join("review.md");
         let review_path = review_file.display().to_string().replace('\\', "/");
         let answer = match &action {
+            AgentAction::Size { .. } => unreachable!("sized above"),
             AgentAction::Done if role == AgentRole::Reviewer => {
                 bail!(
                     "The Reviewer gives a verdict instead: `tasktrail agent approve` if the work is right, or \
@@ -311,6 +316,7 @@ impl Daemon {
         }
         match action {
             AgentAction::Stay { .. } => true,
+            AgentAction::Size { .. } => false,
             AgentAction::Approve => {
                 self.approved(&link);
                 true

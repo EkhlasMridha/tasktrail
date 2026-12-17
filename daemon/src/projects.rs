@@ -116,6 +116,10 @@ impl Daemon {
                 self.unsubscribe(client, &project);
                 Ok(())
             }
+            msg @ (ClientMsg::SetCardSize { .. } | ClientMsg::SetCardBuffer { .. } | ClientMsg::AddLogged { .. }) => {
+                self.on_time_message(client, msg);
+                Ok(())
+            }
             ClientMsg::FindCards { ids, projects } => {
                 self.find_cards(client, &ids, &projects);
                 Ok(())
@@ -334,10 +338,15 @@ impl Daemon {
     }
 
     pub(crate) fn notify(&mut self, project: &str, msgs: &[DaemonMsg]) {
+        // The cards' time follows what they are now (PLAN-29, 29.8).
+        let (msgs, ended) = self.track_times(project, msgs);
         let Some(p) = self.projects.get(project) else { return };
         let subscribers: Vec<ClientId> = p.subscribers.iter().copied().collect();
-        for m in msgs {
+        for m in &msgs {
             self.send_to(&subscribers, m);
+        }
+        for card in ended {
+            self.on_task_ended(project, &card);
         }
     }
 

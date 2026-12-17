@@ -83,6 +83,20 @@ pub enum TaskCmd {
         #[arg(required = true, value_delimiter = ',', num_args = 1..)]
         ids: Vec<String>,
     },
+    /// The task's time (PLAN-29, 29.8): start, end, span, size, buffer, total, logged and
+    /// what is left to log.
+    Time {
+        /// The task: its id (TT-3), code (TK-0084) or number (3).
+        card: String,
+    },
+    /// Time the tracker took for the task, in minutes: it counts as logged, so it isn't
+    /// logged again. The Commit & log skill runs it after logging the time it was given.
+    Logged {
+        /// The task: its id (TT-3), code (TK-0084) or number (3).
+        card: String,
+        /// Minutes logged.
+        minutes: u32,
+    },
     /// Change a task's title or story.
     Edit {
         /// The task: its id (TT-3) or number (3).
@@ -350,6 +364,19 @@ impl Session {
             TaskCmd::Add { title, story, story_file, plan, id } => self.add(title, read_story(story, story_file)?, plan, id).await,
             TaskCmd::Import { codes } => self.import(&codes).await,
             TaskCmd::Find { .. } => unreachable!("find runs before a project is opened"),
+            TaskCmd::Time { card } => {
+                let id = self.card_id(&card)?;
+                self.time(&id)
+            }
+            TaskCmd::Logged { card, minutes } => {
+                let id = self.card_id(&card)?;
+                if minutes == 0 {
+                    bail!("give the minutes logged, more than 0");
+                }
+                self.send(ClientMsg::AddLogged { project: self.project.clone(), card: id.clone(), minutes });
+                self.confirm_card(&id, "the logged time").await?;
+                self.report(&id, &format!("{} logged on {id}.", tasktrail_core::tasktime::span_text(u64::from(minutes) * 60))).await
+            }
             TaskCmd::Edit { card, title, story, story_file } => {
                 let id = self.card_id(&card)?;
                 let story = read_story(story, story_file)?;
@@ -496,6 +523,9 @@ impl Session {
         if let Some(k) = &c.checks {
             println!("checks    {}", checks_label(k));
         }
+        for (label, value) in self.time_lines(c) {
+            println!("{:<9} {value}", if label.is_empty() { "time".to_string() } else { label.to_lowercase() });
+        }
         for p in &c.placements {
             println!("merge     {}: {}", p.branch, placement_label(&p.state));
         }
@@ -511,6 +541,29 @@ impl Session {
             for t in d.timeline.iter().rev().take(10).rev() {
                 println!("  {:<10} {}: {}", ago(t.at), t.kind, t.detail);
             }
+        }
+        Ok(())
+    }
+
+    /// The time panel's lines for a card (29.8).
+    fn time_lines(&self, c: &CardMeta) -> Vec<(&'static str, String)> {
+        let cards: std::collections::HashMap<String, CardMeta> = self.view.cards.iter().map(|c| (c.id.clone(), c.clone())).collect();
+        let notes = tasktrail_core::tasktime::time_notes(c, &cards);
+        tasktrail_core::tasktime::panel_lines(c, &self.view.meta.settings.worklog.buffer, tasktrail_core::model::now(), &notes)
+    }
+
+    /// `task time`.
+    fn time(&self, id: &str) -> Result<()> {
+        let c = self.view.cards.iter().find(|c| c.id == id).with_context(|| format!("no task {id}"))?;
+        let table = &self.view.meta.settings.worklog.buffer;
+        if self.json {
+            let t = tasktrail_core::tasktime::TaskTime::of(c, table, tasktrail_core::model::now());
+            println!("{}", serde_json::to_string_pretty(&json!({ "id": c.id, "code": c.code(), "time": t, "size": c.size, "logs": c.tracker.is_some() && c.cloned_from.is_none() }))?);
+            return Ok(());
+        }
+        println!("{} {}", c.code(), c.title);
+        for (label, value) in self.time_lines(c) {
+            println!("  {label:<8}  {value}");
         }
         Ok(())
     }
@@ -534,6 +587,7 @@ impl Session {
             "agents": c.agents.iter().map(|a| json!({ "role": a.role.key(), "status": status_label(&a.status), "model": a.model })).collect::<Vec<_>>(),
             "checks": c.checks.as_ref().map(|k| json!({ "state": format!("{:?}", k.state).to_lowercase(), "files": k.files, "added": k.added, "removed": k.removed, "summary": k.summary })),
             "merges": c.placements.iter().map(|p| json!({ "branch": p.branch, "state": placement_label(&p.state) })).collect::<Vec<_>>(),
+            "time": tasktrail_core::tasktime::TaskTime::of(c, &self.view.meta.settings.worklog.buffer, tasktrail_core::model::now()),
         })
     }
 
@@ -1166,6 +1220,10 @@ mod tests {
             TaskCmd::Find { ids } => assert_eq!(ids, ["TK-0084", "TT-3"]),
             _ => panic!("not find"),
         }
+        let w = Wrap::try_parse_from(["task", "logged", "TK-0084", "240"]).unwrap();
+        assert!(matches!(w.task.action, TaskCmd::Logged { card, minutes: 240 } if card == "TK-0084"));
+        let w = Wrap::try_parse_from(["task", "time", "TK-0084", "--json"]).unwrap();
+        assert!(matches!(w.task.action, TaskCmd::Time { card } if card == "TK-0084") && w.task.json);
         assert!(Wrap::try_parse_from(["task", "import"]).is_err(), "at least one code");
         let w = Wrap::try_parse_from(["task", "add", "Crash on save", "--id", "BUG-12"]).unwrap();
         assert!(matches!(w.task.action, TaskCmd::Add { id: Some(id), .. } if id == "BUG-12"));

@@ -1551,6 +1551,7 @@ mod tests {
         assert!(check(&r, &own, "", &bash("tasktrail hook")).is_some());
         // Its card events too: TaskTrail checks the move itself.
         assert!(check(&r, &own, "", &bash("tasktrail agent done")).is_none());
+        assert!(check(&r, &own, "", &bash("tasktrail agent size m \"two files\"")).is_none(), "sizing is allowed (29.8)");
         assert!(check(&r, &own, "", &bash("\"C:/Tools/TaskTrail/tasktrail.exe\" agent stay --reason \"which API?\"")).is_none());
     }
 

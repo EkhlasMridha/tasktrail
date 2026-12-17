@@ -50,6 +50,12 @@ impl App {
     }
 
     /// Something on the board moves: spinners need frames.
+    /// The open task's clock is running, so its time panel changes each minute (29.8).
+    pub fn time_ticking(&self) -> bool {
+        let Some(view) = self.card.as_ref().filter(|_| self.screen == super::Screen::Card) else { return false };
+        self.model().and_then(|m| m.cards.get(&view.id)).is_some_and(|c| tasktrail_core::tasktime::start_of(c).is_some() && c.ended_at.is_none())
+    }
+
     pub fn animating(&self) -> bool {
         !self.busy.is_empty()
             || !self.fetching.is_empty()

@@ -309,7 +309,13 @@ impl Daemon {
 
     /// "Commit & log" (PLAN.md, Step 8) when the user asks (`L`): opens its session.
     fn commit_and_log(&mut self, client: ClientId, project: &str, card: &str, cols: u16, rows: u16) -> Result<()> {
-        let id = self.start_commit_log(project, card, cols, rows, "by hand")?;
+        // By hand: what is left of the task's time, or none (PLAN-29, 29.8).
+        let time = {
+            let p = self.project_mut(project)?;
+            let meta = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+            crate::tasktime::time_left(meta, &p.state.meta.settings.worklog.buffer, now())
+        };
+        let id = self.start_commit_log(project, card, cols, rows, "by hand", time)?;
         let info = self.sessions[&id].info.clone();
         self.send(client, &DaemonMsg::SessionStarted { info });
         Ok(())
@@ -318,7 +324,7 @@ impl Daemon {
     /// Runs the project's log action in the card's worktree: a Claude skill (`/name`) in
     /// its own Claude session on the commit model, given the task id so the commit is
     /// tagged with it; any other action as a command. A run already going is returned.
-    pub(crate) fn start_commit_log(&mut self, project: &str, card: &str, cols: u16, rows: u16, why: &str) -> Result<SessionId> {
+    pub(crate) fn start_commit_log(&mut self, project: &str, card: &str, cols: u16, rows: u16, why: &str, time: crate::tasktime::LogTime) -> Result<SessionId> {
         let key = format!("{project}/{card}");
         if let Some(id) = self.commit_runs.get(&key).filter(|id| self.sessions.get(*id).is_some_and(|s| s.pty.is_some())) {
             return Ok(id.clone());
@@ -342,9 +348,10 @@ impl Daemon {
                 bail!("the Commit & log model: {why}");
             }
             // The task id as the skill's input: the commit gets it whatever the branch says.
-            let prompt = format!("{action} {code}");
+            // `--time 4h00m` or `--no-time`: the skill logs only what it is given (29.8).
+            let prompt = format!("{action} {code} {}", time.flag());
             let extra = SessionExtra {
-                env: [vec![("TASKTRAIL_CARD".into(), card.to_string())], urls.clone()].concat(),
+                env: [vec![("TASKTRAIL_CARD".into(), card.to_string()), ("TASKTRAIL_LOG_TIME".into(), time.env())], urls.clone()].concat(),
                 project: Some(project.to_string()),
                 card: Some(card.to_string()),
                 role: None,
@@ -365,7 +372,7 @@ impl Daemon {
             id
         } else {
             let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action.clone()];
-            let extra = SessionExtra { env: [vec![("TASKTRAIL_CARD".into(), code.clone())], urls].concat(), project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
+            let extra = SessionExtra { env: [vec![("TASKTRAIL_CARD".into(), code.clone()), ("TASKTRAIL_LOG_TIME".into(), time.env())], urls].concat(), project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
             let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{code} Commit & log"), cols, rows, extra)?;
             timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {action}"));
             id
@@ -510,7 +517,7 @@ impl Daemon {
     }
 
     /// The time logged in VivaOS no longer counts as unlogged on the card.
-    fn add_logged(&mut self, project: &str, card: &str, minutes: u32) -> Result<Vec<String>> {
+    pub(crate) fn add_logged(&mut self, project: &str, card: &str, minutes: u32) -> Result<Vec<String>> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;

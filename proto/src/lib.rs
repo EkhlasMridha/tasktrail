@@ -10,6 +10,7 @@ pub use tasktrail_core::model::{
     AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
+pub use tasktrail_core::tasktime::{self, SizeSet, TaskSize, TaskTime};
 pub use tasktrail_core::rules::{Rule, RuleKind, RulesFile, RulesRole};
 pub use tasktrail_core::settings::{Adapter, AgentLimits, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
 pub use tasktrail_resolver::claude::FixOutcome;
@@ -214,6 +215,13 @@ pub enum ClientMsg {
     CommitAndLog { project: ProjectId, card: CardId, cols: u16, rows: u16 },
     /// Log time on the card's VivaOS task (suggested from its agents' working time).
     LogWork { project: ProjectId, card: CardId, minutes: u32, note: String },
+    /// The task's time (PLAN-29, 29.8): the size the user picked (`z`; `None` clears it).
+    SetCardSize { project: ProjectId, card: CardId, size: Option<TaskSize> },
+    /// The buffer typed by hand in minutes (`b`; `None`: the size's buffer again).
+    SetCardBuffer { project: ProjectId, card: CardId, minutes: Option<u32> },
+    /// Time the tracker took, from outside (`tasktrail task logged`, run by the Commit &
+    /// log skill): it counts as logged on the card.
+    AddLogged { project: ProjectId, card: CardId, minutes: u32 },
     /// The VivaOS status rules of the project's destination branches.
     GetStatusRules { project: ProjectId },
     /// Set (or with `None` remove) one destination branch's status rule.
@@ -264,6 +272,8 @@ pub enum AgentAction {
     Stay { reason: String },
     /// The card goes back to an earlier board, with what to fix there.
     SendBack { to: String, findings: Option<String> },
+    /// The task's size, for the buffer of its logged time (PLAN-29, 29.8).
+    Size { size: String, why: String },
 }
 
 /// Daemon → client.

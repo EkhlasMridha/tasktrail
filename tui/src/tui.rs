@@ -22,6 +22,8 @@ use crate::ui;
 const FRAME: Duration = Duration::from_millis(16);
 /// A spinner frame (see tiles.rs).
 const SPIN: Duration = Duration::from_millis(100);
+/// How often the task view's time panel is drawn again while the clock runs.
+const MINUTE: Duration = Duration::from_secs(60);
 
 pub fn run(open: Option<SessionId>) -> Result<()> {
     let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
@@ -125,6 +127,8 @@ async fn event_loop(
             _ = tokio::time::sleep_until(next_frame), if dirty => {}
             // Spinners on the board move while something is in flight.
             _ = tokio::time::sleep(SPIN), if !dirty && app.animating() => dirty = true,
+            // The open task's time panel counts on while its clock runs.
+            _ = tokio::time::sleep(MINUTE), if !dirty && app.time_ticking() => dirty = true,
         }
 
         // Take everything else that is already waiting before drawing once.

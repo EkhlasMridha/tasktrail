@@ -293,6 +293,22 @@ pub struct CardMeta {
     /// with the same HEAD and a clean worktree changed nothing (PLAN-29, 29.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_back_head: Option<String>,
+    /// When the task started: the Planner's first run, else its first agent's (PLAN-29,
+    /// 29.8). Set once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// When it first reached Ready to merge; cleared when it goes back to Work in Progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// The times it waited on the user or the Worker queue: taken out of its span.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_log: Vec<crate::tasktime::Wait>,
+    /// Its size, from the Planner (or the Worker, the Reviewer, the user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::tasktime::SizeSet>,
+    /// The buffer in minutes, typed by the user: wins over the size's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_override: Option<u32>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {

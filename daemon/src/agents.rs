@@ -289,7 +289,9 @@ impl Daemon {
             (_, false) => String::new(),
             (u, true) => format!("\n{}", tasktrail_core::urls::prompt_line(u.as_ref().ok(), u.as_ref().err().map_or("", |w| w.as_str()), matches!(role, AgentRole::Worker | AgentRole::Reviewer), &exe)),
         };
-        let prompt = format!("{prompt}\n\n{}\n{team}{address}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
+        // Who sizes the task, for the buffer of its logged time (PLAN-29, 29.8).
+        let size = tasktrail_core::tasktime::size_prompt(&exe, &role, meta.size.as_ref()).map(|l| format!("\n{l}")).unwrap_or_default();
+        let prompt = format!("{prompt}\n\n{}\n{team}{size}{address}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
         // [instruction][template][story and the role's job] (PLAN.md, section 20).
         let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
             global.default_template(meta.kind()).and_then(|n| global.template(n))

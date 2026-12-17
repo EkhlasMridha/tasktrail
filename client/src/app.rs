@@ -215,6 +215,8 @@ pub enum InputPurpose {
     PlanNext,
     /// The name of the shown agent's own column.
     AgentBoard,
+    /// A task's buffer in minutes; empty goes back to the size's table (29.8).
+    Buffer(CardId),
 }
 
 /// Where the settings screen is.
@@ -1062,6 +1064,19 @@ impl App {
                     self.moving = Some(Moving { card: view.id, target });
                 }
             }
+            // The task's size and buffer (29.8): `z` and `b` mean other things on the board.
+            KeyCode::Char('z') if !key.mods.ctrl && !key.mods.alt => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.cycle_size(id);
+                }
+            }
+            KeyCode::Char('b') if !key.mods.ctrl && !key.mods.alt => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_buffer(id);
+                }
+            }
             // The dev server's output: `l` is "next column" on the board, so only here.
             KeyCode::Char('l') => return self.on_key_workspace(key),
             KeyCode::Char('F') => return self.refresh(),
@@ -1601,6 +1616,7 @@ impl App {
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { purpose: InputPurpose::PlanNext, .. }) => return "type a number · Enter start the Planners · Esc cancel",
             Some(Dialog::Input { purpose: InputPurpose::Target(_), .. }) => return "type a branch (empty clears) · Enter set it · Esc cancel",
+            Some(Dialog::Input { purpose: InputPurpose::Buffer(_), .. }) => return "type minutes (empty uses the size's table) · Enter set it · Esc cancel",
             Some(Dialog::Input { .. }) => return "type · Ctrl+U clear · Enter save · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
@@ -1643,7 +1659,7 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
-            Screen::Card => "c agent · p prompt · e edit · m move · v editor · r run app · o open app · ? all keys · Esc back",
+            Screen::Card => "c agent · p prompt · e edit · m move · z size · b buffer · v editor · r run app · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project | Tab::Global if self.settings.advanced => "←→ tab · ↑↓ field · Enter change · a show fewer settings · Esc back",
                 Tab::Project | Tab::Global => "←→ tab · ↑↓ field · Enter change · a show all settings · Esc back",
@@ -1711,6 +1727,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
         ("!", "the task's priority: normal → high (▲) → low (▼); a high one is first in the queue"),
         ("V", "run the project's checks now (they also run when the Worker is done)"),
+        ("z  (task view)", "the task's size: S → M → L → XL; yours, so agents leave it alone"),
+        ("b  (task view)", "the task's buffer in minutes (empty: from the size's table in Settings, worklog.buffer)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
         ("L  (task view)", "save the Worker's changes as a commit (also done by itself when the Worker is done)"),
         ("tasktrail team", "the command agents use to see who else worked on their task"),
@@ -2179,6 +2197,34 @@ pub(crate) mod tests {
         app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
         app.on_key(key('t'));
         assert!(matches!(&app.dialog, Some(Dialog::Input { purpose: InputPurpose::Target(c), .. }) if *c == card), "{:?}", app.dialog);
+    }
+
+    #[test]
+    fn z_and_b_in_the_task_view_set_its_size_and_buffer() {
+        // PLAN-29, 29.8.
+        let (mut app, _p) = open_app_with_todo(&["a"]);
+        let card = app.selected_card().unwrap();
+        // On the board, z still folds the column.
+        let fx = app.on_key(key('z'));
+        assert!(!sent(&fx).iter().any(|m| matches!(m, ClientMsg::SetCardSize { .. })), "{fx:?}");
+        app.on_key(key('z'));
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Card);
+        let fx = app.on_key(key('z'));
+        assert!(
+            sent(&fx).iter().any(|m| matches!(m, ClientMsg::SetCardSize { card: c, size: Some(tasktrail_proto::TaskSize::L), .. } if *c == card)),
+            "M is the default, so z goes to L: {fx:?}"
+        );
+        app.on_key(key('b'));
+        assert!(matches!(&app.dialog, Some(Dialog::Input { purpose: InputPurpose::Buffer(c), .. }) if *c == card), "{:?}", app.dialog);
+        app.on_key(key('4'));
+        app.on_key(key('5'));
+        let fx = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(sent(&fx).iter().any(|m| matches!(m, ClientMsg::SetCardBuffer { minutes: Some(45), .. })), "{fx:?}");
+        app.on_key(key('b'));
+        app.on_key(key('x'));
+        let fx = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Send(ClientMsg::SetCardBuffer { .. }))), "not a number: {fx:?}");
     }
 
     #[test]

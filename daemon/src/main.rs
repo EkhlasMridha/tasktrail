@@ -32,6 +32,7 @@ mod devurl;
 mod shared;
 mod board_events;
 mod find;
+mod tasktime;
 
 use std::time::Duration;
 
