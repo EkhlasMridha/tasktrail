@@ -3160,6 +3160,31 @@ mod tests {
     }
 
     #[test]
+    fn a_card_sent_back_shows_its_round() {
+        // PLAN-29, 29.9: the tile says which review round the card is in.
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        p.move_card(&c.id, tasktrail_core::model::WIP, None, 0).unwrap();
+        p.cards.get_mut(&c.id).unwrap().review_rounds = 2;
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 170, 16);
+        assert!(s.contains("↻ round 2/3"), "{s}");
+    }
+
+    #[test]
     fn typed_instructions_wrap_at_the_box_edge() {
         let mut p = project_without_todo(ProjectMeta {
             id: "p".into(),

@@ -941,7 +941,7 @@ mod tests {
         select(&mut app, |r| matches!(r, RulesRow::Move { opt: MoveOpt::Start, .. }));
         let effects = press(&mut app, KeyCode::Char(' '));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
-        assert_eq!(rules.worker.moves, Some(Moves { next: true, back: vec![], on_arrival: Arrival::Wait }));
+        assert_eq!(rules.worker.moves, Some(Moves { next: true, back: vec![], on_arrival: Arrival::Wait, on_send_back: Arrival::Start }));
         select(&mut app, |r| matches!(r, RulesRow::Move { opt: MoveOpt::Back(b), .. } if b == "planning"));
         let effects = press(&mut app, KeyCode::Char(' '));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };

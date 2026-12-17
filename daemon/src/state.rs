@@ -167,7 +167,7 @@ pub struct Daemon {
     /// a new round for the Reviewer (PLAN.md, 23.1). Per card and role.
     pub(crate) followups: HashMap<(tasktrail_proto::CardId, tasktrail_core::model::AgentRole), String>,
     /// Text to type into a session once it is idle (a resumed agent takes no prompt).
-    pub(crate) pending_input: HashMap<SessionId, (String, u32)>,
+    pub(crate) pending_input: HashMap<SessionId, crate::review::PendingInput>,
     /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends.
     pub(crate) review_after_commit: HashSet<String>,
     /// Agents (per `project/card`) that start once the card's missing worktree folder is

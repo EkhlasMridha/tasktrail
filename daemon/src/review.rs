@@ -149,7 +149,15 @@ impl Daemon {
 
     /// Tells a running agent something: typed into its session once it is idle.
     pub(crate) fn queue_input(&mut self, session: &SessionId, text: String) {
-        self.pending_input.insert(session.clone(), (text, 0));
+        self.pending_input.insert(session.clone(), PendingInput { text, tries: 0, keep: false });
+        self.schedule_input(session);
+    }
+
+    /// As `queue_input`, for the agent's next step (the Reviewer's findings): never
+    /// dropped. If the session ends first, the text waits for the agent's next start, which
+    /// comes by itself (PLAN-29, 29.9).
+    pub(crate) fn queue_followup(&mut self, session: &SessionId, text: String) {
+        self.pending_input.insert(session.clone(), PendingInput { text, tries: 0, keep: true });
         self.schedule_input(session);
     }
 
@@ -163,13 +171,16 @@ impl Daemon {
     }
 
     pub(crate) fn deliver_input(&mut self, session: &SessionId) {
-        let Some((text, tries)) = self.pending_input.get(session).cloned() else { return };
+        let Some(p) = self.pending_input.get(session).cloned() else { return };
         let Some(s) = self.sessions.get(session).filter(|s| s.pty.is_some()) else {
             self.pending_input.remove(session);
+            if p.keep {
+                self.followup_after_exit(session, p.text);
+            }
             return;
         };
         if !matches!(s.info.status, AgentStatus::Idle | AgentStatus::Done) {
-            if tries + 1 >= INPUT_TRIES {
+            if give_up(&p) {
                 warn!(session, "the agent stayed busy: what TaskTrail had to tell it was dropped");
                 self.pending_input.remove(session);
                 if let Some(l) = self.agent_links.get(session).cloned() {
@@ -177,17 +188,46 @@ impl Daemon {
                 }
                 return;
             }
-            self.pending_input.insert(session.clone(), (text, tries + 1));
+            self.pending_input.insert(session.clone(), PendingInput { tries: p.tries + 1, ..p });
             self.schedule_input(session);
             return;
         }
         self.pending_input.remove(session);
         if let Some(pty) = self.sessions.get(session).and_then(|s| s.pty.as_ref()) {
-            let _ = pty.input.send(text.into_bytes());
+            let _ = pty.input.send(p.text.into_bytes());
             let _ = pty.input.send(b"\r".to_vec());
             info!(session, "typed the agent's next step into its session");
         }
     }
+
+    /// The agent's session ended before its next step could be typed in: the step waits
+    /// for its next start, which comes now while the card is still on its board.
+    fn followup_after_exit(&mut self, session: &SessionId, text: String) {
+        let Some(l) = self.agent_links.get(session).cloned() else { return };
+        self.followups.insert((l.card.clone(), l.role), text);
+        let home = self.projects.get(&l.project).and_then(|p| p.state.cards.get(&l.card)).map(|c| c.home_board.clone());
+        if home.as_deref() != Some(l.role.board()) || self.agent_session(&l.card, l.role).is_some() {
+            return;
+        }
+        info!(card = l.card, role = l.role.name(), "the session ended before its next step: it starts again with it");
+        timeline(&self.store.clone(), &l.project, &l.card, now(), "agent", &format!("the {} stopped before TaskTrail could give it its next step: it starts again with it", l.role.name()));
+        let board = l.role.board().to_string();
+        self.arrive(&l.project, &l.card, &board, None, true);
+    }
+}
+
+/// Text waiting to be typed into an agent's session.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingInput {
+    pub(crate) text: String,
+    pub(crate) tries: u32,
+    /// The agent's next step: never dropped.
+    pub(crate) keep: bool,
+}
+
+/// A plain text is dropped after `INPUT_TRIES`; the next step is kept.
+fn give_up(p: &PendingInput) -> bool {
+    !p.keep && p.tries + 1 >= INPUT_TRIES
 }
 
 #[cfg(test)]
@@ -201,5 +241,14 @@ mod tests {
         assert!(!w.contains('\n') && w.contains("C:/data/cards/TT-1/findings.md") && w.contains("round 2 of 3") && w.contains("tasktrail agent done"), "{w}");
         let r = next_round_prompt(dir, 2);
         assert!(!r.contains('\n') && r.contains("C:/data/cards/TT-1/review.md") && r.contains("round 2"), "{r}");
+    }
+
+    #[test]
+    fn the_next_step_is_never_dropped() {
+        // A busy Worker gets the findings later (S5), a plain text goes after 30 tries.
+        let plain = PendingInput { text: "x".into(), tries: INPUT_TRIES - 1, keep: false };
+        assert!(give_up(&plain));
+        let next = PendingInput { tries: 10_000, keep: true, ..plain };
+        assert!(!give_up(&next));
     }
 }

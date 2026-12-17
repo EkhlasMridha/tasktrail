@@ -388,6 +388,8 @@ impl Daemon {
         store.save_card(project, &meta)?;
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         if story.is_some() {
+            // A new story: the review rounds start again (PLAN-29, 29.9).
+            self.reset_rounds(project, card);
             self.recheck_prompt(project, card);
         }
         Ok(())

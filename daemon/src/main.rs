@@ -27,6 +27,7 @@ mod gitwatch;
 mod checks;
 mod queue;
 mod review;
+mod sendback;
 mod shared;
 mod board_events;
 

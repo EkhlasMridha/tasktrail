@@ -146,6 +146,11 @@ pub struct Moves {
     pub back: Vec<String>,
     #[serde(default)]
     pub on_arrival: Arrival,
+    /// When an agent sends a card back here (the Reviewer to Work in Progress): "start"
+    /// (the default) starts this board's agent with the findings, whatever `on_arrival`
+    /// says; "wait" waits for `c` (PLAN-29, 29.9).
+    #[serde(default = "Arrival::start", skip_serializing_if = "Arrival::is_start")]
+    pub on_send_back: Arrival,
 }
 
 /// What a board does when a card arrives on it.
@@ -160,6 +165,14 @@ pub enum Arrival {
 }
 
 impl Arrival {
+    fn start() -> Arrival {
+        Arrival::Start
+    }
+
+    fn is_start(&self) -> bool {
+        *self == Arrival::Start
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Arrival::Start => "start",
@@ -173,9 +186,9 @@ impl Moves {
     /// in Progress; Planning waits for the user, the other boards start their agent.
     pub fn default_for(role: RulesRole) -> Moves {
         match role {
-            RulesRole::Planner => Moves { next: true, back: vec![], on_arrival: Arrival::Wait },
-            RulesRole::Worker => Moves { next: true, back: vec![], on_arrival: Arrival::Start },
-            RulesRole::Reviewer | RulesRole::Custom(_) => Moves { next: true, back: vec!["wip".into()], on_arrival: Arrival::Start },
+            RulesRole::Planner => Moves { next: true, back: vec![], on_arrival: Arrival::Wait, on_send_back: Arrival::Start },
+            RulesRole::Worker => Moves { next: true, back: vec![], on_arrival: Arrival::Start, on_send_back: Arrival::Start },
+            RulesRole::Reviewer | RulesRole::Custom(_) => Moves { next: true, back: vec!["wip".into()], on_arrival: Arrival::Start, on_send_back: Arrival::Start },
         }
     }
 
@@ -1395,7 +1408,9 @@ const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, sections 23 and
 # Moves (optional, one section per agent, e.g. [worker.moves]): what the agent does with its
 # card. next = true lets `tasktrail agent done` move it on to the next board; back lists the
 # earlier boards ("planning", "wip", "review") `tasktrail agent send-back` may use;
-# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c.
+# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c;
+# on_send_back = "wait" makes a card sent back to the board wait for c too (by default the
+# agent there starts again by itself with the findings, up to the review rounds).
 # Without a section: next = true, no back, Planning waits and the other boards start.
 #
 # This file is for all projects; a project can have its own rules.toml (Settings → Rules →
@@ -1523,7 +1538,7 @@ mod tests {
     #[test]
     fn moves_come_from_the_project_then_the_global_file_then_the_defaults() {
         let global = RulesFile::defaults();
-        assert_eq!(global.planner.moves(RulesRole::Planner), Moves { next: true, back: vec![], on_arrival: Arrival::Wait });
+        assert_eq!(global.planner.moves(RulesRole::Planner), Moves { next: true, back: vec![], on_arrival: Arrival::Wait, on_send_back: Arrival::Start });
         assert_eq!(global.worker.moves(RulesRole::Worker).on_arrival, Arrival::Start);
         // An older file with no moves: the defaults.
         let old = parse("[worker]\njob = \"x\"\n").unwrap();
@@ -1538,7 +1553,7 @@ mod tests {
         assert_eq!(parse(&global.to_toml().unwrap()).unwrap(), global);
         assert!(parse("[planner.moves]\nnxt = true\n").is_err(), "a misspelled key is an error, not ignored");
         let mut bad = global.clone();
-        bad.worker.moves = Some(Moves { next: true, back: vec![" ".into()], on_arrival: Arrival::Start });
+        bad.worker.moves = Some(Moves { next: true, back: vec![" ".into()], on_arrival: Arrival::Start, on_send_back: Arrival::Start });
         assert!(!bad.problems().is_empty());
     }
 

@@ -116,6 +116,7 @@ impl ProjectState {
             cloned_from: None,
             has_story: false,
             target: None,
+            ..Default::default()
         };
         self.boards[i].card_ids.push(id.clone());
         self.cards.insert(id, card.clone());

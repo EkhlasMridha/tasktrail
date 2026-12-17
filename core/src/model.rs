@@ -168,9 +168,10 @@ impl Board {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CardStage {
+    #[default]
     Planning,
     WorkInProgress,
     Merged,
@@ -191,7 +192,7 @@ impl CardStage {
 
 /// What every board view needs about a card. The story, plan and timeline are read only
 /// when the card is opened (PLAN.md, section 2: load lazily).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardMeta {
     /// Always the local id: `TT-XXXXXX` (or `NV-XXXXXX` with the VivaOS adapter).
     pub id: CardId,
@@ -280,6 +281,18 @@ pub struct CardMeta {
     /// ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// More review rounds the user allowed by hand, at a stop (PLAN-29, 29.9): the cap is
+    /// the setting plus these. Cleared with `review_rounds`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub extra_rounds: u32,
+    /// The card waits at one of the send-back brakes (the round cap, the same findings
+    /// twice, nothing changed): `c` on the Worker starts one more round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub brake: bool,
+    /// The task branch's HEAD when the card was last sent back to the Worker: a "done"
+    /// with the same HEAD and a clean worktree changed nothing (PLAN-29, 29.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_back_head: Option<String>,
 }
 
 fn is_zero_u32(n: &u32) -> bool {

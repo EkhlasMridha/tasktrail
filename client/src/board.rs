@@ -128,6 +128,8 @@ pub struct CardRow {
     pub queued: Option<u32>,
     /// Why it waits for the user where it is (an agent asked, or may not move it on).
     pub waits: Option<String>,
+    /// Sent back by the Reviewer: this round, of at most that many (PLAN-29, 29.9).
+    pub round: Option<(u32, u32)>,
 }
 
 impl ColumnKind {
@@ -218,6 +220,7 @@ impl ProjectModel {
                         priority: c.priority,
                         queued: None,
                         waits: c.waits.clone(),
+                        round: (c.review_rounds > 0).then(|| (c.review_rounds, self.meta.settings.review_rounds + c.extra_rounds)),
                     })
                     .collect();
                 Column {

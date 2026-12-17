@@ -61,6 +61,8 @@ impl Daemon {
     pub(crate) fn on_agent_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::StartAgent { project, card, role, cols, rows } => {
+                // At a send-back brake, `c` on the Worker is one more round (PLAN-29, 29.9).
+                self.one_more_round(&project, &card, role);
                 // The user asked for this agent: the card goes to its board first (PLAN.md 27).
                 let started = self.bring_to_board(&project, &card, role).and_then(|()| self.start_agent(&project, &card, role, cols, rows, false));
                 started.map(|started| match started {
@@ -724,6 +726,17 @@ impl Daemon {
     /// still on Work in Progress, so a failure goes back to the Worker there; when they
     /// pass, the card moves on (`worker_moves_on`).
     pub(crate) fn worker_done(&mut self, link: &AgentLink) {
+        // After a send-back: a "done" that changed nothing waits for the user (PLAN-29, 29.9).
+        let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).cloned();
+        if let Some((c, head)) = card.as_ref().and_then(|c| c.sent_back_head.clone().map(|h| (c, h))) {
+            let now_state = c.workspace.as_ref().and_then(|w| crate::sendback::worktree_state(std::path::Path::new(&w.worktree)));
+            self.edit_card(&link.project, &link.card, |c| c.sent_back_head.take().is_some());
+            if crate::sendback::nothing_changed(&head, now_state.as_ref().map(|(h, clean)| (h.as_str(), *clean))) {
+                let session = self.agent_session_of(link);
+                self.brake(session.as_ref(), &link.project, &link.card, c.review_rounds, "the Worker changed nothing for the Reviewer's findings");
+                return;
+            }
+        }
         timeline(&self.store.clone(), &link.project, &link.card, now(), "agent", "the Worker is done: the checks run");
         if let Err(e) = self.run_checks(None, &link.project, &link.card, true) {
             warn!(card = link.card, "no checks: {e:#}");
@@ -1040,6 +1053,8 @@ impl Daemon {
             bail!("the {} is working on {}: stop it first (c, then x), then plan again", role.name(), c.code());
         }
         self.replans.insert((project.to_string(), card.to_string()));
+        // A new plan: the review rounds start again (PLAN-29, 29.9).
+        self.reset_rounds(project, card);
         Ok(())
     }
 }
