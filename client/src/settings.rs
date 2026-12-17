@@ -89,6 +89,7 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     adv("Resolver model · Claude", "/models/resolver", Kind::Text, "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced"),
     f("Data folder", "/data_folder", Kind::OptText, "where TaskTrail keeps projects, tasks, plans and agent sessions: any full path, on any drive, e.g. D:\\tasktrail-data. The data is copied there when TaskTrail restarts (close every window, or run `tasktrail daemon stop`); the old folder is left as it was"),
+    f("Copy on select", "/copy_on_select", Kind::Bool, "in the task view, a mouse selection is copied when you let go (off: right-click, y, Enter or Ctrl+C copies it)"),
     f("Notify: needs you", "/notifications/needs_you", Kind::Bool, "a Windows notification when an agent asks you something"),
     f("Notify: finished", "/notifications/finished", Kind::Bool, "when the Worker is done (with the checks' result)"),
     f("Notify: problems", "/notifications/problems", Kind::Bool, "when an agent fails or goes quiet, or the checks fail"),

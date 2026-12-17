@@ -7,6 +7,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use ratatui::Frame;
+use tasktrail_client::select;
 use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP};
 use tasktrail_client::board::{Column, ColumnKind};
 use tasktrail_client::columns::{AddColumnForm, ColumnType};
@@ -17,6 +18,7 @@ use tasktrail_proto::{AgentRole, Placement, PlacementState};
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 use crate::hits::Hits;
+use crate::textview;
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
 const MIN_COLUMN: u16 = 24;
@@ -61,7 +63,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> Hits {
         match app.screen {
             Screen::Sessions => draw_sessions(frame, app, main, &mut hits),
             Screen::Settings => draw_settings(frame, app, main, &mut hits),
-            Screen::Card => draw_card(frame, app, main),
+            Screen::Card => draw_card(frame, app, main, &mut hits),
             Screen::Resolver => crate::resolve_ui::draw_resolver(frame, app, main, &mut hits),
             Screen::Board => match &app.project {
                 ProjectStatus::Open(_) => draw_board(frame, app, main, &mut hits),
@@ -545,7 +547,7 @@ fn draw_missing(frame: &mut Frame, reason: &str, repo_root: Option<&str>, area: 
 
 // --- card detail -----------------------------------------------------------------------
 
-fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let Some(view) = &app.card else { return };
     let Some(card) = app.model().and_then(|m| m.cards.get(&view.id)) else { return };
     let board = app.model().and_then(|m| m.boards.iter().find(|b| b.id == card.home_board));
@@ -589,11 +591,15 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
         frame.render_widget(Paragraph::new(time).wrap(Wrap { trim: false }), inner);
     }
     lines.extend([Line::raw(""), Line::styled(" Story", heading)]);
+    // Which lines are the story's and the plan's, for Ctrl+A and Y (29.4).
+    let story_from = lines.len();
     match &view.story {
         None => lines.push(Line::styled(" loading…", Style::default().fg(DIM))),
         Some(s) if s.trim().is_empty() => lines.push(Line::styled(" (none: press e to write one)", Style::default().fg(DIM))),
         Some(s) => lines.extend(crate::markdown::render(s, " ")),
     }
+    let story_lines = story_from..lines.len();
+    let mut plan_lines = 0..0;
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Workspace", heading));
     match &card.workspace {
@@ -872,7 +878,9 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(plan) = &view.plan {
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Plan", heading));
+        let from = lines.len();
         lines.extend(crate::markdown::render(plan, " "));
+        plan_lines = from..lines.len();
     }
     if !view.timeline.is_empty() {
         lines.push(Line::raw(""));
@@ -888,8 +896,26 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(spans));
         }
     }
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((view.scroll, 0));
-    frame.render_widget(p, area);
+    // The view wraps its own rows, so a selection knows what each screen row holds (29.4).
+    let part = |i: usize| {
+        if story_lines.contains(&i) {
+            select::Part::Story
+        } else if plan_lines.contains(&i) {
+            select::Part::Plan
+        } else {
+            select::Part::Other
+        }
+    };
+    let wrapped = textview::wrap(lines, area.width, part);
+    let rows: Vec<select::TextRow> = wrapped.iter().map(|(_, r)| r.clone()).collect();
+    let shown: Vec<Line> = wrapped.into_iter().skip(view.scroll as usize).take(area.height as usize).map(|(l, _)| l).collect();
+    frame.render_widget(Paragraph::new(shown), area);
+    if let Some(sel) = &app.select {
+        textview::paint_selection(frame.buffer_mut(), area, &rows, view.scroll as usize, sel);
+    }
+    hits.add(area, Target::Text { row: 0, col: 0 });
+    *app.text_rows.borrow_mut() = rows;
+    app.text_height.set(area.height);
 }
 
 /// The time panel's lines: a heading with its keys, then label and value rows.
@@ -2825,6 +2851,58 @@ mod tests {
         let (x, y) = find(&narrow, "Time  z size · b buffer");
         assert!(x < 3 && y < find(&narrow, "Story").1, "the panel is above the story: {x},{y}\n{narrow}");
         assert!(narrow.contains("L · by you") && narrow.contains("To log"), "{narrow}");
+    }
+
+    #[test]
+    fn a_selection_in_the_task_view_is_drawn_reversed_and_copied_as_shown() {
+        // PLAN-29, 29.4: a drag in the text selects; the copy has no indent and joins wraps.
+        let mut p = project_without_todo(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_key(Key::plain(KeyCode::Home));
+        for _ in 0..4 {
+            app.on_key(Key::plain(KeyCode::Left));
+        }
+        app.on_key(Key::plain(KeyCode::Enter));
+        let story = "As a shop owner I want the orders as a CSV file so that I can open them in a sheet.";
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: story.into(), plan: None, timeline: vec![] });
+        let s = screen(&app, 80, 30);
+        let (x, y) = find(&s, "As a shop owner");
+        let main = main_area(Rect::new(0, 0, 80, 30));
+        // The time panel is at the top at 80 columns, so find the story's row in the text.
+        let row = (y - main.y) as i16;
+        use tasktrail_client::mouse::{Mouse, MouseKind, Target};
+        app.on_mouse(Mouse::click(Target::Text { row, col: x }));
+        app.on_mouse(Mouse::new(MouseKind::Drag, Target::Text { row: row + 1, col: 5 }));
+        let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        term.draw(|f| {
+            draw(f, &app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED), "the start is selected");
+        assert!(buf[(2, y + 1)].modifier.contains(Modifier::REVERSED), "and the wrapped row");
+        assert!(!buf[(x, y + 2)].modifier.contains(Modifier::REVERSED), "not past the end");
+        let fx = app.on_key(Key::plain(KeyCode::Char('y')));
+        let copied = fx.iter().find_map(|e| if let tasktrail_client::app::Effect::Copy(t) = e { Some(t.clone()) } else { None }).unwrap();
+        assert!(story.starts_with(&copied) && copied.len() > 70 && !copied.contains('\n'), "{copied:?}");
+        // Y copies the story's Markdown.
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        let fx = app.on_key(Key::plain(KeyCode::Char('Y')));
+        assert!(fx.iter().any(|e| matches!(e, tasktrail_client::app::Effect::Copy(t) if t == story)), "{fx:?}");
     }
 
     #[test]

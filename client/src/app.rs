@@ -27,6 +27,7 @@ mod work_dialog;
 mod history;
 mod projects;
 mod mouse;
+mod text_select;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
 use crate::columns::{ColumnChoice, ColumnResult};
@@ -40,6 +41,9 @@ use crate::text::{TextArea, TextInput};
 pub enum Effect {
     Send(ClientMsg),
     Quit,
+    /// Put this text on the clipboard (29.4): the front end writes OSC 52 and the
+    /// system clipboard.
+    Copy(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -298,6 +302,14 @@ pub struct App {
     pub attached: Option<SessionId>,
     /// How far the help can scroll, as the last drawing found (it wraps to the width).
     pub help_max: std::cell::Cell<u16>,
+    /// The task view's rows as the last drawing wrapped them, and the text area's height,
+    /// so a selection copies what was drawn (29.4).
+    pub text_rows: std::cell::RefCell<Vec<crate::select::TextRow>>,
+    pub text_height: std::cell::Cell<u16>,
+    /// The task view's selection, or its cursor after `s`.
+    pub select: Option<crate::select::TextSelect>,
+    /// A drag that started in the task view's text is going on.
+    pub text_drag: bool,
     /// The line each help section starts on, as the last drawing found (Tab jumps).
     pub help_groups: std::cell::RefCell<Vec<u16>>,
     /// The screen the live window was opened from: leaving it (Ctrl+]) goes back there.
@@ -958,6 +970,7 @@ impl App {
     fn open_card(&mut self) -> Vec<Effect> {
         let (Some(card), Some(project)) = (self.selected_card(), self.project_id()) else { return vec![] };
         self.card = Some(CardView { id: card.clone(), ..CardView::default() });
+        self.select = None;
         self.screen = Screen::Card;
         vec![Effect::Send(ClientMsg::GetCard { project, card })]
     }
@@ -972,6 +985,7 @@ impl App {
         self.focus = Some(card.clone());
         self.fix_selection();
         self.card = Some(CardView { id: card.clone(), ..CardView::default() });
+        self.select = None;
         self.screen = Screen::Card;
         vec![Effect::Send(ClientMsg::GetCard { project, card })]
     }
@@ -1047,6 +1061,9 @@ impl App {
     }
 
     fn on_key_card(&mut self, key: Key) -> Vec<Effect> {
+        if let Some(out) = self.on_key_select(key) {
+            return out;
+        }
         if let Some(out) = self.on_key_card_action(key) {
             return out;
         }
@@ -1659,7 +1676,9 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
-            Screen::Card => "c agent · p prompt · e edit · m move · z size · b buffer · v editor · r run app · ? all keys · Esc back",
+            Screen::Card if self.select.is_some_and(|s| s.keys) => "arrows move · Shift+arrows or v select · w b words · 0 $ line · y copy · Y Markdown · Ctrl+A story · Esc stop",
+            Screen::Card if self.select.is_some() => "y Enter or right-click copy · Shift+arrows grow · Esc clear",
+            Screen::Card => "c agent · p prompt · e edit · m move · s select · z size · b buffer · v editor · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project | Tab::Global if self.settings.advanced => "←→ tab · ↑↓ field · Enter change · a show fewer settings · Esc back",
                 Tab::Project | Tab::Global => "←→ tab · ↑↓ field · Enter change · a show all settings · Esc back",
@@ -1727,6 +1746,8 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
         ("!", "the task's priority: normal → high (▲) → low (▼); a high one is first in the queue"),
         ("V", "run the project's checks now (they also run when the Worker is done)"),
+        ("s  (task view)", "select text with the keys: arrows move, Shift+arrows or v select, w/b words, 0/$ line start and end; y, Enter or Ctrl+C copies, Y copies the story's or plan's Markdown, Ctrl+A selects the story (or the plan), Esc stops"),
+        ("drag  (task view)", "select text with the mouse (double-click a word, triple-click a line; past the edge it scrolls); right-click, y, Enter or Ctrl+C copies. Settings: Copy on select copies when you let go"),
         ("z  (task view)", "the task's size: S → M → L → XL; yours, so agents leave it alone"),
         ("b  (task view)", "the task's buffer in minutes (empty: from the size's table in Settings, worklog.buffer)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),

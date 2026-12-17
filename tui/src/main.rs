@@ -1,6 +1,7 @@
 //! `tasktrail`: the Ratatui front end and the small commands around it (PLAN.md, Step 9).
 
 mod bench;
+mod clipboard;
 mod config;
 mod find;
 mod hits;
@@ -8,6 +9,7 @@ mod input;
 mod markdown;
 mod project;
 mod tasks;
+mod textview;
 mod resolve_ui;
 mod tools;
 mod agent_panel;

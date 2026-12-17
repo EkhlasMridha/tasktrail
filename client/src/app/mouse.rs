@@ -25,7 +25,12 @@ impl App {
         if self.attached.is_some() {
             return self.on_mouse_attached(m);
         }
+        // The task view's text selects like a terminal (29.4).
+        if let Some(out) = self.on_text_mouse(&m) {
+            return out;
+        }
         match m.kind {
+            MouseKind::RightDown => vec![],
             MouseKind::ScrollUp | MouseKind::ScrollDown => self.on_wheel(m.target, m.kind == MouseKind::ScrollUp),
             MouseKind::Down => self.on_press(m.target, m.double),
             MouseKind::Drag => {
@@ -163,7 +168,7 @@ impl App {
                     v.r.focus = pane;
                 }
             }
-            Target::Terminal { .. } => {}
+            Target::Terminal { .. } | Target::Text { .. } => {}
         }
         vec![]
     }

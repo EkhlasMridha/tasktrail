@@ -6,6 +6,8 @@ use crossterm::event::{KeyCode as CtCode, KeyEvent, KeyEventKind, KeyModifiers, 
 use tasktrail_client::keys::{Key, KeyCode, Mods};
 use tasktrail_client::mouse::{Mouse, MouseKind, Target};
 
+use ratatui::layout::Rect;
+
 use crate::hits::Hits;
 
 pub fn key(ev: KeyEvent) -> Option<Key> {
@@ -46,8 +48,10 @@ pub fn key(ev: KeyEvent) -> Option<Key> {
 /// tells double clicks apart.
 #[derive(Debug, Default)]
 pub struct Clicks {
-    /// The last press: where and when.
-    last: Option<(u16, u16, Instant)>,
+    /// The last press: where, when, and how many came in a row (1 to 3).
+    last: Option<(u16, u16, Instant, u8)>,
+    /// The task view's text area, while a drag that started in it goes on (29.4).
+    text_drag: Option<Rect>,
 }
 
 /// Two presses on the same cell this close together are a double click.
@@ -57,6 +61,7 @@ impl Clicks {
     pub fn mouse(&mut self, ev: MouseEvent, hits: &Hits, now: Instant) -> Option<Mouse> {
         let kind = match ev.kind {
             MouseEventKind::Down(MouseButton::Left) => MouseKind::Down,
+            MouseEventKind::Down(MouseButton::Right) => MouseKind::RightDown,
             MouseEventKind::Drag(MouseButton::Left) => MouseKind::Drag,
             MouseEventKind::Up(MouseButton::Left) => MouseKind::Up,
             MouseEventKind::ScrollUp => MouseKind::ScrollUp,
@@ -64,19 +69,36 @@ impl Clicks {
             _ => return None,
         };
         let (x, y) = (ev.column, ev.row);
+        // A drag that started in the text keeps going past its edges, so it can scroll.
+        if let (Some(rect), MouseKind::Drag | MouseKind::Up) = (self.text_drag, kind) {
+            if kind == MouseKind::Up {
+                self.text_drag = None;
+            }
+            let row = (i32::from(y) - i32::from(rect.y)).clamp(-1, i32::from(rect.height)) as i16;
+            let col = x.saturating_sub(rect.x).min(rect.width.saturating_sub(1));
+            return Some(Mouse::new(kind, Target::Text { row, col }));
+        }
         let (rect, target) = hits.at(x, y)?;
-        // The live window wants the cell under the pointer.
+        // The live window wants the cell under the pointer; so does the task view's text.
         let target = match target {
             Target::Terminal { .. } => Target::Terminal { col: x - rect.x, row: y - rect.y },
+            Target::Text { .. } => Target::Text { row: (y - rect.y) as i16, col: x - rect.x },
             t => t,
         };
-        let mut double = false;
+        let (mut double, mut triple) = (false, false);
         if kind == MouseKind::Down {
-            double = self.last.is_some_and(|(lx, ly, at)| (lx, ly) == (x, y) && now.duration_since(at) <= DOUBLE_CLICK);
-            // A third press starts over rather than making another double click.
-            self.last = if double { None } else { Some((x, y, now)) };
+            let count = match self.last {
+                Some((lx, ly, at, n)) if (lx, ly) == (x, y) && now.duration_since(at) <= DOUBLE_CLICK && n < 3 => n + 1,
+                _ => 1,
+            };
+            double = count == 2;
+            // A third press is a triple click in the task view's text; elsewhere it starts
+            // over rather than making another double click.
+            triple = count == 3 && matches!(target, Target::Text { .. });
+            self.last = if count == 3 || (count == 2 && !matches!(target, Target::Text { .. })) { None } else { Some((x, y, now, count)) };
+            self.text_drag = matches!(target, Target::Text { .. }).then_some(rect);
         }
-        Some(Mouse { kind, target, double })
+        Some(Mouse { kind, target, double, triple })
     }
 }
 

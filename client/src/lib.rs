@@ -9,6 +9,7 @@ pub mod columns;
 pub mod conn;
 pub mod keys;
 pub mod mouse;
+pub mod select;
 pub mod settings;
 pub mod term;
 pub mod text;

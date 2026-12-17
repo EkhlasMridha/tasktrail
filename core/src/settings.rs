@@ -434,6 +434,9 @@ pub struct GlobalSettings {
     /// the settings (they live in that folder): the daemon fills it in from, and saves it
     /// to, `data-folder.json` next to the binaries (`paths::choose_data_dir`).
     pub data_folder: Option<String>,
+    /// The task view copies a mouse selection as soon as the drag ends, as most Linux
+    /// terminals do (PLAN-29, 29.4). Off: right-click, `y`, Enter or Ctrl+C copies.
+    pub copy_on_select: bool,
 }
 
 /// Background git updates: how often TaskTrail fetches while a window is open.
@@ -606,6 +609,7 @@ impl Default for GlobalSettings {
             agents: AgentLimits::default(),
             git: GitSettings::default(),
             data_folder: None,
+            copy_on_select: false,
         }
     }
 }

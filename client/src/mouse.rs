@@ -17,6 +17,8 @@ pub enum MouseKind {
     Up,
     ScrollUp,
     ScrollDown,
+    /// The right button went down (copies a selection in the task view, 29.4).
+    RightDown,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,11 +27,13 @@ pub struct Mouse {
     pub target: Target,
     /// The second press of a double click.
     pub double: bool,
+    /// The third press of a triple click.
+    pub triple: bool,
 }
 
 impl Mouse {
     pub fn new(kind: MouseKind, target: Target) -> Self {
-        Mouse { kind, target, double: false }
+        Mouse { kind, target, double: false, triple: false }
     }
 
     pub fn click(target: Target) -> Self {
@@ -37,7 +41,11 @@ impl Mouse {
     }
 
     pub fn double_click(target: Target) -> Self {
-        Mouse { kind: MouseKind::Down, target, double: true }
+        Mouse { kind: MouseKind::Down, target, double: true, triple: false }
+    }
+
+    pub fn triple_click(target: Target) -> Self {
+        Mouse { kind: MouseKind::Down, target, double: false, triple: true }
     }
 }
 
@@ -78,6 +86,9 @@ pub enum Target {
     ResolverPane(Pane),
     /// The live agent window, at this cell.
     Terminal { col: u16, row: u16 },
+    /// The task view's text, at this row and column of the text area. While a drag that
+    /// started in the text goes on, `row` can be above (-1) or below the area: it scrolls.
+    Text { row: i16, col: u16 },
 }
 
 /// The keys a hint chip's label stands for, with where each is in the label (char
@@ -159,6 +170,7 @@ pub fn terminal_mouse(kind: MouseKind, col: u16, row: u16, modes: TermModes) -> 
         MouseKind::Down | MouseKind::ScrollUp | MouseKind::ScrollDown => modes.mouse != MouseMode::Off,
         MouseKind::Up => matches!(modes.mouse, MouseMode::PressRelease | MouseMode::Drag | MouseMode::Motion),
         MouseKind::Drag => matches!(modes.mouse, MouseMode::Drag | MouseMode::Motion),
+        MouseKind::RightDown => false,
     };
     if !wanted {
         return None;
@@ -170,6 +182,7 @@ pub fn terminal_mouse(kind: MouseKind, col: u16, row: u16, modes: TermModes) -> 
         MouseKind::Up => 3,
         MouseKind::ScrollUp => 64,
         MouseKind::ScrollDown => 65,
+        MouseKind::RightDown => 2,
     };
     let (x, y) = (col + 1, row + 1);
     if modes.sgr_mouse {
