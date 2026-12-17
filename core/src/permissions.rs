@@ -58,11 +58,11 @@ impl WriteLevel {
 
     pub fn label(self, role: AgentRole) -> &'static str {
         match (self, role) {
-            (WriteLevel::Notes, AgentRole::Planner) => "its plan only",
-            (WriteLevel::Notes, AgentRole::Reviewer) => "its review only",
-            (WriteLevel::Notes, _) => "nothing (the temp folder only)",
-            (WriteLevel::Worktree, _) => "its worktree",
-            (WriteLevel::Anywhere, _) => "anywhere",
+            (WriteLevel::Notes, AgentRole::Planner) => "only its plan",
+            (WriteLevel::Notes, AgentRole::Reviewer) => "only its review",
+            (WriteLevel::Notes, _) => "no files (notes in temp only)",
+            (WriteLevel::Worktree, _) => "its task's worktree",
+            (WriteLevel::Anywhere, _) => "any folder",
         }
     }
 }
@@ -73,7 +73,7 @@ impl ReadLevel {
     pub fn label(self) -> &'static str {
         match self {
             ReadLevel::Project => "the project only",
-            ReadLevel::Anywhere => "anywhere",
+            ReadLevel::Anywhere => "any folder",
         }
     }
 }
@@ -83,9 +83,9 @@ impl ShellLevel {
 
     pub fn label(self) -> &'static str {
         match self {
-            ShellLevel::Read => "read-only",
-            ShellLevel::Test => "read + tests and builds",
-            ShellLevel::Any => "any",
+            ShellLevel::Read => "only commands that read",
+            ShellLevel::Test => "reading, tests, lint and builds",
+            ShellLevel::Any => "any command",
         }
     }
 }
@@ -95,10 +95,10 @@ impl GitLevel {
 
     pub fn label(self) -> &'static str {
         match self {
-            GitLevel::Read => "read-only",
-            GitLevel::Commit => "commit",
-            GitLevel::Merge => "commit + merge and rebase",
-            GitLevel::Any => "any (never push)",
+            GitLevel::Read => "only look",
+            GitLevel::Commit => "look and commit",
+            GitLevel::Merge => "commit, merge and rebase",
+            GitLevel::Any => "do anything except push",
         }
     }
 }
@@ -349,6 +349,71 @@ fn web_rule(role: AgentRole, allowed: bool) -> Option<Rule> {
     (!allowed).then(|| rule("no web", RuleKind::Tool, strings(WEB_TOOLS), vec![], format!("You are the {who}: no web access here; work from the code and the card.")))
 }
 
+/// The agent's permissions in one plain sentence, for the rules screen (PLAN-29, 29.6):
+/// "The Worker can change its worktree, run reading, test and build commands, commit, read
+/// the project only; no secret files, no web."
+pub fn summary(role: AgentRole, p: &Resolved) -> String {
+    let write = match (p.write, role) {
+        (WriteLevel::Notes, AgentRole::Planner) => "change only its plan".to_string(),
+        (WriteLevel::Notes, AgentRole::Reviewer) => "change only its review".to_string(),
+        (WriteLevel::Notes, _) => "change no files".to_string(),
+        (WriteLevel::Worktree, _) => "change its worktree".to_string(),
+        (WriteLevel::Anywhere, _) => "change files anywhere".to_string(),
+    };
+    let shell = match p.shell {
+        ShellLevel::Read => "run only commands that read",
+        ShellLevel::Test => "run reading, test and build commands",
+        ShellLevel::Any => "run any command",
+    };
+    let git = match p.git {
+        GitLevel::Read => "only look at git",
+        GitLevel::Commit => "commit",
+        GitLevel::Merge => "commit, merge and rebase",
+        GitLevel::Any => "use git for anything but pushing",
+    };
+    let read = match p.read {
+        ReadLevel::Project => "read the project only",
+        ReadLevel::Anywhere => "read any folder",
+    };
+    let mut no = vec![];
+    if !p.secrets {
+        no.push("no secret files");
+    }
+    if !p.web {
+        no.push("no web");
+    }
+    let tail = if no.is_empty() { String::new() } else { format!("; {}", no.join(", ")) };
+    format!("The {} can {write}, {shell}, {git}, {read}{tail}.", role.name())
+}
+
+/// The choice on the rules screen a generated rule comes from, with its value, for the
+/// "Stopped by" notices: `the Git choice (only look)`. `None` for a rule written by hand.
+pub fn choice_of(rule: &str) -> Option<&'static str> {
+    Some(match rule {
+        "plan only" => "the Files choice (only its plan)",
+        "review only" => "the Files choice (only its review)",
+        "no changes" => "the Files choice (no files)",
+        "stay in the worktree" => "the Files choice (its task's worktree)",
+        "read-only commands" => "the Commands choice (only commands that read)",
+        "read and test commands" => "the Commands choice (reading, tests, lint and builds)",
+        "read-only git" => "the Git choice (only look)",
+        "no pushing or merging" => "the Git choice (look and commit)",
+        "no pushing" => "the Git choice (commit, merge and rebase)",
+        "the project only" => "the Reading choice (the project only)",
+        "no secret files" => "the Secret files choice (off)",
+        "no web" => "the Web choice (off)",
+        _ => return None,
+    })
+}
+
+/// How a "Stopped by" notice names the rule: by its choice when it comes from one.
+pub fn stopped_by(rule: &str) -> String {
+    match choice_of(rule) {
+        Some(c) => c.to_string(),
+        None => format!("\"{rule}\""),
+    }
+}
+
 /// The rules the choices make, in a fixed order: write, commands, git, read, secrets, web.
 pub fn generated(role: AgentRole, p: &Resolved) -> Vec<Rule> {
     [
@@ -422,6 +487,32 @@ mod tests {
         assert_eq!(stops("git merge main").as_deref(), Some("no pushing or merging"));
         assert_eq!(stops("write /ws/task/src/a.rs"), None);
         assert_eq!(stops("write /ws/repo/src/a.rs").as_deref(), Some("stay in the worktree"));
+    }
+
+    #[test]
+    fn the_summary_reads_as_a_sentence() {
+        let p = Resolved { write: WriteLevel::Worktree, read: ReadLevel::Project, secrets: false, shell: ShellLevel::Test, git: GitLevel::Commit, web: false };
+        assert_eq!(summary(AgentRole::Worker, &p), "The Worker can change its worktree, run reading, test and build commands, commit, read the project only; no secret files, no web.");
+        let all = Resolved { write: WriteLevel::Anywhere, read: ReadLevel::Anywhere, secrets: true, shell: ShellLevel::Any, git: GitLevel::Any, web: true };
+        assert_eq!(summary(AgentRole::custom("QA"), &all), "The QA can change files anywhere, run any command, use git for anything but pushing, read any folder.");
+    }
+
+    #[test]
+    fn every_generated_rule_names_its_choice() {
+        for role in [AgentRole::Planner, AgentRole::Worker, AgentRole::Reviewer, AgentRole::custom("Security")] {
+            for write in WriteLevel::ALL {
+                for shell in ShellLevel::ALL {
+                    for git in GitLevel::ALL {
+                        let p = Resolved { write, read: ReadLevel::Project, secrets: false, shell, git, web: false };
+                        for r in generated(role, &p) {
+                            assert!(choice_of(&r.name).is_some(), "{}", r.name);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(stopped_by("read-only git"), "the Git choice (only look)");
+        assert_eq!(stopped_by("my rule"), "\"my rule\"");
     }
 
     #[test]

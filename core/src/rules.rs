@@ -679,7 +679,8 @@ impl Block {
             _ => self.subject.clone(),
         };
         let what: String = what.chars().take(100).collect();
-        format!("{what} (rule \"{}\")", self.rule)
+        // The choice it comes from, so the user knows where to change it (PLAN-29, 29.6).
+        format!("{what}, by {}", crate::permissions::stopped_by(&self.rule))
     }
 }
 

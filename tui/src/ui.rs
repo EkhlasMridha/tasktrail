@@ -2071,7 +2071,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
     use tasktrail_client::app::rules_screen::RulesRow;
     use tasktrail_client::keys::{Key, KeyCode};
     let Some(view) = &app.rules else { return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body) };
-    let [head, _, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
+    let [head, summary, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
     let here = app.rules_here();
 
     // The agents, as chips: TaskTrail's three │ the user's │ + add.
@@ -2102,7 +2102,13 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
         x = x.saturating_add(w);
         spans.push(Span::styled(text, style));
     }
+    // The ● legend, when this project's own settings show (29.6).
+    if here {
+        spans.push(Span::styled("  ● set for this project only · u: back to all projects", Style::default().fg(DIM)));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), head);
+    // The permissions in one sentence, as the rows below set them.
+    frame.render_widget(Paragraph::new(format!(" {}", clip(&app.rules_summary(), summary.width.saturating_sub(1) as usize))).fg(DIM), summary);
 
     let rows = app.rules_rows();
     let columns = app.rules_columns();
@@ -2132,25 +2138,24 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 RulesRow::Heading(text) => Line::from(Span::styled(format!(" {}", text.to_uppercase()), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 RulesRow::Board(name) => Line::from(vec![
                     mark(false),
-                    label("Board"),
+                    label("Works on"),
                     Span::raw(name.clone()),
-                    Span::styled("  TaskTrail's own agent, on its own board", Style::default().fg(DIM)),
                 ]),
                 RulesRow::Column { column, own } => {
                     let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
-                    let text = if taken { format!("take over {column}") } else { format!("its own: {column}") };
-                    Line::from(vec![mark(*own), label("Column"), choice(text)])
+                    let text = if taken { format!("your column {column} (taken over)") } else { format!("a new column: {column}") };
+                    Line::from(vec![mark(*own), label("Its column"), choice(text)])
                 }
                 RulesRow::Place { after, own } => {
                     let text = if after == "wip" { "after Work in Progress" } else { "after Review" };
-                    Line::from(vec![mark(*own), label("Place in the flow"), choice(text.into())])
+                    Line::from(vec![mark(*own), label("Runs"), choice(text.into())])
                 }
                 RulesRow::Job(job) => {
                     let empty = job.trim().is_empty();
-                    let shown = if empty { "— none: the built-in prompt only".to_string() } else { job.replace('\n', " ") };
+                    let shown = if empty { "— none: TaskTrail's own instructions only".to_string() } else { job.replace('\n', " ") };
                     Line::from(vec![
                         mark(!empty),
-                        label("Job"),
+                        label("Extra instructions"),
                         Span::styled(clip(&shown, value_w + 4), if empty { Style::default().fg(DIM) } else { Style::default() }),
                     ])
                 }
@@ -2158,23 +2163,14 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 RulesRow::Perm { perm, value, on: None, own } => Line::from(vec![mark(*own), label(perm.label()), choice(value.clone())]),
                 RulesRow::Move { label: text, on, own, .. } => Line::from(vec![mark(*own), check(*on), Span::raw(text.clone())]),
                 RulesRow::Rule { rule, .. } => {
-                    let mut what = vec![];
-                    if rule.off {
-                        what.push("turns off the rule with this name".to_string());
-                    }
-                    if !rule.only.is_empty() {
-                        what.push(format!("only {}", rule.only.join(", ")));
-                    }
-                    if !rule.deny.is_empty() {
-                        what.push(format!("never {}", rule.deny.join(", ")));
-                    }
+                    let what = tasktrail_client::app::rules_screen::rule_sentence(rule);
                     Line::from(vec![
                         mark(false),
-                        label(&clip(&format!("{} [{}]", rule.label(), rule.kind.key()), label_w - 1)),
-                        Span::styled(clip(&what.join("; "), value_w + 4), Style::default().fg(DIM)),
+                        label(&clip(&rule.label(), label_w - 1)),
+                        Span::styled(clip(&format!("· {what}"), value_w + 4), Style::default().fg(DIM)),
                     ])
                 }
-                RulesRow::AddRule => Line::from(vec![mark(false), Span::styled("+ add a rule", Style::default().fg(ACCENT))]),
+                RulesRow::AddRule => Line::from(vec![mark(false), Span::styled("+ add a custom rule", Style::default().fg(ACCENT))]),
             };
             ListItem::new(line)
         })
@@ -2194,7 +2190,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 let value = match r {
                     RulesRow::Column { column, .. } => {
                         let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
-                        if taken { format!("take over {column}") } else { format!("its own: {column}") }
+                        if taken { format!("your column {column} (taken over)") } else { format!("a new column: {column}") }
                     }
                     RulesRow::Place { after, .. } => (if after == "wip" { "after Work in Progress" } else { "after Review" }).to_string(),
                     RulesRow::Perm { value, .. } => value.clone(),
@@ -2219,8 +2215,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
             Some(RulesRow::Rule { rule, .. }) if !rule.message.trim().is_empty() => (format!(" Tells the agent: {}", rule.message.trim()), Style::default().fg(DIM)),
             Some(RulesRow::Rule { rule, .. }) => (format!(" {}", rule.kind.about()), Style::default().fg(DIM)),
             Some(r) => {
-                let own = if here { " ● set for this project only." } else { "" };
-                let text = format!(" {}{own}", r.help());
+                let text = format!(" {}", r.help());
                 // The file, where there is room for it.
                 let with_path = format!("{text} · {path}");
                 (if with_path.chars().count() <= help_area.width as usize { with_path } else { text }, Style::default().fg(DIM))
@@ -2590,7 +2585,20 @@ mod tests {
         app.settings.tab = Tab::Rules;
         app.on_key(Key::plain(KeyCode::Char('r')));
         let (s, hits) = drawn(&app, 120, 40);
-        for text in ["WHERE IT WORKS", "PERMISSIONS", "CARD MOVES", "ADVANCED RULES", "‹ its worktree ›", "‹ commit ›", "[x] Secret files", "[ ] May send it back to Planning", "+ add a rule"] {
+        for text in [
+            "WHERE IT WORKS",
+            "EXTRA INSTRUCTIONS",
+            "PERMISSIONS",
+            "CARD MOVES",
+            "ADVANCED RULES",
+            "The Worker can change its worktree, run any command, commit,",
+            "Can change files in         ‹ its task's worktree ›",
+            "Can use git to              ‹ look and commit ›",
+            "[x] Can read secret files",
+            "[x] When the Reviewer sends a task back, the Worker starts again by itself, up to 3 rounds",
+            "[ ] Can send the card back to Planning with notes",
+            "+ add a custom rule",
+        ] {
             assert!(s.contains(text), "{text:?}:\n{s}");
         }
         let at = |text: &str| {
@@ -2605,17 +2613,17 @@ mod tests {
         assert!(scope > x, "{s}");
         assert_eq!(hits.at(scope, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('g')))));
         let rows = app.rules_rows();
-        let git = rows.iter().position(|r| r.help().contains("What git may do")).unwrap();
-        let web = rows.iter().position(|r| r.help().contains("web pages")).unwrap();
-        assert_eq!(at("‹ commit ›"), Some(Target::Field { index: git, step: -1 }));
-        let (x, y) = find(&s, "‹ commit ›");
-        assert_eq!(hits.at(x + 9, y).map(|(_, t)| t), Some(Target::Field { index: git, step: 1 }), "the › arrow");
-        assert_eq!(at("[x] Web"), Some(Target::Field { index: web, step: 0 }));
+        let git = rows.iter().position(|r| r.help().contains("No agent ever pushes")).unwrap();
+        let web = rows.iter().position(|r| r.help().contains("only from the code and the card")).unwrap();
+        assert_eq!(at("‹ look and commit ›"), Some(Target::Field { index: git, step: -1 }));
+        let (x, y) = find(&s, "‹ look and commit ›");
+        assert_eq!(hits.at(x + 18, y).map(|(_, t)| t), Some(Target::Field { index: git, step: 1 }), "the › arrow");
+        assert_eq!(at("[x] Can use the web"), Some(Target::Field { index: web, step: 0 }));
         // Clicking the › arrow steps Git on, as → does.
         let effects = app.on_mouse(Mouse::click(Target::Field { index: git, step: 1 }));
         assert!(!effects.is_empty());
         let s = screen(&app, 120, 40);
-        assert!(s.contains("‹ commit + merge and rebase ›"));
+        assert!(s.contains("‹ commit, merge and rebase ›"));
     }
 
     #[test]

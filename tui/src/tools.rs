@@ -291,7 +291,7 @@ pub fn rules_test(role: &str, call: &str) -> Result<()> {
     match rules::check(&merged.rules, &places, &here, &rules::test_payload(call)) {
         None => println!("Allowed: the {}'s rules let it run this.", role.name()),
         Some(block) => {
-            println!("Stopped by \"{}\". The agent is told:\n{}", block.rule, block.reason(role));
+            println!("Stopped by {}. The agent is told:\n{}", tasktrail_core::permissions::stopped_by(&block.rule), block.reason(role));
             std::process::exit(2);
         }
     }

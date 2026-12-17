@@ -643,7 +643,7 @@ impl Daemon {
             "PreToolUse" => {
                 s.info.status = AgentStatus::Working;
                 s.info.last_event = Some(match &blocked {
-                    Some(what) => format!("Stopped by a rule: {what}"),
+                    Some(what) => format!("Stopped: {what}"),
                     None => hooks::describe_tool(payload),
                 });
             }
