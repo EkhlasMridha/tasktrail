@@ -278,10 +278,26 @@ impl Session {
         self.send(ClientMsg::GetCard { project: self.project.clone(), card: card.to_string() });
         let id = card.to_string();
         self.wait(QUICK, "the task", move |m| match m {
-            DaemonMsg::CardDetail { card, story, plan, timeline, .. } if card.id == id => Some(Detail { card, story, plan, timeline }),
+            DaemonMsg::CardDetail { card, story, plan, timeline, .. } if card.id == id => Some(Detail { card, story, plan, timeline, urls: None }),
             _ => None,
         })
         .await
+    }
+
+    /// Where the card's app runs, checked now by the daemon (PLAN-29, 29.10).
+    async fn urls(&mut self, card: &str) -> Option<tasktrail_core::urls::TaskUrls> {
+        if !self.view.cards.iter().any(|c| c.id == card && c.workspace.is_some()) {
+            return None;
+        }
+        self.send(ClientMsg::GetDevUrl { project: self.project.clone(), card: card.to_string() });
+        let id = card.to_string();
+        self.wait(QUICK, "the task's address", move |m| match m {
+            DaemonMsg::DevUrl { card, urls, .. } if card == id => Some(urls),
+            _ => None,
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Prints the task as it is now (a line, or its JSON).
@@ -301,7 +317,8 @@ impl Session {
             TaskCmd::List { board } => self.list(board.as_deref()),
             TaskCmd::Show { card } => {
                 let id = self.card_id(&card)?;
-                let d = self.fetch(&id).await?;
+                let mut d = self.fetch(&id).await?;
+                d.urls = self.urls(&id).await;
                 self.show(&d)
             }
             TaskCmd::Add { title, story, story_file, plan } => self.add(title, read_story(story, story_file)?, plan).await,
@@ -411,6 +428,10 @@ impl Session {
         let c = &d.card;
         if self.json {
             let mut v = self.card_json(c);
+            if let Some(u) = &d.urls {
+                v["url"] = json!(u.open_url());
+                v["dev"] = json!(u);
+            }
             v["story"] = json!(d.story);
             v["plan"] = json!(d.plan);
             v["timeline"] = json!(d.timeline.iter().map(|t| json!({ "at": t.at, "kind": t.kind, "detail": t.detail })).collect::<Vec<_>>());
@@ -432,8 +453,13 @@ impl Session {
         if let Some(w) = &c.workspace {
             println!("branch    {}", w.branch);
             println!("worktree  {}", w.worktree);
-            if let Some(u) = w.url() {
-                println!("dev url   {u}");
+            match &d.urls {
+                Some(u) => u.lines().iter().for_each(|l| println!("dev       {l}")),
+                None => {
+                    if let Some(u) = w.url() {
+                        println!("dev url   {u}");
+                    }
+                }
             }
         }
         for a in &c.agents {
@@ -763,7 +789,7 @@ impl Session {
                     })
                     .await?;
                 let d = self.fetch(&id).await?;
-                let url = d.card.workspace.as_ref().and_then(|w| w.url());
+                let url = self.urls(&id).await.map(|u| u.open_url().to_string()).or_else(|| d.card.workspace.as_ref().and_then(|w| w.url()));
                 self.say(json!({ "ok": true, "done": text, "url": url }), &format!("{text}{}", url.map(|u| format!(" · {u}")).unwrap_or_default()))
             }
             DevWhat::Stop => {
@@ -854,6 +880,8 @@ struct Detail {
     story: String,
     plan: Option<String>,
     timeline: Vec<TimelineEvent>,
+    /// For `show`: where its app runs, checked now.
+    urls: Option<tasktrail_core::urls::TaskUrls>,
 }
 
 /// The folder of a project known by its id or name.

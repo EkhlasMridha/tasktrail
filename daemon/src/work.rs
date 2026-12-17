@@ -129,6 +129,10 @@ impl Daemon {
             ClientMsg::CloneCard { project, card, choice } => self.clone_card(client, project, card, choice),
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
+            ClientMsg::GetDevUrl { project, card } => {
+                self.send_dev_url(client, project, card);
+                Ok(())
+            }
             ClientMsg::OpenWorkspace { project, card, target } => self.open_workspace(client, &project, &card, target),
             ClientMsg::RecreateWorktree { project, card } => self.remake(Some(client), &project, &card, Remade::Missing),
             ClientMsg::RunChecks { project, card } => {
@@ -464,6 +468,7 @@ impl Daemon {
         if own.is_none() {
             stops.insert(0, (None, ws.port));
         }
+        self.write_dev_json(project, card);
         let events = self.events.clone();
         let card = card.to_string();
         tokio::task::spawn_blocking(move || {
@@ -628,6 +633,8 @@ impl Daemon {
             msgs.push(DaemonMsg::ProjectChanged { project: pmeta });
         }
         self.notify(project, &msgs);
+        // The card's address for its agents (29.10).
+        self.write_dev_json(project, card);
         if moved.is_some() {
             // The board it left keeps its agent no longer (PLAN.md 27): the Planner stops.
             if let Some(role) = left {
@@ -677,6 +684,7 @@ impl Daemon {
         ws.installed = true;
         let port = ws.port;
         self.save_workspace(project, card, ws)?;
+        self.write_dev_json(project, card);
         // Shown over the terminal's key hints: the way back goes first.
         let mut text = format!("Ctrl+] back to the board · starting {card}'s dev server: {command}");
         if !notes.is_empty() {
@@ -750,6 +758,7 @@ impl Daemon {
     /// Saves a changed workspace (ports, env, installed) and tells the windows.
     fn save_workspace(&mut self, project: &str, card: &str, ws: Workspace) -> Result<()> {
         let store = self.store.clone();
+        let old = self.task_urls(project, card).ok();
         let p = self.project_mut(project)?;
         if p.state.cards.get(card).and_then(|c| c.workspace.as_ref()) == Some(&ws) {
             return Ok(());
@@ -757,6 +766,8 @@ impl Daemon {
         let meta = p.state.set_workspace(card, Some(ws), now())?;
         store.save_card(project, &meta)?;
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        // A new address: dev.json again, and the card's running agents are told (29.10).
+        self.address_maybe_changed(project, card, old);
         Ok(())
     }
 }

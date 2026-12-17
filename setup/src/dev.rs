@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use tasktrail_core::model::Workspace;
+use tasktrail_core::urls::{LinkedUrl, TaskUrls};
 use tasktrail_core::proc;
 
 use crate::workspace::Ctx;
@@ -264,5 +265,106 @@ mod tests {
         assert!(is_listening(port));
         drop(l);
         assert!(!is_listening(port));
+    }
+}
+
+/// Where the task's app runs, checked now: the subdomain when the hosts file has it,
+/// whether each port answers, its linked projects, and the group's mother when this
+/// project is a child that runs with it (PLAN-29, 29.10). `Err` says why it has none.
+pub fn task_urls(ctx: &Ctx, card: &tasktrail_core::model::CardMeta) -> std::result::Result<TaskUrls, String> {
+    let mother = crate::mother::of(ctx).map(|m| m.name);
+    task_urls_with(card.workspace.as_ref(), &card.linked, mother.as_deref(), &hosts_has, &is_listening)
+}
+
+/// `task_urls` with the checks passed in (tests).
+pub fn task_urls_with(
+    ws: Option<&Workspace>,
+    linked: &[tasktrail_core::model::Linked],
+    mother: Option<&str>,
+    has_host: &dyn Fn(&str) -> bool,
+    listening: &dyn Fn(u32) -> bool,
+) -> std::result::Result<TaskUrls, String> {
+    let ws = ws.ok_or_else(|| "it isn't in Work in Progress yet".to_string())?;
+    let port = ws.port.ok_or_else(|| "ports are off for this project".to_string())?;
+    let at = |w: &Workspace, p: u32| {
+        let host = w.host.as_deref().or(w.domain.as_deref()).filter(|d| has_host(d)).map(str::to_string);
+        let local = format!("http://localhost:{p}");
+        let url = host.as_ref().map_or_else(|| local.clone(), |h| format!("http://{h}:{p}"));
+        (url, local, host)
+    };
+    let (url, local, host) = at(ws, port);
+    let linked = linked
+        .iter()
+        .filter_map(|l| {
+            let p = l.workspace.port?;
+            let (url, local, _) = at(&l.workspace, p);
+            Some(LinkedUrl { project: l.project.clone(), url, local, port: p, running: listening(p), mother: mother == Some(l.project.as_str()) })
+        })
+        .collect();
+    Ok(TaskUrls { url, local, host, port, running: listening(port), linked })
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+    use tasktrail_core::model::{Linked, WorkspaceOrigin};
+    use tasktrail_core::settings::SetupProvider;
+
+    fn ws(port: Option<u32>, host: Option<&str>) -> Workspace {
+        Workspace {
+            branch: "feature/x".into(),
+            worktree: "/w".into(),
+            origin: WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: None,
+            port,
+            domain: None,
+            host: host.map(str::to_string),
+            host_unlisted: false,
+            provider: SetupProvider::default(),
+            installed: false,
+            in_primary: false,
+            created: false,
+            missing: false,
+        }
+    }
+
+    #[test]
+    fn the_subdomain_when_the_hosts_file_has_it() {
+        let w = ws(Some(20221), Some("invoice.finstylentdev.com"));
+        let u = task_urls_with(Some(&w), &[], None, &|h| h == "invoice.finstylentdev.com", &|_| true).unwrap();
+        assert_eq!(u.url, "http://invoice.finstylentdev.com:20221");
+        assert_eq!(u.local, "http://localhost:20221");
+        assert_eq!(u.host.as_deref(), Some("invoice.finstylentdev.com"));
+        assert!(u.running);
+    }
+
+    #[test]
+    fn localhost_without_a_hosts_entry() {
+        let w = ws(Some(20221), Some("invoice.finstylentdev.com"));
+        let u = task_urls_with(Some(&w), &[], None, &|_| false, &|_| false).unwrap();
+        assert_eq!(u.url, "http://localhost:20221");
+        assert_eq!(u.host, None);
+        assert!(!u.running);
+    }
+
+    #[test]
+    fn no_address_with_ports_off_or_no_workspace() {
+        let w = ws(None, None);
+        assert_eq!(task_urls_with(Some(&w), &[], None, &|_| true, &|_| true).unwrap_err(), "ports are off for this project");
+        assert!(task_urls_with(None, &[], None, &|_| true, &|_| true).is_err());
+    }
+
+    #[test]
+    fn a_child_lists_its_mother() {
+        let w = ws(Some(20231), None);
+        let linked = vec![Linked { project: "financfy".into(), repo: "/m".into(), workspace: ws(Some(20230), Some("app.dev.test")), placements: vec![] }];
+        let u = task_urls_with(Some(&w), &linked, Some("financfy"), &|_| true, &|p| p == 20230).unwrap();
+        let m = u.mother().expect("the mother");
+        assert_eq!((m.url.as_str(), m.running), ("http://app.dev.test:20230", true));
+        assert_eq!(u.open_url(), "http://app.dev.test:20230");
+        assert!(!u.running);
+        let plain = task_urls_with(Some(&w), &linked, None, &|_| true, &|_| true).unwrap();
+        assert!(plain.mother().is_none(), "a linked project that isn't the mother");
     }
 }

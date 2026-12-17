@@ -245,6 +245,8 @@ impl Daemon {
         };
         let store = self.store.clone();
         let code = meta.code().to_string();
+        // The app's address, as the card's agents have it (PLAN-29, 29.10).
+        let urls = self.task_urls(project, card).map(|u| u.env()).unwrap_or_default();
         let id = if action.starts_with('/') {
             let model = commit.model.trim().to_string();
             if let Some(why) = tasktrail_core::settings::model_problem(&model) {
@@ -253,7 +255,7 @@ impl Daemon {
             // The task id as the skill's input: the commit gets it whatever the branch says.
             let prompt = format!("{action} {code}");
             let extra = SessionExtra {
-                env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
+                env: [vec![("TASKTRAIL_CARD".into(), card.to_string())], urls.clone()].concat(),
                 project: Some(project.to_string()),
                 card: Some(card.to_string()),
                 role: None,
@@ -274,7 +276,7 @@ impl Daemon {
             id
         } else {
             let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action.clone()];
-            let extra = SessionExtra { env: vec![("TASKTRAIL_CARD".into(), code.clone())], project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
+            let extra = SessionExtra { env: [vec![("TASKTRAIL_CARD".into(), code.clone())], urls].concat(), project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
             let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{code} Commit & log"), cols, rows, extra)?;
             timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {action}"));
             id

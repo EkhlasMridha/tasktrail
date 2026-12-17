@@ -141,6 +141,8 @@ pub enum ClientMsg {
     /// Start the card's dev server (or open it if its port already answers).
     RunDev { project: ProjectId, card: CardId },
     StopDev { project: ProjectId, card: CardId },
+    /// Where the card's app runs, checked now (`tasktrail dev url`; answered with DevUrl).
+    GetDevUrl { project: ProjectId, card: CardId },
     OpenWorkspace { project: ProjectId, card: CardId, target: OpenTarget },
     /// Make the card's worktree again from its branch, when its folder is gone.
     RecreateWorktree { project: ProjectId, card: CardId },
@@ -317,6 +319,8 @@ pub enum DaemonMsg {
     /// window that asked).
     CardCreated { project: ProjectId, request: String, card: CardId },
     CardRemoved { project: ProjectId, card: CardId },
+    /// The card's addresses (`GetDevUrl`); `why` it has none (PLAN-29, 29.10).
+    DevUrl { project: ProjectId, card: CardId, urls: Option<tasktrail_core::urls::TaskUrls>, why: Option<String> },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
     /// What TaskTrail did with an agent's event, as the agent is told it.
     AgentAnswer { ok: bool, text: String },

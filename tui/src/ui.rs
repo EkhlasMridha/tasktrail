@@ -625,11 +625,11 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             }
             if let Some(url) = w.url() {
                 let state = match app.dev_session(&card.id) {
-                    Some(_) => Span::styled("  running", Style::default().fg(Color::Green)),
-                    None => Span::styled("  stopped", Style::default().fg(DIM)),
+                    Some(_) => Span::styled(" · running", Style::default().fg(Color::Green)),
+                    None => Span::styled(" · stopped", Style::default().fg(DIM)),
                 };
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {:<12}", "dev server"), Style::default().fg(DIM)),
+                    Span::styled(format!(" {:<12}", "app"), Style::default().fg(DIM)),
                     Span::raw(url),
                     state,
                     Span::styled(if app.dev_session(&card.id).is_some() { "  l output · x stops it" } else { "  r runs it" }, Style::default().fg(DIM)),

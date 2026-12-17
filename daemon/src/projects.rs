@@ -103,6 +103,7 @@ impl Daemon {
             | ClientMsg::CloneCard { .. }
             | ClientMsg::RunDev { .. }
             | ClientMsg::StopDev { .. }
+            | ClientMsg::GetDevUrl { .. }
             | ClientMsg::OpenWorkspace { .. }
             | ClientMsg::RecreateWorktree { .. }
             | ClientMsg::RunChecks { .. }) => {

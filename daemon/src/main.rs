@@ -28,6 +28,7 @@ mod checks;
 mod queue;
 mod review;
 mod sendback;
+mod devurl;
 mod shared;
 mod board_events;
 

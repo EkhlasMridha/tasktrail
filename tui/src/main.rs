@@ -89,6 +89,11 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long)]
         project: Option<String>,
     },
+    /// The task's dev server: where its app runs, and starting it. Agents run these.
+    Dev {
+        #[command(subcommand)]
+        action: DevCmd,
+    },
     /// For agents TaskTrail started: say the card's work is done, that it needs the user,
     /// or send the card back. The user's rules decide what moves.
     Agent {
@@ -161,6 +166,27 @@ enum AgentCmd {
         /// A file with what needs doing there.
         #[arg(long)]
         findings: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevCmd {
+    /// Where the task's app runs now, and whether its dev server is running.
+    Url {
+        /// The card (default: the agent's own card, from TASKTRAIL_CARD).
+        card: Option<String>,
+        /// The project id (default: the agent's, else the current folder's).
+        #[arg(long)]
+        project: Option<String>,
+        /// JSON, as the card's dev.json has it.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the task's dev server, as r does on the board. Not for the Planner.
+    Start {
+        card: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -281,6 +307,8 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
+        Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
+        Some(Command::Dev { action: DevCmd::Start { card, project } }) => tools::dev_start(card, project),
         Some(Command::Agent { action }) => (|| {
             let action = match action {
                 AgentCmd::Done => tasktrail_proto::AgentAction::Done,

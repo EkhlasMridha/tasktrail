@@ -410,7 +410,7 @@ mod tests {
     #[test]
     fn the_rules_they_make_stop_what_they_say() {
         use crate::rules::{check, test_payload, Places};
-        let places = Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new() };
+        let places = Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] };
         let p = Resolved { write: WriteLevel::Worktree, read: ReadLevel::Project, secrets: false, shell: ShellLevel::Any, git: GitLevel::Commit, web: false };
         let rules = generated(AgentRole::Worker, &p);
         let stops = |call: &str| check(&rules, &places, "/ws/task", &test_payload(call)).map(|b| b.rule);
@@ -422,6 +422,27 @@ mod tests {
         assert_eq!(stops("git merge main").as_deref(), Some("no pushing or merging"));
         assert_eq!(stops("write /ws/task/src/a.rs"), None);
         assert_eq!(stops("write /ws/repo/src/a.rs").as_deref(), Some("stay in the worktree"));
+    }
+
+    #[test]
+    fn a_fetch_of_the_tasks_own_app_passes_no_web() {
+        use crate::rules::{check, Places};
+        let places = Places { worktree: "/ws/task".into(), apps: vec!["localhost:20221".into(), "app.test:20221".into()], ..Default::default() };
+        let p = Resolved { write: WriteLevel::Anywhere, read: ReadLevel::Anywhere, secrets: true, shell: ShellLevel::Any, git: GitLevel::Merge, web: false };
+        let rules = generated(AgentRole::Reviewer, &p);
+        let fetch = |url: &str| serde_json::json!({ "tool_name": "WebFetch", "tool_input": { "url": url, "prompt": "x" } });
+        let stops = |url: &str| check(&rules, &places, "/ws/task", &fetch(url)).map(|b| b.rule);
+        assert_eq!(stops("http://localhost:20221/orders"), None);
+        assert_eq!(stops("http://APP.test:20221"), None);
+        assert_eq!(stops("http://localhost:20222/").as_deref(), Some("no web"), "another port");
+        assert_eq!(stops("https://example.com/").as_deref(), Some("no web"));
+        let search = serde_json::json!({ "tool_name": "WebSearch", "tool_input": { "query": "localhost:20221" } });
+        assert_eq!(check(&rules, &places, "/ws/task", &search).map(|b| b.rule).as_deref(), Some("no web"));
+        // `tasktrail dev url` runs with the other tasktrail commands, whatever the shell rules.
+        let shell = Resolved { shell: ShellLevel::Read, ..p };
+        let rules = generated(AgentRole::Reviewer, &shell);
+        let dev = serde_json::json!({ "tool_name": "Bash", "tool_input": { "command": "tasktrail dev url --json" } });
+        assert_eq!(check(&rules, &places, "/ws/task", &dev), None);
     }
 
     #[test]

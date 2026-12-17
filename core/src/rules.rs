@@ -593,6 +593,10 @@ pub struct Places {
     /// TaskTrail's own program, so `<its path> team` reads as `tasktrail team`.
     #[serde(default)]
     pub tasktrail: String,
+    /// The task's own app (`host:port`, its own and its linked projects'): a fetch there
+    /// passes "no web" (PLAN-29, 29.10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
 }
 
 const PLACEHOLDERS: [&str; 5] = ["worktree", "repo", "card", "temp", "home"];
@@ -686,6 +690,8 @@ pub enum Call {
     Read(String),
     Write(String),
     Shell(String),
+    /// The URL a fetch or browser tool opens (its `url` or `uri`).
+    Url(String),
 }
 
 /// What a hook's payload (Claude's shape; opencode's plugin and Codex send the same) asks
@@ -731,7 +737,15 @@ pub fn calls(payload: &Value) -> Vec<Call> {
         }
         _ => {}
     }
+    if let Some(u) = s(&["url", "uri"]) {
+        out.push(Call::Url(u));
+    }
     out
+}
+
+/// The URL is the task's own app (`Places::apps`).
+fn own_app(places: &Places, url: &str) -> bool {
+    crate::urls::host_port(url).is_some_and(|hp| places.apps.iter().any(|a| a.eq_ignore_ascii_case(&hp)))
 }
 
 fn quote_word(w: &str) -> String {
@@ -767,6 +781,7 @@ pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -
             Call::Tool(t) => subjects.push((RuleKind::Tool, t.clone())),
             Call::Read(p) => subjects.push((RuleKind::Read, absolute(p, cwd))),
             Call::Write(p) => subjects.push((RuleKind::Write, absolute(p, cwd))),
+            Call::Url(_) => {}
             Call::Shell(c) => {
                 for part in shell_parts(c) {
                     for w in &part.writes {
@@ -788,7 +803,10 @@ pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -
             }
         }
     }
-    for rule in rules.iter().filter(|r| !r.off) {
+    // A fetch of the task's own app is no web access: "no web" lets it through.
+    let own = calls.iter().any(|c| matches!(c, Call::Url(u) if own_app(places, u)))
+        && !calls.iter().any(|c| matches!(c, Call::Url(u) if !own_app(places, u)));
+    for rule in rules.iter().filter(|r| !r.off && !(own && r.name == "no web")) {
         for (kind, subject) in subjects.iter().filter(|(k, _)| *k == rule.kind) {
             let matches = |p: &String| {
                 let p = places.fill(p);
@@ -1144,7 +1162,7 @@ pub fn git_subcommand(words: &[String]) -> Option<String> {
 /// redirection: that is checked as a write on its own).
 fn is_own_command(words: &[String], own_exe: &str) -> bool {
     let [program, sub, ..] = words else { return false };
-    if sub != "team" && sub != "agent" {
+    if sub != "team" && sub != "agent" && sub != "dev" {
         return false;
     }
     let p = slashes(program);
@@ -1458,7 +1476,7 @@ mod tests {
     use super::*;
 
     fn places() -> Places {
-        Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new() }
+        Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] }
     }
 
     fn bash(c: &str) -> Value {
