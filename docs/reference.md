@@ -165,6 +165,10 @@ This removes the programs, the `PATH` entry and the `tasktrail://` registration.
 | `task list [--board B]` | The tasks, board by board. |
 | `task show <task>` | Board, story, plan, branch, agents, checks, merges and history. |
 | `task add <title> [--story S \| --story-file F] [--plan]` | A new task on To do; `--plan` also starts its Planner. |
+| `task import <codes>` | Bring VivaOS cards onto To do by their codes (`TK-0084,TK-0091`). Each says imported, already on the board, or not found; exit 3 when some were not found. |
+| `task find <tasks>` | Where tasks are across every project: project, board, branch and the branches they were merged into. `--project` keeps it to those projects. Exit 3 when some were not found. The same as `tasktrail -f`. |
+| `task time <task>` | The task's time: start, end, span (waits taken out), size, buffer, total, logged and what is left to log. |
+| `task logged <task> <minutes>` | Count time the tracker took as logged, so it isn't logged again. The Commit & log skill runs it. |
 | `task edit <task> [--title T] [--story S \| --story-file F]` | Change the title or story. |
 | `task move <task> <board> [--index N] [--merge whole\|own] [--with TASK] [--yes]` | Move it. Into a branch column it merges locally (never pushed). `--yes` allows stopping a working agent; `--merge` answers "whole branch or own commits". A task with no branch can't go to Work in Progress or Review: approve it first. |
 | `task plan <task>` | Start the Planner. |
@@ -179,6 +183,8 @@ This removes the programs, the `PATH` entry and the `tasktrail://` registration.
 | `task delete <task> --yes [--worktree \| --branch]` | Delete it (no undo). `--worktree` also removes its worktree folder; `--branch` removes the folder and its local branch. A folder with uncommitted changes, or a branch not merged or pushed, is kept. |
 
 Merge conflicts are resolved in the app (open the card, `C`): the command reports them and exits 1.
+
+**Finding a task anywhere.** `tasktrail -f TK-0084,TT-3` shows where each task is, in every project: its project, board, branch and the branches it was merged into. A bare number is a TaskTrail task: `-f 84` finds `TT-84`. `-p <project>` keeps the search to that project (repeat it, or separate names with commas). In a terminal it draws a table you can move through; **Enter** opens the card. `--json` prints `{searched, hits}` for scripts.
 
 ## Quick start
 
@@ -391,6 +397,10 @@ TaskTrail runs agents through the CLI of your choice:
 - **Codex** asks you once to trust the hooks TaskTrail adds. Run `tasktrail codex-hooks`, type `/hooks` and trust them. TaskTrail doesn't skip that step. Without them, a Codex agent's rules can't be checked, so TaskTrail stops it.
 - **Fetcher and resolver:** Fetching VivaOS cards and resolving merge conflicts always use Claude.
 
+### The task's time
+
+The card view shows a **Time** panel on the right (at the top on a narrow window): when the task started (its first Planner session), when it reached **Ready to merge**, the time on the clock with the waits for you and for the Worker queue taken out, the task's size and the buffer added for it, the total, what was logged and what is left to log. The Planner rates the size (`tasktrail agent size`); **`z`** sets it yourself and **`b`** types the buffer. **`U`** suggests what is left to log, and Commit & log passes it to the log action as `--time` (or `--no-time`). `tasktrail task time <task>` prints the same.
+
 ### Branches, worktrees and dev servers
 
 TaskTrail's built-in setup prepares each task's worktree:
@@ -400,6 +410,7 @@ TaskTrail's built-in setup prepares each task's worktree:
 - **Ports:** each task gets its own port block, and localhost URLs in its env files are rewritten to use it. Two tasks can run their dev servers side by side.
 - **Dev server:** **`r`** starts it and **`x`** stops it. **`l`** shows its output and **`o`** opens it in the browser.
 - **Editor:** **`v`** opens the task's worktree in your editor. If the editor command fails (for example, it isn't on `PATH`), TaskTrail says so.
+- **TaskTrail for VS Code:** an extension in `editors/vscode`. The installer builds it when Node and npm are installed and runs `tasktrail editor install` (VS Code, Cursor or VSCodium, from Settings → Editor). When a window opens a task's worktree, its status bar shows the card (**⎇ TT-12 · Work in Progress**; a click opens it in TaskTrail), the tile shows **⌨ VS Code**, the card's history says when it was opened and closed, and the Time panel counts how long the window had focus. Other folders are left alone.
 - **Missing worktrees:** if a task's worktree folder is deleted, its card shows **⚠ worktree folder gone** (shorter on a narrow card, such as **⚠ folder gone · w**). **`w`** makes it again from the task's branch, keeping where the task started.
 - **Linked groups:** apps that call each other in local development, such as a frontend and its API, can be grouped so their tasks point at each other's ports. **`A`** opens the same branch in the other projects of the group.
 
@@ -479,8 +490,23 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `V` | Run the project's checks in the worktree |
 | `U` | Log time on the VivaOS task (the agents' unlogged time is suggested) |
 | `L` (card view) | Commit & log: the project's log action, run in the Worker |
+| `z` (card view) | The task's size: S → M → L → XL. A size you set is yours: agents leave it alone |
+| `b` (card view) | The task's buffer in minutes (empty: from the size, see `worklog.buffer`) |
 | `H` (card view) | The card's agent sessions: **Enter** shows one's output, **`c`** goes back to it |
 | `Ctrl+]` | Leave an agent's terminal |
+
+#### Selecting and copying text (card view)
+
+| Key | Action |
+|---|---|
+| drag | Select text (double-click a word, triple-click a line; past the edge it scrolls) |
+| right-click, `y`, `Enter`, `Ctrl+C` | Copy the selection |
+| `s` | Select with the keys: arrows move, **Shift+arrows** or `v` select, `w` / `b` by word, `0` / `$` line start and end, **Home** / **End** first and last row |
+| `Ctrl+A` | Select the story (or the plan, with the cursor in it) |
+| `Y` | Copy the story's or the plan's Markdown |
+| `Esc` | Stop selecting |
+
+What you copy is what was drawn: no left margin, wrapped lines joined, tables as cells. Copies go to the system clipboard and, over SSH, to your terminal (OSC 52). **Copy on select** in Settings → All projects copies when you let go of the mouse.
 
 #### Branch and dev server
 
@@ -488,7 +514,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 |---|---|
 | `w` | The card's branch and worktree; makes a missing worktree again |
 | `W` | Approve the plan: new branch, worktree and Worker, from the default source branch or last time's choices |
-| `v` | Open the card's worktree in the editor |
+| `v` | Open the card's worktree in the editor. With TaskTrail for VS Code installed, the card shows **⌨ VS Code** while it is open |
 | `r` / `x` | Run / stop the task's dev server. `r` opens its terminal (Ctrl+] comes back); on a running server it shows the terminal again |
 | `o` | Open the task's dev server in the browser |
 | `l` (card view) | Show the dev server's output |
@@ -557,6 +583,10 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail agent approve` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (needs a written `review.md`). |
 | `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
 | `tasktrail agent send-back --to <board> [--findings <file>]` | In an agent's session: send the card back to a board the rules allow, with findings. |
+| `tasktrail agent size <s\|m\|l\|xl> [why]` | In an agent's session: rate the task's size, for the buffer of its logged time. |
+| `tasktrail dev url` / `tasktrail dev start` | In an agent's session: where the task's app runs and whether its dev server is running; start it (not for the Planner). |
+| `tasktrail -f <tasks> [-p <project>] [--json]` | Find tasks across every project (see [Command line for scripts and AI agents](#command-line-for-scripts-and-ai-agents)). |
+| `tasktrail editor install [--vsix <file>]` | Install TaskTrail for VS Code into the editor from Settings → Editor (VS Code, Cursor or VSCodium). |
 | `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, to trust them with `/hooks`. |
 | `tasktrail daemon status` | Show the daemon, its sessions and memory use. |
 | `tasktrail daemon stop` | Stop the daemon and every session it runs. |
@@ -598,6 +628,7 @@ tasktrail config show
 | `review_rounds` | `3` | How many times the Reviewer may send a card back to the Worker before the card waits for you (`0`: never). |
 | `default_source` | — | The branch a card's branch is made from when the Planner finishes, so the Worker can start without you. |
 | `adapter` | `none` | `none` for local tasks only, or `vivaos`. |
+| `worklog.buffer` | S 10% (5–30 m), M 20% (10–60 m), L 30% (15–120 m), XL 40% (20–180 m) | The buffer added to a task's time by its size: a share of the span, at least and at most so many minutes. Example: `{"m":{"share":25,"min":10,"max":60}}`. |
 
 ### Common global settings
 
@@ -607,7 +638,8 @@ tasktrail config show
 | `models.planner` / `models.worker` / `models.reviewer` | `opus` / `sonnet` / `sonnet` | Claude's models for each role. |
 | `opencode.planner` / `.worker` / `.reviewer` | empty | opencode's models (`provider/model`). Empty uses its default. |
 | `codex.planner` / `.worker` / `.reviewer` | empty | Codex's models. Empty uses its default. |
-| `editor` | `code -n {path}` | The command that opens a worktree. |
+| `editor` | `code -n {path}` | The command that opens a worktree. `tasktrail editor install` puts TaskTrail for VS Code into it. |
+| `copy_on_select` | `false` | Copy the task view's text when you let go of the mouse. |
 | `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
 | `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. |
 | `agents.max_workers` | `3` | Workers and Reviewers that run at once, across all projects. More wait in a queue by card priority, then first come. `0` means no limit. |

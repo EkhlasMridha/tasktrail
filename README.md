@@ -122,9 +122,13 @@ Press **`?`** inside TaskTrail for the full list. The bar at the bottom always s
 | `/` | Filter tasks |
 | `Ctrl+P` | Plan the next few To do tasks at once |
 | `s` | Settings |
+| `z` / `b` (in a task) | The task's size / its time buffer |
+| `s` (in a task), or drag | Select text; `y` or right-click copies |
 | `?` / `q` | Help / quit (agents keep running) |
 
 The mouse works too: click to select, double-click to open, and drag cards between columns.
+
+To find a task in any project, run `tasktrail -f TK-0084,TT-3`: it shows each one's project, board and branch. With [TaskTrail for VS Code](editors/vscode/README.md) installed (the installer adds it when Node is there), the editor's status bar shows the task of the worktree you have open.
 
 ## Use it from scripts and AI agents
 
