@@ -316,7 +316,7 @@ impl ProjectState {
         let i = self.board_index(id)?;
         if !matches!(self.boards[i].kind, BoardKind::Destination { .. } | BoardKind::Regular) {
             if matches!(self.boards[i].kind, BoardKind::Agent { .. }) {
-                bail!("{} belongs to an agent: remove the agent in Settings → Agent rules", self.boards[i].name);
+                bail!("{} belongs to an agent: remove the agent first", self.boards[i].name);
             }
             bail!("To do, Planning, Work in Progress, Review and Ready to merge can't be removed (z minimizes a column)");
         }

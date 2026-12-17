@@ -7,9 +7,10 @@
 use std::collections::HashSet;
 
 use anyhow::{Context, Result};
-use tasktrail_core::model::{now, BoardKind, ProjectMeta, TimelineEvent};
+use tasktrail_core::model::{now, AgentRole, BoardKind, ProjectMeta, TimelineEvent};
 use tasktrail_core::project::ProjectState;
 use tasktrail_core::repo;
+use tasktrail_core::rules::{self, CustomAgent};
 use tasktrail_proto::{ClientMsg, DaemonMsg, ProjectId, ProjectView};
 use tracing::{info, warn};
 
@@ -151,9 +152,7 @@ impl Daemon {
             }),
             ClientMsg::AddColumn { project, name } => self.change_boards(&project, |p| p.add_regular(&name).map(|_| ())),
             ClientMsg::RenameProject { project, name } => self.rename_project(&project, &name),
-            ClientMsg::RemoveBoard { project, board } => {
-                self.change_boards(&project, |p| p.remove_board(&board).map(|_| ()))
-            }
+            ClientMsg::RemoveBoard { project, board } => self.remove_board(&project, &board),
             ClientMsg::MinimizeBoard { project, board, minimized } => {
                 self.change_boards(&project, |p| p.set_minimized(&board, minimized))
             }
@@ -526,6 +525,34 @@ impl Daemon {
         self.send(client, &msg);
         // Commits made by hand show too, the next moment.
         self.refresh_commits(project, card);
+        Ok(())
+    }
+
+    /// Removes a board. An agent's board goes with its agent: the agent leaves this
+    /// project's rules (one all projects have is turned off here), and its column goes
+    /// too when no card is on it.
+    fn remove_board(&mut self, project: &str, board: &str) -> Result<()> {
+        let role = self.project_mut(project)?.state.boards.iter().find(|b| b.id == board).and_then(|b| match &b.kind {
+            BoardKind::Agent { role, .. } => Some(role.clone()),
+            _ => None,
+        });
+        let Some(name) = role else {
+            return self.change_boards(project, |p| p.remove_board(board).map(|_| ()));
+        };
+        let data = self.store.data_dir().to_path_buf();
+        let global = rules::read_global(&data)?;
+        let mut own = rules::read(&rules::project_path(&data, project))?.unwrap_or_default();
+        let role = AgentRole::custom(&name);
+        own.agents.retain(|a| a.role() != role);
+        if global.agent(role).is_some() {
+            own.agents.push(CustomAgent { name: name.clone(), off: true, after: "review".into(), ..Default::default() });
+        }
+        self.set_rules(Some(project.to_string()), &own)?;
+        // Its board is a regular column now; an empty one goes.
+        let empty = self.project_mut(project)?.state.boards.iter().any(|b| b.id == board && b.card_ids.is_empty());
+        if empty {
+            self.change_boards(project, |p| p.remove_board(board).map(|_| ()))?;
+        }
         Ok(())
     }
 

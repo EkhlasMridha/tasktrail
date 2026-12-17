@@ -88,7 +88,12 @@ pub enum Dialog {
     ConfirmDelete { card: CardId, title: String },
     /// Adding a column (`b`): a branch, or a regular one.
     AddColumn(Box<crate::columns::AddColumnForm>),
-    ConfirmRemoveBoard { board: BoardId, name: String },
+    ConfirmRemoveBoard {
+        board: BoardId,
+        name: String,
+        /// One of the user's agents works there: the agent goes too.
+        agent: bool,
+    },
     RenameProject { name: TextInput },
     /// Typing a value on the settings screen.
     Input { purpose: InputPurpose, title: String, input: TextInput },
@@ -725,10 +730,11 @@ impl App {
             KeyCode::Char('b' | '+') => return self.open_add_column(),
             KeyCode::Char('B') => {
                 let col = &cols[self.col];
-                if matches!(col.kind, ColumnKind::Destination | ColumnKind::Regular) {
-                    self.dialog = Some(Dialog::ConfirmRemoveBoard { board: col.board_id.clone(), name: col.name.clone() });
+                if matches!(col.kind, ColumnKind::Destination | ColumnKind::Regular | ColumnKind::Agent) {
+                    let agent = col.kind == ColumnKind::Agent;
+                    self.dialog = Some(Dialog::ConfirmRemoveBoard { board: col.board_id.clone(), name: col.name.clone(), agent });
                 } else {
-                    self.message = Some("To do, Planning, Work in Progress and Review always stay (z minimizes one): only columns you added can be removed.".into());
+                    self.message = Some("To do, Planning, Work in Progress, Review and Ready to merge always stay (z minimizes one): only columns you added can be removed.".into());
                 }
             }
             KeyCode::Char('N') => {

@@ -1033,8 +1033,13 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let place = tasktrail_core::model::ordinal(*position);
             confirm(frame, area, "Waiting for a slot", &format!("{card}'s Worker is {place} in the queue. Take it out? It won't start by itself then."), hits)
         }
-        Dialog::ConfirmRemoveBoard { name, .. } => {
-            confirm(frame, area, "Remove board", &format!("Remove the {name} board?"), hits)
+        Dialog::ConfirmRemoveBoard { name, agent, .. } => {
+            let text = if *agent {
+                format!("Remove the {name} board and its agent? Cards go straight on to the next board then.")
+            } else {
+                format!("Remove the {name} board?")
+            };
+            confirm(frame, area, "Remove board", &text, hits)
         }
         Dialog::ConfirmGroupRemove { group, project } => {
             let text = match project {
