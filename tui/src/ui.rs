@@ -992,8 +992,31 @@ pub(crate) fn dialog_block(title: &str) -> Block<'_> {
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: &mut Hits) {
     match dialog {
         Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits, &app.help_max, &app.help_groups),
-        Dialog::ConfirmDelete { card, title } => {
+        Dialog::ConfirmDelete { card, title, worktree: false, .. } => {
             confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too."), hits)
+        }
+        Dialog::ConfirmDelete { card, title, index, .. } => {
+            let options = [
+                "Only the card (the worktree folder and branch stay)",
+                "The card and its worktree folder (the branch stays)",
+                "The card, its worktree folder and its local branch",
+            ];
+            let mut lines = vec![Line::raw(format!(" Delete {card} \"{}\"? Its story and history go too.", clip(title, 60))), Line::raw(""), Line::raw(" What else goes?")];
+            let first_option = lines.len();
+            for (i, text) in options.iter().enumerate() {
+                let (mark, style) = if *index == i { ("▌", Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD)) } else { (" ", Style::default()) };
+                lines.push(Line::styled(format!("{mark}{} {text}", i + 1), style));
+            }
+            lines.push(Line::raw(""));
+            lines.push(Line::styled(" Uncommitted changes keep the folder; a branch not merged or pushed is kept.", Style::default().fg(DIM)));
+            let rect = centered(area, 80, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            for i in 0..options.len() {
+                hits.line(inner, first_option + i, Target::Row(i));
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Delete task")), rect);
         }
         Dialog::Sessions { card, index } => {
             let list = app.card_sessions(card);

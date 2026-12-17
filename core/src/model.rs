@@ -635,6 +635,19 @@ pub enum MergeMode {
     OwnCommits,
 }
 
+/// What goes with a deleted card besides the card itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeleteWork {
+    /// Only the card: its worktree folder and branch stay.
+    #[default]
+    Nothing,
+    /// Its worktree folder (the branch stays).
+    Worktree,
+    /// Its worktree folder and its local branch.
+    Branch,
+}
+
 /// One commit, for showing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitLine {

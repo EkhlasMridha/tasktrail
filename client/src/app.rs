@@ -6,7 +6,7 @@
 //! (PLAN.md, section 3).
 
 use tasktrail_proto::{
-    BoardId, CardId, ClientMsg, DaemonMsg, SessionId, SessionInfo, TimelineEvent,
+    BoardId, CardId, ClientMsg, DaemonMsg, DeleteWork, SessionId, SessionInfo, TimelineEvent,
 };
 
 mod settings_screen;
@@ -85,7 +85,9 @@ pub struct TaskForm {
 #[derive(Debug, Clone)]
 pub enum Dialog {
     Task(TaskForm),
-    ConfirmDelete { card: CardId, title: String },
+    /// `worktree`: the card has a worktree, so the dialog asks what goes with it; `index`:
+    /// 0 only the card, 1 and its worktree folder, 2 and its branch too.
+    ConfirmDelete { card: CardId, title: String, worktree: bool, index: usize },
     /// Adding a column (`b`): a branch, or a regular one.
     AddColumn(Box<crate::columns::AddColumnForm>),
     ConfirmRemoveBoard {
@@ -944,8 +946,11 @@ impl App {
             _ => self.selected_card(),
         };
         let Some(card) = card else { return };
-        let title = self.model().and_then(|m| m.cards.get(&card)).map(|c| c.title.clone()).unwrap_or_default();
-        self.dialog = Some(Dialog::ConfirmDelete { card, title });
+        let row = self.model().and_then(|m| m.cards.get(&card));
+        let title = row.map(|c| c.title.clone()).unwrap_or_default();
+        let worktree = row.is_some_and(|c| c.workspace.as_ref().is_some_and(|w| !w.in_primary));
+        // The worktree folder goes by default: an old one only takes room.
+        self.dialog = Some(Dialog::ConfirmDelete { card, title, worktree, index: usize::from(worktree) });
     }
 
     /// The keys that act on a card: the same on the board (the selected card) and in the
@@ -1154,12 +1159,20 @@ impl App {
                     _ => {}
                 }
             }
-            Dialog::ConfirmDelete { card, .. } => match key.code {
+            Dialog::ConfirmDelete { card, worktree, index, .. } => match key.code {
+                KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') if *worktree => *index = (*index + 1) % 3,
+                KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') if *worktree => *index = (*index + 2) % 3,
+                KeyCode::Char(c @ '1'..='3') if *worktree => *index = c as usize - '1' as usize,
                 KeyCode::Char('y') | KeyCode::Enter => {
                     let card = card.clone();
+                    let remove = match (*worktree, *index) {
+                        (false, _) | (_, 0) => DeleteWork::Nothing,
+                        (_, 1) => DeleteWork::Worktree,
+                        _ => DeleteWork::Branch,
+                    };
                     self.dialog = None;
                     if let Some(project) = project {
-                        return vec![Effect::Send(ClientMsg::DeleteCard { project, card })];
+                        return vec![Effect::Send(ClientMsg::DeleteCard { project, card, remove })];
                     }
                 }
                 _ => self.dialog = None,
@@ -1452,6 +1465,7 @@ impl App {
                 }
             }
             Some(Dialog::RenameProject { .. }) => return "type the new name · Enter save · Esc cancel",
+            Some(Dialog::ConfirmDelete { worktree: true, .. }) => return "↑↓ or 1/2/3 choose · y or Enter delete · any other key cancels",
             Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) | Some(Dialog::LeaveQueue { .. }) => {
                 return "y yes · any other key no"
             }

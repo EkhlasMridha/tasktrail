@@ -160,7 +160,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
             };
             card.id
         };
-        a.link.send(ClientMsg::DeleteCard { project: p.clone(), card: doomed.clone() });
+        a.link.send(ClientMsg::DeleteCard { project: p.clone(), card: doomed.clone(), remove: Default::default() });
         next(&mut b, "CardRemoved", |m| matches!(m, DaemonMsg::CardRemoved { card, .. } if *card == doomed)).await;
         card.id
     });

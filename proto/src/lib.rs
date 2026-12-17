@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::rules::{Rule, RuleKind, RulesFile, RulesRole};
@@ -89,7 +89,13 @@ pub enum ClientMsg {
     SetCardTarget { project: ProjectId, card: CardId, target: Option<String> },
     /// Move to `board` at `index` (None: the bottom).
     MoveCard { project: ProjectId, card: CardId, board: BoardId, index: Option<u32> },
-    DeleteCard { project: ProjectId, card: CardId },
+    /// `remove`: what goes with it (its worktree folder, and its branch).
+    DeleteCard {
+        project: ProjectId,
+        card: CardId,
+        #[serde(default)]
+        remove: DeleteWork,
+    },
     /// Story, plan and timeline, read when a card is opened.
     GetCard { project: ProjectId, card: CardId },
     AddBoard { project: ProjectId, branch: String, stage: Stage },

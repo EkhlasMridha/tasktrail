@@ -145,7 +145,7 @@ impl Daemon {
                 }
             }
             ClientMsg::MergeCard { project, card, board, mode, with } => self.request_merge(client, &project, &card, &board, Some(mode), with),
-            ClientMsg::DeleteCard { project, card } => self.delete_card(&project, &card),
+            ClientMsg::DeleteCard { project, card, remove } => self.delete_card(&project, &card, remove),
             ClientMsg::GetCard { project, card } => self.card_detail(client, &project, &card),
             ClientMsg::AddBoard { project, branch, stage } => self.change_boards(&project, |p| {
                 p.add_destination(&branch, stage).map(|_| ())
@@ -422,8 +422,10 @@ impl Daemon {
         Ok(())
     }
 
-    fn delete_card(&mut self, project: &str, card: &str) -> Result<()> {
+    fn delete_card(&mut self, project: &str, card: &str, remove: tasktrail_proto::DeleteWork) -> Result<()> {
         let store = self.store.clone();
+        // What the user chose goes with it (read before the card leaves the state).
+        self.remove_worktrees_of_deleted(project, card, remove);
         let p = self.project_mut(project)?;
         p.state.delete_card(card)?;
         self.dequeue(project, card, false);

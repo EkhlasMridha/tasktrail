@@ -176,6 +176,12 @@ pub enum TaskCmd {
         /// Needed: there is no undo.
         #[arg(long)]
         yes: bool,
+        /// Also remove its worktree folder (kept if it has uncommitted changes).
+        #[arg(long)]
+        worktree: bool,
+        /// Also remove its worktree folder and its local branch (kept if not merged or pushed).
+        #[arg(long)]
+        branch: bool,
     },
 }
 
@@ -350,12 +356,17 @@ impl Session {
             }
             TaskCmd::Log { card, n } => self.log(&card, n).await,
             TaskCmd::Wait { card, until, timeout } => self.until(&card, &until, timeout).await,
-            TaskCmd::Delete { card, yes } => {
+            TaskCmd::Delete { card, yes, worktree, branch } => {
                 let id = self.card_id(&card)?;
                 if !yes {
                     bail!("deleting {id} can't be undone: add --yes to do it");
                 }
-                self.send(ClientMsg::DeleteCard { project: self.project.clone(), card: id.clone() });
+                let remove = match (worktree, branch) {
+                    (_, true) => tasktrail_proto::DeleteWork::Branch,
+                    (true, false) => tasktrail_proto::DeleteWork::Worktree,
+                    _ => tasktrail_proto::DeleteWork::Nothing,
+                };
+                self.send(ClientMsg::DeleteCard { project: self.project.clone(), card: id.clone(), remove });
                 let gone = id.clone();
                 self.wait(QUICK, "the delete", move |m| matches!(m, DaemonMsg::CardRemoved { card, .. } if card == gone).then_some(())).await?;
                 self.say(json!({ "ok": true, "done": format!("{id} deleted") }), &format!("{id} deleted."))

@@ -160,7 +160,7 @@ This removes the programs, the `PATH` entry and the `tasktrail://` registration.
 | `task target <task> <branch\|none>` | The branch it is heading to. |
 | `task log <task> [N]` | An agent session's output (latest by default). |
 | `task wait <task> [--until plan-ready\|idle\|waiting\|<board>] [--timeout S]` | Block until it is true. |
-| `task delete <task> --yes` | Delete it (no undo). |
+| `task delete <task> --yes [--worktree \| --branch]` | Delete it (no undo). `--worktree` also removes its worktree folder; `--branch` removes the folder and its local branch. A folder with uncommitted changes, or a branch not merged or pushed, is kept. |
 
 Merge conflicts are resolved in the app (open the card, `C`): the command reports them and exits 1.
 
@@ -449,7 +449,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `m`, then `← →` and `Enter` | Move the card to another column (or `m` then `1`-`9`) |
 | `Shift+← →` / `H L` | Move the card to the previous / next column |
 | `Shift+↑ ↓` / `K J` | Reorder the card within its column |
-| `d` | Delete the card |
+| `d` | Delete the card. If it has a worktree, choose what goes with it: nothing, the worktree folder, or the folder and the branch |
 | `D` | Clean up a finished task: worktrees, local branches, port block |
 
 #### Agents

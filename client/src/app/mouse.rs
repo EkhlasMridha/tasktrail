@@ -259,6 +259,7 @@ impl App {
         }
         match &mut self.dialog {
             Some(Dialog::AlsoOpen { index, .. }) => *index = i,
+            Some(Dialog::ConfirmDelete { worktree: true, index, .. }) => *index = i.min(2),
             Some(Dialog::MergeChoice { index, needs, .. }) => *index = i.min(if needs.is_empty() { 1 } else { 2 }),
             Some(Dialog::AddColumn(f)) => f.selected = i,
             Some(Dialog::Projects { list, index }) => *index = i.min(list.as_ref().map_or(0, Vec::len).saturating_sub(1)),

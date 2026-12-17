@@ -145,6 +145,9 @@ pub struct Removed {
     pub notes: Vec<String>,
 }
 
+/// How a board event's note says an unmerged branch can go anyway.
+pub const FORCE_HINT: &str = "; the event's \"even if not merged\" removes it anyway";
+
 /// Whether the branch's tip is on origin (pushed): its work isn't only here.
 fn pushed(t: &Target) -> bool {
     let Ok(tip) = g::commit_of(&t.repo, &format!("refs/heads/{}", t.branch)) else { return false };
@@ -194,10 +197,7 @@ pub fn remove(t: &Target, branch: bool, force: bool, registry: Option<&Path>) ->
     }
     let safe = landed_in(t).is_some() || t.landed_as_copies || pushed(t);
     if !safe && !force {
-        r.notes.push(format!(
-            "{name}: kept {} (its work isn't in a destination or on origin; the event's \"even if not merged\" removes it anyway)",
-            t.branch
-        ));
+        r.notes.push(format!("{name}: kept {} (its work isn't in a destination or on origin{FORCE_HINT})", t.branch));
         return r;
     }
     match git(&t.repo, &["branch", "-D", &t.branch]) {
