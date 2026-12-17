@@ -27,6 +27,7 @@ mod work_dialog;
 mod history;
 mod projects;
 mod mouse;
+mod text_select;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
 use crate::columns::{ColumnChoice, ColumnResult};
@@ -40,6 +41,9 @@ use crate::text::{TextArea, TextInput};
 pub enum Effect {
     Send(ClientMsg),
     Quit,
+    /// Put this text on the clipboard (29.4): the front end writes OSC 52 and the
+    /// system clipboard.
+    Copy(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,6 +72,8 @@ pub enum ProjectStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Title,
+    /// The optional task number, only for a new task (PLAN-29, 29.3b).
+    Number,
     Story,
 }
 
@@ -80,7 +86,39 @@ pub struct TaskForm {
     pub focus: Field,
     /// Waiting for the card's story before it can be edited.
     pub loading: bool,
+    /// A new task's number (empty: made as usual, `TT-<n>` or the work log's `NV-` id).
+    pub number: TextInput,
+    /// The typed number looks like a VivaOS code: asking whether to make it local anyway.
+    pub asking_code: bool,
 }
+
+impl TaskForm {
+    pub fn new_task() -> TaskForm {
+        TaskForm {
+            editing: None,
+            title: TextInput::default(),
+            story: TextArea::default(),
+            focus: Field::Title,
+            loading: false,
+            number: TextInput::default(),
+            asking_code: false,
+        }
+    }
+
+    /// Tab's order: Title, Task number (new tasks only), Story.
+    fn next_field(&self, back: bool) -> Field {
+        let order: &[Field] = if self.editing.is_none() { &[Field::Title, Field::Number, Field::Story] } else { &[Field::Title, Field::Story] };
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let n = order.len();
+        order[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
+
+/// The hint under a new task's number field.
+pub const TASK_NUMBER_HINT: &str = "for a task that isn't in VivaOS, e.g. BUG-12; leave empty for TT-<n>";
+/// Asked when a typed number looks like a VivaOS code.
+pub const TASK_CODE_QUESTION: &str =
+    "This looks like a VivaOS code. If it is in VivaOS, import it with i so its story and status come along. Make it a local task anyway? y/n";
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
@@ -181,6 +219,8 @@ pub enum InputPurpose {
     PlanNext,
     /// The name of the shown agent's own column.
     AgentBoard,
+    /// A task's buffer in minutes; empty goes back to the size's table (29.8).
+    Buffer(CardId),
 }
 
 /// Where the settings screen is.
@@ -243,6 +283,8 @@ pub struct App {
     pub busy: std::collections::HashMap<CardId, busy::Busy>,
     /// VivaOS cards being loaded onto To do.
     pub fetching: Vec<crate::board::PendingTile>,
+    /// Counts `CreateCard` requests, for their `request` ids.
+    requests: u64,
     pub settings: SettingsView,
     /// The built-in conflict resolver, while it is open.
     pub resolver: Option<Box<ResolverView>>,
@@ -260,6 +302,14 @@ pub struct App {
     pub attached: Option<SessionId>,
     /// How far the help can scroll, as the last drawing found (it wraps to the width).
     pub help_max: std::cell::Cell<u16>,
+    /// The task view's rows as the last drawing wrapped them, and the text area's height,
+    /// so a selection copies what was drawn (29.4).
+    pub text_rows: std::cell::RefCell<Vec<crate::select::TextRow>>,
+    pub text_height: std::cell::Cell<u16>,
+    /// The task view's selection, or its cursor after `s`.
+    pub select: Option<crate::select::TextSelect>,
+    /// A drag that started in the task view's text is going on.
+    pub text_drag: bool,
     /// The line each help section starts on, as the last drawing found (Tab jumps).
     pub help_groups: std::cell::RefCell<Vec<u16>>,
     /// The screen the live window was opened from: leaving it (Ctrl+]) goes back there.
@@ -272,6 +322,8 @@ pub struct App {
     term_area: (u16, u16),
     /// Session to open as soon as the session list arrives (`tasktrail open <link>`).
     pending_open: Option<SessionId>,
+    /// Card to open once its project is open (`tasktrail://card/...`, `tasktrail -f`).
+    pending_card: Option<CardId>,
     /// `r` asked for this card's dev server: its terminal opens when it starts.
     pub(crate) dev_open: Option<CardId>,
 
@@ -285,6 +337,11 @@ impl App {
         App { path, pending_open: open, ..App::default() }
     }
 
+    /// Opens the board on a card of the project at `path` (PLAN-29, 29.3a).
+    pub fn on_card(path: String, card: CardId) -> Self {
+        App { path: Some(path), pending_card: Some(card), ..App::default() }
+    }
+
     /// Messages to send right after connecting.
     pub fn on_connect(&self) -> Vec<Effect> {
         let mut out = vec![Effect::Send(ClientMsg::ListSessions)];
@@ -292,6 +349,11 @@ impl App {
             out.push(Effect::Send(ClientMsg::OpenProject { path: path.clone() }));
         }
         out
+    }
+
+    /// The open project uses the VivaOS adapter.
+    pub fn uses_vivaos(&self) -> bool {
+        self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos)
     }
 
     pub fn model(&self) -> Option<&ProjectModel> {
@@ -367,6 +429,9 @@ impl App {
             DaemonMsg::Projects { list } => self.on_projects(list),
             DaemonMsg::ProjectOpened { project } => {
                 self.project = ProjectStatus::Open(Box::new(ProjectModel::new(project)));
+                if let Some(card) = self.pending_card.take() {
+                    effects.extend(self.open_pending_card(card));
+                }
                 self.fix_selection();
                 // The board and card view show prompt templates: the settings come now.
                 if self.config.is_none() {
@@ -400,6 +465,8 @@ impl App {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.cards.insert(card.id.clone(), card);
             }
+            // Its tile went in settle_busy; the card itself comes as CardChanged.
+            DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } | DaemonMsg::EditorCard { .. } => {}
             DaemonMsg::CardRemoved { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.cards.remove(&card);
@@ -543,7 +610,7 @@ impl App {
             DaemonMsg::Queue { list } => self.queue = list,
             DaemonMsg::Providers { list } => self.providers = Some(list),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
-            msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. }) => self.on_tracker_daemon(msg),
+            msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. } | DaemonMsg::LookupResults { .. }) => self.on_tracker_daemon(msg),
             DaemonMsg::FetchFailed { .. } => {}
             msg @ DaemonMsg::CleanupPlan { .. } => self.on_linked_daemon(msg),
             DaemonMsg::MergeChoice { project, card, board, branch, own, other, sharing, needs } => {
@@ -716,13 +783,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.set_row(self.col, len.saturating_sub(1)),
 
             KeyCode::Char('n') => {
-                self.dialog = Some(Dialog::Task(TaskForm {
-                    editing: None,
-                    title: TextInput::default(),
-                    story: TextArea::default(),
-                    focus: Field::Title,
-                    loading: false,
-                }))
+                self.dialog = Some(Dialog::Task(TaskForm::new_task()))
             }
             KeyCode::Enter | KeyCode::Char('z') if cols[self.col].minimized => return self.toggle_minimized(),
             KeyCode::Char('z') => return self.toggle_minimized(),
@@ -909,6 +970,22 @@ impl App {
     fn open_card(&mut self) -> Vec<Effect> {
         let (Some(card), Some(project)) = (self.selected_card(), self.project_id()) else { return vec![] };
         self.card = Some(CardView { id: card.clone(), ..CardView::default() });
+        self.select = None;
+        self.screen = Screen::Card;
+        vec![Effect::Send(ClientMsg::GetCard { project, card })]
+    }
+
+    /// The card the board was opened on: selected, and its card view open.
+    fn open_pending_card(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        if !self.model().is_some_and(|m| m.cards.contains_key(&card)) {
+            self.message = Some(format!("{card} is not on this board any more."));
+            return vec![];
+        }
+        self.focus = Some(card.clone());
+        self.fix_selection();
+        self.card = Some(CardView { id: card.clone(), ..CardView::default() });
+        self.select = None;
         self.screen = Screen::Card;
         vec![Effect::Send(ClientMsg::GetCard { project, card })]
     }
@@ -932,6 +1009,8 @@ impl App {
             story: TextArea::new(story.as_deref().unwrap_or("")),
             focus: Field::Title,
             loading,
+            number: TextInput::default(),
+            asking_code: false,
         }));
         if loading {
             vec![Effect::Send(ClientMsg::GetCard { project, card })]
@@ -982,6 +1061,9 @@ impl App {
     }
 
     fn on_key_card(&mut self, key: Key) -> Vec<Effect> {
+        if let Some(out) = self.on_key_select(key) {
+            return out;
+        }
         if let Some(out) = self.on_key_card_action(key) {
             return out;
         }
@@ -997,6 +1079,19 @@ impl App {
                     self.screen = Screen::Board;
                     let target = self.move_start(&view.id);
                     self.moving = Some(Moving { card: view.id, target });
+                }
+            }
+            // The task's size and buffer (29.8): `z` and `b` mean other things on the board.
+            KeyCode::Char('z') if !key.mods.ctrl && !key.mods.alt => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.cycle_size(id);
+                }
+            }
+            KeyCode::Char('b') if !key.mods.ctrl && !key.mods.alt => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.open_buffer(id);
                 }
             }
             // The dev server's output: `l` is "next column" on the board, so only here.
@@ -1237,20 +1332,75 @@ impl App {
                     }
                     return vec![];
                 }
-                let save = (key.mods.ctrl && key.code == KeyCode::Char('s'))
-                    || (form.focus == Field::Title && key.code == KeyCode::Enter);
+                // The y/n question about a VivaOS-shaped number.
+                let mut confirmed = false;
+                if form.asking_code {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => confirmed = true,
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            form.asking_code = false;
+                            form.focus = Field::Number;
+                            return vec![];
+                        }
+                        _ => return vec![],
+                    }
+                }
+                let save = confirmed
+                    || (key.mods.ctrl && key.code == KeyCode::Char('s'))
+                    || (matches!(form.focus, Field::Title | Field::Number) && key.code == KeyCode::Enter);
                 if save {
                     let title = form.title.text();
                     if title.trim().is_empty() {
+                        form.asking_code = false;
                         self.message = Some("A task needs a title.".into());
                         return vec![];
                     }
+                    // The typed task number, checked before the dialog closes (PLAN-29, 29.3b).
+                    let id = if form.editing.is_none() {
+                        match tasktrail_core::model::typed_task_id(&form.number.text()) {
+                            Err(e) => {
+                                form.focus = Field::Number;
+                                self.message = Some(e);
+                                return vec![];
+                            }
+                            Ok(id) => id,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(id) = &id {
+                        let taken = self.model().and_then(|m| m.cards.values().find(|c| c.tags().contains(id)).map(|c| c.title.clone()));
+                        if let Some(other) = taken {
+                            let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
+                            form.focus = Field::Number;
+                            form.asking_code = false;
+                            self.message = Some(format!("{id} is already on the board ({other})."));
+                            return vec![];
+                        }
+                        if !confirmed && self.uses_vivaos() && tasktrail_proto::is_tracker_code(id) {
+                            let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
+                            form.asking_code = true;
+                            return vec![];
+                        }
+                    }
+                    let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
                     let story = form.story.text();
                     let editing = form.editing.clone();
                     self.dialog = None;
                     let Some(project) = project else { return vec![] };
                     let msg = match editing {
-                        None => ClientMsg::CreateCard { project, title, story },
+                        None => {
+                            // With VivaOS the id comes from vivasync's work log, which takes
+                            // a moment: a tile shows the task is on its way (PLAN-29, 29.5).
+                            // A typed number is made at once.
+                            let request = (self.uses_vivaos() && id.is_none()).then(|| {
+                                self.requests += 1;
+                                let r = format!("new-{}-{}", std::process::id(), self.requests);
+                                self.add_creating(r.clone(), title.trim().to_string());
+                                r
+                            });
+                            ClientMsg::CreateCard { project, title, story, request, id }
+                        }
                         Some(card) => {
                             if let Some(v) = self.card.as_mut().filter(|v| v.id == card) {
                                 v.story = Some(story.clone());
@@ -1262,12 +1412,12 @@ impl App {
                 }
                 match key.code {
                     KeyCode::Esc => self.dialog = None,
-                    KeyCode::Tab | KeyCode::BackTab => {
-                        form.focus = if form.focus == Field::Title { Field::Story } else { Field::Title }
-                    }
+                    KeyCode::Tab => form.focus = form.next_field(false),
+                    KeyCode::BackTab => form.focus = form.next_field(true),
                     _ => {
                         match form.focus {
                             Field::Title => form.title.on_key(&key),
+                            Field::Number => form.number.on_key(&key),
                             Field::Story => form.story.on_key(&key),
                         };
                     }
@@ -1288,6 +1438,7 @@ impl App {
         match &mut self.dialog {
             Some(Dialog::Task(form)) if !form.loading => match form.focus {
                 Field::Title => form.title.insert_str(&text.replace(['\r', '\n'], " ")),
+                Field::Number => form.number.insert_str(text.trim()),
                 Field::Story => form.story.insert_str(&text),
             },
             Some(Dialog::AddColumn(form)) => {
@@ -1457,6 +1608,8 @@ impl App {
             return "Ctrl+] back · every other key goes to the agent";
         }
         match &self.dialog {
+            Some(Dialog::Task(f)) if f.asking_code => return "y make it a local task · n change the number",
+            Some(Dialog::Task(f)) if f.editing.is_none() => return "Tab title/number/story · Enter (in title or number) or Ctrl+S save · Esc cancel",
             Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Esc cancel",
             Some(Dialog::AddColumn(f)) => {
                 return match f.kind {
@@ -1480,6 +1633,7 @@ impl App {
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
             Some(Dialog::Input { purpose: InputPurpose::PlanNext, .. }) => return "type a number · Enter start the Planners · Esc cancel",
             Some(Dialog::Input { purpose: InputPurpose::Target(_), .. }) => return "type a branch (empty clears) · Enter set it · Esc cancel",
+            Some(Dialog::Input { purpose: InputPurpose::Buffer(_), .. }) => return "type minutes (empty uses the size's table) · Enter set it · Esc cancel",
             Some(Dialog::Input { .. }) => return "type · Ctrl+U clear · Enter save · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
@@ -1487,8 +1641,8 @@ impl App {
             Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
             Some(Dialog::Cleanup { blocked, .. }) if blocked.is_empty() => return "y clean up · any other key cancels",
             Some(Dialog::Cleanup { .. }) => return "fix what stops it first · any key closes",
-            Some(Dialog::Fetch(f)) if f.in_list => return "↑↓ choose · Enter or click load the card · type to change the search · Esc cancel",
-            Some(Dialog::Fetch(_)) => return "type a code (ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
+            Some(Dialog::Fetch(f)) if f.in_list => return "↑↓ choose · Space tick · a tick all · Enter import the ticked (or the chosen) card · Esc cancel",
+            Some(Dialog::Fetch(_)) => return "type codes (TK-0084, ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
             Some(Dialog::LogWork(_)) => return "Tab time · note · Enter log it in VivaOS · Esc cancel",
@@ -1522,7 +1676,9 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
-            Screen::Card => "c agent · p prompt · e edit · m move · v editor · r run app · o open app · ? all keys · Esc back",
+            Screen::Card if self.select.is_some_and(|s| s.keys) => "arrows move · Shift+arrows or v select · w b words · 0 $ line · y copy · Y Markdown · Ctrl+A story · Esc stop",
+            Screen::Card if self.select.is_some() => "y Enter or right-click copy · Shift+arrows grow · Esc clear",
+            Screen::Card => "c agent · p prompt · e edit · m move · s select · z size · b buffer · v editor · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
                 Tab::Project | Tab::Global if self.settings.advanced => "←→ tab · ↑↓ field · Enter change · a show fewer settings · Esc back",
                 Tab::Project | Tab::Global => "←→ tab · ↑↓ field · Enter change · a show all settings · Esc back",
@@ -1590,6 +1746,10 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
         ("!", "the task's priority: normal → high (▲) → low (▼); a high one is first in the queue"),
         ("V", "run the project's checks now (they also run when the Worker is done)"),
+        ("s  (task view)", "select text with the keys: arrows move, Shift+arrows or v select, w/b words, 0/$ line start and end; y, Enter or Ctrl+C copies, Y copies the story's or plan's Markdown, Ctrl+A selects the story (or the plan), Esc stops"),
+        ("drag  (task view)", "select text with the mouse (double-click a word, triple-click a line; past the edge it scrolls); right-click, y, Enter or Ctrl+C copies. Settings: Copy on select copies when you let go"),
+        ("z  (task view)", "the task's size: S → M → L → XL; yours, so agents leave it alone"),
+        ("b  (task view)", "the task's buffer in minutes (empty: from the size's table in Settings, worklog.buffer)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
         ("L  (task view)", "save the Worker's changes as a commit (also done by itself when the Worker is done)"),
         ("tasktrail team", "the command agents use to see who else worked on their task"),
@@ -1657,6 +1817,18 @@ pub fn parse_link(link: &str) -> Option<SessionId> {
     (!id.is_empty()).then(|| id.to_string())
 }
 
+/// `tasktrail://card/<project>/<id>` → the project id and the card id (PLAN-29, 29.3a).
+pub fn parse_card_link(link: &str) -> Option<(String, CardId)> {
+    let rest = link.strip_prefix("tasktrail://")?.strip_prefix("card/")?.trim_end_matches('/');
+    let (project, card) = rest.split_once('/')?;
+    (!project.is_empty() && !card.is_empty() && !card.contains('/')).then(|| (project.to_string(), card.to_string()))
+}
+
+/// The link that opens the board on a card.
+pub fn card_link(project: &str, card: &str) -> String {
+    format!("tasktrail://card/{project}/{card}")
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1717,17 +1889,79 @@ pub(crate) mod tests {
         for c in "Fix login".chars() {
             app.on_key(key(c));
         }
+        // Title, then the task number, then the story.
+        app.on_key(Key::plain(KeyCode::Tab));
         app.on_key(Key::plain(KeyCode::Tab));
         app.on_paste("line one\nline two".into());
         let effects = app.on_key(Key::ctrl('s'));
         match sent(&effects)[..] {
-            [ClientMsg::CreateCard { title, story, .. }] => {
+            [ClientMsg::CreateCard { title, story, id, .. }] => {
                 assert_eq!(title, "Fix login");
                 assert_eq!(story, "line one\nline two");
+                assert_eq!(*id, None, "no number typed: made as usual");
             }
             ref other => panic!("{other:?}"),
         }
         assert!(app.dialog.is_none());
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(key(c));
+        }
+    }
+
+    #[test]
+    fn a_new_task_can_have_its_own_number() {
+        // PLAN-29, 29.3b.
+        let (mut app, mut p) = open_app_with_todo(&["Old"]);
+        app.on_key(key('n'));
+        type_in(&mut app, "Crash on save");
+        app.on_key(Key::plain(KeyCode::Tab));
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if f.focus == Field::Number));
+        type_in(&mut app, "bug-12");
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let [ClientMsg::CreateCard { id: Some(id), request: None, .. }] = &sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(id, "BUG-12", "uppercased");
+
+        // A bare number is a TT- number; a taken one is refused in the dialog.
+        app.on_key(key('n'));
+        type_in(&mut app, "Again");
+        app.on_key(Key::plain(KeyCode::Tab));
+        type_in(&mut app, "1");
+        assert!(sent(&app.on_key(Key::plain(KeyCode::Enter))).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("TT-1 is already on the board (Old)")), "{:?}", app.message);
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if f.focus == Field::Number), "the dialog stays open on the number");
+        app.on_key(Key::plain(KeyCode::Backspace));
+        type_in(&mut app, "bad id");
+        assert!(sent(&app.on_key(Key::plain(KeyCode::Enter))).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("letters, digits and -")), "{:?}", app.message);
+        app.dialog = None;
+
+        // With VivaOS, a VivaOS-shaped number asks first; n goes back, y makes it local.
+        p.meta.settings.adapter = tasktrail_proto::Adapter::Vivaos;
+        app.on_daemon(DaemonMsg::ProjectChanged { project: p.meta.clone() });
+        app.on_key(key('n'));
+        type_in(&mut app, "Looks like VivaOS");
+        app.on_key(Key::plain(KeyCode::Tab));
+        type_in(&mut app, "TK-0123");
+        assert!(sent(&app.on_key(Key::plain(KeyCode::Enter))).is_empty());
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if f.asking_code));
+        app.on_key(key('n'));
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if !f.asking_code && f.focus == Field::Number));
+        app.on_key(Key::plain(KeyCode::Enter));
+        let effects = app.on_key(key('y'));
+        let [ClientMsg::CreateCard { id: Some(id), request: None, .. }] = &sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(id, "TK-0123");
+        assert!(app.fetching.is_empty(), "a typed number needs no tile: the daemon makes it at once");
+
+        // Editing a task has no number field.
+        app.on_key(key('e'));
+        if let Some(Dialog::Task(f)) = &app.dialog {
+            assert!(f.editing.is_some());
+            app.on_key(Key::plain(KeyCode::Tab));
+        }
+        assert!(!matches!(&app.dialog, Some(Dialog::Task(f)) if f.focus == Field::Number));
     }
 
     /// Gives a card a workspace, so moving it to Work in Progress doesn't ask for one.
@@ -1773,6 +2007,47 @@ pub(crate) mod tests {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
         (app, p)
+    }
+
+    #[test]
+    fn an_empty_to_do_shows_the_task_on_its_way() {
+        // PLAN-29, 29.5: with VivaOS, a new task waits on vivasync for its id.
+        let (mut app, mut p) = open_app_with_todo(&[]);
+        p.meta.settings.adapter = tasktrail_proto::Adapter::Vivaos;
+        app.on_daemon(DaemonMsg::ProjectChanged { project: p.meta.clone() });
+        app.on_key(key('n'));
+        for c in "Fix login".chars() {
+            app.on_key(key(c));
+        }
+        let effects = app.on_key(Key::ctrl('s'));
+        let [ClientMsg::CreateCard { request: Some(request), .. }] = &sent(&effects)[..] else { panic!("{effects:?}") };
+        let request = request.clone();
+        let todo = app.columns().into_iter().find(|c| c.kind == crate::board::ColumnKind::Todo).unwrap();
+        assert!(todo.cards.is_empty());
+        assert_eq!(todo.pending.len(), 1, "the empty To do has the tile");
+        assert_eq!((todo.pending[0].kind, todo.pending[0].title.as_str()), (crate::board::PendingKind::New, "Fix login"));
+        assert!(app.animating());
+        // Another window's answer doesn't take it; this one's does.
+        app.on_daemon(DaemonMsg::CardCreated { project: "p".into(), request: "other".into(), card: "TT-9".into() });
+        assert_eq!(app.fetching.len(), 1);
+        app.on_daemon(DaemonMsg::CardCreated { project: "p".into(), request, card: "TT-1".into() });
+        assert!(app.fetching.is_empty());
+
+        // An error ends a New tile; an import keeps waiting for its FetchFailed.
+        app.on_key(key('n'));
+        app.on_key(key('x'));
+        app.on_key(Key::ctrl('s'));
+        app.fetching.push(crate::board::PendingTile::import("ST-0050", "GRN filter"));
+        app.on_daemon(DaemonMsg::Error { message: "vivasync failed".into() });
+        assert_eq!(app.fetching.iter().map(|t| t.code.as_str()).collect::<Vec<_>>(), ["ST-0050"]);
+
+        // Without the adapter the card is made at once: no tile, no request.
+        let (mut app, _) = open_app_with_todo(&[]);
+        app.on_key(key('n'));
+        app.on_key(key('y'));
+        let effects = app.on_key(Key::ctrl('s'));
+        assert!(matches!(&sent(&effects)[..], [ClientMsg::CreateCard { request: None, .. }]));
+        assert!(app.fetching.is_empty());
     }
 
     #[test]
@@ -1943,6 +2218,34 @@ pub(crate) mod tests {
         app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
         app.on_key(key('t'));
         assert!(matches!(&app.dialog, Some(Dialog::Input { purpose: InputPurpose::Target(c), .. }) if *c == card), "{:?}", app.dialog);
+    }
+
+    #[test]
+    fn z_and_b_in_the_task_view_set_its_size_and_buffer() {
+        // PLAN-29, 29.8.
+        let (mut app, _p) = open_app_with_todo(&["a"]);
+        let card = app.selected_card().unwrap();
+        // On the board, z still folds the column.
+        let fx = app.on_key(key('z'));
+        assert!(!sent(&fx).iter().any(|m| matches!(m, ClientMsg::SetCardSize { .. })), "{fx:?}");
+        app.on_key(key('z'));
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert_eq!(app.screen, Screen::Card);
+        let fx = app.on_key(key('z'));
+        assert!(
+            sent(&fx).iter().any(|m| matches!(m, ClientMsg::SetCardSize { card: c, size: Some(tasktrail_proto::TaskSize::L), .. } if *c == card)),
+            "M is the default, so z goes to L: {fx:?}"
+        );
+        app.on_key(key('b'));
+        assert!(matches!(&app.dialog, Some(Dialog::Input { purpose: InputPurpose::Buffer(c), .. }) if *c == card), "{:?}", app.dialog);
+        app.on_key(key('4'));
+        app.on_key(key('5'));
+        let fx = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(sent(&fx).iter().any(|m| matches!(m, ClientMsg::SetCardBuffer { minutes: Some(45), .. })), "{fx:?}");
+        app.on_key(key('b'));
+        app.on_key(key('x'));
+        let fx = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(fx.iter().all(|e| !matches!(e, Effect::Send(ClientMsg::SetCardBuffer { .. }))), "not a number: {fx:?}");
     }
 
     #[test]
@@ -2204,5 +2507,35 @@ pub(crate) mod tests {
         let (effects, _) = app.on_daemon(DaemonMsg::Sessions { list: vec![info("s1"), info("s2")] });
         assert!(effects.contains(&Effect::Send(ClientMsg::Attach { session: "s2".into() })));
         assert_eq!(parse_link("https://x"), None);
+    }
+
+    #[test]
+    fn a_card_link_opens_the_board_on_that_card() {
+        let mut p = ProjectState::new(ProjectMeta { id: "p".into(), name: "repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        for c in ["a", "b", "c"] {
+            p.create_card(c, 0).unwrap();
+        }
+        let view = ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() };
+        let mut app = App::on_card("/r".into(), "TT-2".into());
+        assert!(matches!(sent(&app.on_connect())[..], [ClientMsg::ListSessions, ClientMsg::OpenProject { path }] if path == "/r"));
+        let (effects, _) = app.on_daemon(DaemonMsg::ProjectOpened { project: view.clone() });
+        assert_eq!(app.screen, Screen::Card);
+        assert_eq!(app.card.as_ref().map(|c| c.id.as_str()), Some("TT-2"));
+        assert_eq!(app.selected_card().as_deref(), Some("TT-2"));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetCard { card, .. }, ..] if card == "TT-2"));
+        let mut gone = App::on_card("/r".into(), "TT-9".into());
+        gone.on_daemon(DaemonMsg::ProjectOpened { project: view });
+        assert_eq!(gone.screen, Screen::Board);
+        assert!(gone.message.as_deref().unwrap_or("").contains("TT-9"));
+    }
+
+    #[test]
+    fn card_links_read_back() {
+        assert_eq!(parse_card_link(&card_link("p1", "TK-0084")), Some(("p1".into(), "TK-0084".into())));
+        assert_eq!(parse_card_link("tasktrail://card/p1/TT-3/"), Some(("p1".into(), "TT-3".into())));
+        assert_eq!(parse_card_link("tasktrail://card/p1"), None);
+        assert_eq!(parse_card_link("tasktrail://card//TT-3"), None);
+        assert_eq!(parse_card_link("tasktrail://session/s1"), None);
+        assert_eq!(parse_link("tasktrail://card/p1/TT-3"), None);
     }
 }

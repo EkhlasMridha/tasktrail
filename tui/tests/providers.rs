@@ -153,7 +153,7 @@ fn cards_run_their_agents_on_opencode_and_codex() {
         assert!(info(Provider::Codex).installed() && info(Provider::Codex).models.is_empty());
         assert!(!info(Provider::Claude).installed(), "{:?}", info(Provider::Claude));
 
-        let card = |title: &str| ClientMsg::CreateCard { project: p.clone(), title: title.into(), story: "Do X.".into() };
+        let card = |title: &str| ClientMsg::CreateCard { project: p.clone(), title: title.into(), story: "Do X.".into(), request: None, id: None };
         let changed = |m: &DaemonMsg| matches!(m, DaemonMsg::CardChanged { .. });
 
         // opencode: its own server, our session id, the model and the plugin in its config.

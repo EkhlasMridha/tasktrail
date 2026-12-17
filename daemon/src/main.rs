@@ -27,8 +27,13 @@ mod gitwatch;
 mod checks;
 mod queue;
 mod review;
+mod sendback;
+mod devurl;
 mod shared;
 mod board_events;
+mod editor;
+mod find;
+mod tasktime;
 
 use std::time::Duration;
 

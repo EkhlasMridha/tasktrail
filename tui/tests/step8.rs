@@ -128,7 +128,7 @@ fn own_commits_only_and_reopen() {
         };
         let ProjectView { meta, .. } = project;
         let p = meta.id;
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login form".into(), story: String::new() });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login form".into(), story: String::new(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else {
             unreachable!()
         };

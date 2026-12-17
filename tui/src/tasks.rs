@@ -16,6 +16,9 @@ use tasktrail_proto::{
     PlacementState, Priority, ProjectView, TimelineEvent, WorkChoice,
 };
 
+/// Cards fetched per Claude run in a batch import (the adapter's `FETCH_RUN`).
+const FETCH_RUN: usize = 5;
+
 /// How long a quick change may take to be confirmed.
 const QUICK: u64 = 30;
 /// A merge or a checkout with an install step may take a while.
@@ -60,6 +63,39 @@ pub enum TaskCmd {
         /// Also start its Planner (the same as `task plan` after it).
         #[arg(long)]
         plan: bool,
+        /// Its task number, for a task that isn't in VivaOS (BUG-12; a bare 45 is TT-45).
+        /// Left out: TT-<n>, or the work log's NV- id with the VivaOS adapter.
+        #[arg(long, value_name = "NUMBER")]
+        id: Option<String>,
+    },
+    /// Bring VivaOS cards onto To do by their codes (TK-0084,TK-0091): each one says
+    /// imported, already on the board, or not found (PLAN-29, 29.2).
+    Import {
+        /// The VivaOS codes, comma separated (or several arguments).
+        #[arg(required = true, value_delimiter = ',', num_args = 1..)]
+        codes: Vec<String>,
+    },
+    /// Where tasks are, across every project (the same as `tasktrail -f`, always as text):
+    /// project, board, branch and merges. --project keeps the search to those projects
+    /// (comma separated). Exit code 3 when some were not found, 2 for an unknown project.
+    Find {
+        /// The tasks, comma separated (or several arguments): TK-0084,TT-3.
+        #[arg(required = true, value_delimiter = ',', num_args = 1..)]
+        ids: Vec<String>,
+    },
+    /// The task's time (PLAN-29, 29.8): start, end, span, size, buffer, total, logged and
+    /// what is left to log.
+    Time {
+        /// The task: its id (TT-3), code (TK-0084) or number (3).
+        card: String,
+    },
+    /// Time the tracker took for the task, in minutes: it counts as logged, so it isn't
+    /// logged again. The Commit & log skill runs it after logging the time it was given.
+    Logged {
+        /// The task: its id (TT-3), code (TK-0084) or number (3).
+        card: String,
+        /// Minutes logged.
+        minutes: u32,
     },
     /// Change a task's title or story.
     Edit {
@@ -215,6 +251,10 @@ pub enum PriorityArg {
 
 pub fn run(args: TaskArgs) -> Result<()> {
     let TaskArgs { project, json, action } = args;
+    if let TaskCmd::Find { ids } = action {
+        // --project filters here instead of picking the one project (PLAN-29, 29.3a).
+        return crate::find::run_plain(ids, project.into_iter().collect(), json);
+    }
     crate::runtime()?.block_on(async move {
         let mut s = Session::open(project.as_deref(), json).await?;
         s.run(action).await
@@ -278,10 +318,26 @@ impl Session {
         self.send(ClientMsg::GetCard { project: self.project.clone(), card: card.to_string() });
         let id = card.to_string();
         self.wait(QUICK, "the task", move |m| match m {
-            DaemonMsg::CardDetail { card, story, plan, timeline, .. } if card.id == id => Some(Detail { card, story, plan, timeline }),
+            DaemonMsg::CardDetail { card, story, plan, timeline, .. } if card.id == id => Some(Detail { card, story, plan, timeline, urls: None }),
             _ => None,
         })
         .await
+    }
+
+    /// Where the card's app runs, checked now by the daemon (PLAN-29, 29.10).
+    async fn urls(&mut self, card: &str) -> Option<tasktrail_core::urls::TaskUrls> {
+        if !self.view.cards.iter().any(|c| c.id == card && c.workspace.is_some()) {
+            return None;
+        }
+        self.send(ClientMsg::GetDevUrl { project: self.project.clone(), card: card.to_string() });
+        let id = card.to_string();
+        self.wait(QUICK, "the task's address", move |m| match m {
+            DaemonMsg::DevUrl { card, urls, .. } if card == id => Some(urls),
+            _ => None,
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Prints the task as it is now (a line, or its JSON).
@@ -301,10 +357,26 @@ impl Session {
             TaskCmd::List { board } => self.list(board.as_deref()),
             TaskCmd::Show { card } => {
                 let id = self.card_id(&card)?;
-                let d = self.fetch(&id).await?;
+                let mut d = self.fetch(&id).await?;
+                d.urls = self.urls(&id).await;
                 self.show(&d)
             }
-            TaskCmd::Add { title, story, story_file, plan } => self.add(title, read_story(story, story_file)?, plan).await,
+            TaskCmd::Add { title, story, story_file, plan, id } => self.add(title, read_story(story, story_file)?, plan, id).await,
+            TaskCmd::Import { codes } => self.import(&codes).await,
+            TaskCmd::Find { .. } => unreachable!("find runs before a project is opened"),
+            TaskCmd::Time { card } => {
+                let id = self.card_id(&card)?;
+                self.time(&id)
+            }
+            TaskCmd::Logged { card, minutes } => {
+                let id = self.card_id(&card)?;
+                if minutes == 0 {
+                    bail!("give the minutes logged, more than 0");
+                }
+                self.send(ClientMsg::AddLogged { project: self.project.clone(), card: id.clone(), minutes });
+                self.confirm_card(&id, "the logged time").await?;
+                self.report(&id, &format!("{} logged on {id}.", tasktrail_core::tasktime::span_text(u64::from(minutes) * 60))).await
+            }
             TaskCmd::Edit { card, title, story, story_file } => {
                 let id = self.card_id(&card)?;
                 let story = read_story(story, story_file)?;
@@ -411,6 +483,10 @@ impl Session {
         let c = &d.card;
         if self.json {
             let mut v = self.card_json(c);
+            if let Some(u) = &d.urls {
+                v["url"] = json!(u.open_url());
+                v["dev"] = json!(u);
+            }
             v["story"] = json!(d.story);
             v["plan"] = json!(d.plan);
             v["timeline"] = json!(d.timeline.iter().map(|t| json!({ "at": t.at, "kind": t.kind, "detail": t.detail })).collect::<Vec<_>>());
@@ -432,8 +508,16 @@ impl Session {
         if let Some(w) = &c.workspace {
             println!("branch    {}", w.branch);
             println!("worktree  {}", w.worktree);
-            if let Some(u) = w.url() {
-                println!("dev url   {u}");
+            if let Some(e) = tasktrail_core::tasktime::editor_note(c) {
+                println!("editor    {e}");
+            }
+            match &d.urls {
+                Some(u) => u.lines().iter().for_each(|l| println!("dev       {l}")),
+                None => {
+                    if let Some(u) = w.url() {
+                        println!("dev url   {u}");
+                    }
+                }
             }
         }
         for a in &c.agents {
@@ -441,6 +525,9 @@ impl Session {
         }
         if let Some(k) = &c.checks {
             println!("checks    {}", checks_label(k));
+        }
+        for (label, value) in self.time_lines(c) {
+            println!("{:<9} {value}", if label.is_empty() { "time".to_string() } else { label.to_lowercase() });
         }
         for p in &c.placements {
             println!("merge     {}: {}", p.branch, placement_label(&p.state));
@@ -457,6 +544,29 @@ impl Session {
             for t in d.timeline.iter().rev().take(10).rev() {
                 println!("  {:<10} {}: {}", ago(t.at), t.kind, t.detail);
             }
+        }
+        Ok(())
+    }
+
+    /// The time panel's lines for a card (29.8).
+    fn time_lines(&self, c: &CardMeta) -> Vec<(&'static str, String)> {
+        let cards: std::collections::HashMap<String, CardMeta> = self.view.cards.iter().map(|c| (c.id.clone(), c.clone())).collect();
+        let notes = tasktrail_core::tasktime::time_notes(c, &cards);
+        tasktrail_core::tasktime::panel_lines(c, &self.view.meta.settings.worklog.buffer, tasktrail_core::model::now(), &notes)
+    }
+
+    /// `task time`.
+    fn time(&self, id: &str) -> Result<()> {
+        let c = self.view.cards.iter().find(|c| c.id == id).with_context(|| format!("no task {id}"))?;
+        let table = &self.view.meta.settings.worklog.buffer;
+        if self.json {
+            let t = tasktrail_core::tasktime::TaskTime::of(c, table, tasktrail_core::model::now());
+            println!("{}", serde_json::to_string_pretty(&json!({ "id": c.id, "code": c.code(), "time": t, "size": c.size, "logs": c.tracker.is_some() && c.cloned_from.is_none() }))?);
+            return Ok(());
+        }
+        println!("{} {}", c.code(), c.title);
+        for (label, value) in self.time_lines(c) {
+            println!("  {label:<8}  {value}");
         }
         Ok(())
     }
@@ -480,6 +590,8 @@ impl Session {
             "agents": c.agents.iter().map(|a| json!({ "role": a.role.key(), "status": status_label(&a.status), "model": a.model })).collect::<Vec<_>>(),
             "checks": c.checks.as_ref().map(|k| json!({ "state": format!("{:?}", k.state).to_lowercase(), "files": k.files, "added": k.added, "removed": k.removed, "summary": k.summary })),
             "merges": c.placements.iter().map(|p| json!({ "branch": p.branch, "state": placement_label(&p.state) })).collect::<Vec<_>>(),
+            "editor": c.editor.as_ref().map(|e| json!({ "editor": e.editor, "since": e.since, "windows": e.windows })),
+            "time": tasktrail_core::tasktime::TaskTime::of(c, &self.view.meta.settings.worklog.buffer, tasktrail_core::model::now()),
         })
     }
 
@@ -496,12 +608,89 @@ impl Session {
         self.wait(QUICK, what, move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == id).then_some(())).await
     }
 
-    async fn add(&mut self, title: String, story: Option<String>, plan: bool) -> Result<()> {
+    /// `task import`: the cards land (or fail) one by one; all are said at the end.
+    async fn import(&mut self, codes: &[String]) -> Result<()> {
+        if self.view.meta.settings.adapter != tasktrail_proto::Adapter::Vivaos {
+            bail!("this project doesn't use the VivaOS adapter (tasktrail config, or s → Settings → adapter)");
+        }
+        let joined = codes.join(",");
+        let Some(codes) = tasktrail_proto::tracker_codes(&joined) else {
+            bail!("give VivaOS codes, like TK-0084,TK-0091 (to search by title, press i on the board)");
+        };
+        // (code, outcome, title)
+        let mut done: Vec<(String, &'static str, String)> = Vec::new();
+        let mut wanted = Vec::new();
+        for code in codes {
+            match self.view.cards.iter().find(|c| c.tags().contains(&code)) {
+                Some(c) => done.push((code, "already on the board", c.title.clone())),
+                None => wanted.push(code),
+            }
+        }
+        if !wanted.is_empty() {
+            self.send(ClientMsg::FetchCards { project: self.project.clone(), codes: wanted.clone() });
+            let mut left = wanted.clone();
+            let (mut landed, mut gone) = (Vec::new(), Vec::new());
+            let secs = SLOW.max(120 * wanted.len().div_ceil(FETCH_RUN) as u64);
+            self.wait(secs, "the import", |m| {
+                match m {
+                    DaemonMsg::CardChanged { card, .. } => {
+                        if let Some(i) = left.iter().position(|c| card.tags().contains(c)) {
+                            landed.push((left.remove(i), card.title.clone()));
+                        }
+                    }
+                    DaemonMsg::FetchFailed { code, message, .. } => {
+                        if let Some(i) = left.iter().position(|c| *c == code) {
+                            gone.push((left.remove(i), message));
+                        }
+                    }
+                    _ => {}
+                }
+                left.is_empty().then_some(())
+            })
+            .await?;
+            for code in &wanted {
+                if let Some((_, title)) = landed.iter().find(|(c, _)| c == code) {
+                    done.push((code.clone(), "imported", title.clone()));
+                } else if let Some((_, why)) = gone.iter().find(|(c, _)| c == code) {
+                    let what = if why.contains("not in VivaOS") { "not found in VivaOS" } else if why.contains("already on the board") { "already on the board" } else { "failed" };
+                    done.push((code.clone(), what, if what == "failed" { why.clone() } else { String::new() }));
+                }
+            }
+        }
+        if self.json {
+            let list: Vec<Value> = done.iter().map(|(c, what, t)| json!({ "code": c, "result": what, "title": t })).collect();
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        } else {
+            for (code, what, title) in &done {
+                let tail = if title.is_empty() { String::new() } else { format!(": {title}") };
+                println!("{code:<9} {what}{tail}");
+            }
+        }
+        if done.iter().any(|(_, what, _)| *what != "imported" && *what != "already on the board") {
+            std::process::exit(3);
+        }
+        Ok(())
+    }
+
+    async fn add(&mut self, title: String, story: Option<String>, plan: bool, id: Option<String>) -> Result<()> {
         if title.trim().is_empty() {
             bail!("a task needs a title");
         }
+        // The same checks as the new-task dialog (PLAN-29, 29.3b).
+        let id = match id.as_deref().map(tasktrail_core::model::typed_task_id).transpose().map_err(anyhow::Error::msg)? {
+            Some(Some(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(id) = &id {
+            if let Some(c) = self.view.cards.iter().find(|c| c.tags().contains(id)) {
+                bail!("{id} is already on the board ({})", c.title);
+            }
+            if self.view.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos && tasktrail_proto::is_tracker_code(id) && !self.json {
+                eprintln!("note: {id} looks like a VivaOS code; it is made as a local task. If it is in VivaOS, `tasktrail task import {id}` brings its story and status.");
+            }
+        }
         let known: Vec<String> = self.view.cards.iter().map(|c| c.id.clone()).collect();
-        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default() });
+        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default(), request: None, id });
         let made = self
             .wait(QUICK, "the new task", move |m| match m {
                 DaemonMsg::CardChanged { card, .. } if !known.contains(&card.id) => Some(card),
@@ -763,7 +952,7 @@ impl Session {
                     })
                     .await?;
                 let d = self.fetch(&id).await?;
-                let url = d.card.workspace.as_ref().and_then(|w| w.url());
+                let url = self.urls(&id).await.map(|u| u.open_url().to_string()).or_else(|| d.card.workspace.as_ref().and_then(|w| w.url()));
                 self.say(json!({ "ok": true, "done": text, "url": url }), &format!("{text}{}", url.map(|u| format!(" · {u}")).unwrap_or_default()))
             }
             DevWhat::Stop => {
@@ -854,6 +1043,8 @@ struct Detail {
     story: String,
     plan: Option<String>,
     timeline: Vec<TimelineEvent>,
+    /// For `show`: where its app runs, checked now.
+    urls: Option<tasktrail_core::urls::TaskUrls>,
 }
 
 /// The folder of a project known by its id or name.
@@ -1004,5 +1195,41 @@ fn ago(at: u64) -> String {
         60..=3599 => format!("{}m ago", s / 60),
         3600..=86399 => format!("{}h ago", s / 3600),
         _ => format!("{}d ago", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        task: TaskArgs,
+    }
+
+    #[test]
+    fn import_and_add_read_their_arguments() {
+        // PLAN-29, 29.2 and 29.3b.
+        let w = Wrap::try_parse_from(["task", "import", "TK-0084,TK-0091", "ST-0050", "--json"]).unwrap();
+        match w.task.action {
+            TaskCmd::Import { codes } => assert_eq!(codes, ["TK-0084", "TK-0091", "ST-0050"]),
+            _ => panic!("not import"),
+        }
+        assert!(w.task.json);
+        let w = Wrap::try_parse_from(["task", "find", "TK-0084,TT-3", "--project", "financfy"]).unwrap();
+        assert_eq!(w.task.project.as_deref(), Some("financfy"));
+        match w.task.action {
+            TaskCmd::Find { ids } => assert_eq!(ids, ["TK-0084", "TT-3"]),
+            _ => panic!("not find"),
+        }
+        let w = Wrap::try_parse_from(["task", "logged", "TK-0084", "240"]).unwrap();
+        assert!(matches!(w.task.action, TaskCmd::Logged { card, minutes: 240 } if card == "TK-0084"));
+        let w = Wrap::try_parse_from(["task", "time", "TK-0084", "--json"]).unwrap();
+        assert!(matches!(w.task.action, TaskCmd::Time { card } if card == "TK-0084") && w.task.json);
+        assert!(Wrap::try_parse_from(["task", "import"]).is_err(), "at least one code");
+        let w = Wrap::try_parse_from(["task", "add", "Crash on save", "--id", "BUG-12"]).unwrap();
+        assert!(matches!(w.task.action, TaskCmd::Add { id: Some(id), .. } if id == "BUG-12"));
     }
 }

@@ -156,7 +156,7 @@ fn vivaos_adapter() {
         assert_eq!(v["version"], 1, "keys TaskTrail doesn't know stay");
 
         // A local task gets its id from vivasync's work log.
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login form".into(), story: "a form".into() });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login form".into(), story: "a form".into(), request: None, id: None });
         next(&mut c, "NV card", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == "NV-0A1B2C")).await;
         assert!(calls("viva-calls.txt").contains("task \"Login form\""), "{}", calls("viva-calls.txt"));
 

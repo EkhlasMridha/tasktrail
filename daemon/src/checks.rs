@@ -186,7 +186,7 @@ impl Daemon {
             let mut review_now = auto;
             // The Worker's turn is done and checked: Commit & log takes its changes.
             if auto && dirty && commit.commits_for_worker() {
-                match self.start_commit_log(&project, &card, 120, 30, "after the Worker") {
+                match self.start_commit_log(&project, &card, 120, 30, "after the Worker", crate::tasktime::LogTime::NoTime) {
                     Ok(_) => {
                         let on = if commit.model.trim().is_empty() { String::new() } else { format!(" on {}", commit.model.trim()) };
                         text = format!("{text} · committing with {}{on}", commit.action().unwrap_or_default());

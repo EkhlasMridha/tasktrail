@@ -7,6 +7,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use ratatui::Frame;
+use tasktrail_client::select;
 use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP};
 use tasktrail_client::board::{Column, ColumnKind};
 use tasktrail_client::columns::{AddColumnForm, ColumnType};
@@ -17,6 +18,7 @@ use tasktrail_proto::{AgentRole, Placement, PlacementState};
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 use crate::hits::Hits;
+use crate::textview;
 
 /// Narrowest a board column gets; past that the board scrolls sideways.
 const MIN_COLUMN: u16 = 24;
@@ -61,7 +63,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> Hits {
         match app.screen {
             Screen::Sessions => draw_sessions(frame, app, main, &mut hits),
             Screen::Settings => draw_settings(frame, app, main, &mut hits),
-            Screen::Card => draw_card(frame, app, main),
+            Screen::Card => draw_card(frame, app, main, &mut hits),
             Screen::Resolver => crate::resolve_ui::draw_resolver(frame, app, main, &mut hits),
             Screen::Board => match &app.project {
                 ProjectStatus::Open(_) => draw_board(frame, app, main, &mut hits),
@@ -373,11 +375,15 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     let selected = index == app.col && app.moving.is_none();
     let target = app.moving.as_ref().is_some_and(|m| m.target == index);
     let color = column_color(col);
-    let count = if col.cards.len() == col.total {
+    let mut count = if col.cards.len() == col.total {
         format!("{}", col.total)
     } else {
         format!("{}/{}", col.cards.len(), col.total)
     };
+    // Cards on their way count too, as "+1" (PLAN-29, 29.5).
+    if !col.pending.is_empty() {
+        count.push_str(&format!(" +{}", col.pending.len()));
+    }
     let name_style = if selected || target {
         Style::default().fg(color).add_modifier(Modifier::BOLD)
     } else {
@@ -417,7 +423,8 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         block = block.title_bottom(Line::styled(" ⏎ move here ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)).centered());
     }
 
-    if col.cards.is_empty() {
+    // A tile on its way is drawn by draw_tiles, even on an empty column (PLAN-29, 29.5).
+    if col.cards.is_empty() && col.pending.is_empty() {
         let dim = Style::default().fg(DIM);
         let faint = Style::default().fg(FAINT);
         let lines: Vec<Line> = if col.total > 0 {
@@ -540,7 +547,7 @@ fn draw_missing(frame: &mut Frame, reason: &str, repo_root: Option<&str>, area: 
 
 // --- card detail -----------------------------------------------------------------------
 
-fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
+fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let Some(view) = &app.card else { return };
     let Some(card) = app.model().and_then(|m| m.cards.get(&view.id)) else { return };
     let board = app.model().and_then(|m| m.boards.iter().find(|b| b.id == card.home_board));
@@ -567,12 +574,32 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(Color::Indexed(141)),
         ));
     }
+    // The task's time (29.8): a panel on the right when there is room, else at the top.
+    let time = time_panel(app, card);
+    let (area, side) = if area.width >= 100 {
+        let [main, side] = Layout::horizontal([Constraint::Min(60), Constraint::Length(30)]).areas(area);
+        (main, Some(side))
+    } else {
+        lines.push(Line::raw(""));
+        lines.extend(time.iter().cloned());
+        (area, None)
+    };
+    if let Some(side) = side {
+        let block = Block::default().borders(Borders::LEFT).border_style(Style::default().fg(DIM));
+        let inner = block.inner(side);
+        frame.render_widget(block, side);
+        frame.render_widget(Paragraph::new(time).wrap(Wrap { trim: false }), inner);
+    }
     lines.extend([Line::raw(""), Line::styled(" Story", heading)]);
+    // Which lines are the story's and the plan's, for Ctrl+A and Y (29.4).
+    let story_from = lines.len();
     match &view.story {
         None => lines.push(Line::styled(" loading…", Style::default().fg(DIM))),
         Some(s) if s.trim().is_empty() => lines.push(Line::styled(" (none: press e to write one)", Style::default().fg(DIM))),
         Some(s) => lines.extend(crate::markdown::render(s, " ")),
     }
+    let story_lines = story_from..lines.len();
+    let mut plan_lines = 0..0;
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Workspace", heading));
     match &card.workspace {
@@ -587,6 +614,9 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
                 place.push_str("  (your primary checkout)");
             }
             lines.push(row("worktree", place));
+            if let Some(e) = tasktrail_core::tasktime::editor_note(card) {
+                lines.push(Line::from(vec![Span::styled(format!(" {:<13}", "editor"), Style::default().fg(DIM)), Span::styled(e, Style::default().fg(Color::Indexed(75)))]));
+            }
             if let Some(f) = &w.fork_point {
                 lines.push(row("started from", format!("{} at {}", f.branch, &f.commit[..f.commit.len().min(10)])));
             }
@@ -620,11 +650,11 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             }
             if let Some(url) = w.url() {
                 let state = match app.dev_session(&card.id) {
-                    Some(_) => Span::styled("  running", Style::default().fg(Color::Green)),
-                    None => Span::styled("  stopped", Style::default().fg(DIM)),
+                    Some(_) => Span::styled(" · running", Style::default().fg(Color::Green)),
+                    None => Span::styled(" · stopped", Style::default().fg(DIM)),
                 };
                 lines.push(Line::from(vec![
-                    Span::styled(format!(" {:<12}", "dev server"), Style::default().fg(DIM)),
+                    Span::styled(format!(" {:<12}", "app"), Style::default().fg(DIM)),
                     Span::raw(url),
                     state,
                     Span::styled(if app.dev_session(&card.id).is_some() { "  l output · x stops it" } else { "  r runs it" }, Style::default().fg(DIM)),
@@ -851,7 +881,9 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
     if let Some(plan) = &view.plan {
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Plan", heading));
+        let from = lines.len();
         lines.extend(crate::markdown::render(plan, " "));
+        plan_lines = from..lines.len();
     }
     if !view.timeline.is_empty() {
         lines.push(Line::raw(""));
@@ -867,8 +899,44 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(spans));
         }
     }
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((view.scroll, 0));
-    frame.render_widget(p, area);
+    // The view wraps its own rows, so a selection knows what each screen row holds (29.4).
+    let part = |i: usize| {
+        if story_lines.contains(&i) {
+            select::Part::Story
+        } else if plan_lines.contains(&i) {
+            select::Part::Plan
+        } else {
+            select::Part::Other
+        }
+    };
+    let wrapped = textview::wrap(lines, area.width, part);
+    let rows: Vec<select::TextRow> = wrapped.iter().map(|(_, r)| r.clone()).collect();
+    let shown: Vec<Line> = wrapped.into_iter().skip(view.scroll as usize).take(area.height as usize).map(|(l, _)| l).collect();
+    frame.render_widget(Paragraph::new(shown), area);
+    if let Some(sel) = &app.select {
+        textview::paint_selection(frame.buffer_mut(), area, &rows, view.scroll as usize, sel);
+    }
+    hits.add(area, Target::Text { row: 0, col: 0 });
+    *app.text_rows.borrow_mut() = rows;
+    app.text_height.set(area.height);
+}
+
+/// The time panel's lines: a heading with its keys, then label and value rows.
+fn time_panel(app: &App, card: &tasktrail_core::model::CardMeta) -> Vec<Line<'static>> {
+    let heading = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let Some(m) = app.model() else { return vec![] };
+    let notes = tasktrail_core::tasktime::time_notes(card, &m.cards);
+    let rows = tasktrail_core::tasktime::panel_lines(card, &m.meta.settings.worklog.buffer, tasktrail_core::model::now(), &notes);
+    let mut out = vec![Line::from(vec![Span::styled(" Time", heading), Span::styled("  z size · b buffer", Style::default().fg(DIM))])];
+    for (label, value) in rows {
+        let style = if label == "Total" || label == "To log" { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+        if label.is_empty() {
+            out.push(Line::styled(format!(" {value}"), Style::default().fg(DIM)));
+        } else {
+            out.push(Line::from(vec![Span::styled(format!(" {label:<8}"), Style::default().fg(DIM)), Span::styled(value, style)]));
+        }
+    }
+    out
 }
 
 /// One session in a line: "#3 Worker · Claude opus · 2026-12-14 12:30 · done".
@@ -1282,7 +1350,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                     Span::styled(format!(" {value}{} ", if on { "▏" } else { "" }), if on { Style::default().bg(SELECTED_BG) } else { Style::default() }),
                 ])
             };
-            let agents = if f.suggested == 0 {
+            let agents = if let Some(sum) = &f.sum {
+                format!("The task's time: {sum}; rounded up below.")
+            } else if f.suggested == 0 {
                 "No agent time is unlogged on this card: type the time you spent.".to_string()
             } else {
                 format!("Its agents worked {} that isn't logged yet; rounded up below.", tasktrail_client::worklog::duration_text(f.suggested))
@@ -1398,10 +1468,14 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                 frame.render_widget(Paragraph::new(" Loading the story…").fg(DIM), inner);
                 return;
             }
-            let [tl, ti, _, sl, sa] = Layout::vertical([
+            // A new task has a third field, its number (PLAN-29, 29.3b).
+            let new = form.editing.is_none();
+            let number_rows = if new { 4 } else { 0 };
+            let [tl, ti, _, numbers, sl, sa] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
+                Constraint::Length(number_rows),
                 Constraint::Length(1),
                 Constraint::Min(1),
             ])
@@ -1418,6 +1492,22 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let tskip = form.title.cursor().saturating_sub(tw);
             let title: String = form.title.text().chars().skip(tskip).collect();
             frame.render_widget(Paragraph::new(format!(" {title}")).bg(SELECTED_BG), ti);
+            let mut number_cursor = None;
+            if new {
+                let [nl, ni, nh] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(2)]).areas(numbers);
+                hits.add(nl.union(ni), Target::Field { index: 2, step: 0 });
+                frame.render_widget(label(Field::Number, " Task number (optional)"), nl);
+                let nw = ni.width.saturating_sub(2) as usize;
+                let nskip = form.number.cursor().saturating_sub(nw);
+                let number: String = form.number.text().chars().skip(nskip).collect();
+                frame.render_widget(Paragraph::new(format!(" {number}")).bg(SELECTED_BG), ni);
+                number_cursor = Some((ni, 1 + (form.number.cursor() - nskip) as u16));
+                if form.asking_code {
+                    frame.render_widget(Paragraph::new(format!(" {}", tasktrail_client::app::TASK_CODE_QUESTION)).fg(Color::Yellow).wrap(Wrap { trim: false }), nh);
+                } else {
+                    frame.render_widget(Paragraph::new(format!(" {}", tasktrail_client::app::TASK_NUMBER_HINT)).fg(DIM), nh);
+                }
+            }
             frame.render_widget(label(Field::Story, " Story (what to build and why; Enter adds a line)"), sl);
             // Long lines wrap at the box's edge.
             let width = wrap_width(sa);
@@ -1431,6 +1521,11 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Paragraph::new(Text::from(story)).bg(Color::Indexed(235)), sa);
             match form.focus {
                 Field::Title => set_cursor(frame, ti, 1 + (form.title.cursor() - tskip) as u16, 0),
+                Field::Number => {
+                    if let Some((ni, x)) = number_cursor {
+                        set_cursor(frame, ni, x, 0)
+                    }
+                }
                 Field::Story => set_cursor(frame, sa, 1 + col as u16, (row - skip) as u16),
             }
         }
@@ -1563,7 +1658,7 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let [label, line, _, list, _] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(list_h), Constraint::Min(0)]).areas(inner);
-    frame.render_widget(Paragraph::new(" Code (like ST-0050) or words of the title").fg(DIM), label);
+    frame.render_widget(Paragraph::new(" Codes (like TK-0084, ST-0050) or words of the title").fg(DIM), label);
 
     // The text, and the Search button at its end.
     let button = if f.searching.is_some() { " Searching… " } else { " Search " };
@@ -1586,7 +1681,8 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
     if let Some(e) = &f.error {
         frame.render_widget(Paragraph::new(format!(" {}", clip(e, list.width.saturating_sub(2) as usize))).fg(Color::Red), list);
     } else if f.searching.is_some() && f.hits.is_none() {
-        frame.render_widget(Paragraph::new(" Searching VivaOS…").fg(DIM), list);
+        let what = if f.looking_up.is_some() { " Looking the codes up in VivaOS…" } else { " Searching VivaOS…" };
+        frame.render_widget(Paragraph::new(what).fg(DIM), list);
     } else if f.hits.is_none() {
         frame.render_widget(Paragraph::new(" Enter or Search looks for matching cards; only their titles load.").fg(DIM), list);
     } else if found.is_empty() {
@@ -1595,6 +1691,7 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
         let first = f.selected.saturating_sub(SHOWN - 1).min(found.len().saturating_sub(SHOWN));
         let on_board = |code: &str| app.model().is_some_and(|m| m.cards.values().any(|c| c.tags().iter().any(|t| t == code)));
         let width = list.width as usize;
+        // `[x] TK-0084  Fix GRN filter    Financfy · To Do` (PLAN-29, 29.2).
         let lines: Vec<Line> = found
             .iter()
             .enumerate()
@@ -1603,14 +1700,20 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
             .map(|(i, h)| {
                 let picked = f.in_list && i == f.selected;
                 let base = if picked { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
-                let tail = if on_board(&h.code) { "on the board".to_string() } else { [h.project.as_str(), h.status.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ") };
-                let head = format!(" {:<9} ", h.code);
-                let room = width.saturating_sub(head.chars().count() + tail.chars().count() + 2);
+                let blocked = tasktrail_client::app::tracker::row_blocked(h, on_board(&h.code));
+                let tail = match blocked {
+                    Some(why) => [h.project.as_str(), why].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
+                    None => [h.project.as_str(), h.status.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
+                };
+                let mark = if f.is_ticked(i) && blocked.is_none() { " [x] " } else { " [ ] " };
+                let head = format!("{:<9} ", h.code);
+                let room = width.saturating_sub(mark.chars().count() + head.chars().count() + tail.chars().count() + 2);
                 let title = clip(&h.title, room);
                 let pad = room.saturating_sub(title.chars().count());
                 Line::from(vec![
+                    Span::styled(mark, if blocked.is_some() { base.fg(DIM) } else { base.fg(ACCENT) }),
                     Span::styled(head, base.fg(ACCENT)),
-                    Span::styled(title, if on_board(&h.code) { base.fg(DIM) } else { base }),
+                    Span::styled(title, if blocked.is_some() { base.fg(DIM) } else { base }),
                     Span::styled(format!("{}{tail} ", " ".repeat(pad + 1)), base.fg(DIM)),
                 ])
             })
@@ -2066,7 +2169,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
     use tasktrail_client::app::rules_screen::RulesRow;
     use tasktrail_client::keys::{Key, KeyCode};
     let Some(view) = &app.rules else { return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body) };
-    let [head, _, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
+    let [head, summary, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
     let here = app.rules_here();
 
     // The agents, as chips: TaskTrail's three │ the user's │ + add.
@@ -2097,7 +2200,13 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
         x = x.saturating_add(w);
         spans.push(Span::styled(text, style));
     }
+    // The ● legend, when this project's own settings show (29.6).
+    if here {
+        spans.push(Span::styled("  ● set for this project only · u: back to all projects", Style::default().fg(DIM)));
+    }
     frame.render_widget(Paragraph::new(Line::from(spans)), head);
+    // The permissions in one sentence, as the rows below set them.
+    frame.render_widget(Paragraph::new(format!(" {}", clip(&app.rules_summary(), summary.width.saturating_sub(1) as usize))).fg(DIM), summary);
 
     let rows = app.rules_rows();
     let columns = app.rules_columns();
@@ -2127,25 +2236,24 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 RulesRow::Heading(text) => Line::from(Span::styled(format!(" {}", text.to_uppercase()), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 RulesRow::Board(name) => Line::from(vec![
                     mark(false),
-                    label("Board"),
+                    label("Works on"),
                     Span::raw(name.clone()),
-                    Span::styled("  TaskTrail's own agent, on its own board", Style::default().fg(DIM)),
                 ]),
                 RulesRow::Column { column, own } => {
                     let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
-                    let text = if taken { format!("take over {column}") } else { format!("its own: {column}") };
-                    Line::from(vec![mark(*own), label("Column"), choice(text)])
+                    let text = if taken { format!("your column {column} (taken over)") } else { format!("a new column: {column}") };
+                    Line::from(vec![mark(*own), label("Its column"), choice(text)])
                 }
                 RulesRow::Place { after, own } => {
                     let text = if after == "wip" { "after Work in Progress" } else { "after Review" };
-                    Line::from(vec![mark(*own), label("Place in the flow"), choice(text.into())])
+                    Line::from(vec![mark(*own), label("Runs"), choice(text.into())])
                 }
                 RulesRow::Job(job) => {
                     let empty = job.trim().is_empty();
-                    let shown = if empty { "— none: the built-in prompt only".to_string() } else { job.replace('\n', " ") };
+                    let shown = if empty { "— none: TaskTrail's own instructions only".to_string() } else { job.replace('\n', " ") };
                     Line::from(vec![
                         mark(!empty),
-                        label("Job"),
+                        label("Extra instructions"),
                         Span::styled(clip(&shown, value_w + 4), if empty { Style::default().fg(DIM) } else { Style::default() }),
                     ])
                 }
@@ -2153,23 +2261,14 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 RulesRow::Perm { perm, value, on: None, own } => Line::from(vec![mark(*own), label(perm.label()), choice(value.clone())]),
                 RulesRow::Move { label: text, on, own, .. } => Line::from(vec![mark(*own), check(*on), Span::raw(text.clone())]),
                 RulesRow::Rule { rule, .. } => {
-                    let mut what = vec![];
-                    if rule.off {
-                        what.push("turns off the rule with this name".to_string());
-                    }
-                    if !rule.only.is_empty() {
-                        what.push(format!("only {}", rule.only.join(", ")));
-                    }
-                    if !rule.deny.is_empty() {
-                        what.push(format!("never {}", rule.deny.join(", ")));
-                    }
+                    let what = tasktrail_client::app::rules_screen::rule_sentence(rule);
                     Line::from(vec![
                         mark(false),
-                        label(&clip(&format!("{} [{}]", rule.label(), rule.kind.key()), label_w - 1)),
-                        Span::styled(clip(&what.join("; "), value_w + 4), Style::default().fg(DIM)),
+                        label(&clip(&rule.label(), label_w - 1)),
+                        Span::styled(clip(&format!("· {what}"), value_w + 4), Style::default().fg(DIM)),
                     ])
                 }
-                RulesRow::AddRule => Line::from(vec![mark(false), Span::styled("+ add a rule", Style::default().fg(ACCENT))]),
+                RulesRow::AddRule => Line::from(vec![mark(false), Span::styled("+ add a custom rule", Style::default().fg(ACCENT))]),
             };
             ListItem::new(line)
         })
@@ -2189,7 +2288,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 let value = match r {
                     RulesRow::Column { column, .. } => {
                         let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
-                        if taken { format!("take over {column}") } else { format!("its own: {column}") }
+                        if taken { format!("your column {column} (taken over)") } else { format!("a new column: {column}") }
                     }
                     RulesRow::Place { after, .. } => (if after == "wip" { "after Work in Progress" } else { "after Review" }).to_string(),
                     RulesRow::Perm { value, .. } => value.clone(),
@@ -2214,8 +2313,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
             Some(RulesRow::Rule { rule, .. }) if !rule.message.trim().is_empty() => (format!(" Tells the agent: {}", rule.message.trim()), Style::default().fg(DIM)),
             Some(RulesRow::Rule { rule, .. }) => (format!(" {}", rule.kind.about()), Style::default().fg(DIM)),
             Some(r) => {
-                let own = if here { " ● set for this project only." } else { "" };
-                let text = format!(" {}{own}", r.help());
+                let text = format!(" {}", r.help());
                 // The file, where there is room for it.
                 let with_path = format!("{text} · {path}");
                 (if with_path.chars().count() <= help_area.width as usize { with_path } else { text }, Style::default().fg(DIM))
@@ -2467,6 +2565,32 @@ mod tests {
     }
 
     #[test]
+    fn the_new_task_dialog_has_an_optional_number() {
+        // PLAN-29, 29.3b.
+        let p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] },
+        });
+        app.on_key(Key::plain(KeyCode::Char('n')));
+        let (s, hits) = drawn(&app, 120, 30);
+        let (t, n, st) = (find(&s, " Title"), find(&s, "Task number (optional)"), find(&s, "Story (what"));
+        assert!(t.1 < n.1 && n.1 < st.1, "between Title and Story:\n{s}");
+        assert!(s.contains("e.g. BUG-12; leave empty for TT-<n>"), "{s}");
+        assert_eq!(hits.at(n.0, n.1).map(|h| h.1), Some(tasktrail_client::mouse::Target::Field { index: 2, step: 0 }), "it can be clicked");
+    }
+
+    #[test]
     fn what_is_drawn_can_be_clicked() {
         use tasktrail_client::mouse::Mouse;
         let mut p = project_without_todo(ProjectMeta {
@@ -2585,7 +2709,20 @@ mod tests {
         app.settings.tab = Tab::Rules;
         app.on_key(Key::plain(KeyCode::Char('r')));
         let (s, hits) = drawn(&app, 120, 40);
-        for text in ["WHERE IT WORKS", "PERMISSIONS", "CARD MOVES", "ADVANCED RULES", "‹ its worktree ›", "‹ commit ›", "[x] Secret files", "[ ] May send it back to Planning", "+ add a rule"] {
+        for text in [
+            "WHERE IT WORKS",
+            "EXTRA INSTRUCTIONS",
+            "PERMISSIONS",
+            "CARD MOVES",
+            "ADVANCED RULES",
+            "The Worker can change its worktree, run any command, commit,",
+            "Can change files in         ‹ its task's worktree ›",
+            "Can use git to              ‹ look and commit ›",
+            "[x] Can read secret files",
+            "[x] When the Reviewer sends a task back, the Worker starts again by itself, up to 3 rounds",
+            "[ ] Can send the card back to Planning with notes",
+            "+ add a custom rule",
+        ] {
             assert!(s.contains(text), "{text:?}:\n{s}");
         }
         let at = |text: &str| {
@@ -2600,17 +2737,17 @@ mod tests {
         assert!(scope > x, "{s}");
         assert_eq!(hits.at(scope, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('g')))));
         let rows = app.rules_rows();
-        let git = rows.iter().position(|r| r.help().contains("What git may do")).unwrap();
-        let web = rows.iter().position(|r| r.help().contains("web pages")).unwrap();
-        assert_eq!(at("‹ commit ›"), Some(Target::Field { index: git, step: -1 }));
-        let (x, y) = find(&s, "‹ commit ›");
-        assert_eq!(hits.at(x + 9, y).map(|(_, t)| t), Some(Target::Field { index: git, step: 1 }), "the › arrow");
-        assert_eq!(at("[x] Web"), Some(Target::Field { index: web, step: 0 }));
+        let git = rows.iter().position(|r| r.help().contains("No agent ever pushes")).unwrap();
+        let web = rows.iter().position(|r| r.help().contains("only from the code and the card")).unwrap();
+        assert_eq!(at("‹ look and commit ›"), Some(Target::Field { index: git, step: -1 }));
+        let (x, y) = find(&s, "‹ look and commit ›");
+        assert_eq!(hits.at(x + 18, y).map(|(_, t)| t), Some(Target::Field { index: git, step: 1 }), "the › arrow");
+        assert_eq!(at("[x] Can use the web"), Some(Target::Field { index: web, step: 0 }));
         // Clicking the › arrow steps Git on, as → does.
         let effects = app.on_mouse(Mouse::click(Target::Field { index: git, step: 1 }));
         assert!(!effects.is_empty());
         let s = screen(&app, 120, 40);
-        assert!(s.contains("‹ commit + merge and rebase ›"));
+        assert!(s.contains("‹ commit, merge and rebase ›"));
     }
 
     #[test]
@@ -2664,6 +2801,111 @@ mod tests {
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "As a user I log in.".into(), plan: None, timeline: vec![] });
         let s = screen(&app, 100, 12);
         assert!(s.contains("As a user I log in.") && s.contains("on Planning"), "{s}");
+    }
+
+    #[test]
+    fn the_time_panel_is_on_the_right_when_wide_and_at_the_top_when_narrow() {
+        // PLAN-29, 29.8: the task's time beside the card from 100 columns, above it below that.
+        let mut p = project_without_todo(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        let now = tasktrail_core::model::now();
+        {
+            let card = p.cards.get_mut(&c.id).unwrap();
+            card.started_at = Some(now - 4 * 3600);
+            card.size = Some(tasktrail_core::tasktime::SizeSet { size: tasktrail_core::tasktime::TaskSize::L, by: "you".into(), why: String::new() });
+        }
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_key(Key::plain(KeyCode::Home));
+        for _ in 0..4 {
+            app.on_key(Key::plain(KeyCode::Left));
+        }
+        app.on_key(Key::plain(KeyCode::Enter));
+        let card = p.cards[&c.id].clone();
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "Orders as CSV.".into(), plan: None, timeline: vec![] });
+
+        let wide = screen(&app, 100, 24);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{wide}");
+        }
+        let (x, y) = find(&wide, "Time  z size · b buffer");
+        assert!(x >= 70, "the panel is the right 30 columns: {x}\n{wide}");
+        assert_eq!(find(&wide, " on Planning").1, y + 1, "level with the card's heading: {wide}");
+        for text in ["Span", "4 h", "L · by you", "Buffer", "Total", "To log"] {
+            assert!(find(&wide, text).0 >= 70, "{text}\n{wide}");
+        }
+
+        let narrow = screen(&app, 80, 30);
+        if std::env::var("SHOW_SCREEN").is_ok() {
+            println!("{narrow}");
+        }
+        let (x, y) = find(&narrow, "Time  z size · b buffer");
+        assert!(x < 3 && y < find(&narrow, "Story").1, "the panel is above the story: {x},{y}\n{narrow}");
+        assert!(narrow.contains("L · by you") && narrow.contains("To log"), "{narrow}");
+    }
+
+    #[test]
+    fn a_selection_in_the_task_view_is_drawn_reversed_and_copied_as_shown() {
+        // PLAN-29, 29.4: a drag in the text selects; the copy has no indent and joins wraps.
+        let mut p = project_without_todo(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_key(Key::plain(KeyCode::Home));
+        for _ in 0..4 {
+            app.on_key(Key::plain(KeyCode::Left));
+        }
+        app.on_key(Key::plain(KeyCode::Enter));
+        let story = "As a shop owner I want the orders as a CSV file so that I can open them in a sheet.";
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: story.into(), plan: None, timeline: vec![] });
+        let s = screen(&app, 80, 30);
+        let (x, y) = find(&s, "As a shop owner");
+        let main = main_area(Rect::new(0, 0, 80, 30));
+        // The time panel is at the top at 80 columns, so find the story's row in the text.
+        let row = (y - main.y) as i16;
+        use tasktrail_client::mouse::{Mouse, MouseKind, Target};
+        app.on_mouse(Mouse::click(Target::Text { row, col: x }));
+        app.on_mouse(Mouse::new(MouseKind::Drag, Target::Text { row: row + 1, col: 5 }));
+        let mut term = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        term.draw(|f| {
+            draw(f, &app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED), "the start is selected");
+        assert!(buf[(2, y + 1)].modifier.contains(Modifier::REVERSED), "and the wrapped row");
+        assert!(!buf[(x, y + 2)].modifier.contains(Modifier::REVERSED), "not past the end");
+        let fx = app.on_key(Key::plain(KeyCode::Char('y')));
+        let copied = fx.iter().find_map(|e| if let tasktrail_client::app::Effect::Copy(t) = e { Some(t.clone()) } else { None }).unwrap();
+        assert!(story.starts_with(&copied) && copied.len() > 70 && !copied.contains('\n'), "{copied:?}");
+        // Y copies the story's Markdown.
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        let fx = app.on_key(Key::plain(KeyCode::Char('Y')));
+        assert!(fx.iter().any(|e| matches!(e, tasktrail_client::app::Effect::Copy(t) if t == story)), "{fx:?}");
     }
 
     #[test]
@@ -3030,7 +3272,7 @@ mod tests {
 
         app.on_key(Key::plain(KeyCode::Enter));
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });
-        let s = screen(&app, 110, 40);
+        let s = screen(&app, 140, 40);
         assert!(s.contains("▲ high") && s.contains("queued (2nd): waits for a free slot") && s.contains("c ↵ leaves the queue"), "{s}");
         app.on_key(Key::plain(KeyCode::Char('c')));
         let s = screen(&app, 110, 40);
@@ -3117,9 +3359,91 @@ mod tests {
         assert!(s.contains("↳ Read src/login.rs") && s.contains(" Planner") && !s.contains("starting the"), "{s}");
 
         // A VivaOS card being loaded is a tile of its own.
-        app.fetching.push(tasktrail_client::board::PendingTile { code: "ST-0050".into(), title: "GRN filter".into() });
+        app.fetching.push(tasktrail_client::board::PendingTile::import("ST-0050", "GRN filter"));
         let s = screen(&app, 170, 16);
         assert!(s.contains("ST-0050") && s.contains("loading") && s.contains("reading the story from VivaOS"), "{s}");
+    }
+
+    #[test]
+    fn an_empty_to_do_draws_its_loading_tile() {
+        // PLAN-29, 29.5: the tile shows before the first card lands.
+        let p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] },
+        });
+        let s = screen(&app, 170, 16);
+        assert!(s.contains("No tasks yet."), "{s}");
+        app.fetching.push(tasktrail_client::board::PendingTile::import("ST-0050", "GRN filter"));
+        let s = screen(&app, 170, 16);
+        assert!(!s.contains("No tasks yet.") && s.contains("ST-0050") && s.contains("loading") && s.contains("0 +1"), "{s}");
+        app.fetching.push(tasktrail_client::board::PendingTile {
+            code: "new-1".into(),
+            title: "Fix login".into(),
+            kind: tasktrail_client::board::PendingKind::New,
+        });
+        let s = screen(&app, 170, 20);
+        assert!(s.contains("new task") && s.contains("creating the task…") && s.contains("Fix login") && s.contains("0 +2"), "{s}");
+    }
+
+    #[test]
+    fn a_card_sent_back_shows_its_round() {
+        // PLAN-29, 29.9: the tile says which review round the card is in.
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        p.move_card(&c.id, tasktrail_core::model::WIP, None, 0).unwrap();
+        p.cards.get_mut(&c.id).unwrap().review_rounds = 2;
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 170, 16);
+        assert!(s.contains("↻ round 2/3"), "{s}");
+    }
+
+    #[test]
+    fn a_card_open_in_vs_code_says_so_on_its_tile() {
+        // PLAN-29, 29.7 C: the extension tells the daemon; the tile and card show it.
+        let mut p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Export orders", 0).unwrap();
+        p.move_card(&c.id, tasktrail_core::model::WIP, None, 0).unwrap();
+        p.cards.get_mut(&c.id).unwrap().editor = Some(tasktrail_core::model::EditorOpen { editor: "VS Code".into(), since: 0, focused_since: None, windows: 1 });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        let s = screen(&app, 170, 16);
+        assert!(s.contains("⌨ VS Code"), "{s}");
     }
 
     #[test]
@@ -3210,6 +3534,7 @@ mod tests {
         });
         let s = screen(&app, 120, 20);
         assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
+        assert!(s.contains("Financfy"), "the VivaOS project on the Planning tile (PLAN-29, 29.2):\n{s}");
 
         app.col = 4;
         app.on_key(Key::plain(KeyCode::Char('S')));
@@ -3230,12 +3555,27 @@ mod tests {
         assert_eq!(hits.at(x + 2, y).map(|(_, t)| t), Some(Target::Key(tasktrail_client::app::tracker::FetchForm::SEARCH)), "{s}");
         app.on_key(Key::plain(KeyCode::Enter));
         assert!(screen(&app, 120, 30).contains("Searching…"));
-        let hit = |code: &str, title: &str| tasktrail_proto::CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into() };
+        let hit = |code: &str, title: &str| tasktrail_proto::CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing: false };
         app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "login".into(), result: Ok(vec![hit("ST-0099", "Login page"), hit("ST-0100", "Login form")]) });
         let (s, hits) = drawn(&app, 120, 30);
         assert!(s.contains("on the board") && s.contains("Financfy · To Do"), "{s}");
         let (x, y) = find(&s, "ST-0100");
         assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Row(1)), "{s}");
+
+        // A list of codes: a checklist, every row that can be imported ticked (PLAN-29, 29.2).
+        app.on_key(Key::plain(KeyCode::Esc));
+        app.on_key(Key::plain(KeyCode::Char('i')));
+        app.on_paste("ST-0100, ST-0099, ST-0404".into());
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert!(screen(&app, 120, 30).contains("Looking the codes up in VivaOS…"));
+        let mut gone = hit("ST-0404", "");
+        gone.missing = true;
+        let codes: Vec<String> = ["ST-0100", "ST-0099", "ST-0404"].map(String::from).into();
+        app.on_daemon(DaemonMsg::LookupResults { project: "p".into(), codes, result: Ok(vec![hit("ST-0100", "Login form"), hit("ST-0099", "Login page"), gone]) });
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("[x] ST-0100") && s.contains("Login form") && s.contains("Financfy · To Do"), "{s}");
+        assert!(s.contains("[ ] ST-0099") && s.contains("Financfy · on the board"), "{s}");
+        assert!(s.contains("[ ] ST-0404") && s.contains("not found in VivaOS"), "{s}");
     }
 
     #[test]

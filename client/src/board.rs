@@ -54,8 +54,26 @@ pub struct Column {
 /// A card still loading, shown as a tile until it arrives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingTile {
+    /// The VivaOS code being imported, or the `request` id of a new task.
     pub code: String,
     pub title: String,
+    pub kind: PendingKind,
+}
+
+/// Why a tile waits (PLAN-29, 29.5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PendingKind {
+    /// A VivaOS card being read (`i`).
+    #[default]
+    Import,
+    /// A new task (`n`) waiting on vivasync's work log for its id.
+    New,
+}
+
+impl PendingTile {
+    pub fn import(code: impl Into<String>, title: impl Into<String>) -> Self {
+        PendingTile { code: code.into(), title: title.into(), kind: PendingKind::Import }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +105,9 @@ pub struct CardRow {
     pub issue: bool,
     /// It is a clone of this card (its code): the same task on another branch.
     pub clone_of: Option<String>,
+    /// Its tracker project (VivaOS's `Financfy`), shown on To do and Planning tiles so a
+    /// mixed batch can be told apart (PLAN-29, 29.2).
+    pub tracker_project: Option<String>,
     /// The card has a saved prompt (instruction or template).
     pub prompt: bool,
     /// Its prompt is ready: saved with a template, and the card has a story (PLAN.md,
@@ -110,6 +131,10 @@ pub struct CardRow {
     pub queued: Option<u32>,
     /// Why it waits for the user where it is (an agent asked, or may not move it on).
     pub waits: Option<String>,
+    /// Sent back by the Reviewer: this round, of at most that many (PLAN-29, 29.9).
+    pub round: Option<(u32, u32)>,
+    /// Its worktree is open in this editor now ("VS Code", PLAN-29, 29.7 C).
+    pub editor: Option<String>,
 }
 
 impl ColumnKind {
@@ -189,6 +214,7 @@ impl ProjectModel {
                         }),
                         issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
                         clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
+                        tracker_project: c.tracker.as_ref().map(|t| t.project.trim().to_string()).filter(|p| !p.is_empty()),
                         prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
                         ready: c.prompt_ready,
                         no_story: !c.has_story,
@@ -200,6 +226,8 @@ impl ProjectModel {
                         priority: c.priority,
                         queued: None,
                         waits: c.waits.clone(),
+                        round: (c.review_rounds > 0).then(|| (c.review_rounds, self.meta.settings.review_rounds + c.extra_rounds)),
+                        editor: c.editor.as_ref().map(|e| e.editor.clone()),
                     })
                     .collect();
                 Column {

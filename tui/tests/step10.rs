@@ -125,7 +125,7 @@ fn linked_repos_and_cleanup() {
         let DaemonMsg::ProjectOpened { project } = next(&mut c, "ProjectOpened", |m| matches!(m, DaemonMsg::ProjectOpened { .. })).await else { unreachable!() };
         let ProjectView { meta, .. } = project;
         let p = meta.id;
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login".into(), story: String::new() });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login".into(), story: String::new(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let id = card.id;
         let branch = "feature/dev@login";

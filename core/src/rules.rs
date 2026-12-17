@@ -146,6 +146,11 @@ pub struct Moves {
     pub back: Vec<String>,
     #[serde(default)]
     pub on_arrival: Arrival,
+    /// When an agent sends a card back here (the Reviewer to Work in Progress): "start"
+    /// (the default) starts this board's agent with the findings, whatever `on_arrival`
+    /// says; "wait" waits for `c` (PLAN-29, 29.9).
+    #[serde(default = "Arrival::start", skip_serializing_if = "Arrival::is_start")]
+    pub on_send_back: Arrival,
 }
 
 /// What a board does when a card arrives on it.
@@ -160,6 +165,14 @@ pub enum Arrival {
 }
 
 impl Arrival {
+    fn start() -> Arrival {
+        Arrival::Start
+    }
+
+    fn is_start(&self) -> bool {
+        *self == Arrival::Start
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Arrival::Start => "start",
@@ -173,9 +186,9 @@ impl Moves {
     /// in Progress; Planning waits for the user, the other boards start their agent.
     pub fn default_for(role: RulesRole) -> Moves {
         match role {
-            RulesRole::Planner => Moves { next: true, back: vec![], on_arrival: Arrival::Wait },
-            RulesRole::Worker => Moves { next: true, back: vec![], on_arrival: Arrival::Start },
-            RulesRole::Reviewer | RulesRole::Custom(_) => Moves { next: true, back: vec!["wip".into()], on_arrival: Arrival::Start },
+            RulesRole::Planner => Moves { next: true, back: vec![], on_arrival: Arrival::Wait, on_send_back: Arrival::Start },
+            RulesRole::Worker => Moves { next: true, back: vec![], on_arrival: Arrival::Start, on_send_back: Arrival::Start },
+            RulesRole::Reviewer | RulesRole::Custom(_) => Moves { next: true, back: vec!["wip".into()], on_arrival: Arrival::Start, on_send_back: Arrival::Start },
         }
     }
 
@@ -580,6 +593,10 @@ pub struct Places {
     /// TaskTrail's own program, so `<its path> team` reads as `tasktrail team`.
     #[serde(default)]
     pub tasktrail: String,
+    /// The task's own app (`host:port`, its own and its linked projects'): a fetch there
+    /// passes "no web" (PLAN-29, 29.10).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub apps: Vec<String>,
 }
 
 const PLACEHOLDERS: [&str; 5] = ["worktree", "repo", "card", "temp", "home"];
@@ -662,7 +679,8 @@ impl Block {
             _ => self.subject.clone(),
         };
         let what: String = what.chars().take(100).collect();
-        format!("{what} (rule \"{}\")", self.rule)
+        // The choice it comes from, so the user knows where to change it (PLAN-29, 29.6).
+        format!("{what}, by {}", crate::permissions::stopped_by(&self.rule))
     }
 }
 
@@ -673,6 +691,8 @@ pub enum Call {
     Read(String),
     Write(String),
     Shell(String),
+    /// The URL a fetch or browser tool opens (its `url` or `uri`).
+    Url(String),
 }
 
 /// What a hook's payload (Claude's shape; opencode's plugin and Codex send the same) asks
@@ -718,7 +738,15 @@ pub fn calls(payload: &Value) -> Vec<Call> {
         }
         _ => {}
     }
+    if let Some(u) = s(&["url", "uri"]) {
+        out.push(Call::Url(u));
+    }
     out
+}
+
+/// The URL is the task's own app (`Places::apps`).
+fn own_app(places: &Places, url: &str) -> bool {
+    crate::urls::host_port(url).is_some_and(|hp| places.apps.iter().any(|a| a.eq_ignore_ascii_case(&hp)))
 }
 
 fn quote_word(w: &str) -> String {
@@ -754,6 +782,7 @@ pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -
             Call::Tool(t) => subjects.push((RuleKind::Tool, t.clone())),
             Call::Read(p) => subjects.push((RuleKind::Read, absolute(p, cwd))),
             Call::Write(p) => subjects.push((RuleKind::Write, absolute(p, cwd))),
+            Call::Url(_) => {}
             Call::Shell(c) => {
                 for part in shell_parts(c) {
                     for w in &part.writes {
@@ -775,7 +804,10 @@ pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -
             }
         }
     }
-    for rule in rules.iter().filter(|r| !r.off) {
+    // A fetch of the task's own app is no web access: "no web" lets it through.
+    let own = calls.iter().any(|c| matches!(c, Call::Url(u) if own_app(places, u)))
+        && !calls.iter().any(|c| matches!(c, Call::Url(u) if !own_app(places, u)));
+    for rule in rules.iter().filter(|r| !r.off && !(own && r.name == "no web")) {
         for (kind, subject) in subjects.iter().filter(|(k, _)| *k == rule.kind) {
             let matches = |p: &String| {
                 let p = places.fill(p);
@@ -1131,7 +1163,7 @@ pub fn git_subcommand(words: &[String]) -> Option<String> {
 /// redirection: that is checked as a write on its own).
 fn is_own_command(words: &[String], own_exe: &str) -> bool {
     let [program, sub, ..] = words else { return false };
-    if sub != "team" && sub != "agent" {
+    if sub != "team" && sub != "agent" && sub != "dev" {
         return false;
     }
     let p = slashes(program);
@@ -1395,7 +1427,9 @@ const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, sections 23 and
 # Moves (optional, one section per agent, e.g. [worker.moves]): what the agent does with its
 # card. next = true lets `tasktrail agent done` move it on to the next board; back lists the
 # earlier boards ("planning", "wip", "review") `tasktrail agent send-back` may use;
-# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c.
+# on_arrival = "start" starts the agent when a card arrives on its board, "wait" waits for c;
+# on_send_back = "wait" makes a card sent back to the board wait for c too (by default the
+# agent there starts again by itself with the findings, up to the review rounds).
 # Without a section: next = true, no back, Planning waits and the other boards start.
 #
 # This file is for all projects; a project can have its own rules.toml (Settings → Rules →
@@ -1443,7 +1477,7 @@ mod tests {
     use super::*;
 
     fn places() -> Places {
-        Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new() }
+        Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] }
     }
 
     fn bash(c: &str) -> Value {
@@ -1517,13 +1551,14 @@ mod tests {
         assert!(check(&r, &own, "", &bash("tasktrail hook")).is_some());
         // Its card events too: TaskTrail checks the move itself.
         assert!(check(&r, &own, "", &bash("tasktrail agent done")).is_none());
+        assert!(check(&r, &own, "", &bash("tasktrail agent size m \"two files\"")).is_none(), "sizing is allowed (29.8)");
         assert!(check(&r, &own, "", &bash("\"C:/Tools/TaskTrail/tasktrail.exe\" agent stay --reason \"which API?\"")).is_none());
     }
 
     #[test]
     fn moves_come_from_the_project_then_the_global_file_then_the_defaults() {
         let global = RulesFile::defaults();
-        assert_eq!(global.planner.moves(RulesRole::Planner), Moves { next: true, back: vec![], on_arrival: Arrival::Wait });
+        assert_eq!(global.planner.moves(RulesRole::Planner), Moves { next: true, back: vec![], on_arrival: Arrival::Wait, on_send_back: Arrival::Start });
         assert_eq!(global.worker.moves(RulesRole::Worker).on_arrival, Arrival::Start);
         // An older file with no moves: the defaults.
         let old = parse("[worker]\njob = \"x\"\n").unwrap();
@@ -1538,7 +1573,7 @@ mod tests {
         assert_eq!(parse(&global.to_toml().unwrap()).unwrap(), global);
         assert!(parse("[planner.moves]\nnxt = true\n").is_err(), "a misspelled key is an error, not ignored");
         let mut bad = global.clone();
-        bad.worker.moves = Some(Moves { next: true, back: vec![" ".into()], on_arrival: Arrival::Start });
+        bad.worker.moves = Some(Moves { next: true, back: vec![" ".into()], on_arrival: Arrival::Start, on_send_back: Arrival::Start });
         assert!(!bad.problems().is_empty());
     }
 

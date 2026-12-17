@@ -11,7 +11,7 @@ use tasktrail_core::model::{now, AgentRole, BoardKind, ProjectMeta, TimelineEven
 use tasktrail_core::project::ProjectState;
 use tasktrail_core::repo;
 use tasktrail_core::rules::{self, CustomAgent};
-use tasktrail_proto::{ClientMsg, DaemonMsg, ProjectId, ProjectView};
+use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, ProjectView};
 use tracing::{info, warn};
 
 use crate::state::{ClientId, Daemon, Event};
@@ -76,6 +76,8 @@ impl Daemon {
             }
             msg @ (ClientMsg::SearchCards { .. }
             | ClientMsg::FetchCard { .. }
+            | ClientMsg::LookupCards { .. }
+            | ClientMsg::FetchCards { .. }
             | ClientMsg::MakeTrackerTask { .. }
             | ClientMsg::CommitAndLog { .. }
             | ClientMsg::LogWork { .. }
@@ -103,6 +105,7 @@ impl Daemon {
             | ClientMsg::CloneCard { .. }
             | ClientMsg::RunDev { .. }
             | ClientMsg::StopDev { .. }
+            | ClientMsg::GetDevUrl { .. }
             | ClientMsg::OpenWorkspace { .. }
             | ClientMsg::RecreateWorktree { .. }
             | ClientMsg::RunChecks { .. }) => {
@@ -113,13 +116,38 @@ impl Daemon {
                 self.unsubscribe(client, &project);
                 Ok(())
             }
+            msg @ (ClientMsg::SetCardSize { .. } | ClientMsg::SetCardBuffer { .. } | ClientMsg::AddLogged { .. }) => {
+                self.on_time_message(client, msg);
+                Ok(())
+            }
+            ClientMsg::EditorOpened { path, editor } => {
+                self.editor_opened(client, &path, &editor);
+                Ok(())
+            }
+            ClientMsg::EditorFocus { focused } => {
+                self.editor_focus(client, focused);
+                Ok(())
+            }
+            ClientMsg::FindCards { ids, projects } => {
+                self.find_cards(client, &ids, &projects);
+                Ok(())
+            }
             ClientMsg::ListProjects => {
                 let list = self.project_entries();
                 self.send(client, &DaemonMsg::Projects { list });
                 Ok(())
             }
-            ClientMsg::CreateCard { project, title, story } if self.uses_vivaos(&project) => self.create_vivaos_card(client, &project, &title, &story),
-            ClientMsg::CreateCard { project, title, story } => self.create_card(&project, &title, &story),
+            // A typed task number is the user's, not the work log's (PLAN-29, 29.3b).
+            ClientMsg::CreateCard { project, title, story, request, id: None } if self.uses_vivaos(&project) => {
+                self.create_vivaos_card(client, &project, &title, &story, request)
+            }
+            ClientMsg::CreateCard { project, title, story, request, id } => {
+                self.create_card(&project, &title, &story, id.as_deref()).map(|card| {
+                    if let Some(request) = request {
+                        self.send(client, &DaemonMsg::CardCreated { project, request, card });
+                    }
+                })
+            }
             ClientMsg::UpdateCard { project, card, title, story } => {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
             }
@@ -280,7 +308,7 @@ impl Daemon {
     }
 
     /// Keeps the copy already in memory, if there is one.
-    fn adopt(&mut self, state: ProjectState) -> &Loaded {
+    pub(crate) fn adopt(&mut self, state: ProjectState) -> &Loaded {
         let id = state.meta.id.clone();
         if !self.projects.contains_key(&id) {
             self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new() });
@@ -318,18 +346,32 @@ impl Daemon {
     }
 
     pub(crate) fn notify(&mut self, project: &str, msgs: &[DaemonMsg]) {
+        // The cards' time follows what they are now (PLAN-29, 29.8).
+        let (msgs, ended) = self.track_times(project, msgs);
         let Some(p) = self.projects.get(project) else { return };
         let subscribers: Vec<ClientId> = p.subscribers.iter().copied().collect();
-        for m in msgs {
+        for m in &msgs {
             self.send_to(&subscribers, m);
+        }
+        // An editor window on a changed card hears its new column (29.7 C).
+        for m in &msgs {
+            if let DaemonMsg::CardChanged { card, .. } = m {
+                self.tell_editors(project, &card.id);
+            }
+        }
+        for card in ended {
+            self.on_task_ended(project, &card);
         }
     }
 
-    fn create_card(&mut self, project: &str, title: &str, story: &str) -> Result<()> {
+    fn create_card(&mut self, project: &str, title: &str, story: &str, typed: Option<&str>) -> Result<CardId> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
-        let card = p.state.create_card(title, at)?;
+        let card = match typed.filter(|t| !t.trim().is_empty()) {
+            Some(t) => p.state.create_card_typed(t, title, at)?,
+            None => p.state.create_card(title, at)?,
+        };
         let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
         store.save_card(project, &card)?;
         store.write_story(project, &card.id, story)?;
@@ -343,7 +385,7 @@ impl Daemon {
         ]);
         // Planning may start its Planner by itself (PLAN.md, 23.1).
         self.created(project, &id);
-        Ok(())
+        Ok(id)
     }
 
     fn set_card_target(&mut self, project: &str, card: &str, target: Option<&str>) -> Result<()> {
@@ -380,6 +422,8 @@ impl Daemon {
         store.save_card(project, &meta)?;
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         if story.is_some() {
+            // A new story: the review rounds start again (PLAN-29, 29.9).
+            self.reset_rounds(project, card);
             self.recheck_prompt(project, card);
         }
         Ok(())

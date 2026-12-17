@@ -10,14 +10,17 @@ pub use tasktrail_core::model::{
     AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
+pub use tasktrail_core::tasktime::{self, SizeSet, TaskSize, TaskTime};
 pub use tasktrail_core::rules::{Rule, RuleKind, RulesFile, RulesRole};
 pub use tasktrail_core::settings::{Adapter, AgentLimits, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
+/// A VivaOS code's shape, and a typed list of them, for the front ends (PLAN-29, 29.2, 29.3b).
+pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -80,7 +83,19 @@ pub enum ClientMsg {
     CloseProject { project: ProjectId },
     /// Every registered project, to switch to another (answered with Projects).
     ListProjects,
-    CreateCard { project: ProjectId, title: String, story: String },
+    /// `request`: a client-made id, echoed back in `CardCreated`, so the window can match
+    /// its "creating the task…" tile to the card (PLAN-29, 29.5). `id`: the task number the
+    /// user typed (`BUG-12`, or `45` for `TT-45`); with one, vivasync's work log isn't asked
+    /// (PLAN-29, 29.3b).
+    CreateCard {
+        project: ProjectId,
+        title: String,
+        story: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
     UpdateCard { project: ProjectId, card: CardId, title: Option<String>, story: Option<String> },
     /// Plan again after the work has started: the Planner runs read-only in the card's
     /// worktree, the card stays where it is, and the Worker is told the plan changed.
@@ -133,6 +148,8 @@ pub enum ClientMsg {
     /// Start the card's dev server (or open it if its port already answers).
     RunDev { project: ProjectId, card: CardId },
     StopDev { project: ProjectId, card: CardId },
+    /// Where the card's app runs, checked now (`tasktrail dev url`; answered with DevUrl).
+    GetDevUrl { project: ProjectId, card: CardId },
     OpenWorkspace { project: ProjectId, card: CardId, target: OpenTarget },
     /// Make the card's worktree again from its branch, when its folder is gone.
     RecreateWorktree { project: ProjectId, card: CardId },
@@ -183,12 +200,33 @@ pub enum ClientMsg {
     SearchCards { project: ProjectId, query: String },
     /// VivaOS adapter (build step 9): a card from VivaOS on the Planning board.
     FetchCard { project: ProjectId, code: String },
+    /// The headers of several VivaOS codes in one run (answered with LookupResults;
+    /// PLAN-29, 29.2).
+    LookupCards { project: ProjectId, codes: Vec<String> },
+    /// Several VivaOS cards onto To do at once: each lands (CardChanged) or fails
+    /// (FetchFailed) by itself (PLAN-29, 29.2).
+    FetchCards { project: ProjectId, codes: Vec<String> },
+    /// Where tasks are, across projects (`tasktrail -f`; PLAN-29, 29.3a). `projects` are
+    /// project ids to search; empty: every project the daemon knows. Answered with Found.
+    FindCards { ids: Vec<String>, projects: Vec<ProjectId> },
+    /// `tasktrail editor attach` (PLAN-29, 29.7 C): an editor window opened this folder.
+    /// Answered with EditorCard; while the connection stays, the window stays open.
+    EditorOpened { path: String, editor: String },
+    /// The attached window took or lost the focus.
+    EditorFocus { focused: bool },
     /// Make a local task a VivaOS story in that project, at that status.
     MakeTrackerTask { project: ProjectId, card: CardId, tracker_project: String, status: String },
     /// "Commit & log": the project's log action, in the card's Worker or a short session.
     CommitAndLog { project: ProjectId, card: CardId, cols: u16, rows: u16 },
     /// Log time on the card's VivaOS task (suggested from its agents' working time).
     LogWork { project: ProjectId, card: CardId, minutes: u32, note: String },
+    /// The task's time (PLAN-29, 29.8): the size the user picked (`z`; `None` clears it).
+    SetCardSize { project: ProjectId, card: CardId, size: Option<TaskSize> },
+    /// The buffer typed by hand in minutes (`b`; `None`: the size's buffer again).
+    SetCardBuffer { project: ProjectId, card: CardId, minutes: Option<u32> },
+    /// Time the tracker took, from outside (`tasktrail task logged`, run by the Commit &
+    /// log skill): it counts as logged on the card.
+    AddLogged { project: ProjectId, card: CardId, minutes: u32 },
     /// The VivaOS status rules of the project's destination branches.
     GetStatusRules { project: ProjectId },
     /// Set (or with `None` remove) one destination branch's status rule.
@@ -239,6 +277,8 @@ pub enum AgentAction {
     Stay { reason: String },
     /// The card goes back to an earlier board, with what to fix there.
     SendBack { to: String, findings: Option<String> },
+    /// The task's size, for the buffer of its logged time (PLAN-29, 29.8).
+    Size { size: String, why: String },
 }
 
 /// Daemon → client.
@@ -305,7 +345,12 @@ pub enum DaemonMsg {
     /// Sent on GetConfig, and to every window when global settings or groups change.
     Config { settings: GlobalSettings, groups: Groups },
     CardChanged { project: ProjectId, card: CardMeta },
+    /// The card a `CreateCard` with this `request` made (sent after its CardChanged, to the
+    /// window that asked).
+    CardCreated { project: ProjectId, request: String, card: CardId },
     CardRemoved { project: ProjectId, card: CardId },
+    /// The card's addresses (`GetDevUrl`); `why` it has none (PLAN-29, 29.10).
+    DevUrl { project: ProjectId, card: CardId, urls: Option<tasktrail_core::urls::TaskUrls>, why: Option<String> },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
     /// What TaskTrail did with an agent's event, as the agent is told it.
     AgentAnswer { ok: bool, text: String },
@@ -317,6 +362,15 @@ pub enum DaemonMsg {
     FetchFailed { project: ProjectId, code: String, message: String },
     /// VivaOS cards matching a search (headers only), or why the search failed.
     SearchResults { project: ProjectId, query: String, result: Result<Vec<CardHit>, String> },
+    /// One header per code of a LookupCards, in its order (`missing`: VivaOS doesn't know
+    /// it), or why the lookup failed.
+    LookupResults { project: ProjectId, codes: Vec<String>, result: Result<Vec<CardHit>, String> },
+    /// The answer to FindCards: a row per card found, in the order of the ids asked, and a
+    /// row with no card for an id found nowhere. `searched`: how many projects were read.
+    Found { hits: Vec<FoundCard>, searched: u32 },
+    /// The answer to EditorOpened, and again when that card changes: the card whose
+    /// worktree the window has, or None when the folder isn't a TaskTrail worktree.
+    EditorCard { card: Option<EditorCardInfo> },
     /// The VivaOS status rules (answer to GetStatusRules, and after a save).
     StatusRules { project: ProjectId, rules: StatusRules },
     /// A move to a destination would bring other tasks' commits too: choose the whole
@@ -381,6 +435,46 @@ pub struct ProjectEntry {
     /// Its sessions running now, and how many of them wait for the user.
     pub running: u32,
     pub waiting: u32,
+}
+
+/// One row of `tasktrail -f`: the id asked and the card it named, if any.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundCard {
+    pub asked: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<FoundIn>,
+}
+
+/// What an editor's status bar shows about its card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorCardInfo {
+    pub project: ProjectId,
+    pub repo_path: String,
+    pub id: CardId,
+    pub code: String,
+    pub title: String,
+    pub board: String,
+}
+
+/// Where a found card is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoundIn {
+    pub project: ProjectId,
+    pub project_name: String,
+    pub repo_path: String,
+    pub id: CardId,
+    /// What the board shows: the tracker's code, else the id.
+    pub code: String,
+    pub title: String,
+    pub board: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Destination branches the work is in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<String>,
+    /// Its worktree is open in this editor now (PLAN-29, 29.7 C).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -22,13 +22,23 @@ use crate::ui;
 const FRAME: Duration = Duration::from_millis(16);
 /// A spinner frame (see tiles.rs).
 const SPIN: Duration = Duration::from_millis(100);
+/// How often the task view's time panel is drawn again while the clock runs.
+const MINUTE: Duration = Duration::from_secs(60);
 
 pub fn run(open: Option<SessionId>) -> Result<()> {
+    let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
+    run_app(App::new(cwd, open))
+}
+
+/// The board of the project at `path`, opened on a card (PLAN-29, 29.3a).
+pub fn run_on_card(path: String, card: String) -> Result<()> {
+    run_app(App::on_card(path, card))
+}
+
+fn run_app(mut app: App) -> Result<()> {
     let rt = crate::runtime()?;
     rt.block_on(async move {
         let connected = conn::connect(ClientKind::Ui, "tui", true).await?;
-        let cwd = std::env::current_dir().ok().map(|p| p.display().to_string());
-        let mut app = App::new(cwd, open);
         if connected.started_daemon {
             app.message = Some("Started the TaskTrail daemon.".into());
         }
@@ -84,7 +94,7 @@ async fn event_loop(
     let area = ui::main_area(ratatui::layout::Rect::new(0, 0, size.width, size.height));
     let mut effects = app.set_term_area(area.width, area.height);
     effects.extend(app.on_connect());
-    if apply(&link, effects) {
+    if apply(&link, app, effects) {
         return Ok(());
     }
 
@@ -112,11 +122,13 @@ async fn event_loop(
                 };
                 let (effects, changed) = app.on_daemon(msg);
                 dirty |= changed;
-                if apply(&link, effects) { return Ok(()) }
+                if apply(&link, app, effects) { return Ok(()) }
             }
             _ = tokio::time::sleep_until(next_frame), if dirty => {}
             // Spinners on the board move while something is in flight.
             _ = tokio::time::sleep(SPIN), if !dirty && app.animating() => dirty = true,
+            // The open task's time panel counts on while its clock runs.
+            _ = tokio::time::sleep(MINUTE), if !dirty && app.time_ticking() => dirty = true,
         }
 
         // Take everything else that is already waiting before drawing once.
@@ -129,7 +141,7 @@ async fn event_loop(
         while let Ok(msg) = inbox.try_recv() {
             let (effects, changed) = app.on_daemon(msg);
             dirty |= changed;
-            if apply(&link, effects) {
+            if apply(&link, app, effects) {
                 return Ok(());
             }
         }
@@ -161,15 +173,20 @@ fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut P
         }
         _ => vec![],
     };
-    Ok(apply(link, effects))
+    Ok(apply(link, app, effects))
 }
 
-/// Sends the messages; returns true on `Quit`.
-fn apply(link: &Link, effects: Vec<Effect>) -> bool {
+/// Sends the messages and copies; returns true on `Quit`.
+fn apply(link: &Link, app: &mut App, effects: Vec<Effect>) -> bool {
     for effect in effects {
         match effect {
             Effect::Send(msg) => {
                 link.send(msg);
+            }
+            Effect::Copy(text) => {
+                if let Err(e) = crate::clipboard::copy(&text) {
+                    app.message = Some(format!("Copied, but no clipboard was reachable: {e}"));
+                }
             }
             Effect::Quit => return true,
         }

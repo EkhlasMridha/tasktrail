@@ -135,7 +135,7 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
         next(&mut c, "settings saved", |m| matches!(m, DaemonMsg::ProjectChanged { project } if project.settings.default_source.as_deref() == Some("main"))).await;
 
         // A task with no story: it comes in on To do, and the Planner may still run on it.
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Export invoices".into(), story: String::new() });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Export invoices".into(), story: String::new(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         assert_eq!(card.home_board, "todo");
         let id = card.id;

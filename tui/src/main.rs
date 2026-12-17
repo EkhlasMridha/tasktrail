@@ -1,12 +1,16 @@
 //! `tasktrail`: the Ratatui front end and the small commands around it (PLAN.md, Step 9).
 
 mod bench;
+mod clipboard;
 mod config;
+mod editor;
+mod find;
 mod hits;
 mod input;
 mod markdown;
 mod project;
 mod tasks;
+mod textview;
 mod resolve_ui;
 mod tools;
 mod agent_panel;
@@ -20,6 +24,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 #[derive(Parser)]
 #[command(
     name = "tasktrail",
+    args_conflicts_with_subcommands = true,
     about = "Kanban task tracker for git repos, with live AI agents",
     after_help = "Run with no command to open the board.\n\n\
 For scripts and AI agents (no window needed; add --json for machine-readable output):\n  \
@@ -28,11 +33,45 @@ tasktrail task add \"Fix login\" --story \"...\" --plan\n  \
 tasktrail task move TT-3 review           move a task to another board\n  \
 tasktrail task approve TT-3 --from develop   approve the plan: branch + Worker\n  \
 tasktrail task wait TT-3 --until plan-ready\n  \
-tasktrail task --help                     all task commands"
+tasktrail task --help                     all task commands\n\n\
+Where are tasks? Across every project:\n  \
+tasktrail -f TK-0084,TT-3                 board, branch and merges of each\n  \
+tasktrail -f 3 -p financfy                only in that project"
 )]
 struct Cli {
+    /// Find tasks across every project: where each is (its project, board, branch and the
+    /// branches it was merged into). Comma separated: -f TK-0084,TT-3.
+    #[arg(short = 'f', long = "find", value_name = "TASKS", value_delimiter = ',')]
+    find: Option<Vec<String>>,
+    /// With -f: only these projects (by name or folder name; comma separated or repeated).
+    #[arg(short = 'p', long = "project", value_name = "PROJECT", value_delimiter = ',', requires = "find")]
+    project: Vec<String>,
+    /// With -f: print JSON instead of drawing the table.
+    #[arg(long, requires = "find")]
+    json: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum EditorCmd {
+    /// Install the extension (built next to the binaries) with the editor command from
+    /// Settings → Editor: VS Code, Cursor or VSCodium.
+    Install {
+        /// Another .vsix file.
+        #[arg(long)]
+        vsix: Option<String>,
+    },
+    /// Run by the extension for each folder a window opens: tells TaskTrail the window has
+    /// it, reads `focus` / `blur` lines, and prints the card as JSON lines (internal).
+    #[command(hide = true)]
+    Attach {
+        #[arg(long)]
+        path: String,
+        /// The editor's name (VS Code's `vscode.env.appName`).
+        #[arg(long, default_value = "VS Code")]
+        editor: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -89,11 +128,21 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long)]
         project: Option<String>,
     },
+    /// The task's dev server: where its app runs, and starting it. Agents run these.
+    Dev {
+        #[command(subcommand)]
+        action: DevCmd,
+    },
     /// For agents TaskTrail started: say the card's work is done, that it needs the user,
     /// or send the card back. The user's rules decide what moves.
     Agent {
         #[command(subcommand)]
         action: AgentCmd,
+    },
+    /// The TaskTrail extension for VS Code: install it (PLAN-29, 29.7 C).
+    Editor {
+        #[command(subcommand)]
+        action: EditorCmd,
     },
     /// Show the version and build (the same as --version).
     Version,
@@ -153,6 +202,15 @@ enum AgentCmd {
         #[arg(long)]
         reason: String,
     },
+    /// Rate the task's size (s, m, l, xl), for the buffer of its logged time: the
+    /// Planner when the plan is written, the Worker when nobody did, the Reviewer one step up.
+    Size {
+        /// s, m, l or xl.
+        size: String,
+        /// Why, in a few words.
+        #[arg(default_value = "")]
+        why: String,
+    },
     /// Send the card back to an earlier board (only where the user's rules allow it).
     SendBack {
         /// The board, by name or id (e.g. "Work in Progress" or wip).
@@ -161,6 +219,27 @@ enum AgentCmd {
         /// A file with what needs doing there.
         #[arg(long)]
         findings: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DevCmd {
+    /// Where the task's app runs now, and whether its dev server is running.
+    Url {
+        /// The card (default: the agent's own card, from TASKTRAIL_CARD).
+        card: Option<String>,
+        /// The project id (default: the agent's, else the current folder's).
+        #[arg(long)]
+        project: Option<String>,
+        /// JSON, as the card's dev.json has it.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the task's dev server, as r does on the board. Not for the Planner.
+    Start {
+        card: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
     },
 }
 
@@ -260,6 +339,7 @@ fn main() {
     );
     let cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|e| e.exit());
     let result = match cli.command {
+        None if cli.find.is_some() => find::run(cli.find.unwrap_or_default(), cli.project, cli.json),
         None => tui::run(None),
         Some(Command::Init) => project::init(),
         Some(Command::Task(args)) => tasks::run(args),
@@ -272,20 +352,26 @@ fn main() {
             println!("tasktrail {}", tasktrail_core::version());
             Ok(())
         }
-        Some(Command::Open { link }) => match tasktrail_client::app::parse_link(&link) {
-            Some(session) => tui::run(Some(session)),
-            None => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),
+        Some(Command::Open { link }) => match (tasktrail_client::app::parse_link(&link), tasktrail_client::app::parse_card_link(&link)) {
+            (Some(session), _) => tui::run(Some(session)),
+            (None, Some((project, card))) => find::open_card_link(project, card),
+            (None, None) => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),
         },
         Some(Command::Rules { action: RulesAction::Path }) => tools::rules_path(),
         Some(Command::Rules { action: RulesAction::Show }) => tools::rules_show(),
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
+        Some(Command::Editor { action: EditorCmd::Attach { path, editor } }) => editor::attach(path, editor),
+        Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),
+        Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
+        Some(Command::Dev { action: DevCmd::Start { card, project } }) => tools::dev_start(card, project),
         Some(Command::Agent { action }) => (|| {
             let action = match action {
                 AgentCmd::Done => tasktrail_proto::AgentAction::Done,
                 AgentCmd::Approve => tasktrail_proto::AgentAction::Approve,
                 AgentCmd::Stay { reason } => tasktrail_proto::AgentAction::Stay { reason },
+                AgentCmd::Size { size, why } => tasktrail_proto::AgentAction::Size { size, why },
                 AgentCmd::SendBack { to, findings } => {
                     let findings = match findings {
                         Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?),
@@ -362,4 +448,27 @@ fn run_config(action: ConfigAction) -> Result<()> {
 /// A single-thread runtime: the front end does little work itself (PLAN.md, section 2).
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread().enable_all().build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_reads_its_arguments() {
+        // PLAN-29, 29.3a: -f beside no command; -p only with -f.
+        let cli = Cli::try_parse_from(["tasktrail", "-f", "TK-0084, TT-3", "-f", "ST-0050", "-p", "financfy,shop", "--json"]).unwrap();
+        assert_eq!(cli.find.unwrap(), ["TK-0084", " TT-3", "ST-0050"]);
+        assert_eq!(cli.project, ["financfy", "shop"]);
+        assert!(cli.json && cli.command.is_none());
+        let cli = Cli::try_parse_from(["tasktrail", "--find", "3"]).unwrap();
+        assert_eq!(cli.find.unwrap(), ["3"]);
+        assert!(Cli::try_parse_from(["tasktrail", "-p", "financfy"]).is_err(), "-p needs -f");
+        assert!(Cli::try_parse_from(["tasktrail", "-f", "3", "task", "list"]).is_err());
+        let cli = Cli::try_parse_from(["tasktrail"]).unwrap();
+        assert!(cli.find.is_none() && cli.command.is_none(), "no arguments still opens the board");
+        assert!(Cli::try_parse_from(["tasktrail", "task", "list", "--project", "x"]).is_ok());
+        let cli = Cli::try_parse_from(["tasktrail", "agent", "size", "m", "two files, one new message"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Agent { action: AgentCmd::Size { size, why } }) if size == "m" && why == "two files, one new message"));
+    }
 }

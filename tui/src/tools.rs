@@ -139,6 +139,14 @@ fn rules_files() -> Result<(std::path::PathBuf, Option<(String, std::path::PathB
 /// `tasktrail team`: the agent directory for a card (PLAN.md, 23.5).
 pub fn team(card: Option<String>, project: Option<String>) -> Result<()> {
     let store = tasktrail_core::store::Store::open_default();
+    let (project, card) = agent_card(&store, card, project, "team")?;
+    print!("{}", tasktrail_core::team::directory(&store, &project, &card)?);
+    Ok(())
+}
+
+/// The project and card a command run by an agent is about: given, else the agent's own
+/// (`TASKTRAIL_PROJECT`, `TASKTRAIL_CARD`), else the current folder's project.
+fn agent_card(store: &tasktrail_core::store::Store, card: Option<String>, project: Option<String>, cmd: &str) -> Result<(String, String)> {
     let from_env = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
     let project = match project.or_else(|| from_env("TASKTRAIL_PROJECT")) {
         Some(p) => p,
@@ -149,8 +157,68 @@ pub fn team(card: Option<String>, project: Option<String>) -> Result<()> {
             .map(|r| r.id)
             .context("no project: run it in a TaskTrail project's folder, or give --project")?,
     };
-    let card = card.or_else(|| from_env("TASKTRAIL_CARD")).context("which card? give its id, as in `tasktrail team TT-0001`")?;
-    print!("{}", tasktrail_core::team::directory(&store, &project, &card)?);
+    let card = card.or_else(|| from_env("TASKTRAIL_CARD")).with_context(|| format!("which card? give its id, as in `tasktrail {cmd} TT-0001`"))?;
+    Ok((project, card))
+}
+
+/// `tasktrail dev url`: where the task's app runs, checked now (PLAN-29, 29.10).
+pub fn dev_url(card: Option<String>, project: Option<String>, json: bool) -> Result<()> {
+    let store = tasktrail_core::store::Store::open_default();
+    let (project, card) = agent_card(&store, card, project, "dev url")?;
+    let rt = crate::runtime()?;
+    let (urls, why) = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut c = conn::connect(ClientKind::Tool, "dev url", true).await?;
+            c.link.send(ClientMsg::GetDevUrl { project: project.clone(), card: card.clone() });
+            while let Some(msg) = c.inbox.recv().await {
+                match msg {
+                    DaemonMsg::DevUrl { urls, why, .. } => return Ok((urls, why)),
+                    DaemonMsg::Error { message } => anyhow::bail!(message),
+                    _ => {}
+                }
+            }
+            anyhow::bail!("the daemon closed the connection")
+        })
+        .await
+        .context("TaskTrail did not answer")?
+    })?;
+    match (urls, json) {
+        (Some(u), true) => println!("{}", serde_json::to_string_pretty(&u)?),
+        (Some(u), false) => println!("{}", u.lines().join("\n")),
+        (None, true) => println!("{}", serde_json::json!({ "url": null, "why": why })),
+        (None, false) => println!("{card} has no dev server address ({}).", why.unwrap_or_default()),
+    }
+    Ok(())
+}
+
+/// `tasktrail dev start`: the task's dev server, as r starts it. The Planner may not.
+pub fn dev_start(card: Option<String>, project: Option<String>) -> Result<()> {
+    // Only the Worker and the Reviewer, so an agent never starts a second server by hand.
+    if let Ok(role) = std::env::var("TASKTRAIL_ROLE") {
+        if role != "worker" && role != "reviewer" {
+            anyhow::bail!("only the Worker and the Reviewer start the dev server: ask the user to press r");
+        }
+    }
+    let store = tasktrail_core::store::Store::open_default();
+    let (project, card) = agent_card(&store, card, project, "dev start")?;
+    let rt = crate::runtime()?;
+    let text = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(120), async {
+            let mut c = conn::connect(ClientKind::Tool, "dev start", true).await?;
+            c.link.send(ClientMsg::RunDev { project: project.clone(), card: card.clone() });
+            while let Some(msg) = c.inbox.recv().await {
+                match msg {
+                    DaemonMsg::Notice { text } if text.contains(card.as_str()) => return Ok(text),
+                    DaemonMsg::Error { message } => anyhow::bail!(message),
+                    _ => {}
+                }
+            }
+            anyhow::bail!("the daemon closed the connection")
+        })
+        .await
+        .context("the dev server did not start in time; run `tasktrail dev url` to see whether it runs")?
+    })?;
+    println!("{text}");
     Ok(())
 }
 
@@ -223,7 +291,7 @@ pub fn rules_test(role: &str, call: &str) -> Result<()> {
     match rules::check(&merged.rules, &places, &here, &rules::test_payload(call)) {
         None => println!("Allowed: the {}'s rules let it run this.", role.name()),
         Some(block) => {
-            println!("Stopped by \"{}\". The agent is told:\n{}", block.rule, block.reason(role));
+            println!("Stopped by {}. The agent is told:\n{}", tasktrail_core::permissions::stopped_by(&block.rule), block.reason(role));
             std::process::exit(2);
         }
     }

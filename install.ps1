@@ -16,6 +16,17 @@
     The folder is added to your user PATH and tasktrail:// links are registered for your
     user. Open a new terminal afterwards.
 
+    The version: Cargo.toml holds major.minor; the patch is the number of commits since the
+    commit that last changed that `version =` line. `install.ps1 minor` or `major` bumps
+    Cargo.toml, commits only Cargo.toml and Cargo.lock, tags vX.Y.0 here (never pushed),
+    then builds X.Y.0.
+
+.PARAMETER Bump
+    major, minor or patch (the first argument). patch, or none: build
+    major.minor.<commits since the last version bump>. minor: x.1.y -> x.2.0; major:
+    1.x.y -> 2.0.0. Both commit Cargo.toml and Cargo.lock and tag v<new> here; nothing is
+    ever pushed. Only when building from source.
+
 .PARAMETER InstallDir
     Where the programs go. Default: %LOCALAPPDATA%\Programs\tasktrail
 
@@ -41,11 +52,21 @@
 .PARAMETER Yes
     Never ask: data\ is kept unless -DeleteData is given.
 
+.PARAMETER PrintVersion
+    Work out the version (and bump it, with major or minor), print it, and stop before
+    building.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\install.ps1 minor
 #>
 [CmdletBinding()]
 param(
+    [Parameter(Position = 0)]
+    [ValidateSet('major', 'minor', 'patch')]
+    [string]$Bump,
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'Programs\tasktrail'),
     [string]$From,
     [switch]$FromSource,
@@ -53,8 +74,10 @@ param(
     [switch]$NoProtocol,
     [switch]$Uninstall,
     [switch]$DeleteData,
-    [switch]$Yes
+    [switch]$Yes,
+    [switch]$PrintVersion
 )
+if ($Bump -eq 'patch') { $Bump = '' }
 
 $ErrorActionPreference = 'Stop'
 $Toolchain = $null   # chosen at build time (MSVC if available, else GNU + MinGW)
@@ -82,14 +105,75 @@ function Test-Command([string]$Name) { return [bool](Get-Command $Name -ErrorAct
 
 # The version number: Cargo.toml's major.minor, and the number of commits as the patch, so
 # it goes up with every install of newer code (0.1.21, 0.1.22, ...). Empty without git.
+# major.minor.patch from Cargo.toml's first `version =` line (the workspace's).
+function Get-CargoVersion([string]$Dir) {
+    $line = Select-String -Path (Join-Path $Dir 'Cargo.toml') -Pattern '^version\s*=\s*"(\d+)\.(\d+)\.(\d+)"' | Select-Object -First 1
+    if (-not $line) { return $null }
+    $m = $line.Matches[0]
+    return @([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value)
+}
+
+# major.minor from Cargo.toml, and the patch: commits since the commit that last changed
+# that line (so a version bump starts again at 0).
 function Get-VersionNumber([string]$Dir) {
     if (-not (Test-Command 'git')) { return '' }
-    $count = Invoke-Tool { git -C $Dir rev-list --count HEAD 2>$null }
-    if ($LASTEXITCODE -ne 0 -or -not $count) { return '' }
-    $line = Select-String -Path (Join-Path $Dir 'Cargo.toml') -Pattern '^version\s*=\s*"(\d+)\.(\d+)\.' | Select-Object -First 1
-    if (-not $line) { return '' }
-    $m = $line.Matches[0]
-    return "$($m.Groups[1].Value).$($m.Groups[2].Value).$count"
+    $v = Get-CargoVersion $Dir
+    if (-not $v) { return '' }
+    $base = Invoke-Tool { git -C $Dir log -1 --format=%H -G '^version *=' -- Cargo.toml 2>$null }
+    if ($LASTEXITCODE -eq 0 -and $base) {
+        $count = Invoke-Tool { git -C $Dir rev-list --count "$base..HEAD" 2>$null }
+    } else {
+        $count = Invoke-Tool { git -C $Dir rev-list --count HEAD 2>$null }
+    }
+    if ($LASTEXITCODE -ne 0 -or -not "$count") { return '' }
+    return "$($v[0]).$($v[1]).$count"
+}
+
+function Test-Shallow([string]$Dir) {
+    $s = Invoke-Tool { git -C $Dir rev-parse --is-shallow-repository 2>$null }
+    return "$s".Trim() -eq 'true'
+}
+
+# major / minor: Cargo.toml and Cargo.lock get the new version, in one commit of their own,
+# tagged here. Anything else uncommitted is left alone. Nothing is pushed.
+function Invoke-VersionBump([string]$Dir, [string]$Kind) {
+    if (-not (Test-Command 'git')) { throw 'the version is set from git: git is not on PATH' }
+    Invoke-Tool { git -C $Dir rev-parse HEAD } -Quiet
+    if ($LASTEXITCODE -ne 0) { throw "the version is set when building from source in a git checkout: $Dir isn't one" }
+    if (Test-Shallow $Dir) { throw 'this is a shallow clone: run `git fetch --unshallow` first' }
+    $gitDir = "$(Invoke-Tool { git -C $Dir rev-parse --absolute-git-dir })".Trim()
+    foreach ($f in @('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD')) {
+        if (Test-Path (Join-Path $gitDir $f)) { throw 'a merge or rebase is in progress: finish it first' }
+    }
+    $dirty = Invoke-Tool { git -C $Dir status --porcelain -- Cargo.toml Cargo.lock }
+    if ($dirty) { throw 'Cargo.toml or Cargo.lock has uncommitted changes: commit or undo them first (the version bump commits only the version)' }
+    $v = Get-CargoVersion $Dir
+    if (-not $v) { throw "no version = `"x.y.z`" line in $(Join-Path $Dir 'Cargo.toml')" }
+    $now = "$($v[0]).$($v[1]).$($v[2])"
+    $new = if ($Kind -eq 'major') { "$($v[0] + 1).0.0" } else { "$($v[0]).$($v[1] + 1).0" }
+    Invoke-Tool { git -C $Dir rev-parse -q --verify "refs/tags/v$new" } -Quiet
+    if ($LASTEXITCODE -eq 0) { throw "tag v$new already exists: pick another bump or remove the tag" }
+    Write-Step "Version $now -> $new"
+    $toml = Join-Path $Dir 'Cargo.toml'
+    $text = [IO.File]::ReadAllText($toml)
+    # The first `version =` line only: the workspace's.
+    $re = [regex]'(?m)^version\s*=\s*"[^"]*"'
+    [IO.File]::WriteAllText($toml, $re.Replace($text, "version = `"$new`"", 1))
+    $files = @('Cargo.toml')
+    if (Test-Path (Join-Path $Dir 'Cargo.lock')) {
+        Push-Location $Dir
+        try { Invoke-Tool { cargo update -w --offline } -Quiet } finally { Pop-Location }
+        if ($LASTEXITCODE -ne 0) {
+            Invoke-Tool { git -C $Dir checkout -- Cargo.toml } -Quiet
+            throw 'cargo update -w --offline failed: Cargo.lock is unchanged, and so is Cargo.toml'
+        }
+        $files += 'Cargo.lock'
+    }
+    Invoke-Tool { git -C $Dir commit -q -m "chore: version $new" -- @files }
+    if ($LASTEXITCODE -ne 0) { throw 'the version commit failed' }
+    Invoke-Tool { git -C $Dir tag -a "v$new" -m "version $new" }
+    if ($LASTEXITCODE -ne 0) { throw "the commit is made but tagging v$new failed" }
+    Write-Ok "Committed and tagged v$new here. Push it when you're ready."
 }
 
 # Which build this is, for `tasktrail --version`: the git commit (with "+ local changes" when
@@ -301,6 +385,10 @@ $prebuiltDir = $PSScriptRoot
 $cargoToml = Join-Path $PSScriptRoot 'Cargo.toml'
 $hasAll = { param($dir) -not ($Programs | Where-Object { -not (Test-Path (Join-Path $dir $_)) }) }
 
+if ($Bump -and ($From -or ((& $hasAll $prebuiltDir) -and -not $FromSource) -or -not (Test-Path $cargoToml))) {
+    throw "the version is set when building from source: $Bump needs the source folder (and -FromSource if prebuilt programs sit next to this script)"
+}
+
 if ($From) {
     if (-not (& $hasAll $From)) { throw "$From must hold $($Programs -join ' and ')." }
     Write-Step "Using the programs in $From"
@@ -310,6 +398,16 @@ if ($From) {
     $sourceDir = $prebuiltDir
 } elseif (Test-Path $cargoToml) {
     Write-Step 'Building from source'
+    if ($Bump) { Invoke-VersionBump $PSScriptRoot $Bump }
+    if ((Test-Command 'git') -and (Test-Shallow $PSScriptRoot)) {
+        Write-Warn 'this is a shallow clone: the patch number may be low (git fetch --unshallow fixes it)'
+    }
+    if ($PrintVersion) {
+        $n = Get-VersionNumber $PSScriptRoot
+        if (-not $n) { $v = Get-CargoVersion $PSScriptRoot; if ($v) { $n = $v -join '.' } }
+        Write-Output $n
+        return
+    }
     Ensure-Rustup
     $Toolchain = Resolve-Toolchain
     Invoke-Tool { rustup toolchain install $Toolchain --profile minimal --no-self-update }
@@ -353,6 +451,34 @@ if (-not $NoPath) { Add-ToUserPath $InstallDir }
 if (-not $NoProtocol) { Register-Protocol $exe }
 $version = Invoke-Tool { & $exe --version }
 Write-Ok "$version installed (data\ kept)"
+
+# TaskTrail for VS Code (PLAN-29, 29.7 C): built from editors\vscode when Node is here.
+$vscodeDir = Join-Path $PSScriptRoot 'editors\vscode'
+if (Test-Path (Join-Path $vscodeDir 'package.json')) {
+    Write-Step 'TaskTrail for VS Code'
+    if ((Get-Command node -ErrorAction SilentlyContinue) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
+        $vsix = Join-Path $InstallDir 'tasktrail-vscode.vsix'
+        Push-Location $vscodeDir
+        try {
+            npm ci --no-audit --no-fund *> $null
+            if ($LASTEXITCODE -eq 0) { npm run -s compile *> $null }
+            if ($LASTEXITCODE -eq 0) { npx --no-install vsce package --no-dependencies --skip-license --allow-missing-repository -o $vsix *> $null }
+            $built = ($LASTEXITCODE -eq 0)
+        } finally {
+            Pop-Location
+        }
+        if ($built) {
+            Write-Ok "built $vsix"
+            & $exe editor install --vsix $vsix
+            if ($LASTEXITCODE -eq 0) { Write-Ok 'installed in your editor' }
+            else { Write-Warn 'not installed in an editor: run "tasktrail editor install" once VS Code is set as the editor (Settings -> Editor).' }
+        } else {
+            Write-Warn "VS Code extension not built: npm failed in $vscodeDir. Run 'npm ci; npx vsce package' there to see why."
+        }
+    } else {
+        Write-Warn "VS Code extension not built: Node and npm weren't found. Install Node, then run the installer again."
+    }
+}
 
 Write-Host ''
 Write-Host ' Done! ' -ForegroundColor Black -BackgroundColor Green

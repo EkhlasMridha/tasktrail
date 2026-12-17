@@ -74,6 +74,17 @@ impl ProjectState {
         Ok(card)
     }
 
+    /// A local task with the number the user typed (PLAN-29, 29.3b): `45` is `TT-45`, and
+    /// a `TT-<n>` raises the count, so `TT-<n>` is never given out twice.
+    pub fn create_card_typed(&mut self, typed: &str, title: &str, at: u64) -> Result<CardMeta> {
+        let id = typed_task_id(typed).map_err(anyhow::Error::msg)?.context("no task number")?;
+        let card = self.create_card_with_id(&id, title, at, None)?;
+        if let Some(n) = task_number(&card.id) {
+            self.last_task = self.last_task.max(n);
+        }
+        Ok(card)
+    }
+
     /// A card with a given id: an `NV-` id from vivasync, or a tracker card's code.
     pub fn create_card_with_id(&mut self, id: &str, title: &str, at: u64, tracker: Option<crate::model::Tracker>) -> Result<CardMeta> {
         let title = clean_title(title)?;
@@ -116,6 +127,7 @@ impl ProjectState {
             cloned_from: None,
             has_story: false,
             target: None,
+            ..Default::default()
         };
         self.boards[i].card_ids.push(id.clone());
         self.cards.insert(id, card.clone());
@@ -173,6 +185,24 @@ impl ProjectState {
     pub fn card_in_worktree(&self, worktree: &str) -> Option<&CardMeta> {
         let want = norm(worktree);
         self.cards.values().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want))
+    }
+
+    /// The cards an id names (29.3a): any of a card's tags, case ignored; a bare number
+    /// (`3`) is `TT-3`. Sorted by id, so the order is the same each time.
+    pub fn find_tasks(&self, asked: &str) -> Vec<&CardMeta> {
+        let asked = asked.trim();
+        if asked.is_empty() {
+            return Vec::new();
+        }
+        let want = if asked.chars().all(|c| c.is_ascii_digit()) { format!("TT-{}", asked.trim_start_matches('0')) } else { asked.to_string() };
+        let mut out: Vec<&CardMeta> = self.cards.values().filter(|c| c.tags().iter().any(|t| t.eq_ignore_ascii_case(&want))).collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// The name of the board a card shows on.
+    pub fn board_name(&self, card: &CardMeta) -> String {
+        self.board(&card.home_board).map(|b| b.name.clone()).unwrap_or_else(|| card.home_board.clone())
     }
 
     /// Records whether the card's story file has text.
@@ -814,6 +844,50 @@ mod tests {
         assert_eq!(ids, ["todo", "planning", "wip", "review", "ready"]);
         assert_eq!(p.cards[&a.id].home_board, PLANNING, "their tasks stay where they were");
         assert!(p.board(TODO).unwrap().card_ids.is_empty());
+    }
+
+    #[test]
+    fn a_typed_task_number_is_checked_and_counted() {
+        let mut p = project();
+        let a = p.create_card_typed("bug-12", "a", 1).unwrap();
+        assert_eq!(a.id, "BUG-12");
+        let b = p.create_card_typed(" 45 ", "b", 2).unwrap();
+        assert_eq!(b.id, "TT-45", "a bare number is a TT- number");
+        assert_eq!(p.create_card("c", 3).unwrap().id, "TT-46", "TT-45 raised the count");
+        assert!(p.create_card_typed("Bug-12", "d", 4).unwrap_err().to_string().contains("already on the board"));
+        assert!(p.create_card_typed("BUG 12", "d", 4).is_err());
+        p.delete_card("TT-46").unwrap();
+        assert_eq!(p.create_card_typed("TT-3", "e", 5).unwrap().id, "TT-3");
+        assert_eq!(p.last_task, 46, "a lower typed number keeps the count");
+        assert_eq!(p.create_card("f", 6).unwrap().id, "TT-47");
+    }
+
+    #[test]
+    fn find_tasks_matches_any_tag_and_bare_numbers() {
+        let mut p = project();
+        p.create_card("a", 1).unwrap();
+        p.create_card("b", 2).unwrap();
+        p.create_card_typed("tk-0084", "c", 3).unwrap();
+        p.cards.get_mut("TT-2").unwrap().aliases.push("OLD-9".into());
+        assert_eq!(p.find_tasks("3").len(), 0);
+        assert_eq!(p.find_tasks("2")[0].id, "TT-2", "a bare number is TT-n");
+        assert_eq!(p.find_tasks("tt-1")[0].id, "TT-1", "case is ignored");
+        assert_eq!(p.find_tasks("old-9")[0].id, "TT-2", "an alias is a tag");
+        assert_eq!(p.find_tasks(" TK-0084 ")[0].id, "TK-0084");
+        assert!(p.find_tasks("").is_empty());
+        let c = p.find_tasks("TT-1")[0].clone();
+        assert_eq!(p.board_name(&c), p.board(&c.home_board).unwrap().name);
+    }
+
+    #[test]
+    fn typed_task_numbers_read_as_the_plan_says() {
+        assert_eq!(typed_task_id(""), Ok(None));
+        assert_eq!(typed_task_id("45"), Ok(Some("TT-45".into())));
+        assert_eq!(typed_task_id("tk-0123"), Ok(Some("TK-0123".into())));
+        assert!(typed_task_id("0").is_err());
+        assert!(typed_task_id("123456").is_err());
+        assert!(typed_task_id("a_b").is_err());
+        assert!(typed_task_id("-12").is_err());
     }
 
     #[test]

@@ -18,9 +18,11 @@ use crate::state::{ClientId, Daemon, Event, SessionExtra};
 
 pub enum TrackerEvent {
     /// A local task's id came back (from vivasync, or made here when it failed).
-    LocalId { client: ClientId, project: ProjectId, title: String, story: String, id: String, note: Option<String> },
+    LocalId { client: ClientId, project: ProjectId, title: String, story: String, id: String, note: Option<String>, request: Option<String> },
     /// Headers of the cards a search found.
     Found { client: ClientId, project: ProjectId, query: String, result: Result<Vec<Hit>, String> },
+    /// Headers of a list of codes, one per code (PLAN-29, 29.2).
+    LookedUp { client: ClientId, project: ProjectId, codes: Vec<String>, result: Result<Vec<Hit>, String> },
     Fetched { client: ClientId, project: ProjectId, code: String, result: Result<(Fetched, Vec<String>), String> },
     /// A local task is now a VivaOS story with this code.
     Made { client: ClientId, project: ProjectId, card: CardId, tracker_project: String, result: Result<(String, Vec<String>), String> },
@@ -30,6 +32,19 @@ pub enum TrackerEvent {
     Logged { client: ClientId, project: ProjectId, card: CardId, minutes: u32, result: Result<(), String> },
     /// Something done in the background has a note for the user.
     Notes { client: Option<ClientId>, notes: Vec<String> },
+}
+
+/// The VivaOS codes of a batch: uppercased, duplicates and non-codes dropped, at most
+/// `LOOKUP_LIMIT` (PLAN-29, 29.2).
+fn batch_codes(codes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in codes.iter().map(|c| c.trim().to_uppercase()) {
+        if tasktrail_vivaos::is_code(&c) && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out.truncate(tasktrail_vivaos::tracker::LOOKUP_LIMIT);
+    out
 }
 
 /// A local `NV-` id when vivasync can't make one.
@@ -48,8 +63,17 @@ impl Daemon {
             }
             return;
         }
+        if let ClientMsg::FetchCards { project, codes } = &msg {
+            if let Err(e) = self.fetch_cards(client, project, codes) {
+                for code in batch_codes(codes) {
+                    self.send(client, &DaemonMsg::FetchFailed { project: project.clone(), code, message: format!("{e:#}") });
+                }
+            }
+            return;
+        }
         let result = match msg {
             ClientMsg::SearchCards { project, query } => self.search_cards(client, &project, query),
+            ClientMsg::LookupCards { project, codes } => self.lookup_cards(client, &project, codes),
             ClientMsg::MakeTrackerTask { project, card, tracker_project, status } => self.make_tracker_task(client, &project, &card, tracker_project, status),
             ClientMsg::CommitAndLog { project, card, cols, rows } => self.commit_and_log(client, &project, &card, cols, rows),
             ClientMsg::LogWork { project, card, minutes, note } => self.log_work(client, &project, &card, minutes, note),
@@ -88,7 +112,7 @@ impl Daemon {
     }
 
     /// A new local task with the adapter: its `NV-` id comes from vivasync's work log.
-    pub(crate) fn create_vivaos_card(&mut self, client: ClientId, project: &str, title: &str, story: &str) -> Result<()> {
+    pub(crate) fn create_vivaos_card(&mut self, client: ClientId, project: &str, title: &str, story: &str, request: Option<String>) -> Result<()> {
         if title.trim().is_empty() {
             bail!("a card needs a title");
         }
@@ -102,7 +126,7 @@ impl Daemon {
                 Some(Err(e)) => (local_task_id(), Some(format!("not in the work log ({e:#}); the id was made here"))),
                 None => (local_task_id(), None),
             };
-            let _ = events.blocking_send(Event::Tracker(TrackerEvent::LocalId { client, project, title, story, id, note }));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::LocalId { client, project, title, story, id, note, request }));
         });
         Ok(())
     }
@@ -118,6 +142,71 @@ impl Daemon {
             let result = tracker::search(crate::resolve::claude_process(), &repo, &query, &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::Found { client, project, query, result }));
         });
+        Ok(())
+    }
+
+    /// The headers of the codes typed as a list, in one run (PLAN-29, 29.2).
+    fn lookup_cards(&mut self, client: ClientId, project: &str, codes: Vec<String>) -> Result<()> {
+        self.need_vivaos(project)?;
+        let codes = batch_codes(&codes);
+        if codes.is_empty() {
+            bail!("no VivaOS codes (like ST-0050) to look up");
+        }
+        let repo = self.repo_of(project)?;
+        let model = self.store.global_settings().models.fetcher;
+        let events = self.events.clone();
+        let project = project.to_string();
+        tokio::task::spawn_blocking(move || {
+            let result = tracker::lookup(crate::resolve::claude_process(), &repo, &codes, &model).map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::LookedUp { client, project, codes, result }));
+        });
+        Ok(())
+    }
+
+    /// Several cards at once (PLAN-29, 29.2): fetched in runs of `FETCH_RUN`, side by side,
+    /// each card landing or failing by itself, in the list's order within its run.
+    fn fetch_cards(&mut self, client: ClientId, project: &str, codes: &[String]) -> Result<()> {
+        self.need_vivaos(project)?;
+        let codes = batch_codes(codes);
+        if codes.is_empty() {
+            bail!("no VivaOS codes (like ST-0050) to fetch");
+        }
+        // The ones already on the board fail at once; the others are fetched.
+        let mut wanted = Vec::new();
+        for code in codes {
+            match self.project_mut(project)?.state.cards.values().find(|c| c.tags().contains(&code)) {
+                Some(c) => {
+                    let message = format!("{code} is already on the board ({})", c.title);
+                    self.send(client, &DaemonMsg::FetchFailed { project: project.into(), code, message });
+                }
+                None => wanted.push(code),
+            }
+        }
+        let repo = self.repo_of(project)?;
+        let model = self.store.global_settings().models.fetcher;
+        let viva = self.vivasync();
+        for run in wanted.chunks(tasktrail_vivaos::tracker::FETCH_RUN) {
+            let run = run.to_vec();
+            let (repo, model, viva, events, project) = (repo.clone(), model.clone(), viva.clone(), self.events.clone(), project.to_string());
+            tokio::task::spawn_blocking(move || {
+                let results = match tracker::fetch_many(crate::resolve::claude_process(), &repo, &run, &model) {
+                    Ok(r) => r.into_iter().map(|(code, r)| (code, r.map_err(|e| format!("{e:#}")))).collect(),
+                    Err(e) => run.iter().map(|c| (c.clone(), Err(format!("{e:#}")))).collect::<Vec<_>>(),
+                };
+                for (code, result) in results {
+                    let result = result.map(|f| {
+                        let mut notes = Vec::new();
+                        if let Some(v) = &viva {
+                            if let Err(e) = v.classify(&repo, &f.code, &f.project, &f.title) {
+                                notes.push(format!("{} is not in vivasync's card list: {e:#}", f.code));
+                            }
+                        }
+                        (f, notes)
+                    });
+                    let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project: project.clone(), code, result }));
+                }
+            });
+        }
         Ok(())
     }
 
@@ -220,7 +309,13 @@ impl Daemon {
 
     /// "Commit & log" (PLAN.md, Step 8) when the user asks (`L`): opens its session.
     fn commit_and_log(&mut self, client: ClientId, project: &str, card: &str, cols: u16, rows: u16) -> Result<()> {
-        let id = self.start_commit_log(project, card, cols, rows, "by hand")?;
+        // By hand: what is left of the task's time, or none (PLAN-29, 29.8).
+        let time = {
+            let p = self.project_mut(project)?;
+            let meta = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+            crate::tasktime::time_left(meta, &p.state.meta.settings.worklog.buffer, now())
+        };
+        let id = self.start_commit_log(project, card, cols, rows, "by hand", time)?;
         let info = self.sessions[&id].info.clone();
         self.send(client, &DaemonMsg::SessionStarted { info });
         Ok(())
@@ -229,7 +324,7 @@ impl Daemon {
     /// Runs the project's log action in the card's worktree: a Claude skill (`/name`) in
     /// its own Claude session on the commit model, given the task id so the commit is
     /// tagged with it; any other action as a command. A run already going is returned.
-    pub(crate) fn start_commit_log(&mut self, project: &str, card: &str, cols: u16, rows: u16, why: &str) -> Result<SessionId> {
+    pub(crate) fn start_commit_log(&mut self, project: &str, card: &str, cols: u16, rows: u16, why: &str, time: crate::tasktime::LogTime) -> Result<SessionId> {
         let key = format!("{project}/{card}");
         if let Some(id) = self.commit_runs.get(&key).filter(|id| self.sessions.get(*id).is_some_and(|s| s.pty.is_some())) {
             return Ok(id.clone());
@@ -245,15 +340,18 @@ impl Daemon {
         };
         let store = self.store.clone();
         let code = meta.code().to_string();
+        // The app's address, as the card's agents have it (PLAN-29, 29.10).
+        let urls = self.task_urls(project, card).map(|u| u.env()).unwrap_or_default();
         let id = if action.starts_with('/') {
             let model = commit.model.trim().to_string();
             if let Some(why) = tasktrail_core::settings::model_problem(&model) {
                 bail!("the Commit & log model: {why}");
             }
             // The task id as the skill's input: the commit gets it whatever the branch says.
-            let prompt = format!("{action} {code}");
+            // `--time 4h00m` or `--no-time`: the skill logs only what it is given (29.8).
+            let prompt = format!("{action} {code} {}", time.flag());
             let extra = SessionExtra {
-                env: vec![("TASKTRAIL_CARD".into(), card.to_string())],
+                env: [vec![("TASKTRAIL_CARD".into(), card.to_string()), ("TASKTRAIL_LOG_TIME".into(), time.env())], urls.clone()].concat(),
                 project: Some(project.to_string()),
                 card: Some(card.to_string()),
                 role: None,
@@ -274,7 +372,7 @@ impl Daemon {
             id
         } else {
             let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action.clone()];
-            let extra = SessionExtra { env: vec![("TASKTRAIL_CARD".into(), code.clone())], project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
+            let extra = SessionExtra { env: [vec![("TASKTRAIL_CARD".into(), code.clone()), ("TASKTRAIL_LOG_TIME".into(), time.env())], urls].concat(), project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
             let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{code} Commit & log"), cols, rows, extra)?;
             timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {action}"));
             id
@@ -357,8 +455,16 @@ impl Daemon {
                 self.send(client, &DaemonMsg::SearchResults { project, query, result });
                 return;
             }
-            TrackerEvent::LocalId { client, project, title, story, id, note } => {
+            TrackerEvent::LookedUp { client, project, codes, result } => {
+                self.send(client, &DaemonMsg::LookupResults { project, codes, result });
+                return;
+            }
+            TrackerEvent::LocalId { client, project, title, story, id, note, request } => {
                 let r = self.add_card(&project, &id, &title, &story, None, "local task").map(|()| note.into_iter().collect());
+                // The window's "creating the task…" tile goes (PLAN-29, 29.5).
+                if let (Ok(_), Some(request)) = (&r, request) {
+                    self.send(client, &DaemonMsg::CardCreated { project: project.clone(), request, card: id.clone() });
+                }
                 (Some(client), r)
             }
             TrackerEvent::Fetched { client, project, code, result } => {
@@ -411,7 +517,7 @@ impl Daemon {
     }
 
     /// The time logged in VivaOS no longer counts as unlogged on the card.
-    fn add_logged(&mut self, project: &str, card: &str, minutes: u32) -> Result<Vec<String>> {
+    pub(crate) fn add_logged(&mut self, project: &str, card: &str, minutes: u32) -> Result<Vec<String>> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
@@ -453,5 +559,17 @@ impl Daemon {
         timeline(&store, project, card, at, "tracker", &detail);
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    #[test]
+    fn a_batch_keeps_codes_once_in_order() {
+        // PLAN-29, 29.2.
+        let codes: Vec<String> = [" tk-0084", "TK-0091", "TK-0084", "nope", "ST-0050"].map(String::from).into();
+        assert_eq!(super::batch_codes(&codes), ["TK-0084", "TK-0091", "ST-0050"]);
+        let many: Vec<String> = (100..140).map(|n| format!("TK-0{n}")).collect();
+        assert_eq!(super::batch_codes(&many).len(), tasktrail_vivaos::tracker::LOOKUP_LIMIT);
     }
 }

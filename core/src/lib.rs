@@ -10,7 +10,9 @@ pub mod proc;
 pub mod project;
 pub mod repo;
 pub mod rules;
+pub mod tasktime;
 pub mod team;
+pub mod urls;
 pub mod settings;
 pub mod store;
 

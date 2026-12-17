@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use tasktrail_client::app::App;
-use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingTile};
+use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingKind, PendingTile};
 use tasktrail_client::keys::{Key, KeyCode};
 use tasktrail_client::mouse::Target;
 use tasktrail_proto::{AgentRole, AgentStatus, CheckState, Placement, PlacementState, Provider};
@@ -124,6 +124,15 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     if let Some(from) = &card.clone_of {
         left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(Color::Indexed(141))));
     }
+    // Its VivaOS project, on To do and Planning, so a mixed batch can be told apart
+    // (PLAN-29, 29.2), when it fits beside the status.
+    if let Some(p) = card.tracker_project.as_ref().filter(|_| matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning)) {
+        let used: usize = left.iter().map(|s| s.content.chars().count()).sum::<usize>() + status.chars().count() + stop_w + 2;
+        let room = inner.saturating_sub(used + 1);
+        if room >= 4 {
+            left.push(Span::styled(format!(" {}", clip_to(p, room)), bg.fg(DIM)));
+        }
+    }
     let right = Right { chip: status.chars().count() as u16, stop: stop_w as u16 };
     let mut chip = vec![Span::styled(status, status_style.patch(bg))];
     if card.live {
@@ -150,6 +159,16 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar, context, vec![], inner, bg));
     }
     (lines, right)
+}
+
+/// `text` cut to `room` characters, with … when cut.
+fn clip_to(text: &str, room: usize) -> String {
+    if text.chars().count() <= room {
+        return text.to_string();
+    }
+    let mut s: String = text.chars().take(room.saturating_sub(1)).collect();
+    s.push('…');
+    s
 }
 
 /// The tile's last line: work in flight, the agent's latest step, or the workspace.
@@ -232,6 +251,14 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
             CheckState::None => (size, dim),
         };
         push(Span::styled(text, style));
+    }
+    // Sent back by the Reviewer: which round (PLAN-29, 29.9).
+    if let Some((round, max)) = card.round.filter(|_| ctx.col.kind.is_work()) {
+        push(Span::styled(format!("↻ round {round}/{max}"), bg.fg(Color::Indexed(180))));
+    }
+    // Its worktree is open in VS Code (PLAN-29, 29.7 C).
+    if let Some(e) = &card.editor {
+        push(Span::styled(format!("⌨ {e}"), bg.fg(Color::Indexed(75))));
     }
     if card.prompt && !card.ready && card.agent.is_none() {
         push(Span::styled("✎ prompt", dim));
@@ -344,16 +371,20 @@ fn placement_chip(p: &Placement, short: bool) -> (String, Style) {
     (text, Style::default().fg(color))
 }
 
-/// A VivaOS card on its way: its header, and a spinner.
+/// A VivaOS card on its way, or a new task waiting for its id: its header, and a spinner.
 fn pending_tile(p: &PendingTile, width: usize) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(3);
     let bar = Span::raw(" ");
-    let chip = vec![Span::styled(format!("{} loading", spinner()), Style::default().fg(Color::Yellow))];
-    let mut lines = vec![row(bar.clone(), vec![Span::styled(p.code.clone(), Style::default().fg(DIM).add_modifier(Modifier::BOLD))], chip, inner, Style::default())];
+    let (head, what, note) = match p.kind {
+        PendingKind::Import => (p.code.clone(), "loading", "reading the story from VivaOS…"),
+        PendingKind::New => ("new task".to_string(), "creating", "creating the task…"),
+    };
+    let chip = vec![Span::styled(format!("{} {what}", spinner()), Style::default().fg(Color::Yellow))];
+    let mut lines = vec![row(bar.clone(), vec![Span::styled(head, Style::default().fg(DIM).add_modifier(Modifier::BOLD))], chip, inner, Style::default())];
     for text in wrap(&p.title, inner, TITLE_LINES) {
         lines.push(row(bar.clone(), vec![Span::styled(text, Style::default().fg(DIM).add_modifier(Modifier::ITALIC))], vec![], inner, Style::default()));
     }
-    lines.push(row(bar, vec![Span::styled("reading the story from VivaOS…", Style::default().fg(FAINT))], vec![], inner, Style::default()));
+    lines.push(row(bar, vec![Span::styled(note, Style::default().fg(FAINT))], vec![], inner, Style::default()));
     lines
 }
 

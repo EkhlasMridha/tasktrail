@@ -25,6 +25,8 @@ pub enum WorkEvent {
     RepoBranches { client: ClientId, project: ProjectId, result: Result<BranchList, String> },
     /// `client`: who asked; `None`: TaskTrail did it by itself, and every window hears.
     Progress { client: Option<ClientId>, project: ProjectId, card: CardId, text: String },
+    /// The editor command ran for the card's worktree: the timeline says so (29.7 A).
+    EditorOpened { project: ProjectId, card: CardId, editor: String },
     Started {
         client: Option<ClientId>,
         project: ProjectId,
@@ -116,6 +118,21 @@ fn mother_plan(ctx: &Ctx, ws: &Workspace, name: &str, mctx: &Ctx, destinations: 
     Ok((MotherPlan { name: name.to_string(), repo: mctx.primary.display().to_string().replace('\\', "/"), ws: mws, command, env }, notes))
 }
 
+/// What the timeline calls the editor the command opens: `code -n {path}` is VS Code.
+fn editor_name(template: &str) -> String {
+    let program = template.split_whitespace().next().unwrap_or("");
+    let program = program.trim_matches('"').replace('\\', "/");
+    let base = program.rsplit('/').next().unwrap_or("").to_lowercase();
+    let base = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".cmd")).unwrap_or(&base).to_string();
+    match base.as_str() {
+        "code" | "code-insiders" => "VS Code".into(),
+        "cursor" => "Cursor".into(),
+        "codium" => "VSCodium".into(),
+        "" => "the editor".into(),
+        other => format!("the editor ({other})"),
+    }
+}
+
 fn key(project: &str, card: &str) -> String {
     format!("{project}/{card}")
 }
@@ -129,6 +146,10 @@ impl Daemon {
             ClientMsg::CloneCard { project, card, choice } => self.clone_card(client, project, card, choice),
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
+            ClientMsg::GetDevUrl { project, card } => {
+                self.send_dev_url(client, project, card);
+                Ok(())
+            }
             ClientMsg::OpenWorkspace { project, card, target } => self.open_workspace(client, &project, &card, target),
             ClientMsg::RecreateWorktree { project, card } => self.remake(Some(client), &project, &card, Remade::Missing),
             ClientMsg::RunChecks { project, card } => {
@@ -464,6 +485,7 @@ impl Daemon {
         if own.is_none() {
             stops.insert(0, (None, ws.port));
         }
+        self.write_dev_json(project, card);
         let events = self.events.clone();
         let card = card.to_string();
         tokio::task::spawn_blocking(move || {
@@ -504,10 +526,15 @@ impl Daemon {
                 self.send(client, &DaemonMsg::Notice { text: format!("Opening {} in the editor…", ws.worktree) });
                 // Off the event loop: it waits to see whether the command failed.
                 let events = self.events.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = dev::open_editor(&editor, &ws.worktree) {
+                let (project, card) = (project.to_string(), card.to_string());
+                tokio::task::spawn_blocking(move || match dev::open_editor(&editor, &ws.worktree) {
+                    Err(e) => {
                         let text = format!("Couldn't open the editor: {e:#}");
                         let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
+                    }
+                    Ok(()) => {
+                        let editor = editor_name(&editor);
+                        let _ = events.blocking_send(Event::Work(WorkEvent::EditorOpened { project, card, editor }));
                     }
                 });
             }
@@ -529,6 +556,10 @@ impl Daemon {
                 self.tell(client, &DaemonMsg::WorkProgress { project, card, text })
             }
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
+            WorkEvent::EditorOpened { project, card, editor } => {
+                timeline(&self.store, &project, &card, now(), "editor", &format!("opened in {editor}"));
+                self.editor_launched_here(&project, &card);
+            }
             WorkEvent::Started { client, project, card, prefix, source, remade, stay, result } => {
                 self.busy.remove(&key(&project, &card));
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|(ws, notes)| {
@@ -628,6 +659,8 @@ impl Daemon {
             msgs.push(DaemonMsg::ProjectChanged { project: pmeta });
         }
         self.notify(project, &msgs);
+        // The card's address for its agents (29.10).
+        self.write_dev_json(project, card);
         if moved.is_some() {
             // The board it left keeps its agent no longer (PLAN.md 27): the Planner stops.
             if let Some(role) = left {
@@ -677,6 +710,7 @@ impl Daemon {
         ws.installed = true;
         let port = ws.port;
         self.save_workspace(project, card, ws)?;
+        self.write_dev_json(project, card);
         // Shown over the terminal's key hints: the way back goes first.
         let mut text = format!("Ctrl+] back to the board · starting {card}'s dev server: {command}");
         if !notes.is_empty() {
@@ -750,6 +784,7 @@ impl Daemon {
     /// Saves a changed workspace (ports, env, installed) and tells the windows.
     fn save_workspace(&mut self, project: &str, card: &str, ws: Workspace) -> Result<()> {
         let store = self.store.clone();
+        let old = self.task_urls(project, card).ok();
         let p = self.project_mut(project)?;
         if p.state.cards.get(card).and_then(|c| c.workspace.as_ref()) == Some(&ws) {
             return Ok(());
@@ -757,6 +792,8 @@ impl Daemon {
         let meta = p.state.set_workspace(card, Some(ws), now())?;
         store.save_card(project, &meta)?;
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        // A new address: dev.json again, and the card's running agents are told (29.10).
+        self.address_maybe_changed(project, card, old);
         Ok(())
     }
 }
@@ -793,4 +830,17 @@ pub(crate) fn make_workspace(
         }
     }
     Ok((ws, notes))
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::editor_name;
+
+    #[test]
+    fn the_timeline_names_the_editor() {
+        assert_eq!(editor_name("code -n {path}"), "VS Code");
+        assert_eq!(editor_name("\"C:\\Users\\me\\AppData\\Local\\Programs\\cursor\\Cursor.exe\" {path}"), "Cursor");
+        assert_eq!(editor_name("/usr/bin/codium {path}"), "VSCodium");
+        assert_eq!(editor_name("subl {path}"), "the editor (subl)");
+    }
 }

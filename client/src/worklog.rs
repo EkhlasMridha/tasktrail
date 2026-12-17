@@ -18,6 +18,8 @@ pub struct LogForm {
     /// 0: the duration, 1: the note.
     pub field: usize,
     pub problem: Option<String>,
+    /// From the task's time (PLAN-29, 29.8): "span 4 h 10 m + buffer 50 m − logged 1 h 00 m".
+    pub sum: Option<String>,
 }
 
 pub enum LogResult {
@@ -74,7 +76,16 @@ impl LogForm {
             note: TextInput::new(note),
             field: 0,
             problem: None,
+            sum: None,
         }
+    }
+
+    /// Suggests what is left of the task's time (span + buffer − logged), with the sum.
+    pub fn for_task(card: CardId, code: String, time: &tasktrail_core::tasktime::TaskTime, note: &str) -> Self {
+        use tasktrail_core::tasktime::span_text;
+        let mut f = LogForm::new(card, code, time.to_log, note);
+        f.sum = Some(format!("span {} + buffer {} − logged {}", span_text(time.span), span_text(time.buffer), span_text(time.logged)));
+        f
     }
 
     pub fn on_key(&mut self, key: &Key) -> LogResult {
@@ -122,6 +133,16 @@ mod tests {
         assert_eq!(suggest(61), "5m");
         assert_eq!(suggest(23 * 60), "25m");
         assert_eq!(suggest(85 * 60 + 10), "1h 30m");
+    }
+
+    #[test]
+    fn the_task_time_is_suggested_with_its_sum() {
+        let h = 3600;
+        let card = tasktrail_core::model::CardMeta { id: "TK-1".into(), started_at: Some(0), ended_at: Some(4 * h + 600), logged_secs: h, ..Default::default() };
+        let t = tasktrail_core::tasktime::TaskTime::of(&card, &Default::default(), 0).unwrap();
+        let f = LogForm::for_task("TK-1".into(), "TK-1".into(), &t, "x");
+        assert_eq!(f.duration.text(), "4h");
+        assert_eq!(f.sum.as_deref(), Some("span 4 h 10 m + buffer 50 m − logged 1 h 00 m"));
     }
 
     #[test]

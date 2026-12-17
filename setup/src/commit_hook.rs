@@ -203,6 +203,7 @@ mod tests {
             cloned_from: None,
             has_story: false,
             target: None,
+            ..Default::default()
         }
     }
 

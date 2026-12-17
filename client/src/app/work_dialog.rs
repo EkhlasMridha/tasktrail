@@ -143,7 +143,11 @@ impl App {
             self.message = Some(format!("{card} is a local task: T makes it a VivaOS task first"));
             return vec![];
         };
-        let form = crate::worklog::LogForm::new(card.clone(), t.code.clone(), c.unlogged_secs(), &c.title);
+        // The task's time when it has a start (PLAN-29, 29.8), else its agents' as before.
+        let form = match tasktrail_core::tasktime::TaskTime::of(c, &m.meta.settings.worklog.buffer, tasktrail_core::model::now()) {
+            Some(time) => crate::worklog::LogForm::for_task(card.clone(), t.code.clone(), &time, &c.title),
+            None => crate::worklog::LogForm::new(card.clone(), t.code.clone(), c.unlogged_secs(), &c.title),
+        };
         self.dialog = Some(Dialog::LogWork(Box::new(form)));
         vec![]
     }

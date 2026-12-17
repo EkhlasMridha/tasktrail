@@ -137,6 +137,29 @@ impl App {
         vec![Effect::Send(ClientMsg::SetCardPriority { project, card, priority })]
     }
 
+    /// `z` on a card: the next size (29.8), from the current one or M.
+    pub(super) fn cycle_size(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(m) = self.model() else { return Vec::new() };
+        let Some(c) = m.cards.get(&card) else { return Vec::new() };
+        let project = m.meta.id.clone();
+        let size = c.size.as_ref().map(|s| s.size).unwrap_or_default().next();
+        self.message = Some(format!("{card}: size {} (yours; agents won't change it)", size.label()));
+        vec![Effect::Send(ClientMsg::SetCardSize { project, card, size: Some(size) })]
+    }
+
+    /// `b` on a card: type its buffer in minutes.
+    pub(super) fn open_buffer(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(m) = self.model() else { return Vec::new() };
+        let Some(c) = m.cards.get(&card) else { return Vec::new() };
+        let current = c.buffer_override.map(|b| b.to_string()).unwrap_or_default();
+        self.dialog = Some(Dialog::Input {
+            purpose: super::InputPurpose::Buffer(card),
+            title: "Buffer in minutes (empty uses the size's table)".into(),
+            input: TextInput::new(&current),
+        });
+        Vec::new()
+    }
+
     /// The prompt templates.
     pub fn templates(&self) -> &[PromptTemplate] {
         self.config.as_ref().map(|c| c.settings.templates.as_slice()).unwrap_or_default()

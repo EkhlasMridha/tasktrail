@@ -28,24 +28,24 @@ impl Perm {
 
     pub fn label(self) -> &'static str {
         match self {
-            Perm::Write => "Writes",
-            Perm::Read => "Reads",
-            Perm::Secrets => "Secret files (.env, keys)",
-            Perm::Shell => "Commands",
-            Perm::Git => "Git",
-            Perm::Web => "Web (fetch and search)",
+            Perm::Write => "Can change files in",
+            Perm::Read => "Can read files in",
+            Perm::Secrets => "Can read secret files (.env, keys)",
+            Perm::Shell => "Can run",
+            Perm::Git => "Can use git to",
+            Perm::Web => "Can use the web (open pages, search)",
         }
     }
 
     /// What the bottom line says about it.
     pub fn help(self) -> &'static str {
         match self {
-            Perm::Write => "Where it may create and change files. \"plan only\" / \"review only\": just its notes on the card.",
-            Perm::Read => "Where it may read files: anywhere, or only the project, its worktree and the card's folder.",
-            Perm::Secrets => "Whether it may read .env files and keys. Off: TaskTrail stops it and tells it to ask you.",
-            Perm::Shell => "Which commands run: only those that read; also tests, lint and builds; or any.",
-            Perm::Git => "What git may do on its branch. Merge also allows rebase and cherry-pick. Agents never push.",
-            Perm::Web => "Whether it may fetch web pages and search the web.",
+            Perm::Write => "Where it may create, change or delete files. TaskTrail stops the rest and tells it why.",
+            Perm::Read => "\"The project only\" = the repo, the task's worktree and the card's folder.",
+            Perm::Secrets => "Off: it is stopped and told to ask you for what it needs.",
+            Perm::Shell => "Which terminal commands run. Pipes and && are checked part by part.",
+            Perm::Git => "On its task branch. No agent ever pushes; you push.",
+            Perm::Web => "Off: it works only from the code and the card (the task's own app still opens).",
         }
     }
 
@@ -97,6 +97,8 @@ pub enum MoveOpt {
     Next,
     /// Starts by itself when a card arrives.
     Start,
+    /// The Worker starts again by itself when the Reviewer sends the card back (29.9).
+    SendBack,
     /// May send the card back to this earlier board (`planning`, `wip`, `review`).
     Back(String),
 }
@@ -146,16 +148,17 @@ impl RulesRow {
     pub fn help(&self) -> String {
         match self {
             RulesRow::Heading(_) => String::new(),
-            RulesRow::Board(_) => "TaskTrail's own agents keep their boards. Agents you add (a) get a column of their own, or take over one of yours.".into(),
-            RulesRow::Column { .. } => "←→ its own column, or one of your columns to take over (its cards come along) · Enter renames its own".into(),
-            RulesRow::Place { .. } => "←→ after Work in Progress or after Review · K J: before or after your other agents there".into(),
-            RulesRow::Job(_) => "What it should do, in your words; it goes into the agent's first prompt · Enter types it".into(),
+            RulesRow::Board(_) => "TaskTrail's own agents always work on their own board. Agents you add (a) get a column.".into(),
+            RulesRow::Column { .. } => "A column of its own, or one of yours: its cards come along. Enter renames its own.".into(),
+            RulesRow::Place { .. } => "Where its column sits: after Work in Progress or after Review. K J: before or after your other agents there.".into(),
+            RulesRow::Job(_) => "Added to the agent's first message, in your words. Enter types them.".into(),
             RulesRow::Perm { perm, .. } => perm.help().into(),
-            RulesRow::Move { opt: MoveOpt::Next, .. } => "On: `tasktrail agent done` moves the card on to the next board. Off: the card waits for you.".into(),
-            RulesRow::Move { opt: MoveOpt::Start, .. } => "On: the agent starts by itself when a card arrives on its board. Off: you start it with c.".into(),
-            RulesRow::Move { opt: MoveOpt::Back(_), .. } => "On: the agent may send the card back to that board with what needs changing.".into(),
-            RulesRow::Rule { .. } => "A rule written by hand · Enter edits it · d removes it".into(),
-            RulesRow::AddRule => "For what the permissions can't say, e.g. stop `npm install *` · Enter adds one".into(),
+            RulesRow::Move { opt: MoveOpt::Next, .. } => "Off: the card stays and waits for you to move it.".into(),
+            RulesRow::Move { opt: MoveOpt::Start, .. } => "Off: it waits until you press c.".into(),
+            RulesRow::Move { opt: MoveOpt::SendBack, .. } => "Off: the card waits in Work in Progress until you press c. Review rounds (Settings) sets how many.".into(),
+            RulesRow::Move { opt: MoveOpt::Back(_), .. } => "Its notes become the next agent's instructions there.".into(),
+            RulesRow::Rule { .. } => "A rule written by hand. Enter edits, d removes.".into(),
+            RulesRow::AddRule => "For what the choices above can't say, e.g. never run `npm install *`.".into(),
         }
     }
 }
@@ -279,7 +282,7 @@ impl App {
             rows.push(RulesRow::Board(board_name(self.rules_boards(), who.board())));
         }
 
-        rows.push(RulesRow::Heading("Job"));
+        rows.push(RulesRow::Heading("Extra instructions"));
         rows.push(RulesRow::Job(file.role(who).job.clone()));
 
         rows.push(RulesRow::Heading("Permissions"));
@@ -299,10 +302,15 @@ impl App {
 
         rows.push(RulesRow::Heading("Card moves"));
         let (moves, own) = self.rules_moves();
-        rows.push(RulesRow::Move { opt: MoveOpt::Next, label: "Moves the card on when done".into(), on: moves.next, own });
-        rows.push(RulesRow::Move { opt: MoveOpt::Start, label: "Starts by itself when a card arrives".into(), on: moves.on_arrival == Arrival::Start, own });
+        rows.push(RulesRow::Move { opt: MoveOpt::Next, label: "Moves the card to the next board when it says it's done".into(), on: moves.next, own });
+        rows.push(RulesRow::Move { opt: MoveOpt::Start, label: "Starts on its own when a card lands on its board".into(), on: moves.on_arrival == Arrival::Start, own });
+        if who == RulesRole::Worker {
+            let rounds = self.model().map_or(3, |m| m.meta.settings.review_rounds);
+            let label = format!("When the Reviewer sends a task back, the Worker starts again by itself, up to {rounds} rounds");
+            rows.push(RulesRow::Move { opt: MoveOpt::SendBack, label, on: moves.on_send_back == Arrival::Start, own });
+        }
         for b in self.earlier_boards() {
-            let label = format!("May send it back to {}", board_name(self.rules_boards(), b));
+            let label = format!("Can send the card back to {} with notes", board_name(self.rules_boards(), b));
             rows.push(RulesRow::Move { opt: MoveOpt::Back(b.into()), label, on: moves.back.iter().any(|x| x == b), own });
         }
 
@@ -310,6 +318,11 @@ impl App {
         rows.extend(file.role(who).rules.iter().cloned().enumerate().map(|(index, rule)| RulesRow::Rule { index, rule }));
         rows.push(RulesRow::AddRule);
         rows
+    }
+
+    /// The shown agent's permissions in one sentence, under the agent chips (29.6).
+    pub fn rules_summary(&self) -> String {
+        tasktrail_core::permissions::summary(self.settings.rules_role, &self.rules_permissions().resolve())
     }
 
     /// Moves the selection off a heading: down if it can, else up.
@@ -509,6 +522,7 @@ impl App {
                 match opt {
                     MoveOpt::Next => moves.next = !moves.next,
                     MoveOpt::Start => moves.on_arrival = if moves.on_arrival == Arrival::Start { Arrival::Wait } else { Arrival::Start },
+                    MoveOpt::SendBack => moves.on_send_back = if moves.on_send_back == Arrival::Start { Arrival::Wait } else { Arrival::Start },
                     MoveOpt::Back(b) => {
                         if moves.back.contains(&b) {
                             moves.back.retain(|x| *x != b);
@@ -758,10 +772,58 @@ impl App {
             None => format!("Allowed: the {}'s rules let it run `{}`.", role.name(), call.trim()),
             Some(b) => {
                 let told = if b.message.trim().is_empty() { b.reason(role) } else { b.message.clone() };
-                format!("Stopped by \"{}\": {told}", b.rule)
+                format!("Stopped by {}: {told}", tasktrail_core::permissions::stopped_by(&b.rule))
             }
         }
     }
+}
+
+/// A hand-written rule in plain words, for its row: "plan only · writes only: the card's
+/// plan.md; never: …". The raw line stays in its edit box.
+pub fn rule_sentence(rule: &Rule) -> String {
+    if rule.off {
+        return "turns off TaskTrail's rule with this name".into();
+    }
+    let verb = match rule.kind {
+        RuleKind::Write => "writes",
+        RuleKind::Read => "reads",
+        RuleKind::Shell => "runs",
+        RuleKind::Git => "git",
+        RuleKind::Tool => "uses the tool",
+    };
+    let words = |list: &[String]| list.iter().map(|p| in_words(p)).collect::<Vec<_>>().join(", ");
+    let mut parts = vec![];
+    if !rule.only.is_empty() {
+        parts.push(format!("{verb} only: {}", words(&rule.only)));
+    }
+    if !rule.deny.is_empty() {
+        parts.push(format!("never {verb}: {}", words(&rule.deny)));
+    }
+    parts.join("; ")
+}
+
+/// A rule's pattern with its placeholders in words: `{card}/plan.md` → "the card's plan.md".
+fn in_words(pattern: &str) -> String {
+    let mut out = pattern.to_string();
+    for (place, words) in [
+        ("{worktree}", "its worktree"),
+        ("{card}", "the card's folder"),
+        ("{repo}", "the project"),
+        ("{temp}", "the temp folder"),
+        ("{home}", "your home folder"),
+    ] {
+        let place_dir = format!("{place}/");
+        if let Some(rest) = out.strip_prefix(&place_dir) {
+            out = match (place, rest) {
+                (_, "**") => words.to_string(),
+                ("{card}", file) => format!("the card's {file}"),
+                (_, rest) => format!("{rest} in {words}"),
+            };
+        } else {
+            out = out.replace(place, words);
+        }
+    }
+    out
 }
 
 /// A rule as one line, for its edit box: `kind = git | name = .. | deny = a, b | only = ..
@@ -834,6 +896,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hand_written_rules_read_as_sentences() {
+        let rule = |kind, only: &[&str], deny: &[&str]| Rule {
+            name: "x".into(),
+            kind,
+            only: only.iter().map(|s| s.to_string()).collect(),
+            deny: deny.iter().map(|s| s.to_string()).collect(),
+            message: String::new(),
+            off: false,
+        };
+        assert_eq!(rule_sentence(&rule(RuleKind::Write, &["{card}/plan.md", "{temp}/**"], &[])), "writes only: the card's plan.md, the temp folder");
+        assert_eq!(rule_sentence(&rule(RuleKind::Shell, &[], &["npm install *"])), "never runs: npm install *");
+        assert_eq!(rule_sentence(&rule(RuleKind::Read, &["{worktree}/**", "{repo}/docs/**"], &["{home}/.ssh/**"])), "reads only: its worktree, docs/** in the project; never reads: .ssh/** in your home folder");
+        assert_eq!(rule_sentence(&rule(RuleKind::Tool, &[], &["WebFetch"])), "never uses the tool: WebFetch");
+    }
+
+    #[test]
+    fn the_summary_line_follows_the_choices() {
+        let (mut app, _) = open_app(&[]);
+        rules_tab(&mut app);
+        assert!(app.rules_summary().starts_with("The Planner can change only its plan, run only commands that read, only look at git"), "{}", app.rules_summary());
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(app.settings.rules_role, RulesRole::Worker);
+        let row = app.rules_rows().iter().position(|r| matches!(r, RulesRow::Move { opt: MoveOpt::SendBack, on: true, .. }));
+        assert!(row.is_some(), "the Worker's send-back row, on by default");
+        assert!(matches!(&app.rules_rows()[row.unwrap()], RulesRow::Move { label, .. } if label.ends_with("up to 3 rounds")));
+    }
+
     /// The settings screen on the Rules tab, with the default rules and this project's
     /// file empty.
     fn rules_tab(app: &mut App) -> Option<String> {
@@ -875,8 +965,8 @@ mod tests {
         assert_eq!(app.rules_rows()[0], RulesRow::Heading("Where it works"));
         assert_eq!(app.settings.row, 1);
         assert_eq!(app.rules_rows()[1], RulesRow::Board("Planning".into()));
-        assert_eq!(perm(&app, Perm::Write).0, "its plan only");
-        assert_eq!(perm(&app, Perm::Git).0, "read-only");
+        assert_eq!(perm(&app, Perm::Write).0, "only its plan");
+        assert_eq!(perm(&app, Perm::Git).0, "only look");
         assert_eq!(perm(&app, Perm::Secrets).1, Some(true));
         // ↓ skips the heading under the board.
         press(&mut app, KeyCode::Down);
@@ -885,18 +975,18 @@ mod tests {
         // The Worker may merge: Git one step on, with →.
         press(&mut app, KeyCode::Char('r'));
         assert_eq!(app.settings.rules_role, RulesRole::Worker);
-        assert_eq!(perm(&app, Perm::Git).0, "commit");
+        assert_eq!(perm(&app, Perm::Git).0, "look and commit");
         select(&mut app, |r| matches!(r, RulesRow::Perm { perm: Perm::Git, .. }));
         let effects = press(&mut app, KeyCode::Right);
         let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
         assert_eq!(rules.worker.permissions.git, Some(GitLevel::Merge));
-        assert_eq!(perm(&app, Perm::Git).0, "commit + merge and rebase");
+        assert_eq!(perm(&app, Perm::Git).0, "commit, merge and rebase");
         let merged = rules::merge(rules, None, RulesRole::Worker);
         assert!(rules::check(&merged.rules, &Places::default(), "/", &rules::test_payload("git merge main")).is_none(), "merging is allowed");
         assert!(rules::check(&merged.rules, &Places::default(), "/", &rules::test_payload("git push")).is_some(), "pushing never is");
         // ← goes back.
         press(&mut app, KeyCode::Left);
-        assert_eq!(perm(&app, Perm::Git).0, "commit");
+        assert_eq!(perm(&app, Perm::Git).0, "look and commit");
 
         // A checkbox: Space switches it, and the rule it makes stops the call.
         select(&mut app, |r| matches!(r, RulesRow::Perm { perm: Perm::Secrets, .. }));
@@ -909,7 +999,7 @@ mod tests {
             press(&mut app, KeyCode::Char(c));
         }
         press(&mut app, KeyCode::Enter);
-        assert!(app.message.as_deref().unwrap().starts_with("Stopped by \"no secret files\""), "{:?}", app.message);
+        assert!(app.message.as_deref().unwrap().starts_with("Stopped by the Secret files choice (off)"), "{:?}", app.message);
 
         // ←→ on a row without a choice still switch tabs.
         select(&mut app, |r| matches!(r, RulesRow::Job(_)));
@@ -925,7 +1015,7 @@ mod tests {
         press(&mut app, KeyCode::Char('g'));
         assert!(app.rules_here());
         // Shown as for all projects until set here.
-        assert_eq!(perm(&app, Perm::Write), ("its worktree".into(), None, false));
+        assert_eq!(perm(&app, Perm::Write), ("its task's worktree".into(), None, false));
         select(&mut app, |r| matches!(r, RulesRow::Perm { perm: Perm::Web, .. }));
         let effects = press(&mut app, KeyCode::Enter);
         let [ClientMsg::SetRules { project: Some(p), rules }] = sent(&effects)[..] else { panic!("{effects:?}") };
@@ -941,7 +1031,7 @@ mod tests {
         select(&mut app, |r| matches!(r, RulesRow::Move { opt: MoveOpt::Start, .. }));
         let effects = press(&mut app, KeyCode::Char(' '));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
-        assert_eq!(rules.worker.moves, Some(Moves { next: true, back: vec![], on_arrival: Arrival::Wait }));
+        assert_eq!(rules.worker.moves, Some(Moves { next: true, back: vec![], on_arrival: Arrival::Wait, on_send_back: Arrival::Start }));
         select(&mut app, |r| matches!(r, RulesRow::Move { opt: MoveOpt::Back(b), .. } if b == "planning"));
         let effects = press(&mut app, KeyCode::Char(' '));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
@@ -989,7 +1079,7 @@ mod tests {
         let role = app.settings.rules_role;
         assert_eq!(role.name(), "Security");
         assert_eq!(app.rules_rows()[app.settings.row], RulesRow::Column { column: "Security".into(), own: true });
-        assert_eq!(perm(&app, Perm::Write).0, "nothing (the temp folder only)");
+        assert_eq!(perm(&app, Perm::Write).0, "no files (notes in temp only)");
         // The same name again is refused.
         press(&mut app, KeyCode::Char('a'));
         for c in "security".chars() {

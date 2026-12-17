@@ -25,7 +25,12 @@ impl App {
         if self.attached.is_some() {
             return self.on_mouse_attached(m);
         }
+        // The task view's text selects like a terminal (29.4).
+        if let Some(out) = self.on_text_mouse(&m) {
+            return out;
+        }
         match m.kind {
+            MouseKind::RightDown => vec![],
             MouseKind::ScrollUp | MouseKind::ScrollDown => self.on_wheel(m.target, m.kind == MouseKind::ScrollUp),
             MouseKind::Down => self.on_press(m.target, m.double),
             MouseKind::Drag => {
@@ -123,9 +128,10 @@ impl App {
             }
             Target::Row(i) => {
                 self.select_row(i);
-                // A search result loads with one click.
+                // A search result: a click ticks it, a double click imports the ticked rows
+                // (PLAN-29, 29.2).
                 if matches!(&self.dialog, Some(Dialog::Fetch(f)) if f.in_list) {
-                    return self.press(KeyCode::Enter);
+                    return self.press(if double { KeyCode::Enter } else { KeyCode::Char(' ') });
                 }
                 if double {
                     let activate = if matches!(self.dialog, Some(Dialog::AlsoOpen { .. })) { KeyCode::Char(' ') } else { KeyCode::Enter };
@@ -162,7 +168,7 @@ impl App {
                     v.r.focus = pane;
                 }
             }
-            Target::Terminal { .. } => {}
+            Target::Terminal { .. } | Target::Text { .. } => {}
         }
         vec![]
     }
@@ -317,7 +323,11 @@ impl App {
 
     fn select_field(&mut self, i: usize) {
         match &mut self.dialog {
-            Some(Dialog::Task(f)) => f.focus = if i == 0 { Field::Title } else { Field::Story },
+            Some(Dialog::Task(f)) => f.focus = match i {
+                0 => Field::Title,
+                2 if f.editing.is_none() => Field::Number,
+                _ => Field::Story,
+            },
             Some(Dialog::Work(f)) => {
                 f.field = [NewField::Source, NewField::Prefix, NewField::Env][i.min(2)];
             }

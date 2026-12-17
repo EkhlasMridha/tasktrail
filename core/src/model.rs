@@ -168,9 +168,10 @@ impl Board {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CardStage {
+    #[default]
     Planning,
     WorkInProgress,
     Merged,
@@ -191,7 +192,7 @@ impl CardStage {
 
 /// What every board view needs about a card. The story, plan and timeline are read only
 /// when the card is opened (PLAN.md, section 2: load lazily).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardMeta {
     /// Always the local id: `TT-XXXXXX` (or `NV-XXXXXX` with the VivaOS adapter).
     pub id: CardId,
@@ -280,6 +281,63 @@ pub struct CardMeta {
     /// ready to merge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
+    /// More review rounds the user allowed by hand, at a stop (PLAN-29, 29.9): the cap is
+    /// the setting plus these. Cleared with `review_rounds`.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub extra_rounds: u32,
+    /// The card waits at one of the send-back brakes (the round cap, the same findings
+    /// twice, nothing changed): `c` on the Worker starts one more round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub brake: bool,
+    /// The task branch's HEAD when the card was last sent back to the Worker: a "done"
+    /// with the same HEAD and a clean worktree changed nothing (PLAN-29, 29.9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_back_head: Option<String>,
+    /// When the task started: the Planner's first run, else its first agent's (PLAN-29,
+    /// 29.8). Set once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// When it first reached Ready to merge; cleared when it goes back to Work in Progress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// The times it waited on the user or the Worker queue: taken out of its span.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits_log: Vec<crate::tasktime::Wait>,
+    /// Its size, from the Planner (or the Worker, the Reviewer, the user).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<crate::tasktime::SizeSet>,
+    /// The buffer in minutes, typed by the user: wins over the size's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buffer_override: Option<u32>,
+    /// A VS Code window has the card's worktree open (PLAN-29, 29.7 C), from the
+    /// TaskTrail extension. Gone when the last such window closes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<EditorOpen>,
+    /// Seconds a VS Code window on the card's worktree had the focus. Shown in the time
+    /// panel; not added to the worklog (the task's span covers it).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub editor_secs: u64,
+}
+
+/// An editor window on a card's worktree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorOpen {
+    /// "VS Code", "Cursor", …
+    pub editor: String,
+    /// When the first window opened.
+    pub since: u64,
+    /// When a window took the focus, while one has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_since: Option<u64>,
+    /// How many windows have it open.
+    pub windows: u32,
+}
+
+impl EditorOpen {
+    /// The focused seconds up to `now`, counted ones and the running one.
+    pub fn focused_secs(&self, counted: u64, now: u64) -> u64 {
+        counted + self.focused_since.map(|f| now.saturating_sub(f)).unwrap_or(0)
+    }
 }
 
 fn is_zero_u32(n: &u32) -> bool {
@@ -1061,6 +1119,30 @@ pub fn now() -> u64 {
 pub fn new_task_id() -> CardId {
     let hex = uuid::Uuid::new_v4().simple().to_string();
     format!("TT-{}", hex[..6].to_ascii_uppercase())
+}
+
+/// A task number typed for a new task (PLAN-29, 29.3b): uppercased, letters, digits and
+/// `-` only, and a bare number `45` becomes `TT-45`. `None` for an empty one (the id is made
+/// as usual).
+pub fn typed_task_id(input: &str) -> Result<Option<CardId>, String> {
+    let t = input.trim().to_uppercase();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        let n: u32 = t.parse().map_err(|_| format!("{t} is too big for a task number"))?;
+        if n == 0 || t.len() > 5 {
+            return Err(format!("{t} can't be a task number: use 1 to 99999, or a name like BUG-12"));
+        }
+        return Ok(Some(format!("TT-{n}")));
+    }
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || t.starts_with('-') || t.ends_with('-') {
+        return Err(format!("\"{t}\" can't be a task number: letters, digits and - only, like BUG-12"));
+    }
+    if !t.chars().any(|c| c.is_ascii_alphabetic()) {
+        return Err(format!("\"{t}\" can't be a task number: give it a name, like BUG-12"));
+    }
+    Ok(Some(t))
 }
 
 /// The number in a short task id (`TT-12` → 12). Older random ids (`TT-0DE1F5`) have none.

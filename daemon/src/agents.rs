@@ -61,6 +61,8 @@ impl Daemon {
     pub(crate) fn on_agent_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::StartAgent { project, card, role, cols, rows } => {
+                // At a send-back brake, `c` on the Worker is one more round (PLAN-29, 29.9).
+                self.one_more_round(&project, &card, role);
                 // The user asked for this agent: the card goes to its board first (PLAN.md 27).
                 let started = self.bring_to_board(&project, &card, role).and_then(|()| self.start_agent(&project, &card, role, cols, rows, false));
                 started.map(|started| match started {
@@ -275,10 +277,21 @@ impl Daemon {
         };
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
-        let (rules, guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
+        let (rules, mut guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
         // The agent directory is there when it asks (PLAN.md, 23.5): one line, nothing more.
         let team = tasktrail_core::team::prompt_line(&guard.places.tasktrail.replace('\\', "/"), role);
-        let prompt = format!("{prompt}\n\n{}\n{team}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
+        // Where the task's app runs, for every agent; the Planner only once it has a
+        // workspace (PLAN-29, 29.10).
+        let urls = self.task_urls(project, card);
+        guard.places.apps = urls.as_ref().map(|u| u.own_hosts()).unwrap_or_default();
+        let exe = guard.places.tasktrail.replace('\\', "/");
+        let address = match (&urls, meta.workspace.is_some()) {
+            (_, false) => String::new(),
+            (u, true) => format!("\n{}", tasktrail_core::urls::prompt_line(u.as_ref().ok(), u.as_ref().err().map_or("", |w| w.as_str()), matches!(role, AgentRole::Worker | AgentRole::Reviewer), &exe)),
+        };
+        // Who sizes the task, for the buffer of its logged time (PLAN-29, 29.8).
+        let size = tasktrail_core::tasktime::size_prompt(&exe, &role, meta.size.as_ref()).map(|l| format!("\n{l}")).unwrap_or_default();
+        let prompt = format!("{prompt}\n\n{}\n{team}{size}{address}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
         // [instruction][template][story and the role's job] (PLAN.md, section 20).
         let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
             global.default_template(meta.kind()).and_then(|n| global.template(n))
@@ -340,7 +353,11 @@ impl Daemon {
         }
         let title = format!("{card} {} · {}", role.name(), meta.title);
         let extra = SessionExtra {
-            env: vec![("TASKTRAIL_CARD".into(), card.to_string()), ("TASKTRAIL_PROJECT".into(), project.to_string())],
+            env: {
+                let mut env = vec![("TASKTRAIL_CARD".into(), card.to_string()), ("TASKTRAIL_PROJECT".into(), project.to_string()), crate::devurl::role_env(role)];
+                env.extend(urls.as_ref().map(|u| u.env()).unwrap_or_default());
+                env
+            },
             project: Some(project.to_string()),
             card: Some(card.to_string()),
             role: Some(role),
@@ -371,6 +388,7 @@ impl Daemon {
         if role.uses_slot() {
             self.note_worktree_start(project, card);
         }
+        self.write_dev_json(project, card);
         info!(project, card, role = role.name(), session = id, resume, "agent started");
 
         // As the session says: starting (a prompt was given) or idle (resumed, waiting).
@@ -724,6 +742,17 @@ impl Daemon {
     /// still on Work in Progress, so a failure goes back to the Worker there; when they
     /// pass, the card moves on (`worker_moves_on`).
     pub(crate) fn worker_done(&mut self, link: &AgentLink) {
+        // After a send-back: a "done" that changed nothing waits for the user (PLAN-29, 29.9).
+        let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).cloned();
+        if let Some((c, head)) = card.as_ref().and_then(|c| c.sent_back_head.clone().map(|h| (c, h))) {
+            let now_state = c.workspace.as_ref().and_then(|w| crate::sendback::worktree_state(std::path::Path::new(&w.worktree)));
+            self.edit_card(&link.project, &link.card, |c| c.sent_back_head.take().is_some());
+            if crate::sendback::nothing_changed(&head, now_state.as_ref().map(|(h, clean)| (h.as_str(), *clean))) {
+                let session = self.agent_session_of(link);
+                self.brake(session.as_ref(), &link.project, &link.card, c.review_rounds, "the Worker changed nothing for the Reviewer's findings");
+                return;
+            }
+        }
         timeline(&self.store.clone(), &link.project, &link.card, now(), "agent", "the Worker is done: the checks run");
         if let Err(e) = self.run_checks(None, &link.project, &link.card, true) {
             warn!(card = link.card, "no checks: {e:#}");
@@ -1040,6 +1069,8 @@ impl Daemon {
             bail!("the {} is working on {}: stop it first (c, then x), then plan again", role.name(), c.code());
         }
         self.replans.insert((project.to_string(), card.to_string()));
+        // A new plan: the review rounds start again (PLAN-29, 29.9).
+        self.reset_rounds(project, card);
         Ok(())
     }
 }
@@ -1049,9 +1080,6 @@ fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: 
     if !shared.is_empty() {
         // PLAN.md, 23.6: one agent at a time works here, and commits are told apart by card.
         run = format!(" {} share this branch and worktree: work only on this task, and leave no uncommitted changes when you finish.", shared.join(", "));
-    }
-    if let Some(url) = ws.url() {
-        run.push_str(&format!(" Its dev server runs on {url} (PORT is set)."));
     }
     // With Commit & log after the Worker, one commit per finished turn, made by it.
     let commits = if commit.commits_for_worker() {

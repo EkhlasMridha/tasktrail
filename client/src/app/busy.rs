@@ -4,7 +4,7 @@
 use tasktrail_proto::{CardId, CardMeta, DaemonMsg, SessionInfo};
 
 use super::App;
-use crate::board::PendingTile;
+use crate::board::{PendingKind, PendingTile};
 
 /// What ends a card's busy state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,7 +32,13 @@ impl App {
     /// A VivaOS card being loaded: a tile on Planning until it arrives.
     pub(super) fn add_fetching(&mut self, code: String, title: String) {
         self.fetching.retain(|t| t.code != code);
-        self.fetching.push(PendingTile { code, title });
+        self.fetching.push(PendingTile { code, title, kind: PendingKind::Import });
+    }
+
+    /// A new task whose id comes from vivasync's work log: a "creating the task…" tile
+    /// until the daemon answers `CardCreated` with this `request` (PLAN-29, 29.5).
+    pub(super) fn add_creating(&mut self, request: String, title: String) {
+        self.fetching.push(PendingTile { code: request, title, kind: PendingKind::New });
     }
 
     /// The tile text of a card: its busy state, or its workspace being made.
@@ -44,6 +50,12 @@ impl App {
     }
 
     /// Something on the board moves: spinners need frames.
+    /// The open task's clock is running, so its time panel changes each minute (29.8).
+    pub fn time_ticking(&self) -> bool {
+        let Some(view) = self.card.as_ref().filter(|_| self.screen == super::Screen::Card) else { return false };
+        self.model().and_then(|m| m.cards.get(&view.id)).is_some_and(|c| tasktrail_core::tasktime::start_of(c).is_some() && c.ended_at.is_none())
+    }
+
     pub fn animating(&self) -> bool {
         !self.busy.is_empty()
             || !self.fetching.is_empty()
@@ -73,15 +85,20 @@ impl App {
                 self.fetching.retain(|t| t.code != *code);
                 self.message = Some(format!("{code} couldn't be loaded: {message}"));
             }
-            // An error can't say which card it was about: nothing waits on.
-            DaemonMsg::Error { .. } => self.busy.clear(),
+            DaemonMsg::CardCreated { request, .. } => self.fetching.retain(|t| !(t.kind == PendingKind::New && t.code == *request)),
+            // An error can't say which card it was about: nothing waits on. Imports end
+            // with FetchFailed; a new task that failed ends here.
+            DaemonMsg::Error { .. } => {
+                self.busy.clear();
+                self.fetching.retain(|t| t.kind != PendingKind::New);
+            }
             _ => {}
         }
     }
 
     fn card_arrived(&mut self, card: &CardMeta) {
         let tags = card.tags();
-        self.fetching.retain(|t| !tags.contains(&t.code));
+        self.fetching.retain(|t| t.kind == PendingKind::New || !tags.contains(&t.code));
         if card.tracker.is_some() {
             self.busy.retain(|c, b| !(*c == card.id && b.until == Until::Tracker));
         }
