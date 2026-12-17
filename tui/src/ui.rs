@@ -1593,7 +1593,7 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let [label, line, _, list, _] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(list_h), Constraint::Min(0)]).areas(inner);
-    frame.render_widget(Paragraph::new(" Code (like ST-0050) or words of the title").fg(DIM), label);
+    frame.render_widget(Paragraph::new(" Codes (like TK-0084, ST-0050) or words of the title").fg(DIM), label);
 
     // The text, and the Search button at its end.
     let button = if f.searching.is_some() { " Searching… " } else { " Search " };
@@ -1616,7 +1616,8 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
     if let Some(e) = &f.error {
         frame.render_widget(Paragraph::new(format!(" {}", clip(e, list.width.saturating_sub(2) as usize))).fg(Color::Red), list);
     } else if f.searching.is_some() && f.hits.is_none() {
-        frame.render_widget(Paragraph::new(" Searching VivaOS…").fg(DIM), list);
+        let what = if f.looking_up.is_some() { " Looking the codes up in VivaOS…" } else { " Searching VivaOS…" };
+        frame.render_widget(Paragraph::new(what).fg(DIM), list);
     } else if f.hits.is_none() {
         frame.render_widget(Paragraph::new(" Enter or Search looks for matching cards; only their titles load.").fg(DIM), list);
     } else if found.is_empty() {
@@ -1625,6 +1626,7 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
         let first = f.selected.saturating_sub(SHOWN - 1).min(found.len().saturating_sub(SHOWN));
         let on_board = |code: &str| app.model().is_some_and(|m| m.cards.values().any(|c| c.tags().iter().any(|t| t == code)));
         let width = list.width as usize;
+        // `[x] TK-0084  Fix GRN filter    Financfy · To Do` (PLAN-29, 29.2).
         let lines: Vec<Line> = found
             .iter()
             .enumerate()
@@ -1633,14 +1635,20 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
             .map(|(i, h)| {
                 let picked = f.in_list && i == f.selected;
                 let base = if picked { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
-                let tail = if on_board(&h.code) { "on the board".to_string() } else { [h.project.as_str(), h.status.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ") };
-                let head = format!(" {:<9} ", h.code);
-                let room = width.saturating_sub(head.chars().count() + tail.chars().count() + 2);
+                let blocked = tasktrail_client::app::tracker::row_blocked(h, on_board(&h.code));
+                let tail = match blocked {
+                    Some(why) => [h.project.as_str(), why].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
+                    None => [h.project.as_str(), h.status.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
+                };
+                let mark = if f.is_ticked(i) && blocked.is_none() { " [x] " } else { " [ ] " };
+                let head = format!("{:<9} ", h.code);
+                let room = width.saturating_sub(mark.chars().count() + head.chars().count() + tail.chars().count() + 2);
                 let title = clip(&h.title, room);
                 let pad = room.saturating_sub(title.chars().count());
                 Line::from(vec![
+                    Span::styled(mark, if blocked.is_some() { base.fg(DIM) } else { base.fg(ACCENT) }),
                     Span::styled(head, base.fg(ACCENT)),
-                    Span::styled(title, if on_board(&h.code) { base.fg(DIM) } else { base }),
+                    Span::styled(title, if blocked.is_some() { base.fg(DIM) } else { base }),
                     Span::styled(format!("{}{tail} ", " ".repeat(pad + 1)), base.fg(DIM)),
                 ])
             })
@@ -3331,6 +3339,7 @@ mod tests {
         });
         let s = screen(&app, 120, 20);
         assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
+        assert!(s.contains("Financfy"), "the VivaOS project on the Planning tile (PLAN-29, 29.2):\n{s}");
 
         app.col = 4;
         app.on_key(Key::plain(KeyCode::Char('S')));
@@ -3351,12 +3360,27 @@ mod tests {
         assert_eq!(hits.at(x + 2, y).map(|(_, t)| t), Some(Target::Key(tasktrail_client::app::tracker::FetchForm::SEARCH)), "{s}");
         app.on_key(Key::plain(KeyCode::Enter));
         assert!(screen(&app, 120, 30).contains("Searching…"));
-        let hit = |code: &str, title: &str| tasktrail_proto::CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into() };
+        let hit = |code: &str, title: &str| tasktrail_proto::CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing: false };
         app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "login".into(), result: Ok(vec![hit("ST-0099", "Login page"), hit("ST-0100", "Login form")]) });
         let (s, hits) = drawn(&app, 120, 30);
         assert!(s.contains("on the board") && s.contains("Financfy · To Do"), "{s}");
         let (x, y) = find(&s, "ST-0100");
         assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Row(1)), "{s}");
+
+        // A list of codes: a checklist, every row that can be imported ticked (PLAN-29, 29.2).
+        app.on_key(Key::plain(KeyCode::Esc));
+        app.on_key(Key::plain(KeyCode::Char('i')));
+        app.on_paste("ST-0100, ST-0099, ST-0404".into());
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert!(screen(&app, 120, 30).contains("Looking the codes up in VivaOS…"));
+        let mut gone = hit("ST-0404", "");
+        gone.missing = true;
+        let codes: Vec<String> = ["ST-0100", "ST-0099", "ST-0404"].map(String::from).into();
+        app.on_daemon(DaemonMsg::LookupResults { project: "p".into(), codes, result: Ok(vec![hit("ST-0100", "Login form"), hit("ST-0099", "Login page"), gone]) });
+        let s = screen(&app, 120, 30);
+        assert!(s.contains("[x] ST-0100") && s.contains("Login form") && s.contains("Financfy · To Do"), "{s}");
+        assert!(s.contains("[ ] ST-0099") && s.contains("Financfy · on the board"), "{s}");
+        assert!(s.contains("[ ] ST-0404") && s.contains("not found in VivaOS"), "{s}");
     }
 
     #[test]

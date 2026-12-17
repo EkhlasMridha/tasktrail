@@ -15,6 +15,8 @@ pub use tasktrail_core::settings::{Adapter, AgentLimits, GlobalSettings, Project
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
 pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
+/// A VivaOS code's shape, and a typed list of them, for the front ends (PLAN-29, 29.2, 29.3b).
+pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
 pub const PROTOCOL_VERSION: u32 = 12;
@@ -197,6 +199,12 @@ pub enum ClientMsg {
     SearchCards { project: ProjectId, query: String },
     /// VivaOS adapter (build step 9): a card from VivaOS on the Planning board.
     FetchCard { project: ProjectId, code: String },
+    /// The headers of several VivaOS codes in one run (answered with LookupResults;
+    /// PLAN-29, 29.2).
+    LookupCards { project: ProjectId, codes: Vec<String> },
+    /// Several VivaOS cards onto To do at once: each lands (CardChanged) or fails
+    /// (FetchFailed) by itself (PLAN-29, 29.2).
+    FetchCards { project: ProjectId, codes: Vec<String> },
     /// Make a local task a VivaOS story in that project, at that status.
     MakeTrackerTask { project: ProjectId, card: CardId, tracker_project: String, status: String },
     /// "Commit & log": the project's log action, in the card's Worker or a short session.
@@ -336,6 +344,9 @@ pub enum DaemonMsg {
     FetchFailed { project: ProjectId, code: String, message: String },
     /// VivaOS cards matching a search (headers only), or why the search failed.
     SearchResults { project: ProjectId, query: String, result: Result<Vec<CardHit>, String> },
+    /// One header per code of a LookupCards, in its order (`missing`: VivaOS doesn't know
+    /// it), or why the lookup failed.
+    LookupResults { project: ProjectId, codes: Vec<String>, result: Result<Vec<CardHit>, String> },
     /// The VivaOS status rules (answer to GetStatusRules, and after a save).
     StatusRules { project: ProjectId, rules: StatusRules },
     /// A move to a destination would bring other tasks' commits too: choose the whole

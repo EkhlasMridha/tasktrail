@@ -21,6 +21,8 @@ pub enum TrackerEvent {
     LocalId { client: ClientId, project: ProjectId, title: String, story: String, id: String, note: Option<String>, request: Option<String> },
     /// Headers of the cards a search found.
     Found { client: ClientId, project: ProjectId, query: String, result: Result<Vec<Hit>, String> },
+    /// Headers of a list of codes, one per code (PLAN-29, 29.2).
+    LookedUp { client: ClientId, project: ProjectId, codes: Vec<String>, result: Result<Vec<Hit>, String> },
     Fetched { client: ClientId, project: ProjectId, code: String, result: Result<(Fetched, Vec<String>), String> },
     /// A local task is now a VivaOS story with this code.
     Made { client: ClientId, project: ProjectId, card: CardId, tracker_project: String, result: Result<(String, Vec<String>), String> },
@@ -30,6 +32,19 @@ pub enum TrackerEvent {
     Logged { client: ClientId, project: ProjectId, card: CardId, minutes: u32, result: Result<(), String> },
     /// Something done in the background has a note for the user.
     Notes { client: Option<ClientId>, notes: Vec<String> },
+}
+
+/// The VivaOS codes of a batch: uppercased, duplicates and non-codes dropped, at most
+/// `LOOKUP_LIMIT` (PLAN-29, 29.2).
+fn batch_codes(codes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in codes.iter().map(|c| c.trim().to_uppercase()) {
+        if tasktrail_vivaos::is_code(&c) && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out.truncate(tasktrail_vivaos::tracker::LOOKUP_LIMIT);
+    out
 }
 
 /// A local `NV-` id when vivasync can't make one.
@@ -48,8 +63,17 @@ impl Daemon {
             }
             return;
         }
+        if let ClientMsg::FetchCards { project, codes } = &msg {
+            if let Err(e) = self.fetch_cards(client, project, codes) {
+                for code in batch_codes(codes) {
+                    self.send(client, &DaemonMsg::FetchFailed { project: project.clone(), code, message: format!("{e:#}") });
+                }
+            }
+            return;
+        }
         let result = match msg {
             ClientMsg::SearchCards { project, query } => self.search_cards(client, &project, query),
+            ClientMsg::LookupCards { project, codes } => self.lookup_cards(client, &project, codes),
             ClientMsg::MakeTrackerTask { project, card, tracker_project, status } => self.make_tracker_task(client, &project, &card, tracker_project, status),
             ClientMsg::CommitAndLog { project, card, cols, rows } => self.commit_and_log(client, &project, &card, cols, rows),
             ClientMsg::LogWork { project, card, minutes, note } => self.log_work(client, &project, &card, minutes, note),
@@ -118,6 +142,71 @@ impl Daemon {
             let result = tracker::search(crate::resolve::claude_process(), &repo, &query, &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::Found { client, project, query, result }));
         });
+        Ok(())
+    }
+
+    /// The headers of the codes typed as a list, in one run (PLAN-29, 29.2).
+    fn lookup_cards(&mut self, client: ClientId, project: &str, codes: Vec<String>) -> Result<()> {
+        self.need_vivaos(project)?;
+        let codes = batch_codes(&codes);
+        if codes.is_empty() {
+            bail!("no VivaOS codes (like ST-0050) to look up");
+        }
+        let repo = self.repo_of(project)?;
+        let model = self.store.global_settings().models.fetcher;
+        let events = self.events.clone();
+        let project = project.to_string();
+        tokio::task::spawn_blocking(move || {
+            let result = tracker::lookup(crate::resolve::claude_process(), &repo, &codes, &model).map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::LookedUp { client, project, codes, result }));
+        });
+        Ok(())
+    }
+
+    /// Several cards at once (PLAN-29, 29.2): fetched in runs of `FETCH_RUN`, side by side,
+    /// each card landing or failing by itself, in the list's order within its run.
+    fn fetch_cards(&mut self, client: ClientId, project: &str, codes: &[String]) -> Result<()> {
+        self.need_vivaos(project)?;
+        let codes = batch_codes(codes);
+        if codes.is_empty() {
+            bail!("no VivaOS codes (like ST-0050) to fetch");
+        }
+        // The ones already on the board fail at once; the others are fetched.
+        let mut wanted = Vec::new();
+        for code in codes {
+            match self.project_mut(project)?.state.cards.values().find(|c| c.tags().contains(&code)) {
+                Some(c) => {
+                    let message = format!("{code} is already on the board ({})", c.title);
+                    self.send(client, &DaemonMsg::FetchFailed { project: project.into(), code, message });
+                }
+                None => wanted.push(code),
+            }
+        }
+        let repo = self.repo_of(project)?;
+        let model = self.store.global_settings().models.fetcher;
+        let viva = self.vivasync();
+        for run in wanted.chunks(tasktrail_vivaos::tracker::FETCH_RUN) {
+            let run = run.to_vec();
+            let (repo, model, viva, events, project) = (repo.clone(), model.clone(), viva.clone(), self.events.clone(), project.to_string());
+            tokio::task::spawn_blocking(move || {
+                let results = match tracker::fetch_many(crate::resolve::claude_process(), &repo, &run, &model) {
+                    Ok(r) => r.into_iter().map(|(code, r)| (code, r.map_err(|e| format!("{e:#}")))).collect(),
+                    Err(e) => run.iter().map(|c| (c.clone(), Err(format!("{e:#}")))).collect::<Vec<_>>(),
+                };
+                for (code, result) in results {
+                    let result = result.map(|f| {
+                        let mut notes = Vec::new();
+                        if let Some(v) = &viva {
+                            if let Err(e) = v.classify(&repo, &f.code, &f.project, &f.title) {
+                                notes.push(format!("{} is not in vivasync's card list: {e:#}", f.code));
+                            }
+                        }
+                        (f, notes)
+                    });
+                    let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project: project.clone(), code, result }));
+                }
+            });
+        }
         Ok(())
     }
 
@@ -359,6 +448,10 @@ impl Daemon {
                 self.send(client, &DaemonMsg::SearchResults { project, query, result });
                 return;
             }
+            TrackerEvent::LookedUp { client, project, codes, result } => {
+                self.send(client, &DaemonMsg::LookupResults { project, codes, result });
+                return;
+            }
             TrackerEvent::LocalId { client, project, title, story, id, note, request } => {
                 let r = self.add_card(&project, &id, &title, &story, None, "local task").map(|()| note.into_iter().collect());
                 // The window's "creating the task…" tile goes (PLAN-29, 29.5).
@@ -459,5 +552,17 @@ impl Daemon {
         timeline(&store, project, card, at, "tracker", &detail);
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    #[test]
+    fn a_batch_keeps_codes_once_in_order() {
+        // PLAN-29, 29.2.
+        let codes: Vec<String> = [" tk-0084", "TK-0091", "TK-0084", "nope", "ST-0050"].map(String::from).into();
+        assert_eq!(super::batch_codes(&codes), ["TK-0084", "TK-0091", "ST-0050"]);
+        let many: Vec<String> = (100..140).map(|n| format!("TK-0{n}")).collect();
+        assert_eq!(super::batch_codes(&many).len(), tasktrail_vivaos::tracker::LOOKUP_LIMIT);
     }
 }

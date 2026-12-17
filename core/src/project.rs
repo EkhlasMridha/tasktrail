@@ -853,7 +853,6 @@ mod tests {
         assert!(typed_task_id("123456").is_err());
         assert!(typed_task_id("a_b").is_err());
         assert!(typed_task_id("-12").is_err());
-        assert!(looks_like_tracker_code("TK-0123") && !looks_like_tracker_code("BUG-12") && !looks_like_tracker_code("TT-45"));
     }
 
     #[test]

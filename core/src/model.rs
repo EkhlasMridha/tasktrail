@@ -1100,14 +1100,6 @@ pub fn typed_task_id(input: &str) -> Result<Option<CardId>, String> {
     Ok(Some(t))
 }
 
-/// Shaped like a tracker's code (2 to 4 letters, `-`, 3 to 5 digits, like `TK-0123`): the
-/// same shape `tasktrail_vivaos::is_code` reads, kept here because the core and the front
-/// ends don't use the adapter (PLAN.md section 3).
-pub fn looks_like_tracker_code(s: &str) -> bool {
-    let Some((a, b)) = s.split_once('-') else { return false };
-    (2..=4).contains(&a.len()) && a.chars().all(|c| c.is_ascii_alphabetic()) && (3..=5).contains(&b.len()) && b.chars().all(|c| c.is_ascii_digit())
-}
-
 /// The number in a short task id (`TT-12` → 12). Older random ids (`TT-0DE1F5`) have none.
 pub fn task_number(id: &str) -> Option<u32> {
     let n = id.strip_prefix("TT-")?;

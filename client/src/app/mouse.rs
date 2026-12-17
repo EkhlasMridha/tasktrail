@@ -123,9 +123,10 @@ impl App {
             }
             Target::Row(i) => {
                 self.select_row(i);
-                // A search result loads with one click.
+                // A search result: a click ticks it, a double click imports the ticked rows
+                // (PLAN-29, 29.2).
                 if matches!(&self.dialog, Some(Dialog::Fetch(f)) if f.in_list) {
-                    return self.press(KeyCode::Enter);
+                    return self.press(if double { KeyCode::Enter } else { KeyCode::Char(' ') });
                 }
                 if double {
                     let activate = if matches!(self.dialog, Some(Dialog::AlsoOpen { .. })) { KeyCode::Char(' ') } else { KeyCode::Enter };

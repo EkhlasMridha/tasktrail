@@ -124,6 +124,15 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     if let Some(from) = &card.clone_of {
         left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(Color::Indexed(141))));
     }
+    // Its VivaOS project, on To do and Planning, so a mixed batch can be told apart
+    // (PLAN-29, 29.2), when it fits beside the status.
+    if let Some(p) = card.tracker_project.as_ref().filter(|_| matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning)) {
+        let used: usize = left.iter().map(|s| s.content.chars().count()).sum::<usize>() + status.chars().count() + stop_w + 2;
+        let room = inner.saturating_sub(used + 1);
+        if room >= 4 {
+            left.push(Span::styled(format!(" {}", clip_to(p, room)), bg.fg(DIM)));
+        }
+    }
     let right = Right { chip: status.chars().count() as u16, stop: stop_w as u16 };
     let mut chip = vec![Span::styled(status, status_style.patch(bg))];
     if card.live {
@@ -150,6 +159,16 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar, context, vec![], inner, bg));
     }
     (lines, right)
+}
+
+/// `text` cut to `room` characters, with … when cut.
+fn clip_to(text: &str, room: usize) -> String {
+    if text.chars().count() <= room {
+        return text.to_string();
+    }
+    let mut s: String = text.chars().take(room.saturating_sub(1)).collect();
+    s.push('…');
+    s
 }
 
 /// The tile's last line: work in flight, the agent's latest step, or the workspace.

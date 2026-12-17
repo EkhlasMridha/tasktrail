@@ -25,11 +25,30 @@ pub struct FetchForm {
     pub selected: usize,
     /// The keys go to the result list, not the text.
     pub in_list: bool,
+    /// The rows ticked to import, by place in `hits` (PLAN-29, 29.2).
+    pub ticked: Vec<bool>,
+    /// The codes being looked up, when the text was a list of codes.
+    pub looking_up: Option<Vec<String>>,
 }
 
 impl FetchForm {
     /// The key the Search button presses (Enter searches too while typing).
     pub const SEARCH: Key = Key { code: KeyCode::Enter, mods: Mods { ctrl: true, alt: false, shift: false } };
+
+    pub fn is_ticked(&self, i: usize) -> bool {
+        self.ticked.get(i).copied().unwrap_or(false)
+    }
+}
+
+/// Why a row can't be imported, if it can't: it is on the board, or VivaOS doesn't know it.
+pub fn row_blocked(hit: &CardHit, on_board: bool) -> Option<&'static str> {
+    if hit.missing {
+        Some("not found in VivaOS")
+    } else if on_board {
+        Some("on the board")
+    } else {
+        None
+    }
 }
 
 /// Editing one destination branch's status rule (`v` on its board).
@@ -141,46 +160,106 @@ impl App {
                 self.fill_forms();
             }
             DaemonMsg::SearchResults { project, query, result } if open.as_deref() == Some(project.as_str()) => {
-                let Some(Dialog::Fetch(f)) = &mut self.dialog else { return };
+                let Some(Dialog::Fetch(f)) = &self.dialog else { return };
                 // Only the latest search counts.
-                if f.searching.as_deref() != Some(query.as_str()) {
+                if f.searching.as_deref() != Some(query.as_str()) || f.looking_up.is_some() {
                     return;
                 }
-                f.searching = None;
-                f.searched = query;
-                f.selected = 0;
-                match result {
-                    Ok(hits) => {
-                        f.in_list = !hits.is_empty();
-                        f.hits = Some(hits);
-                        f.error = None;
-                    }
-                    Err(e) => {
-                        f.in_list = false;
-                        f.hits = None;
-                        f.error = Some(e);
-                    }
+                // A word search starts with nothing ticked: Enter takes the selected row.
+                self.show_hits(query, result, false);
+            }
+            DaemonMsg::LookupResults { project, codes, result } if open.as_deref() == Some(project.as_str()) => {
+                let Some(Dialog::Fetch(f)) = &self.dialog else { return };
+                if f.looking_up.as_ref() != Some(&codes) {
+                    return;
                 }
+                let query = f.searching.clone().unwrap_or_default();
+                // A list of codes: every row that can be imported starts ticked.
+                self.show_hits(query, result, true);
             }
             _ => {}
         }
     }
 
+    /// The answer to a search or a lookup, in the open dialog.
+    fn show_hits(&mut self, query: String, result: Result<Vec<CardHit>, String>, tick: bool) {
+        let on_board: Vec<bool> = match &result {
+            Ok(hits) => hits.iter().map(|h| self.on_board(&h.code)).collect(),
+            Err(_) => vec![],
+        };
+        let Some(Dialog::Fetch(f)) = &mut self.dialog else { return };
+        f.searching = None;
+        f.looking_up = None;
+        f.searched = query;
+        f.selected = 0;
+        match result {
+            Ok(hits) => {
+                f.ticked = hits.iter().zip(&on_board).map(|(h, b)| tick && row_blocked(h, *b).is_none()).collect();
+                f.in_list = !hits.is_empty();
+                f.hits = Some(hits);
+                f.error = None;
+            }
+            Err(e) => {
+                f.in_list = false;
+                f.hits = None;
+                f.ticked.clear();
+                f.error = Some(e);
+            }
+        }
+    }
+
+    fn on_board(&self, code: &str) -> bool {
+        self.model().is_some_and(|m| m.cards.values().any(|c| c.tags().iter().any(|t| t == code)))
+    }
+
     fn on_key_fetch(&mut self, key: Key, project: String) -> Vec<Effect> {
-        let Some(Dialog::Fetch(f)) = self.dialog.as_mut() else { return vec![] };
+        let Some(Dialog::Fetch(f)) = self.dialog.as_ref() else { return vec![] };
         let found = f.hits.as_ref().map_or(0, |h| h.len());
+        let blocked: Vec<Option<&'static str>> = f.hits.iter().flatten().map(|h| row_blocked(h, self.on_board(&h.code))).collect();
+        let Some(Dialog::Fetch(f)) = self.dialog.as_mut() else { return vec![] };
         match key.code {
             KeyCode::Esc => self.dialog = None,
+            // Space ticks a row, a ticks every row that can be imported (or none, when all are).
+            KeyCode::Char(' ') if f.in_list => {
+                let i = f.selected;
+                match blocked.get(i).copied().flatten() {
+                    Some(why) => self.message = Some(format!("{} is {why}", f.hits.as_ref().map(|h| h[i].code.clone()).unwrap_or_default())),
+                    None => {
+                        f.ticked.resize(found, false);
+                        f.ticked[i] = !f.ticked[i];
+                    }
+                }
+            }
+            KeyCode::Char('a') if f.in_list => {
+                f.ticked.resize(found, false);
+                let all = (0..found).filter(|i| blocked[*i].is_none()).all(|i| f.ticked[i]);
+                for (i, t) in f.ticked.iter_mut().enumerate() {
+                    *t = !all && blocked[i].is_none();
+                }
+            }
             KeyCode::Enter if f.in_list && key != FetchForm::SEARCH => {
-                let Some(hit) = f.hits.as_ref().and_then(|h| h.get(f.selected)).cloned() else { return vec![] };
-                if let Some(c) = self.model().and_then(|m| m.cards.values().find(|c| c.tags().contains(&hit.code))) {
-                    self.message = Some(format!("{} is already on the board ({})", hit.code, c.title));
-                    return vec![];
+                let hits = f.hits.clone().unwrap_or_default();
+                // The ticked rows; with none ticked, the selected one.
+                let mut picked: Vec<CardHit> = hits.iter().enumerate().filter(|(i, _)| f.is_ticked(*i) && blocked[*i].is_none()).map(|(_, h)| h.clone()).collect();
+                if picked.is_empty() {
+                    let Some(hit) = hits.get(f.selected).cloned() else { return vec![] };
+                    if let Some(why) = blocked.get(f.selected).copied().flatten() {
+                        let title = self.model().and_then(|m| m.cards.values().find(|c| c.tags().contains(&hit.code))).map(|c| format!(" ({})", c.title)).unwrap_or_default();
+                        self.message = Some(format!("{} is {why}{title}", hit.code));
+                        return vec![];
+                    }
+                    picked.push(hit);
                 }
                 self.dialog = None;
-                // Its tile on Planning shows it loading.
-                self.add_fetching(hit.code.clone(), hit.title);
-                return vec![Effect::Send(ClientMsg::FetchCard { project, code: hit.code })];
+                // Each one's tile on To do shows it loading.
+                for h in &picked {
+                    self.add_fetching(h.code.clone(), h.title.clone());
+                }
+                if let [one] = &picked[..] {
+                    return vec![Effect::Send(ClientMsg::FetchCard { project, code: one.code.clone() })];
+                }
+                let codes = picked.into_iter().map(|h| h.code).collect();
+                return vec![Effect::Send(ClientMsg::FetchCards { project, codes })];
             }
             KeyCode::Enter => {
                 let query = f.query.text().trim().to_string();
@@ -190,6 +269,11 @@ impl App {
                 f.searching = Some(query.clone());
                 f.error = None;
                 f.in_list = false;
+                // A list of codes is looked up, not searched (PLAN-29, 29.2).
+                if let Some(codes) = tasktrail_proto::tracker_codes(&query) {
+                    f.looking_up = Some(codes.clone());
+                    return vec![Effect::Send(ClientMsg::LookupCards { project, codes })];
+                }
                 return vec![Effect::Send(ClientMsg::SearchCards { project, query })];
             }
             KeyCode::Down | KeyCode::Tab if found > 0 => {
@@ -347,6 +431,52 @@ mod tests {
     }
 
     #[test]
+    fn a_list_of_codes_imports_several_cards() {
+        // PLAN-29, 29.2.
+        let (mut app, mut p) = vivaos_app();
+        let on = p.create_card_with_id("ST-0050", "Stock", 0, None).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: on });
+        app.on_key(Key::plain(KeyCode::Char('i')));
+        app.on_paste("TK-0084, tk-0091,ST-0050 TK-0084 TK-0099".into());
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let codes: Vec<String> = ["TK-0084", "TK-0091", "ST-0050", "TK-0099"].map(String::from).into();
+        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::LookupCards { codes: c, .. })] if *c == codes), "looked up, not searched: {effects:?}");
+        // A search answer doesn't take a lookup's place.
+        app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "TK-0084, tk-0091,ST-0050 TK-0084 TK-0099".into(), result: Ok(vec![]) });
+        assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.looking_up.is_some()));
+        let hit = |code: &str, title: &str, missing: bool| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing };
+        let hits = vec![hit("TK-0084", "Fix GRN filter", false), hit("TK-0091", "Export", false), hit("ST-0050", "Stock", false), hit("TK-0099", "", true)];
+        app.on_daemon(DaemonMsg::LookupResults { project: "p".into(), codes, result: Ok(hits) });
+        let Some(Dialog::Fetch(f)) = &app.dialog else { panic!() };
+        assert_eq!(f.ticked, [true, true, false, false], "every row that can be imported starts ticked");
+        assert!(f.in_list);
+        // Space unticks; a row on the board can't be ticked.
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Char(' ')));
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Char(' ')));
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("ST-0050 is on the board")), "{:?}", app.message);
+        let Some(Dialog::Fetch(f)) = &app.dialog else { panic!() };
+        assert_eq!(f.ticked, [true, false, false, false]);
+        // a ticks all that can be; again, none.
+        app.on_key(Key::plain(KeyCode::Char('a')));
+        assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.ticked == [true, true, false, false]));
+        app.on_key(Key::plain(KeyCode::Char('a')));
+        assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.ticked == [false, false, false, false]));
+        app.on_key(Key::plain(KeyCode::Char('a')));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(
+            matches!(&effects[..], [Effect::Send(ClientMsg::FetchCards { codes, .. })] if *codes == ["TK-0084", "TK-0091"]),
+            "the ticked rows, in the list's order: {effects:?}"
+        );
+        assert!(app.dialog.is_none());
+        let tiles: Vec<String> = app.fetching.iter().map(|t| t.code.clone()).collect();
+        assert_eq!(tiles, ["TK-0084", "TK-0091"], "a loading tile per code");
+        app.on_daemon(DaemonMsg::FetchFailed { project: "p".into(), code: "TK-0091".into(), message: "not in VivaOS".into() });
+        assert_eq!(app.fetching.len(), 1, "a failed one's tile goes; the other still waits");
+    }
+
+    #[test]
     fn edits_a_destination_status_rule() {
         let (mut app, _) = vivaos_app();
         app.col = 4;
@@ -384,7 +514,7 @@ mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(&effects[..], [Effect::Send(ClientMsg::SearchCards { query, .. })] if query == "grn"), "{effects:?}");
         assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty(), "one search at a time");
-        let hit = |code: &str, title: &str| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into() };
+        let hit = |code: &str, title: &str| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing: false };
         let hits = vec![hit("ST-0050", "GRN filter"), hit("ST-0051", "GRN export")];
         app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "old".into(), result: Ok(vec![]) });
         assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.searching.is_some()), "an older search is ignored");

@@ -35,6 +35,9 @@ pub struct Hit {
     pub project: String,
     #[serde(default)]
     pub status: String,
+    /// A code that was looked up (`lookup`) and VivaOS doesn't know (PLAN-29, 29.2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
 }
 
 /// A local task becoming a VivaOS story.
@@ -50,6 +53,12 @@ const FETCH_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"str
 const SEARCH_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"project":{"type":"string"},"status":{"type":"string"}},"required":["code","title","project","status"]}},"error":{"type":"string"}},"required":["items"]}"#;
 /// Most search results shown.
 pub const SEARCH_LIMIT: usize = 20;
+const LOOKUP_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"project":{"type":"string"},"status":{"type":"string"},"found":{"type":"boolean"}},"required":["code","found"]}},"error":{"type":"string"}},"required":["items"]}"#;
+const FETCH_MANY_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"code":{"type":"string"},"title":{"type":"string"},"story":{"type":"string"},"kind":{"type":"string","enum":["task","issue"]},"project":{"type":"string"},"status":{"type":"string"},"found":{"type":"boolean"}},"required":["code","found"]}},"error":{"type":"string"}},"required":["items"]}"#;
+/// Most codes looked up or fetched in one go (PLAN-29, 29.2).
+pub const LOOKUP_LIMIT: usize = 20;
+/// Full stories fetched per Claude run, so one slow answer doesn't hold the whole batch.
+pub const FETCH_RUN: usize = 5;
 const LOG_SCHEMA: &str = r#"{"type":"object","properties":{"logged":{"type":"boolean"},"error":{"type":"string"}},"required":["logged"]}"#;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"error":{"type":"string"}},"required":["code"]}"#;
 
@@ -103,6 +112,95 @@ pub fn search(claude: Command, dir: &Path, query: &str, model: &str) -> Result<V
     hits.retain(|h| seen.insert(h.code.clone()));
     hits.truncate(SEARCH_LIMIT);
     Ok(hits)
+}
+
+/// The codes in a typed list (`TK-0084, TK-0091 ST-0050`): uppercased, duplicates dropped,
+/// at most `LOOKUP_LIMIT`. `None` when anything in it isn't a code: then it's a search.
+pub fn code_list(text: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for w in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()) {
+        let code = w.to_uppercase();
+        if !crate::is_code(&code) {
+            return None;
+        }
+        if !out.contains(&code) {
+            out.push(code);
+        }
+    }
+    out.truncate(LOOKUP_LIMIT);
+    (!out.is_empty()).then_some(out)
+}
+
+/// Looks up the headers of several codes in one run (PLAN-29, 29.2): one `Hit` per code
+/// asked, in that order; `missing` for the ones VivaOS doesn't know.
+pub fn lookup(claude: Command, dir: &Path, codes: &[String], model: &str) -> Result<Vec<Hit>> {
+    if codes.is_empty() {
+        bail!("no VivaOS codes to look up");
+    }
+    let list = codes.join(", ");
+    let prompt = format!(
+        "Look up each of these VivaOS cards with vivaos_get_item (include [\"none\"]): {list}. Change nothing in VivaOS. \
+         Answer with one item per code, in the same order: its code, title, project (its VivaOS project name) and \
+         status, with found set to true; or, for a code VivaOS doesn't know, only the code with found set to false."
+    );
+    let data = headless(claude, dir, &prompt, LOOKUP_SCHEMA, &["mcp__vivaos__vivaos_get_item"], model)?;
+    read_lookup(&data, codes)
+}
+
+/// `lookup`'s answer, checked: every code asked gets a row, nothing else does.
+pub fn read_lookup(data: &Value, codes: &[String]) -> Result<Vec<Hit>> {
+    let items = data.get("items").and_then(Value::as_array).context("Claude's answer was not a list of cards")?;
+    Ok(codes
+        .iter()
+        .map(|code| {
+            let item = items.iter().find(|i| i.get("code").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(code)));
+            let text = |k: &str| item.and_then(|i| i.get(k)).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+            let found = item.and_then(|i| i.get("found")).and_then(Value::as_bool).unwrap_or(false) && !text("title").is_empty();
+            Hit { code: code.clone(), title: text("title"), project: text("project"), status: text("status"), missing: !found }
+        })
+        .collect())
+}
+
+/// Reads several cards in full in one run (PLAN-29, 29.2), with `fetch`'s checks per card:
+/// one result per code asked, in that order.
+pub fn fetch_many(claude: Command, dir: &Path, codes: &[String], model: &str) -> Result<Vec<(String, Result<Fetched>)>> {
+    if codes.is_empty() {
+        bail!("no VivaOS codes to fetch");
+    }
+    let list = codes.join(", ");
+    let prompt = format!(
+        "Read each of these VivaOS cards with vivaos_get_item (include its description and latest comments): {list}. \
+         Change nothing in VivaOS. Answer with one item per code, in the same order: code, title, story (the \
+         description as Markdown, followed by any comment that adds requirements, each under a short heading), kind \
+         (task or issue), project (its VivaOS project name) and status (its current status), with found set to true; \
+         or, for a code VivaOS doesn't know, only the code with found set to false."
+    );
+    let data = headless(claude, dir, &prompt, FETCH_MANY_SCHEMA, &["mcp__vivaos__vivaos_get_item"], model)?;
+    read_many(&data, codes)
+}
+
+/// `fetch_many`'s answer, checked card by card: the code asked for is the code returned,
+/// and it has a title.
+pub fn read_many(data: &Value, codes: &[String]) -> Result<Vec<(String, Result<Fetched>)>> {
+    let items = data.get("items").and_then(Value::as_array).context("Claude's answer was not a list of cards")?;
+    Ok(codes
+        .iter()
+        .map(|code| {
+            let item = items.iter().find(|i| i.get("code").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(code)));
+            let r = match item {
+                None => Err(anyhow!("{code} wasn't in Claude's answer")),
+                Some(i) if i.get("found").and_then(Value::as_bool) == Some(false) => Err(anyhow!("{code} is not in VivaOS")),
+                Some(i) => serde_json::from_value::<Fetched>(i.clone()).context("Claude's answer was not a card").and_then(|mut f| {
+                    f.code = f.code.trim().to_uppercase();
+                    if f.title.trim().is_empty() {
+                        bail!("{code} came back without a title");
+                    }
+                    Ok(f)
+                }),
+            };
+            (code.clone(), r)
+        })
+        .collect())
 }
 
 /// Creates the story in VivaOS: its new code.
@@ -216,6 +314,36 @@ fn answer(out: &str) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typed_list_of_codes_is_a_lookup() {
+        assert_eq!(code_list("TK-0084, tk-0091,ST-0050 TK-0084"), Some(vec!["TK-0084".into(), "TK-0091".into(), "ST-0050".into()]));
+        assert_eq!(code_list("TK-0084 grn filter"), None, "words make it a search");
+        assert_eq!(code_list(" , "), None);
+        let many: String = (100..130).map(|n| format!("TK-0{n},")).collect();
+        assert_eq!(code_list(&many).unwrap().len(), LOOKUP_LIMIT);
+    }
+
+    #[test]
+    fn a_lookup_has_a_row_per_code() {
+        let codes: Vec<String> = ["TK-0084", "TK-0091", "ST-0050"].map(String::from).into();
+        let data: Value = serde_json::from_str(r#"{"items":[{"code":"st-0050","title":"Stock","project":"Financfy","status":"To Do","found":true},{"code":"TK-0084","title":"Fix GRN filter","project":"Financfy","status":"In Progress","found":true},{"code":"XX-9999","title":"extra","found":true},{"code":"TK-0091","found":false}]}"#).unwrap();
+        let hits = read_lookup(&data, &codes).unwrap();
+        let got: Vec<(&str, &str, bool)> = hits.iter().map(|h| (h.code.as_str(), h.title.as_str(), h.missing)).collect();
+        assert_eq!(got, [("TK-0084", "Fix GRN filter", false), ("TK-0091", "", true), ("ST-0050", "Stock", false)], "in the order asked; extras dropped");
+    }
+
+    #[test]
+    fn a_batch_fetch_checks_each_card() {
+        let codes: Vec<String> = ["TK-0084", "TK-0091", "ST-0050", "ST-0051"].map(String::from).into();
+        let data: Value = serde_json::from_str(r#"{"items":[{"code":"TK-0084","title":"Fix GRN filter","story":"s","kind":"task","project":"Financfy","status":"To Do","found":true},{"code":"TK-0091","found":false},{"code":"ST-0050","title":"","story":"","kind":"task","project":"","status":"","found":true}]}"#).unwrap();
+        let r = read_many(&data, &codes).unwrap();
+        assert_eq!(r.len(), 4);
+        assert_eq!(r[0].1.as_ref().unwrap().title, "Fix GRN filter");
+        assert!(r[1].1.as_ref().unwrap_err().to_string().contains("not in VivaOS"));
+        assert!(r[2].1.as_ref().unwrap_err().to_string().contains("without a title"));
+        assert!(r[3].1.as_ref().unwrap_err().to_string().contains("wasn't in Claude's answer"));
+    }
 
     fn fake(dir: &Path, json: &str) -> Command {
         let f = dir.join("claude.cmd");

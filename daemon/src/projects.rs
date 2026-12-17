@@ -76,6 +76,8 @@ impl Daemon {
             }
             msg @ (ClientMsg::SearchCards { .. }
             | ClientMsg::FetchCard { .. }
+            | ClientMsg::LookupCards { .. }
+            | ClientMsg::FetchCards { .. }
             | ClientMsg::MakeTrackerTask { .. }
             | ClientMsg::CommitAndLog { .. }
             | ClientMsg::LogWork { .. }

@@ -105,6 +105,9 @@ pub struct CardRow {
     pub issue: bool,
     /// It is a clone of this card (its code): the same task on another branch.
     pub clone_of: Option<String>,
+    /// Its tracker project (VivaOS's `Financfy`), shown on To do and Planning tiles so a
+    /// mixed batch can be told apart (PLAN-29, 29.2).
+    pub tracker_project: Option<String>,
     /// The card has a saved prompt (instruction or template).
     pub prompt: bool,
     /// Its prompt is ready: saved with a template, and the card has a story (PLAN.md,
@@ -209,6 +212,7 @@ impl ProjectModel {
                         }),
                         issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
                         clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
+                        tracker_project: c.tracker.as_ref().map(|t| t.project.trim().to_string()).filter(|p| !p.is_empty()),
                         prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
                         ready: c.prompt_ready,
                         no_story: !c.has_story,

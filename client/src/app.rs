@@ -586,7 +586,7 @@ impl App {
             DaemonMsg::Queue { list } => self.queue = list,
             DaemonMsg::Providers { list } => self.providers = Some(list),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
-            msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. }) => self.on_tracker_daemon(msg),
+            msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. } | DaemonMsg::LookupResults { .. }) => self.on_tracker_daemon(msg),
             DaemonMsg::FetchFailed { .. } => {}
             msg @ DaemonMsg::CleanupPlan { .. } => self.on_linked_daemon(msg),
             DaemonMsg::MergeChoice { project, card, board, branch, own, other, sharing, needs } => {
@@ -1321,7 +1321,7 @@ impl App {
                             self.message = Some(format!("{id} is already on the board ({other})."));
                             return vec![];
                         }
-                        if !confirmed && self.uses_vivaos() && tasktrail_core::model::looks_like_tracker_code(id) {
+                        if !confirmed && self.uses_vivaos() && tasktrail_proto::is_tracker_code(id) {
                             let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
                             form.asking_code = true;
                             return vec![];
@@ -1584,8 +1584,8 @@ impl App {
             Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
             Some(Dialog::Cleanup { blocked, .. }) if blocked.is_empty() => return "y clean up · any other key cancels",
             Some(Dialog::Cleanup { .. }) => return "fix what stops it first · any key closes",
-            Some(Dialog::Fetch(f)) if f.in_list => return "↑↓ choose · Enter or click load the card · type to change the search · Esc cancel",
-            Some(Dialog::Fetch(_)) => return "type a code (ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
+            Some(Dialog::Fetch(f)) if f.in_list => return "↑↓ choose · Space tick · a tick all · Enter import the ticked (or the chosen) card · Esc cancel",
+            Some(Dialog::Fetch(_)) => return "type codes (TK-0084, ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
             Some(Dialog::LogWork(_)) => return "Tab time · note · Enter log it in VivaOS · Esc cancel",

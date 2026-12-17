@@ -16,6 +16,9 @@ use tasktrail_proto::{
     PlacementState, Priority, ProjectView, TimelineEvent, WorkChoice,
 };
 
+/// Cards fetched per Claude run in a batch import (the adapter's `FETCH_RUN`).
+const FETCH_RUN: usize = 5;
+
 /// How long a quick change may take to be confirmed.
 const QUICK: u64 = 30;
 /// A merge or a checkout with an install step may take a while.
@@ -64,6 +67,13 @@ pub enum TaskCmd {
         /// Left out: TT-<n>, or the work log's NV- id with the VivaOS adapter.
         #[arg(long, value_name = "NUMBER")]
         id: Option<String>,
+    },
+    /// Bring VivaOS cards onto To do by their codes (TK-0084,TK-0091): each one says
+    /// imported, already on the board, or not found (PLAN-29, 29.2).
+    Import {
+        /// The VivaOS codes, comma separated (or several arguments).
+        #[arg(required = true, value_delimiter = ',', num_args = 1..)]
+        codes: Vec<String>,
     },
     /// Change a task's title or story.
     Edit {
@@ -326,6 +336,7 @@ impl Session {
                 self.show(&d)
             }
             TaskCmd::Add { title, story, story_file, plan, id } => self.add(title, read_story(story, story_file)?, plan, id).await,
+            TaskCmd::Import { codes } => self.import(&codes).await,
             TaskCmd::Edit { card, title, story, story_file } => {
                 let id = self.card_id(&card)?;
                 let story = read_story(story, story_file)?;
@@ -526,6 +537,70 @@ impl Session {
         self.wait(QUICK, what, move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == id).then_some(())).await
     }
 
+    /// `task import`: the cards land (or fail) one by one; all are said at the end.
+    async fn import(&mut self, codes: &[String]) -> Result<()> {
+        if self.view.meta.settings.adapter != tasktrail_proto::Adapter::Vivaos {
+            bail!("this project doesn't use the VivaOS adapter (tasktrail config, or s → Settings → adapter)");
+        }
+        let joined = codes.join(",");
+        let Some(codes) = tasktrail_proto::tracker_codes(&joined) else {
+            bail!("give VivaOS codes, like TK-0084,TK-0091 (to search by title, press i on the board)");
+        };
+        // (code, outcome, title)
+        let mut done: Vec<(String, &'static str, String)> = Vec::new();
+        let mut wanted = Vec::new();
+        for code in codes {
+            match self.view.cards.iter().find(|c| c.tags().contains(&code)) {
+                Some(c) => done.push((code, "already on the board", c.title.clone())),
+                None => wanted.push(code),
+            }
+        }
+        if !wanted.is_empty() {
+            self.send(ClientMsg::FetchCards { project: self.project.clone(), codes: wanted.clone() });
+            let mut left = wanted.clone();
+            let (mut landed, mut gone) = (Vec::new(), Vec::new());
+            let secs = SLOW.max(120 * wanted.len().div_ceil(FETCH_RUN) as u64);
+            self.wait(secs, "the import", |m| {
+                match m {
+                    DaemonMsg::CardChanged { card, .. } => {
+                        if let Some(i) = left.iter().position(|c| card.tags().contains(c)) {
+                            landed.push((left.remove(i), card.title.clone()));
+                        }
+                    }
+                    DaemonMsg::FetchFailed { code, message, .. } => {
+                        if let Some(i) = left.iter().position(|c| *c == code) {
+                            gone.push((left.remove(i), message));
+                        }
+                    }
+                    _ => {}
+                }
+                left.is_empty().then_some(())
+            })
+            .await?;
+            for code in &wanted {
+                if let Some((_, title)) = landed.iter().find(|(c, _)| c == code) {
+                    done.push((code.clone(), "imported", title.clone()));
+                } else if let Some((_, why)) = gone.iter().find(|(c, _)| c == code) {
+                    let what = if why.contains("not in VivaOS") { "not found in VivaOS" } else if why.contains("already on the board") { "already on the board" } else { "failed" };
+                    done.push((code.clone(), what, if what == "failed" { why.clone() } else { String::new() }));
+                }
+            }
+        }
+        if self.json {
+            let list: Vec<Value> = done.iter().map(|(c, what, t)| json!({ "code": c, "result": what, "title": t })).collect();
+            println!("{}", serde_json::to_string_pretty(&list)?);
+        } else {
+            for (code, what, title) in &done {
+                let tail = if title.is_empty() { String::new() } else { format!(": {title}") };
+                println!("{code:<9} {what}{tail}");
+            }
+        }
+        if done.iter().any(|(_, what, _)| *what != "imported" && *what != "already on the board") {
+            std::process::exit(3);
+        }
+        Ok(())
+    }
+
     async fn add(&mut self, title: String, story: Option<String>, plan: bool, id: Option<String>) -> Result<()> {
         if title.trim().is_empty() {
             bail!("a task needs a title");
@@ -539,7 +614,7 @@ impl Session {
             if let Some(c) = self.view.cards.iter().find(|c| c.tags().contains(id)) {
                 bail!("{id} is already on the board ({})", c.title);
             }
-            if self.view.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos && tasktrail_core::model::looks_like_tracker_code(id) && !self.json {
+            if self.view.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos && tasktrail_proto::is_tracker_code(id) && !self.json {
                 eprintln!("note: {id} looks like a VivaOS code; it is made as a local task. If it is in VivaOS, `tasktrail task import {id}` brings its story and status.");
             }
         }
@@ -1049,5 +1124,31 @@ fn ago(at: u64) -> String {
         60..=3599 => format!("{}m ago", s / 60),
         3600..=86399 => format!("{}h ago", s / 3600),
         _ => format!("{}d ago", s / 86400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        task: TaskArgs,
+    }
+
+    #[test]
+    fn import_and_add_read_their_arguments() {
+        // PLAN-29, 29.2 and 29.3b.
+        let w = Wrap::try_parse_from(["task", "import", "TK-0084,TK-0091", "ST-0050", "--json"]).unwrap();
+        match w.task.action {
+            TaskCmd::Import { codes } => assert_eq!(codes, ["TK-0084", "TK-0091", "ST-0050"]),
+            _ => panic!("not import"),
+        }
+        assert!(w.task.json);
+        assert!(Wrap::try_parse_from(["task", "import"]).is_err(), "at least one code");
+        let w = Wrap::try_parse_from(["task", "add", "Crash on save", "--id", "BUG-12"]).unwrap();
+        assert!(matches!(w.task.action, TaskCmd::Add { id: Some(id), .. } if id == "BUG-12"));
     }
 }
