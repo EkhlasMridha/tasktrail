@@ -384,7 +384,7 @@ TaskTrail's built-in setup prepares each task's worktree:
 - **Ports:** each task gets its own port block, and localhost URLs in its env files are rewritten to use it. Two tasks can run their dev servers side by side.
 - **Dev server:** **`r`** starts it and **`x`** stops it. **`l`** shows its output and **`o`** opens it in the browser.
 - **Editor:** **`v`** opens the task's worktree in your editor. If the editor command fails (for example, it isn't on `PATH`), TaskTrail says so.
-- **Missing worktrees:** if a task's worktree folder is deleted, its card shows **⚠ worktree folder gone**. **`w`** makes it again from the task's branch, keeping where the task started.
+- **Missing worktrees:** if a task's worktree folder is deleted, its card shows **⚠ worktree folder gone** (shorter on a narrow card, such as **⚠ folder gone · w**). **`w`** makes it again from the task's branch, keeping where the task started.
 - **Linked groups:** apps that call each other in local development, such as a frontend and its API, can be grouped so their tasks point at each other's ports. **`A`** opens the same branch in the other projects of the group.
 
 Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script, or a plain `git worktree` (see `setup.provider` under [Configuration](#configuration)).

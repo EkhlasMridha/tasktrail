@@ -193,7 +193,14 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     }
     if card.missing {
         let warn = bg.fg(Color::Yellow);
-        return Some(vec![Span::styled("⚠ worktree folder gone · ", warn), Span::styled("w", warn.add_modifier(Modifier::BOLD)), Span::styled(" makes it again", warn)]);
+        // Shorter words on a narrow tile, so the key that fixes it always shows.
+        let (head, end) = match inner {
+            41.. => ("⚠ worktree folder gone · ", " makes it again"),
+            27.. => ("⚠ worktree gone · ", " remakes it"),
+            17.. => ("⚠ folder gone · ", ""),
+            _ => ("⚠ gone · ", ""),
+        };
+        return Some(vec![Span::styled(head, warn), Span::styled("w", warn.add_modifier(Modifier::BOLD)), Span::styled(end, warn)]);
     }
     let mut parts: Vec<Span> = Vec::new();
     let mut push_all = |s: Vec<Span<'static>>| {
