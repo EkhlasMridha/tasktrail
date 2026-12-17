@@ -473,9 +473,11 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `w` | The card's branch and worktree; makes a missing worktree again |
 | `W` | Approve the plan: new branch, worktree and Worker, from the default source branch or last time's choices |
 | `v` | Open the card's worktree in the editor |
-| `r` / `x` | Run / stop the task's dev server |
+| `r` / `x` | Run / stop the task's dev server. `r` opens its terminal (Ctrl+] comes back); on a running server it shows the terminal again |
 | `o` | Open the task's dev server in the browser |
 | `l` (card view) | Show the dev server's output |
+
+The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for example `http://invoice.finstylentdev.com:21970` on a `feature/stylent@…` branch. Set the project's **Subdomain** in Settings → This project; left empty, it is read from the project's own URL in its env files. The environment comes from the branch name, as with `wtk open`: its env file (`.env.local.<env>`) is loaded into the dev server, and the env files' ports and domain are set again on each `r`. When the hosts file lacks the host, `localhost` opens instead.
 | `A` | Also open the branch in the linked group's other projects |
 
 #### Merging

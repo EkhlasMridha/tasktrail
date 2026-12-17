@@ -943,6 +943,10 @@ pub struct Workspace {
     pub port: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub domain: Option<String>,
+    /// The dev server's host: the project's subdomain on the environment's domain
+    /// (`invoice.finstylentdev.com`); the domain alone without a subdomain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub provider: crate::settings::SetupProvider,
     /// The install command has run (or the setup provider does it).
     #[serde(default)]
@@ -967,7 +971,7 @@ impl Workspace {
     /// The dev server's address.
     pub fn url(&self) -> Option<String> {
         let port = self.port?;
-        Some(format!("http://{}:{port}", self.domain.as_deref().unwrap_or("localhost")))
+        Some(format!("http://{}:{port}", self.host.as_deref().or(self.domain.as_deref()).unwrap_or("localhost")))
     }
 }
 

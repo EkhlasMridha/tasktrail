@@ -51,6 +51,7 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Setup script", "/setup/script", Kind::OptText, "for the script provider: {branch} {worktree} {primary} {env}"),
     adv("Ports per task branch", "/ports/enabled", Kind::Bool, "every task gets its own ports, so dev servers don't clash"),
     adv("Local hosts", "/local_hosts", Kind::List, "hosts in env values that point at this machine"),
+    f("Subdomain", "/domain/subdomain", Kind::OptText, "this project's name on the environment's domain: invoice opens invoice.finstylentdev.com on a feature/stylent@… branch. Empty: taken from the project's own URL in its env files"),
     adv("Local domain pattern", "/domain/pattern", Kind::OptText, "a domain per environment, for example app-{env}.test"),
     adv("Domain overrides", "/domain/overrides", Kind::Map, "environments whose domain doesn't follow the pattern: env = domain"),
     adv("Hosts-file check", "/domain/hosts_check", Kind::Bool, "check the hosts file has the domain"),

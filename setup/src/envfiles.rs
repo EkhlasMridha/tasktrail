@@ -55,6 +55,9 @@ pub struct Rewrite {
     pub domain: Option<String>,
     /// A plain `PORT=` key gets this.
     pub port: Option<u32>,
+    /// Env key → the host its local URL should have (the project's own URL keys get the
+    /// project's subdomain on the environment's domain).
+    pub hosts: BTreeMap<String, String>,
 }
 
 /// Rewrites env file text; returns the new text when something changed.
@@ -112,6 +115,11 @@ fn rewrite_line(line: &str, r: &Rewrite) -> Option<String> {
                 new = n;
             }
         }
+        if let Some(host) = r.hosts.get(key_name) {
+            if let Some(n) = set_host(&new, &r.local_hosts, host) {
+                new = n;
+            }
+        }
         if let Some(port) = r.ports.get(key_name) {
             if let Some(n) = set_port(&new, &r.local_hosts, *port) {
                 new = n;
@@ -158,6 +166,40 @@ fn host_matches<'a>(pattern: &str, host: &'a str) -> Option<&'a str> {
         return None;
     }
     glob(pattern, host).then_some("")
+}
+
+/// A local URL with another host, its port kept; `None` if the value isn't one.
+pub fn set_host(url: &str, local_hosts: &[String], new_host: &str) -> Option<String> {
+    let (scheme, host, port, rest) = split_url(url)?;
+    if !is_local(host, local_hosts) {
+        return None;
+    }
+    let port = port.map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{scheme}://{new_host}{port}{rest}"))
+}
+
+/// The subdomain the first of `keys` found in `files` (in that order, in `dir`) has on a
+/// local wildcard host: `invoice` for `http://invoice.finstylentdev.com:3000` when
+/// `*.fin*dev.com` is a local host.
+pub fn subdomain_of(dir: &Path, files: &[String], keys: &[String], local_hosts: &[String]) -> Option<String> {
+    for name in files {
+        let Ok(text) = std::fs::read_to_string(dir.join(name)) else { continue };
+        for key in keys {
+            let value = text.lines().find_map(|l| {
+                let l = l.trim_start();
+                let l = l.strip_prefix("export ").unwrap_or(l);
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == key).then(|| v.trim().trim_matches(|c| c == '"' || c == '\'').to_string())
+            });
+            let Some(value) = value else { continue };
+            let Some((_, host, _, _)) = split_url(&value) else { continue };
+            let sub = local_hosts.iter().filter(|p| p.contains('*')).find_map(|p| host_matches(p, host));
+            if let Some(sub) = sub.map(|s| s.trim_end_matches('.')).filter(|s| !s.is_empty()) {
+                return Some(sub.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// A local URL with another port; `None` if the value isn't one.
@@ -240,6 +282,7 @@ mod tests {
             local_hosts: hosts(),
             domain: Some("finstylentdev.com".into()),
             port: Some(20221),
+            ..Default::default()
         };
         let text = "# comment BASE_URL=http://localhost:3000\r\nBASE_URL=\"http://localhost:3000/app\"\r\n\
                     export API_URL=http://127.0.0.1:4000\r\nAUTH_URL=http://tenant.financfydev.com:3000/login\r\n\
@@ -254,6 +297,29 @@ mod tests {
         assert_eq!(rewrite(&out, &r), None, "a second run changes nothing");
         assert_eq!(set_domain("http://financfydev.com", &hosts(), "finqadev.com").as_deref(), Some("http://finqadev.com"));
         assert!(glob(".env.local.*", ".env.local.dev") && glob(".env*", ".env") && !glob(".env.local.*", ".env"));
+    }
+
+    #[test]
+    fn the_projects_own_urls_get_its_subdomain() {
+        let r = Rewrite {
+            local_hosts: hosts(),
+            domain: Some("finstylentdev.com".into()),
+            hosts: [("BASE_URL".to_string(), "invoice.finstylentdev.com".to_string())].into(),
+            ports: [("BASE_URL".to_string(), 21970)].into(),
+            ..Default::default()
+        };
+        let out = rewrite("BASE_URL=http://localhost:3000/a\nOTHER=http://pos.financfydev.com:3001\n", &r).unwrap();
+        assert_eq!(out, "BASE_URL=http://invoice.finstylentdev.com:21970/a\nOTHER=http://pos.finstylentdev.com:3001\n");
+        assert_eq!(rewrite(&out, &r), None);
+
+        let dir = std::env::temp_dir().join(format!("tt-subdomain-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env.local"), "BASE_URL=\"http://invoice.financfydev.com:3000\"\n").unwrap();
+        std::fs::write(dir.join(".env.local.stylent"), "BASE_URL=http://localhost:3000\n").unwrap();
+        let files = [".env.local.stylent".to_string(), ".env.local".to_string()];
+        assert_eq!(subdomain_of(&dir, &files, &["BASE_URL".into()], &hosts()).as_deref(), Some("invoice"), "localhost has none: the next file's");
+        assert_eq!(subdomain_of(&dir, &files, &["NOPE".into()], &hosts()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -270,6 +270,8 @@ pub struct App {
     term_area: (u16, u16),
     /// Session to open as soon as the session list arrives (`tasktrail open <link>`).
     pending_open: Option<SessionId>,
+    /// `r` asked for this card's dev server: its terminal opens when it starts.
+    pub(crate) dev_open: Option<CardId>,
 
     /// One line of feedback for the status bar.
     pub message: Option<String>,
@@ -441,7 +443,19 @@ impl App {
                     effects.extend(self.open_session(id));
                 }
             }
-            DaemonMsg::SessionChanged { info } => self.upsert(info),
+            DaemonMsg::SessionChanged { info } => {
+                // The dev server `r` started here: show its terminal (Ctrl+] comes back).
+                let dev = self.dev_open.as_ref().is_some_and(|c| {
+                    info.card.as_deref() == Some(c.as_str()) && info.title == format!("{}{c}", tasktrail_proto::DEV_TITLE) && info.status.is_running()
+                });
+                let id = info.id.clone();
+                let new = !self.sessions.iter().any(|s| s.id == id);
+                self.upsert(info);
+                if dev && new {
+                    self.dev_open = None;
+                    effects.extend(self.open_session(id));
+                }
+            }
             DaemonMsg::SessionGone { session } => {
                 self.sessions.retain(|s| s.id != session);
                 self.clamp_session();
@@ -1570,6 +1584,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
         ("r / x", "run / stop the task's dev server"),
         ("o", "open the task's dev server in the browser"),
+        ("r  (running)", "show the dev server's terminal (it opens by itself when r starts it)"),
         ("l  (card view)", "show the dev server's output"),
         ("A", "also open the branch in the other linked projects"),
     ]),
@@ -1708,6 +1723,7 @@ pub(crate) mod tests {
             env: Some("dev".into()),
             port: Some(20010),
             domain: None,
+            host: None,
             provider: Default::default(),
             installed: false,
             in_primary: false,
@@ -1989,6 +2005,7 @@ pub(crate) mod tests {
             env: None,
             port: None,
             domain: None,
+            host: None,
             provider: Default::default(),
             installed: false,
             in_primary: false,

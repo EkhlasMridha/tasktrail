@@ -40,6 +40,51 @@ pub fn command(ctx: &Ctx, ws: &Workspace) -> Result<String> {
         .replace("{envfile}", &env_file(ctx, ws)))
 }
 
+/// Variables the dev server gets from the environment's env file (`.env.local.stylent`),
+/// as `wtk open` runs it through `with-env.js`: Next.js never overrides a variable that is
+/// already set, so the file's values win over `.env.local` / `.env`. None when a
+/// `when_file` command runs (such a launcher, like `scripts/dev.js`, loads the file
+/// itself), when the branch has no environment, or when the worktree lacks its file.
+pub fn env_vars(ctx: &Ctx, ws: &Workspace) -> Vec<(String, String)> {
+    let s = &ctx.settings;
+    let tree = Path::new(&ws.worktree);
+    if s.dev.when_file.keys().any(|f| tree.join(f).exists()) {
+        return vec![];
+    }
+    let Some(env) = &ws.env else { return vec![] };
+    let name = s.env.file.replace("{env}", env);
+    std::fs::read_to_string(tree.join(&name)).map(|t| parse_env(&t)).unwrap_or_default()
+}
+
+/// `KEY=value` lines as `with-env.js` reads them: `export ` allowed, quotes taken off
+/// (`\n` in double quotes is a line break), a ` #` comment cut from an unquoted value.
+pub fn parse_env(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_start();
+        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c)) {
+            continue;
+        }
+        let value = value.trim();
+        let quoted = value.len() >= 2 && ['"', '\'', '`'].iter().any(|q| value.starts_with(*q) && value.ends_with(*q));
+        let value = if quoted {
+            let inner = &value[1..value.len() - 1];
+            if value.starts_with('"') { inner.replace("\\n", "\n") } else { inner.to_string() }
+        } else {
+            match value.find(|c: char| c.is_whitespace()).and_then(|i| value[i..].trim_start().starts_with('#').then_some(i)) {
+                Some(i) => value[..i].to_string(),
+                None => value.to_string(),
+            }
+        };
+        out.retain(|(k, _)| k != key);
+        out.push((key.to_string(), value));
+    }
+    out
+}
+
 /// The env file the task uses: the environment's, else the fallback.
 pub fn env_file(ctx: &Ctx, ws: &Workspace) -> String {
     let s = &ctx.settings.env;
@@ -123,11 +168,12 @@ pub fn hosts_has(domain: &str) -> bool {
     })
 }
 
-/// The address to open in the browser: the workspace's domain when the hosts file has
-/// it, else localhost (a domain the machine can't resolve would only show an error page).
+/// The address to open in the browser: the workspace's host (the project's subdomain on
+/// the environment's domain) when the hosts file has it, else localhost (a host the
+/// machine can't resolve would only show an error page).
 pub fn browse_url(ws: &Workspace) -> Option<String> {
     let port = ws.port?;
-    match ws.domain.as_deref() {
+    match ws.host.as_deref().or(ws.domain.as_deref()) {
         Some(d) if hosts_has(d) => Some(format!("http://{d}:{port}")),
         _ => Some(format!("http://localhost:{port}")),
     }
@@ -192,6 +238,13 @@ mod tests {
             let e = open_editor("tasktrail-no-such-editor {path}", "C:/").unwrap_err().to_string();
             assert!(e.contains("is `tasktrail-no-such-editor` installed"), "{e}");
         }
+    }
+
+    #[test]
+    fn env_lines_read_as_with_env_js() {
+        let text = "# c\nexport A=1\nB = \"x\\ny\"\nC='q # not'\nD=plain # gone\nnot a line\nA=2\n";
+        let v = parse_env(text);
+        assert_eq!(v, [("B".into(), "x\ny".into()), ("C".into(), "q # not".into()), ("D".into(), "plain".into()), ("A".into(), "2".into())] as [(String, String); 4]);
     }
 
     #[test]

@@ -301,6 +301,7 @@ mod tests {
             env: None,
             port: None,
             domain: None,
+            host: None,
             provider: Default::default(),
             installed: false,
             in_primary: false,

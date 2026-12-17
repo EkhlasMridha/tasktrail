@@ -105,6 +105,26 @@ fn builtin_workspaces_from_new_and_existing_branches() {
 
     // The dev command and its env file.
     assert_eq!(dev::command(&web_ctx, &ws).unwrap(), format!("npm run dev -- --port {own} --env .env.local.stylent"));
+    // No subdomain set and BASE_URL on localhost: no host, the domain alone.
+    assert_eq!(ws.host, None);
+    // The dev server gets the environment's env file, as `wtk open` gives it (with-env.js).
+    let vars = dev::env_vars(&web_ctx, &ws);
+    assert!(vars.iter().any(|(k, v)| k == "API_URL" && *v == format!("http://localhost:{}", own + 1)), "{vars:?}");
+
+    // A subdomain in the settings: the host, and the project's own URL key on it.
+    let mut sub_ctx = web_ctx.clone();
+    sub_ctx.settings.domain.subdomain = Some("invoice".into());
+    let mut ws_sub = ws.clone();
+    tasktrail_setup::refresh(&sub_ctx, &mut ws_sub).unwrap();
+    assert_eq!(ws_sub.host.as_deref(), Some("invoice.finstylentdev.com"));
+    let env = std::fs::read_to_string(Path::new(&ws.worktree).join(".env.local.stylent")).unwrap();
+    assert!(env.contains(&format!("BASE_URL=http://invoice.finstylentdev.com:{own}")), "{env}");
+    // Without the setting again, the subdomain is read back from that key.
+    let mut ws_again = ws.clone();
+    tasktrail_setup::refresh(&web_ctx, &mut ws_again).unwrap();
+    assert_eq!(ws_again.host.as_deref(), Some("invoice.finstylentdev.com"));
+    let url = dev::browse_url(&ws_again).unwrap();
+    assert!([format!("http://localhost:{own}"), format!("http://invoice.finstylentdev.com:{own}")].contains(&url), "{url}");
 
     // Errors: the primary checkout's branch, a taken name, a bad name.
     let err = tasktrail_setup::start(&web_ctx, &Choice::Existing { branch: "main".into(), use_primary: false }, &[], &mut |_| {}).unwrap_err();

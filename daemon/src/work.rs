@@ -58,6 +58,8 @@ pub struct DevPlan {
     notes: Vec<String>,
     /// The port already answers: only the browser opens.
     already: bool,
+    /// From the environment's env file, as `wtk open` passes them (`with-env.js`).
+    env: Vec<(String, String)>,
     /// The group's mother, started first when the card's repo is one of its children.
     mother: Option<Box<MotherPlan>>,
 }
@@ -71,6 +73,7 @@ pub struct MotherPlan {
     ws: Workspace,
     /// `None`: it runs already (its port answers), so it isn't started.
     command: Option<String>,
+    env: Vec<(String, String)>,
 }
 
 /// The title of a mother's dev server started for `card`: `dev · <card> · <mother> on <port>`.
@@ -109,7 +112,8 @@ fn mother_plan(ctx: &Ctx, ws: &Workspace, name: &str, mctx: &Ctx, destinations: 
             dev::command(mctx, &mws).with_context(|| format!("{name} (the mother) has no way to start: give it a dev command in its own project settings, or as its dev command in the linked group"))?,
         )),
     };
-    Ok((MotherPlan { name: name.to_string(), repo: mctx.primary.display().to_string().replace('\\', "/"), ws: mws, command }, notes))
+    let env = dev::env_vars(mctx, &mws);
+    Ok((MotherPlan { name: name.to_string(), repo: mctx.primary.display().to_string().replace('\\', "/"), ws: mws, command, env }, notes))
 }
 
 fn key(project: &str, card: &str) -> String {
@@ -412,7 +416,8 @@ impl Daemon {
                 };
                 let command = with_install(&ctx, &ws, dev::command(&ctx, &ws)?);
                 let already = ws.port.is_some_and(dev::is_listening);
-                Ok::<_, anyhow::Error>(DevPlan { ws, command, notes, already, mother })
+                let env = dev::env_vars(&ctx, &ws);
+                Ok::<_, anyhow::Error>(DevPlan { ws, command, notes, already, mother, env })
             })()
             .map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Work(WorkEvent::DevReady { client, project, card, result }));
@@ -632,7 +637,7 @@ impl Daemon {
     }
 
     fn start_dev(&mut self, client: ClientId, project: &str, card: &str, plan: DevPlan) -> Result<()> {
-        let DevPlan { mut ws, command, mut notes, already, mother } = plan;
+        let DevPlan { mut ws, command, mut notes, already, mother, env: file_env } = plan;
         // The mother first: the child's links point at it.
         if let Some(m) = mother {
             notes.insert(0, self.start_mother(project, card, *m)?);
@@ -655,7 +660,8 @@ impl Daemon {
         } else {
             vec!["sh".into(), "-c".into(), command.clone()]
         };
-        let mut env = vec![("TASKTRAIL_CARD".to_string(), card.to_string())];
+        let mut env = file_env.clone();
+        env.push(("TASKTRAIL_CARD".to_string(), card.to_string()));
         if let Some(port) = ws.port {
             env.push(("PORT".into(), port.to_string()));
         }
@@ -698,7 +704,7 @@ impl Daemon {
     /// and keeps a worktree TaskTrail made for it on the card, so cleaning the card up
     /// removes it. Returns a note for the user.
     fn start_mother(&mut self, project: &str, card: &str, m: MotherPlan) -> Result<String> {
-        let MotherPlan { name, repo, mut ws, command } = m;
+        let MotherPlan { name, repo, mut ws, command, env: file_env } = m;
         let port = ws.port;
         let at = port.map(|p| format!(" on {p}")).unwrap_or_default();
         let note = match command {
@@ -709,7 +715,8 @@ impl Daemon {
                 } else {
                     vec!["sh".into(), "-c".into(), command.clone()]
                 };
-                let mut env = vec![("TASKTRAIL_CARD".to_string(), card.to_string())];
+                let mut env = file_env.clone();
+        env.push(("TASKTRAIL_CARD".to_string(), card.to_string()));
                 if let Some(p) = port {
                     env.push(("PORT".into(), p.to_string()));
                 }

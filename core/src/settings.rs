@@ -193,6 +193,10 @@ pub struct DomainSettings {
     pub overrides: BTreeMap<String, String>,
     /// Check the Windows hosts file has the domain.
     pub hosts_check: bool,
+    /// This project's name on the environment's domain: `invoice` gives
+    /// `invoice.finstylentdev.com` on a stylent branch. Empty: the subdomain the project's
+    /// own URL has in its env files, if any.
+    pub subdomain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -314,6 +318,11 @@ impl ProjectSettings {
         if let Some(p) = &self.domain.pattern {
             if !p.trim().is_empty() && !p.contains("{env}") {
                 out.push("the domain pattern needs {env}".into());
+            }
+        }
+        if let Some(sub) = self.domain.subdomain.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !sub.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.') || sub.starts_with(['.', '-']) || sub.ends_with(['.', '-']) {
+                out.push("the subdomain takes letters, digits, - and . only, like invoice".into());
             }
         }
         if let Some(c) = &self.dev.command {

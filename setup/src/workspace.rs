@@ -137,6 +137,7 @@ pub fn start(
         env: None,
         port: None,
         domain: None,
+        host: None,
         provider,
         installed: provider == SetupProvider::Worktrunk,
         in_primary,
@@ -257,12 +258,41 @@ pub fn refresh(ctx: &Ctx, ws: &mut Workspace) -> Result<Vec<String>> {
     }
     ws.port = own_port;
 
-    if ws.provider == SetupProvider::Builtin && !ws.in_primary {
-        let copied = envfiles::copy_missing(&ctx.primary, &worktree, &s.env.copy)?;
-        if !copied.is_empty() {
-            notes.push(format!("copied {}", copied.join(", ")));
+    // The project's own URL keys (from its linked group), and its host on the domain:
+    // the subdomain from the settings, else the one those keys have in the env files.
+    let self_keys: Vec<String> = plan
+        .member
+        .as_ref()
+        .and_then(|(group, me)| ctx.groups.get(group)?.repos.get(me).map(|r| r.self_keys.clone()))
+        .unwrap_or_default();
+    let set_sub = s.domain.subdomain.as_deref().map(str::trim).filter(|x| !x.is_empty()).map(String::from);
+    ws.host = ws.domain.as_ref().and_then(|domain| {
+        let sub = set_sub.clone().or_else(|| {
+            let mut files: Vec<String> = ws.env.iter().map(|e| s.env.file.replace("{env}", e)).collect();
+            files.extend([s.env.fallback.clone(), ".env".to_string()]);
+            let dir = if worktree.exists() { worktree.clone() } else { ctx.primary.clone() };
+            envfiles::subdomain_of(&dir, &files, &self_keys, &s.local_hosts)
+        })?;
+        Some(format!("{sub}.{domain}"))
+    });
+
+    // Builtin copies the env files; with Worktrunk its hook did. Either way the ports and
+    // domain are set again each time, as `wtk open` does.
+    let rewrites = matches!(ws.provider, SetupProvider::Builtin | SetupProvider::Worktrunk);
+    if rewrites && !ws.in_primary {
+        if ws.provider == SetupProvider::Builtin {
+            let copied = envfiles::copy_missing(&ctx.primary, &worktree, &s.env.copy)?;
+            if !copied.is_empty() {
+                notes.push(format!("copied {}", copied.join(", ")));
+            }
         }
         let mut rewrite = Rewrite { local_hosts: s.local_hosts.clone(), domain: ws.domain.clone(), port: own_port, ..Default::default() };
+        // A subdomain set in the settings goes into the project's own URLs.
+        if let (Some(_), Some(host)) = (&set_sub, &ws.host) {
+            for k in &self_keys {
+                rewrite.hosts.insert(k.clone(), host.clone());
+            }
+        }
         if let (Some((group, me)), Some(b)) = (&plan.member, block) {
             let grp = ctx.groups.get(group).expect("member");
             let slots: BTreeMap<String, u32> = grp.slots().into_iter().collect();
@@ -302,7 +332,7 @@ pub fn refresh(ctx: &Ctx, ws: &mut Workspace) -> Result<Vec<String>> {
         }
         envfiles::rewrite_dir(&worktree, &s.env.copy, &rewrite)?;
     }
-    if let Some(d) = &ws.domain {
+    if let Some(d) = ws.host.as_ref().or(ws.domain.as_ref()) {
         if s.domain.hosts_check && !crate::dev::hosts_has(d) {
             notes.push(format!("{d} is not in the hosts file; add \"127.0.0.1 {d}\" to open it by name"));
         }

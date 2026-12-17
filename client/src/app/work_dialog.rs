@@ -189,7 +189,17 @@ impl App {
                 self.message = Some(format!("{card} has no workspace yet: w picks its branch"));
                 return vec![];
             }
-            KeyCode::Char('r') => ClientMsg::RunDev { project, card },
+            // Running already: r shows its terminal; else it starts, and the terminal opens.
+            KeyCode::Char('r') => match self.dev_session(&card) {
+                Some(s) => {
+                    let id = s.id.clone();
+                    return self.open_session(id);
+                }
+                None => {
+                    self.dev_open = Some(card.clone());
+                    ClientMsg::RunDev { project, card }
+                }
+            },
             KeyCode::Char('x') => ClientMsg::StopDev { project, card },
             KeyCode::Char('o') => ClientMsg::OpenWorkspace { project, card, target: OpenTarget::Browser },
             KeyCode::Char('v') => ClientMsg::OpenWorkspace { project, card, target: OpenTarget::Editor },
@@ -310,6 +320,7 @@ mod tests {
             env: None,
             port: None,
             domain: None,
+            host: None,
             provider: Default::default(),
             installed: false,
             in_primary: false,
@@ -352,6 +363,56 @@ mod tests {
         assert!(sent(&branches(&mut app, &card)).is_empty());
         let Some(Dialog::Work(form)) = &app.dialog else { panic!("the dialog opens: {:?}", app.message) };
         assert!(form.problem.as_deref().unwrap().contains("pick its source once"));
+    }
+
+    #[test]
+    fn r_starts_the_dev_server_and_shows_its_terminal() {
+        let (mut app, mut p) = open_app(&["Invoice export"]);
+        let card = app.selected_card().unwrap();
+        let mut meta = p.cards.get(&card).unwrap().clone();
+        meta.workspace = Some(tasktrail_proto::Workspace {
+            branch: "feature/stylent@x".into(),
+            worktree: "/w".into(),
+            origin: tasktrail_proto::WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: Some("stylent".into()),
+            port: Some(21970),
+            domain: Some("finstylentdev.com".into()),
+            host: Some("invoice.finstylentdev.com".into()),
+            provider: Default::default(),
+            installed: true,
+            in_primary: false,
+            created: true,
+            missing: false,
+        });
+        p.cards.insert(card.clone(), meta.clone());
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
+        let effects = app.on_key(Key::plain(KeyCode::Char('r')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::RunDev { .. }]), "{effects:?}");
+
+        // The daemon starts it: its terminal opens here.
+        let info = tasktrail_proto::SessionInfo {
+            id: "s1".into(),
+            title: format!("{}{card}", tasktrail_proto::DEV_TITLE),
+            status: tasktrail_proto::AgentStatus::Working,
+            last_event: None,
+            agent_session_id: None,
+            provider: None,
+            card: Some(card.clone()),
+            role: None,
+            project: Some("p".into()),
+        };
+        let (effects, _) = app.on_daemon(DaemonMsg::SessionChanged { info: info.clone() });
+        assert!(sent(&effects).iter().any(|m| matches!(m, ClientMsg::Attach { session } if session == "s1")), "{effects:?}");
+        assert_eq!(app.attached.as_deref(), Some("s1"));
+
+        // Back on the board, r again shows the running server instead of starting another.
+        app.on_key(Key { code: KeyCode::Char(']'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } });
+        let (effects, _) = app.on_daemon(DaemonMsg::SessionChanged { info });
+        assert!(sent(&effects).is_empty(), "a later change doesn't open it again: {effects:?}");
+        let effects = app.on_key(Key::plain(KeyCode::Char('r')));
+        assert!(sent(&effects).iter().all(|m| !matches!(m, ClientMsg::RunDev { .. })), "{effects:?}");
+        assert!(sent(&effects).iter().any(|m| matches!(m, ClientMsg::Attach { .. })), "{effects:?}");
     }
 
     #[test]
