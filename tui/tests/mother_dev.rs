@@ -147,7 +147,7 @@ fn a_childs_dev_server_starts_its_mother_first() {
         let DaemonMsg::ProjectOpened { project } = next(&mut c, "ProjectOpened", |m| matches!(m, DaemonMsg::ProjectOpened { .. })).await else { unreachable!() };
         let ProjectView { meta, .. } = project;
         let p = meta.id;
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Stock".into(), story: String::new(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Stock".into(), story: String::new(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let id = card.id;
         let choice = WorkChoice::New { source: "dev".into(), branch: branch.clone(), prefix: "feature".into() };

@@ -111,7 +111,7 @@ fn the_prompt_makes_the_card_ready_and_starts_the_planner() {
         c.link.send(ClientMsg::SetGlobalSettings { settings: Box::new(settings) });
         next(&mut c, "Config", |m| matches!(m, DaemonMsg::Config { settings, .. } if !settings.templates.is_empty())).await;
 
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login".into(), story: "As a user I want to log in.".into(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Login".into(), story: "As a user I want to log in.".into(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let id = card.id;
         assert!(!card.prompt_ready);

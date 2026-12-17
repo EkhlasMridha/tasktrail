@@ -1076,6 +1076,38 @@ pub fn new_task_id() -> CardId {
     format!("TT-{}", hex[..6].to_ascii_uppercase())
 }
 
+/// A task number typed for a new task (PLAN-29, 29.3b): uppercased, letters, digits and
+/// `-` only, and a bare number `45` becomes `TT-45`. `None` for an empty one (the id is made
+/// as usual).
+pub fn typed_task_id(input: &str) -> Result<Option<CardId>, String> {
+    let t = input.trim().to_uppercase();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        let n: u32 = t.parse().map_err(|_| format!("{t} is too big for a task number"))?;
+        if n == 0 || t.len() > 5 {
+            return Err(format!("{t} can't be a task number: use 1 to 99999, or a name like BUG-12"));
+        }
+        return Ok(Some(format!("TT-{n}")));
+    }
+    if !t.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') || t.starts_with('-') || t.ends_with('-') {
+        return Err(format!("\"{t}\" can't be a task number: letters, digits and - only, like BUG-12"));
+    }
+    if !t.chars().any(|c| c.is_ascii_alphabetic()) {
+        return Err(format!("\"{t}\" can't be a task number: give it a name, like BUG-12"));
+    }
+    Ok(Some(t))
+}
+
+/// Shaped like a tracker's code (2 to 4 letters, `-`, 3 to 5 digits, like `TK-0123`): the
+/// same shape `tasktrail_vivaos::is_code` reads, kept here because the core and the front
+/// ends don't use the adapter (PLAN.md section 3).
+pub fn looks_like_tracker_code(s: &str) -> bool {
+    let Some((a, b)) = s.split_once('-') else { return false };
+    (2..=4).contains(&a.len()) && a.chars().all(|c| c.is_ascii_alphabetic()) && (3..=5).contains(&b.len()) && b.chars().all(|c| c.is_ascii_digit())
+}
+
 /// The number in a short task id (`TT-12` → 12). Older random ids (`TT-0DE1F5`) have none.
 pub fn task_number(id: &str) -> Option<u32> {
     let n = id.strip_prefix("TT-")?;

@@ -137,7 +137,7 @@ fn every_agent_works_on_its_own_board_only() {
         let mut c = connect().await;
         let p = open(&mut c, &repo).await.meta.id;
         // A card with its branch, and its Worker on Work in Progress.
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "A".into(), story: "Do A.".into(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "A".into(), story: "Do A.".into(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "card A", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let a = card.id;
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/a".into(), prefix: "feature".into() };
@@ -176,7 +176,7 @@ fn every_agent_works_on_its_own_board_only() {
         settings.agents.max_workers = 1;
         c.link.send(ClientMsg::SetGlobalSettings { settings: Box::new(settings) });
         next(&mut c, "limit saved", |m| matches!(m, DaemonMsg::Config { settings, .. } if settings.agents.max_workers == 1)).await;
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "B".into(), story: "Do B.".into(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "B".into(), story: "Do B.".into(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "card B", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.title == "B")).await else { unreachable!() };
         let b = card.id;
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/b".into(), prefix: "feature".into() };

@@ -68,6 +68,8 @@ pub enum ProjectStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     Title,
+    /// The optional task number, only for a new task (PLAN-29, 29.3b).
+    Number,
     Story,
 }
 
@@ -80,7 +82,39 @@ pub struct TaskForm {
     pub focus: Field,
     /// Waiting for the card's story before it can be edited.
     pub loading: bool,
+    /// A new task's number (empty: made as usual, `TT-<n>` or the work log's `NV-` id).
+    pub number: TextInput,
+    /// The typed number looks like a VivaOS code: asking whether to make it local anyway.
+    pub asking_code: bool,
 }
+
+impl TaskForm {
+    pub fn new_task() -> TaskForm {
+        TaskForm {
+            editing: None,
+            title: TextInput::default(),
+            story: TextArea::default(),
+            focus: Field::Title,
+            loading: false,
+            number: TextInput::default(),
+            asking_code: false,
+        }
+    }
+
+    /// Tab's order: Title, Task number (new tasks only), Story.
+    fn next_field(&self, back: bool) -> Field {
+        let order: &[Field] = if self.editing.is_none() { &[Field::Title, Field::Number, Field::Story] } else { &[Field::Title, Field::Story] };
+        let i = order.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let n = order.len();
+        order[if back { (i + n - 1) % n } else { (i + 1) % n }]
+    }
+}
+
+/// The hint under a new task's number field.
+pub const TASK_NUMBER_HINT: &str = "for a task that isn't in VivaOS, e.g. BUG-12; leave empty for TT-<n>";
+/// Asked when a typed number looks like a VivaOS code.
+pub const TASK_CODE_QUESTION: &str =
+    "This looks like a VivaOS code. If it is in VivaOS, import it with i so its story and status come along. Make it a local task anyway? y/n";
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
@@ -725,13 +759,7 @@ impl App {
             KeyCode::End | KeyCode::Char('G') => self.set_row(self.col, len.saturating_sub(1)),
 
             KeyCode::Char('n') => {
-                self.dialog = Some(Dialog::Task(TaskForm {
-                    editing: None,
-                    title: TextInput::default(),
-                    story: TextArea::default(),
-                    focus: Field::Title,
-                    loading: false,
-                }))
+                self.dialog = Some(Dialog::Task(TaskForm::new_task()))
             }
             KeyCode::Enter | KeyCode::Char('z') if cols[self.col].minimized => return self.toggle_minimized(),
             KeyCode::Char('z') => return self.toggle_minimized(),
@@ -941,6 +969,8 @@ impl App {
             story: TextArea::new(story.as_deref().unwrap_or("")),
             focus: Field::Title,
             loading,
+            number: TextInput::default(),
+            asking_code: false,
         }));
         if loading {
             vec![Effect::Send(ClientMsg::GetCard { project, card })]
@@ -1246,14 +1276,58 @@ impl App {
                     }
                     return vec![];
                 }
-                let save = (key.mods.ctrl && key.code == KeyCode::Char('s'))
-                    || (form.focus == Field::Title && key.code == KeyCode::Enter);
+                // The y/n question about a VivaOS-shaped number.
+                let mut confirmed = false;
+                if form.asking_code {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') => confirmed = true,
+                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
+                            form.asking_code = false;
+                            form.focus = Field::Number;
+                            return vec![];
+                        }
+                        _ => return vec![],
+                    }
+                }
+                let save = confirmed
+                    || (key.mods.ctrl && key.code == KeyCode::Char('s'))
+                    || (matches!(form.focus, Field::Title | Field::Number) && key.code == KeyCode::Enter);
                 if save {
                     let title = form.title.text();
                     if title.trim().is_empty() {
+                        form.asking_code = false;
                         self.message = Some("A task needs a title.".into());
                         return vec![];
                     }
+                    // The typed task number, checked before the dialog closes (PLAN-29, 29.3b).
+                    let id = if form.editing.is_none() {
+                        match tasktrail_core::model::typed_task_id(&form.number.text()) {
+                            Err(e) => {
+                                form.focus = Field::Number;
+                                self.message = Some(e);
+                                return vec![];
+                            }
+                            Ok(id) => id,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(id) = &id {
+                        let taken = self.model().and_then(|m| m.cards.values().find(|c| c.tags().contains(id)).map(|c| c.title.clone()));
+                        if let Some(other) = taken {
+                            let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
+                            form.focus = Field::Number;
+                            form.asking_code = false;
+                            self.message = Some(format!("{id} is already on the board ({other})."));
+                            return vec![];
+                        }
+                        if !confirmed && self.uses_vivaos() && tasktrail_core::model::looks_like_tracker_code(id) {
+                            let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
+                            form.asking_code = true;
+                            return vec![];
+                        }
+                    }
+                    let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
                     let story = form.story.text();
                     let editing = form.editing.clone();
                     self.dialog = None;
@@ -1262,13 +1336,14 @@ impl App {
                         None => {
                             // With VivaOS the id comes from vivasync's work log, which takes
                             // a moment: a tile shows the task is on its way (PLAN-29, 29.5).
-                            let request = self.uses_vivaos().then(|| {
+                            // A typed number is made at once.
+                            let request = (self.uses_vivaos() && id.is_none()).then(|| {
                                 self.requests += 1;
                                 let r = format!("new-{}-{}", std::process::id(), self.requests);
                                 self.add_creating(r.clone(), title.trim().to_string());
                                 r
                             });
-                            ClientMsg::CreateCard { project, title, story, request }
+                            ClientMsg::CreateCard { project, title, story, request, id }
                         }
                         Some(card) => {
                             if let Some(v) = self.card.as_mut().filter(|v| v.id == card) {
@@ -1281,12 +1356,12 @@ impl App {
                 }
                 match key.code {
                     KeyCode::Esc => self.dialog = None,
-                    KeyCode::Tab | KeyCode::BackTab => {
-                        form.focus = if form.focus == Field::Title { Field::Story } else { Field::Title }
-                    }
+                    KeyCode::Tab => form.focus = form.next_field(false),
+                    KeyCode::BackTab => form.focus = form.next_field(true),
                     _ => {
                         match form.focus {
                             Field::Title => form.title.on_key(&key),
+                            Field::Number => form.number.on_key(&key),
                             Field::Story => form.story.on_key(&key),
                         };
                     }
@@ -1307,6 +1382,7 @@ impl App {
         match &mut self.dialog {
             Some(Dialog::Task(form)) if !form.loading => match form.focus {
                 Field::Title => form.title.insert_str(&text.replace(['\r', '\n'], " ")),
+                Field::Number => form.number.insert_str(text.trim()),
                 Field::Story => form.story.insert_str(&text),
             },
             Some(Dialog::AddColumn(form)) => {
@@ -1476,6 +1552,8 @@ impl App {
             return "Ctrl+] back · every other key goes to the agent";
         }
         match &self.dialog {
+            Some(Dialog::Task(f)) if f.asking_code => return "y make it a local task · n change the number",
+            Some(Dialog::Task(f)) if f.editing.is_none() => return "Tab title/number/story · Enter (in title or number) or Ctrl+S save · Esc cancel",
             Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Esc cancel",
             Some(Dialog::AddColumn(f)) => {
                 return match f.kind {
@@ -1736,17 +1814,79 @@ pub(crate) mod tests {
         for c in "Fix login".chars() {
             app.on_key(key(c));
         }
+        // Title, then the task number, then the story.
+        app.on_key(Key::plain(KeyCode::Tab));
         app.on_key(Key::plain(KeyCode::Tab));
         app.on_paste("line one\nline two".into());
         let effects = app.on_key(Key::ctrl('s'));
         match sent(&effects)[..] {
-            [ClientMsg::CreateCard { title, story, .. }] => {
+            [ClientMsg::CreateCard { title, story, id, .. }] => {
                 assert_eq!(title, "Fix login");
                 assert_eq!(story, "line one\nline two");
+                assert_eq!(*id, None, "no number typed: made as usual");
             }
             ref other => panic!("{other:?}"),
         }
         assert!(app.dialog.is_none());
+    }
+
+    fn type_in(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(key(c));
+        }
+    }
+
+    #[test]
+    fn a_new_task_can_have_its_own_number() {
+        // PLAN-29, 29.3b.
+        let (mut app, mut p) = open_app_with_todo(&["Old"]);
+        app.on_key(key('n'));
+        type_in(&mut app, "Crash on save");
+        app.on_key(Key::plain(KeyCode::Tab));
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if f.focus == Field::Number));
+        type_in(&mut app, "bug-12");
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let [ClientMsg::CreateCard { id: Some(id), request: None, .. }] = &sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(id, "BUG-12", "uppercased");
+
+        // A bare number is a TT- number; a taken one is refused in the dialog.
+        app.on_key(key('n'));
+        type_in(&mut app, "Again");
+        app.on_key(Key::plain(KeyCode::Tab));
+        type_in(&mut app, "1");
+        assert!(sent(&app.on_key(Key::plain(KeyCode::Enter))).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("TT-1 is already on the board (Old)")), "{:?}", app.message);
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if f.focus == Field::Number), "the dialog stays open on the number");
+        app.on_key(Key::plain(KeyCode::Backspace));
+        type_in(&mut app, "bad id");
+        assert!(sent(&app.on_key(Key::plain(KeyCode::Enter))).is_empty());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("letters, digits and -")), "{:?}", app.message);
+        app.dialog = None;
+
+        // With VivaOS, a VivaOS-shaped number asks first; n goes back, y makes it local.
+        p.meta.settings.adapter = tasktrail_proto::Adapter::Vivaos;
+        app.on_daemon(DaemonMsg::ProjectChanged { project: p.meta.clone() });
+        app.on_key(key('n'));
+        type_in(&mut app, "Looks like VivaOS");
+        app.on_key(Key::plain(KeyCode::Tab));
+        type_in(&mut app, "TK-0123");
+        assert!(sent(&app.on_key(Key::plain(KeyCode::Enter))).is_empty());
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if f.asking_code));
+        app.on_key(key('n'));
+        assert!(matches!(&app.dialog, Some(Dialog::Task(f)) if !f.asking_code && f.focus == Field::Number));
+        app.on_key(Key::plain(KeyCode::Enter));
+        let effects = app.on_key(key('y'));
+        let [ClientMsg::CreateCard { id: Some(id), request: None, .. }] = &sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(id, "TK-0123");
+        assert!(app.fetching.is_empty(), "a typed number needs no tile: the daemon makes it at once");
+
+        // Editing a task has no number field.
+        app.on_key(key('e'));
+        if let Some(Dialog::Task(f)) = &app.dialog {
+            assert!(f.editing.is_some());
+            app.on_key(Key::plain(KeyCode::Tab));
+        }
+        assert!(!matches!(&app.dialog, Some(Dialog::Task(f)) if f.focus == Field::Number));
     }
 
     /// Gives a card a workspace, so moving it to Work in Progress doesn't ask for one.

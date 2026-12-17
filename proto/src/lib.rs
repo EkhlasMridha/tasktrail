@@ -81,13 +81,17 @@ pub enum ClientMsg {
     /// Every registered project, to switch to another (answered with Projects).
     ListProjects,
     /// `request`: a client-made id, echoed back in `CardCreated`, so the window can match
-    /// its "creating the task…" tile to the card (PLAN-29, 29.5).
+    /// its "creating the task…" tile to the card (PLAN-29, 29.5). `id`: the task number the
+    /// user typed (`BUG-12`, or `45` for `TT-45`); with one, vivasync's work log isn't asked
+    /// (PLAN-29, 29.3b).
     CreateCard {
         project: ProjectId,
         title: String,
         story: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     UpdateCard { project: ProjectId, card: CardId, title: Option<String>, story: Option<String> },
     /// Plan again after the work has started: the Planner runs read-only in the card's

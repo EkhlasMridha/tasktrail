@@ -124,7 +124,7 @@ fn workers_wait_for_a_slot_by_priority_then_first_come() {
         // Three cards with worktrees: A, B, C.
         let mut ids = Vec::new();
         for (title, branch) in [("A", "feature/a"), ("B", "feature/b"), ("C", "feature/c")] {
-            c.link.send(ClientMsg::CreateCard { project: p.clone(), title: title.into(), story: "Do it.".into(), request: None });
+            c.link.send(ClientMsg::CreateCard { project: p.clone(), title: title.into(), story: "Do it.".into(), request: None, id: None });
             let t = title.to_string();
             let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.title == t)).await else { unreachable!() };
             let choice = WorkChoice::New { source: "main".into(), branch: branch.into(), prefix: "feature".into() };

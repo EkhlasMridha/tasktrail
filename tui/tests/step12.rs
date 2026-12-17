@@ -148,7 +148,7 @@ fn worker_status_checks_time_and_missing_worktrees() {
         c.link.send(ClientMsg::SetProjectSettings { project: p.clone(), settings: Box::new(settings) });
         next(&mut c, "settings saved", |m| matches!(m, DaemonMsg::ProjectChanged { project } if project.settings.checks.retries == 1)).await;
 
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Check me".into(), story: "Do it.".into(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Check me".into(), story: "Do it.".into(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let id = card.id;
         let card_dir = data.join("projects").join(&p).join("cards").join(&id);

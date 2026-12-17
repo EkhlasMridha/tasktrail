@@ -317,7 +317,11 @@ impl App {
 
     fn select_field(&mut self, i: usize) {
         match &mut self.dialog {
-            Some(Dialog::Task(f)) => f.focus = if i == 0 { Field::Title } else { Field::Story },
+            Some(Dialog::Task(f)) => f.focus = match i {
+                0 => Field::Title,
+                2 if f.editing.is_none() => Field::Number,
+                _ => Field::Story,
+            },
             Some(Dialog::Work(f)) => {
                 f.field = [NewField::Source, NewField::Prefix, NewField::Env][i.min(2)];
             }

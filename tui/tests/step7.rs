@@ -125,7 +125,7 @@ fn the_built_in_resolver_resolves_and_commits_a_merge() {
         };
         let ProjectView { meta, .. } = project;
         let p = meta.id;
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Resolve me".into(), story: String::new(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Resolve me".into(), story: String::new(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else {
             unreachable!()
         };

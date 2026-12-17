@@ -128,7 +128,7 @@ fn moving_to_destinations_merges_and_tracks_the_task() {
         };
         let ProjectView { meta, .. } = project;
         let p = meta.id;
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Merge me".into(), story: String::new(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Merge me".into(), story: String::new(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else {
             unreachable!()
         };

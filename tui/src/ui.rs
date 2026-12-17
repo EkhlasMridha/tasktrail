@@ -1403,10 +1403,14 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                 frame.render_widget(Paragraph::new(" Loading the story…").fg(DIM), inner);
                 return;
             }
-            let [tl, ti, _, sl, sa] = Layout::vertical([
+            // A new task has a third field, its number (PLAN-29, 29.3b).
+            let new = form.editing.is_none();
+            let number_rows = if new { 4 } else { 0 };
+            let [tl, ti, _, numbers, sl, sa] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
+                Constraint::Length(number_rows),
                 Constraint::Length(1),
                 Constraint::Min(1),
             ])
@@ -1423,6 +1427,22 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let tskip = form.title.cursor().saturating_sub(tw);
             let title: String = form.title.text().chars().skip(tskip).collect();
             frame.render_widget(Paragraph::new(format!(" {title}")).bg(SELECTED_BG), ti);
+            let mut number_cursor = None;
+            if new {
+                let [nl, ni, nh] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(2)]).areas(numbers);
+                hits.add(nl.union(ni), Target::Field { index: 2, step: 0 });
+                frame.render_widget(label(Field::Number, " Task number (optional)"), nl);
+                let nw = ni.width.saturating_sub(2) as usize;
+                let nskip = form.number.cursor().saturating_sub(nw);
+                let number: String = form.number.text().chars().skip(nskip).collect();
+                frame.render_widget(Paragraph::new(format!(" {number}")).bg(SELECTED_BG), ni);
+                number_cursor = Some((ni, 1 + (form.number.cursor() - nskip) as u16));
+                if form.asking_code {
+                    frame.render_widget(Paragraph::new(format!(" {}", tasktrail_client::app::TASK_CODE_QUESTION)).fg(Color::Yellow).wrap(Wrap { trim: false }), nh);
+                } else {
+                    frame.render_widget(Paragraph::new(format!(" {}", tasktrail_client::app::TASK_NUMBER_HINT)).fg(DIM), nh);
+                }
+            }
             frame.render_widget(label(Field::Story, " Story (what to build and why; Enter adds a line)"), sl);
             // Long lines wrap at the box's edge.
             let width = wrap_width(sa);
@@ -1436,6 +1456,11 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Paragraph::new(Text::from(story)).bg(Color::Indexed(235)), sa);
             match form.focus {
                 Field::Title => set_cursor(frame, ti, 1 + (form.title.cursor() - tskip) as u16, 0),
+                Field::Number => {
+                    if let Some((ni, x)) = number_cursor {
+                        set_cursor(frame, ni, x, 0)
+                    }
+                }
                 Field::Story => set_cursor(frame, sa, 1 + col as u16, (row - skip) as u16),
             }
         }
@@ -2464,6 +2489,32 @@ mod tests {
         });
         let s = screen(&app, 160, 16);
         assert!(s.contains("Login page") && s.contains("plan it"), "a new task waits on To do, and says what comes next:\n{s}");
+    }
+
+    #[test]
+    fn the_new_task_dialog_has_an_optional_number() {
+        // PLAN-29, 29.3b.
+        let p = ProjectState::new(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] },
+        });
+        app.on_key(Key::plain(KeyCode::Char('n')));
+        let (s, hits) = drawn(&app, 120, 30);
+        let (t, n, st) = (find(&s, " Title"), find(&s, "Task number (optional)"), find(&s, "Story (what"));
+        assert!(t.1 < n.1 && n.1 < st.1, "between Title and Story:\n{s}");
+        assert!(s.contains("e.g. BUG-12; leave empty for TT-<n>"), "{s}");
+        assert_eq!(hits.at(n.0, n.1).map(|h| h.1), Some(tasktrail_client::mouse::Target::Field { index: 2, step: 0 }), "it can be clicked");
     }
 
     #[test]

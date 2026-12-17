@@ -60,6 +60,10 @@ pub enum TaskCmd {
         /// Also start its Planner (the same as `task plan` after it).
         #[arg(long)]
         plan: bool,
+        /// Its task number, for a task that isn't in VivaOS (BUG-12; a bare 45 is TT-45).
+        /// Left out: TT-<n>, or the work log's NV- id with the VivaOS adapter.
+        #[arg(long, value_name = "NUMBER")]
+        id: Option<String>,
     },
     /// Change a task's title or story.
     Edit {
@@ -321,7 +325,7 @@ impl Session {
                 d.urls = self.urls(&id).await;
                 self.show(&d)
             }
-            TaskCmd::Add { title, story, story_file, plan } => self.add(title, read_story(story, story_file)?, plan).await,
+            TaskCmd::Add { title, story, story_file, plan, id } => self.add(title, read_story(story, story_file)?, plan, id).await,
             TaskCmd::Edit { card, title, story, story_file } => {
                 let id = self.card_id(&card)?;
                 let story = read_story(story, story_file)?;
@@ -522,12 +526,25 @@ impl Session {
         self.wait(QUICK, what, move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == id).then_some(())).await
     }
 
-    async fn add(&mut self, title: String, story: Option<String>, plan: bool) -> Result<()> {
+    async fn add(&mut self, title: String, story: Option<String>, plan: bool, id: Option<String>) -> Result<()> {
         if title.trim().is_empty() {
             bail!("a task needs a title");
         }
+        // The same checks as the new-task dialog (PLAN-29, 29.3b).
+        let id = match id.as_deref().map(tasktrail_core::model::typed_task_id).transpose().map_err(anyhow::Error::msg)? {
+            Some(Some(id)) => Some(id),
+            _ => None,
+        };
+        if let Some(id) = &id {
+            if let Some(c) = self.view.cards.iter().find(|c| c.tags().contains(id)) {
+                bail!("{id} is already on the board ({})", c.title);
+            }
+            if self.view.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos && tasktrail_core::model::looks_like_tracker_code(id) && !self.json {
+                eprintln!("note: {id} looks like a VivaOS code; it is made as a local task. If it is in VivaOS, `tasktrail task import {id}` brings its story and status.");
+            }
+        }
         let known: Vec<String> = self.view.cards.iter().map(|c| c.id.clone()).collect();
-        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default(), request: None });
+        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default(), request: None, id });
         let made = self
             .wait(QUICK, "the new task", move |m| match m {
                 DaemonMsg::CardChanged { card, .. } if !known.contains(&card.id) => Some(card),

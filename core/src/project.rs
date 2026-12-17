@@ -74,6 +74,17 @@ impl ProjectState {
         Ok(card)
     }
 
+    /// A local task with the number the user typed (PLAN-29, 29.3b): `45` is `TT-45`, and
+    /// a `TT-<n>` raises the count, so `TT-<n>` is never given out twice.
+    pub fn create_card_typed(&mut self, typed: &str, title: &str, at: u64) -> Result<CardMeta> {
+        let id = typed_task_id(typed).map_err(anyhow::Error::msg)?.context("no task number")?;
+        let card = self.create_card_with_id(&id, title, at, None)?;
+        if let Some(n) = task_number(&card.id) {
+            self.last_task = self.last_task.max(n);
+        }
+        Ok(card)
+    }
+
     /// A card with a given id: an `NV-` id from vivasync, or a tracker card's code.
     pub fn create_card_with_id(&mut self, id: &str, title: &str, at: u64, tracker: Option<crate::model::Tracker>) -> Result<CardMeta> {
         let title = clean_title(title)?;
@@ -815,6 +826,34 @@ mod tests {
         assert_eq!(ids, ["todo", "planning", "wip", "review", "ready"]);
         assert_eq!(p.cards[&a.id].home_board, PLANNING, "their tasks stay where they were");
         assert!(p.board(TODO).unwrap().card_ids.is_empty());
+    }
+
+    #[test]
+    fn a_typed_task_number_is_checked_and_counted() {
+        let mut p = project();
+        let a = p.create_card_typed("bug-12", "a", 1).unwrap();
+        assert_eq!(a.id, "BUG-12");
+        let b = p.create_card_typed(" 45 ", "b", 2).unwrap();
+        assert_eq!(b.id, "TT-45", "a bare number is a TT- number");
+        assert_eq!(p.create_card("c", 3).unwrap().id, "TT-46", "TT-45 raised the count");
+        assert!(p.create_card_typed("Bug-12", "d", 4).unwrap_err().to_string().contains("already on the board"));
+        assert!(p.create_card_typed("BUG 12", "d", 4).is_err());
+        p.delete_card("TT-46").unwrap();
+        assert_eq!(p.create_card_typed("TT-3", "e", 5).unwrap().id, "TT-3");
+        assert_eq!(p.last_task, 46, "a lower typed number keeps the count");
+        assert_eq!(p.create_card("f", 6).unwrap().id, "TT-47");
+    }
+
+    #[test]
+    fn typed_task_numbers_read_as_the_plan_says() {
+        assert_eq!(typed_task_id(""), Ok(None));
+        assert_eq!(typed_task_id("45"), Ok(Some("TT-45".into())));
+        assert_eq!(typed_task_id("tk-0123"), Ok(Some("TK-0123".into())));
+        assert!(typed_task_id("0").is_err());
+        assert!(typed_task_id("123456").is_err());
+        assert!(typed_task_id("a_b").is_err());
+        assert!(typed_task_id("-12").is_err());
+        assert!(looks_like_tracker_code("TK-0123") && !looks_like_tracker_code("BUG-12") && !looks_like_tracker_code("TT-45"));
     }
 
     #[test]

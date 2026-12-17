@@ -107,7 +107,7 @@ fn a_clone_gets_its_worktree_on_planning_and_the_originals_work_as_context() {
         let p = view.meta.id.clone();
 
         // The original, done on its branch from main.
-        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Invoice export".into(), story: "Export invoices as CSV.".into(), request: None });
+        c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Invoice export".into(), story: "Export invoices as CSV.".into(), request: None, id: None });
         let DaemonMsg::CardChanged { card: original, .. } = next(&mut c, "the original", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/a".into(), prefix: "feature".into() };
         c.link.send(ClientMsg::StartWork { project: p.clone(), card: original.id.clone(), choice });

@@ -119,11 +119,12 @@ impl Daemon {
                 self.send(client, &DaemonMsg::Projects { list });
                 Ok(())
             }
-            ClientMsg::CreateCard { project, title, story, request } if self.uses_vivaos(&project) => {
+            // A typed task number is the user's, not the work log's (PLAN-29, 29.3b).
+            ClientMsg::CreateCard { project, title, story, request, id: None } if self.uses_vivaos(&project) => {
                 self.create_vivaos_card(client, &project, &title, &story, request)
             }
-            ClientMsg::CreateCard { project, title, story, request } => {
-                self.create_card(&project, &title, &story).map(|card| {
+            ClientMsg::CreateCard { project, title, story, request, id } => {
+                self.create_card(&project, &title, &story, id.as_deref()).map(|card| {
                     if let Some(request) = request {
                         self.send(client, &DaemonMsg::CardCreated { project, request, card });
                     }
@@ -334,11 +335,14 @@ impl Daemon {
         }
     }
 
-    fn create_card(&mut self, project: &str, title: &str, story: &str) -> Result<CardId> {
+    fn create_card(&mut self, project: &str, title: &str, story: &str, typed: Option<&str>) -> Result<CardId> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
-        let card = p.state.create_card(title, at)?;
+        let card = match typed.filter(|t| !t.trim().is_empty()) {
+            Some(t) => p.state.create_card_typed(t, title, at)?,
+            None => p.state.create_card(title, at)?,
+        };
         let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
         store.save_card(project, &card)?;
         store.write_story(project, &card.id, story)?;
