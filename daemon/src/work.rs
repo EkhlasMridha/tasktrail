@@ -25,6 +25,8 @@ pub enum WorkEvent {
     RepoBranches { client: ClientId, project: ProjectId, result: Result<BranchList, String> },
     /// `client`: who asked; `None`: TaskTrail did it by itself, and every window hears.
     Progress { client: Option<ClientId>, project: ProjectId, card: CardId, text: String },
+    /// The editor command ran for the card's worktree: the timeline says so (29.7 A).
+    EditorOpened { project: ProjectId, card: CardId, editor: String },
     Started {
         client: Option<ClientId>,
         project: ProjectId,
@@ -114,6 +116,21 @@ fn mother_plan(ctx: &Ctx, ws: &Workspace, name: &str, mctx: &Ctx, destinations: 
     };
     let env = dev::env_vars(mctx, &mws);
     Ok((MotherPlan { name: name.to_string(), repo: mctx.primary.display().to_string().replace('\\', "/"), ws: mws, command, env }, notes))
+}
+
+/// What the timeline calls the editor the command opens: `code -n {path}` is VS Code.
+fn editor_name(template: &str) -> String {
+    let program = template.split_whitespace().next().unwrap_or("");
+    let program = program.trim_matches('"').replace('\\', "/");
+    let base = program.rsplit('/').next().unwrap_or("").to_lowercase();
+    let base = base.strip_suffix(".exe").or_else(|| base.strip_suffix(".cmd")).unwrap_or(&base).to_string();
+    match base.as_str() {
+        "code" | "code-insiders" => "VS Code".into(),
+        "cursor" => "Cursor".into(),
+        "codium" => "VSCodium".into(),
+        "" => "the editor".into(),
+        other => format!("the editor ({other})"),
+    }
 }
 
 fn key(project: &str, card: &str) -> String {
@@ -509,10 +526,15 @@ impl Daemon {
                 self.send(client, &DaemonMsg::Notice { text: format!("Opening {} in the editor…", ws.worktree) });
                 // Off the event loop: it waits to see whether the command failed.
                 let events = self.events.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = dev::open_editor(&editor, &ws.worktree) {
+                let (project, card) = (project.to_string(), card.to_string());
+                tokio::task::spawn_blocking(move || match dev::open_editor(&editor, &ws.worktree) {
+                    Err(e) => {
                         let text = format!("Couldn't open the editor: {e:#}");
                         let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
+                    }
+                    Ok(()) => {
+                        let editor = editor_name(&editor);
+                        let _ = events.blocking_send(Event::Work(WorkEvent::EditorOpened { project, card, editor }));
                     }
                 });
             }
@@ -534,6 +556,9 @@ impl Daemon {
                 self.tell(client, &DaemonMsg::WorkProgress { project, card, text })
             }
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
+            WorkEvent::EditorOpened { project, card, editor } => {
+                timeline(&self.store, &project, &card, now(), "editor", &format!("opened in {editor}"));
+            }
             WorkEvent::Started { client, project, card, prefix, source, remade, stay, result } => {
                 self.busy.remove(&key(&project, &card));
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|(ws, notes)| {
@@ -804,4 +829,17 @@ pub(crate) fn make_workspace(
         }
     }
     Ok((ws, notes))
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::editor_name;
+
+    #[test]
+    fn the_timeline_names_the_editor() {
+        assert_eq!(editor_name("code -n {path}"), "VS Code");
+        assert_eq!(editor_name("\"C:\\Users\\me\\AppData\\Local\\Programs\\cursor\\Cursor.exe\" {path}"), "Cursor");
+        assert_eq!(editor_name("/usr/bin/codium {path}"), "VSCodium");
+        assert_eq!(editor_name("subl {path}"), "the editor (subl)");
+    }
 }
