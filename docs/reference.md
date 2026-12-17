@@ -72,7 +72,7 @@ cd tasktrail
 ./install.sh
 ```
 
-`install.sh` builds in release mode, installs to `~/.local/share/tasktrail` (your `data/` lives there and is kept on updates), and symlinks `tasktrail` and `tasktraild` into `~/.local/bin`. Options: `--install-dir`, `--bin-dir`, `--from <folder>`, `--from-source`, `--uninstall`, `--delete-data`, `--yes` (see `./install.sh --help`).
+`install.sh` builds in release mode, installs to `~/.local/share/tasktrail` (your `data/` lives there and is kept on updates), and symlinks `tasktrail` and `tasktraild` into `~/.local/bin`. Options: `major`, `minor` or `patch` (see [Version numbers](#version-numbers)), `--install-dir`, `--bin-dir`, `--from <folder>`, `--from-source`, `--uninstall`, `--delete-data`, `--yes`, `--print-version` (see `./install.sh --help`).
 
 ### Install from source on Windows (recommended)
 
@@ -85,7 +85,7 @@ cd tasktrail
 `install.cmd` runs `install.ps1` with the right execution policy. You can also double-click it in Explorer. The installer:
 
 1. Builds TaskTrail in release mode with the stable Rust toolchain. The first build takes a few minutes.
-2. Sets the version number (`0.1.<commits>`, so it goes up with every install of newer code) and stamps the build with its git commit and build time.
+2. Sets the version number (`major.minor.<commits since the last version bump>`, see [Version numbers](#version-numbers)) and stamps the build with its git commit and build time.
 3. Stops a running TaskTrail daemon, then copies `tasktrail.exe` and `tasktraild.exe` to `%LOCALAPPDATA%\Programs\tasktrail`.
 4. Adds that folder to your user `PATH` and registers `tasktrail://` links, which notifications use.
 
@@ -100,6 +100,20 @@ The version is also shown in the TUI's header (`◆ TaskTrail v0.1.21`). `-v`, `
 
 When the build is stamped `+ local changes`, it was built with uncommitted edits.
 
+### Version numbers
+
+`Cargo.toml` holds major.minor. The patch is the number of commits since the commit that last changed its `version =` line, so newer code gets a higher number, the same code always gets the same number, and a fresh clone numbers the same way. No tags are needed for it.
+
+| Command | Version | What changes in the repo |
+|---|---|---|
+| `./install.sh` or `.\install.cmd` (or `patch`) | `0.1.0` + 7 commits → `0.1.7` | Nothing. |
+| `./install.sh minor` or `.\install.cmd minor` | `0.1.7` → `0.2.0` | `Cargo.toml` and `Cargo.lock` get the new version in a commit of their own (`chore: version 0.2.0`), tagged `v0.2.0` here. |
+| `./install.sh major` or `.\install.cmd major` | `1.4.2` → `2.0.0` | The same, tagged `v2.0.0`. |
+
+`major` and `minor` never push: the installer says "Committed and tagged v0.2.0 here. Push it when you're ready." Other uncommitted changes stay as they are and stay out of that commit. They stop, changing nothing, when `Cargo.toml` or `Cargo.lock` has uncommitted changes, when a merge or rebase is in progress, when the tag already exists, in a shallow clone (run `git fetch --unshallow` first), and when the programs don't come from source (`--from`, prebuilt programs, or no `Cargo.toml`). A plain install in a shallow clone still builds, with a warning that the patch number may be low.
+
+`--print-version` (`-PrintVersion` on Windows) works out the version, makes the bump if you asked for one, prints it and stops before building.
+
 ### Install prebuilt programs
 
 If you have `tasktrail.exe` and `tasktraild.exe` (for example from a shared zip), put them next to `install.ps1` and run `.\install.cmd`. You can also point the installer at a folder that contains them:
@@ -112,6 +126,7 @@ If you have `tasktrail.exe` and `tasktraild.exe` (for example from a shared zip)
 
 | Option | Effect |
 |---|---|
+| `major`, `minor`, `patch` | The first argument: bump the version (see [Version numbers](#version-numbers)). `patch` is the same as none. |
 | `-InstallDir <path>` | Install somewhere other than `%LOCALAPPDATA%\Programs\tasktrail`. |
 | `-From <folder>` | Install the programs found in that folder. |
 | `-FromSource` | Build from source even when prebuilt programs are present. |
@@ -120,6 +135,7 @@ If you have `tasktrail.exe` and `tasktraild.exe` (for example from a shared zip)
 | `-Uninstall` | Remove TaskTrail (see below). |
 | `-DeleteData` | With `-Uninstall`, also delete your projects, cards and settings without asking. |
 | `-Yes` | Never ask. Data is kept unless `-DeleteData` is given. |
+| `-PrintVersion` | Print the version (after a bump, if one was asked for) and stop before building. |
 
 ### Updating
 
