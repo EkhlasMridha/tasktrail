@@ -1371,11 +1371,11 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-agents"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "tasktrail-client"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "interprocess",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1400,7 +1400,7 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "interprocess",
@@ -1424,7 +1424,7 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-proto"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-resolver"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-setup"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "tasktrail-core",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-tui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "tasktrail-vivaos"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "serde",
