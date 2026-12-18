@@ -164,7 +164,7 @@ impl Daemon {
         let events = self.events.clone();
         let project = project.to_string();
         tokio::task::spawn_blocking(move || {
-            let result = tracker::search(crate::resolve::claude_process(), &repo, &query, tracker_project.as_deref(), &model).map_err(|e| format!("{e:#}"));
+            let result = tracker::search(crate::slim::vivaos_claude(&repo), &repo, &query, tracker_project.as_deref(), &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::Found { client, project, query, result }));
         });
         Ok(())
@@ -182,7 +182,7 @@ impl Daemon {
         let events = self.events.clone();
         let project = project.to_string();
         tokio::task::spawn_blocking(move || {
-            let result = tracker::lookup(crate::resolve::claude_process(), &repo, &codes, tracker_project.as_deref(), &model).map_err(|e| format!("{e:#}"));
+            let result = tracker::lookup(crate::slim::vivaos_claude(&repo), &repo, &codes, tracker_project.as_deref(), &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::LookedUp { client, project, codes, result }));
         });
         Ok(())
@@ -211,7 +211,7 @@ impl Daemon {
             let run = run.to_vec();
             let (repo, model, viva, events, project) = (repo.clone(), model.clone(), viva.clone(), self.events.clone(), project.to_string());
             tokio::task::spawn_blocking(move || {
-                let results = match tracker::fetch_many(crate::resolve::claude_process(), &repo, &run, &model) {
+                let results = match tracker::fetch_many(crate::slim::vivaos_claude(&repo), &repo, &run, &model) {
                     Ok(r) => r.into_iter().map(|(item, r)| (item, r.map_err(|e| format!("{e:#}")))).collect(),
                     Err(e) => run.iter().map(|c| (c.clone(), Err(format!("{e:#}")))).collect::<Vec<_>>(),
                 };
@@ -261,7 +261,7 @@ impl Daemon {
         let events = self.events.clone();
         let project = project.to_string();
         tokio::task::spawn_blocking(move || {
-            let result = tracker::fetch(crate::resolve::claude_process(), &repo, &item, &model)
+            let result = tracker::fetch(crate::slim::vivaos_claude(&repo), &repo, &item, &model)
                 .map(|f| {
                     let mut notes = Vec::new();
                     if let Some(v) = &viva {
@@ -297,7 +297,7 @@ impl Daemon {
         let (project, card) = (project.to_string(), card.to_string());
         self.send(client, &DaemonMsg::Notice { text: format!("Creating {card} in VivaOS ({tracker_project})…") });
         tokio::task::spawn_blocking(move || {
-            let result = tracker::create(crate::resolve::claude_process(), &repo, &story, &model)
+            let result = tracker::create(crate::slim::vivaos_claude(&repo), &repo, &story, &model)
                 .map(|code| {
                     let mut notes = Vec::new();
                     if let Some(v) = &viva {
@@ -337,7 +337,7 @@ impl Daemon {
         let (project, card) = (project.to_string(), card.to_string());
         self.send(client, &DaemonMsg::Notice { text: format!("Logging {} on {} in VivaOS…", crate::watch::duration_text(u64::from(minutes) * 60), t.code) });
         tokio::task::spawn_blocking(move || {
-            let result = tracker::log_work(crate::resolve::claude_process(), &repo, &t.code, minutes, &note, &model).map_err(|e| format!("{e:#}"));
+            let result = tracker::log_work(crate::slim::vivaos_claude(&repo), &repo, &t.code, minutes, &note, &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::Logged { client, project, card, minutes, result }));
         });
         Ok(())
@@ -484,7 +484,7 @@ impl Daemon {
         let (project, card) = (project.to_string(), card.to_string());
         info!(project, card, code = t.code, status, "VivaOS status move");
         tokio::task::spawn_blocking(move || {
-            let result = tracker::set_status(crate::resolve::claude_process(), &repo, &t.code, &t.project, &status, fallback.as_deref(), &model).map_err(|e| format!("{e:#}"));
+            let result = tracker::set_status(crate::slim::vivaos_claude(&repo), &repo, &t.code, &t.project, &status, fallback.as_deref(), &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::StatusSet { project, card, code: t.code, why, result }));
         });
     }

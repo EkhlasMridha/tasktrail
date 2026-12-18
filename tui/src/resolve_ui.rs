@@ -278,7 +278,13 @@ fn draw_side(frame: &mut Frame, v: &ResolverView, pane: Pane, area: Rect, g: usi
                 };
                 let st = if current { st.bold() } else { st };
                 let mark = if current { "▶" } else { " " };
-                let by = if r.claude.notes.contains_key(&(r.file, *ci)) { " (Claude)" } else { "" };
+                let by = if r.claude.notes.contains_key(&(r.file, *ci)) {
+                    " (Claude)"
+                } else if r.spaces.contains(&(r.file, *ci)) {
+                    " (only spaces differ)"
+                } else {
+                    ""
+                };
                 Line::from(Span::styled(pad(&format!("{mark} Conflict {} · {state}{by} ", ci + 1), w), st))
             }
             RRow::Pair { ci, k, left: l, right: rr } => {

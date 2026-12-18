@@ -116,7 +116,18 @@ pub enum From {
     Edited,
 }
 
+/// Whether two sides differ only in trailing spaces and line endings (PLAN-30, 30.11).
+pub fn only_spaces(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len() && left.iter().zip(right).all(|(l, r)| l.trim_end() == r.trim_end())
+}
+
 impl CFile {
+    /// Whether conflict `ci` isn't a real one: its sides differ only in trailing spaces or
+    /// line endings. Never for a whole-file conflict.
+    pub fn only_spaces(&self, ci: usize) -> bool {
+        self.whole.is_none() && matches!(self.block(ci), Some(Seg::Conflict { left, right, .. }) if only_spaces(left, right))
+    }
+
     pub fn conflicts(&self) -> usize {
         self.segs.iter().filter(|s| matches!(s, Seg::Conflict { .. })).count()
     }
@@ -492,6 +503,29 @@ impl Session {
         self.files.iter().map(CFile::conflicts).sum()
     }
 
+    /// Picks LEFT for every open conflict whose sides differ only in trailing spaces or
+    /// line endings, as a choice the user can still change; nothing is written. The
+    /// (file, conflict) pairs picked.
+    pub fn pick_spaces(&mut self) -> Vec<(usize, usize)> {
+        let mut picked = Vec::new();
+        for (fi, f) in self.files.iter_mut().enumerate() {
+            for ci in 0..f.conflicts() {
+                if f.choice(ci) == Choice::None && f.only_spaces(ci) {
+                    if let Some(c) = f.conflict_mut(ci) {
+                        *c = Choice::Left;
+                        picked.push((fi, ci));
+                    }
+                }
+            }
+        }
+        picked
+    }
+
+    /// How many conflicts go to Claude: those that aren't only spaces and line endings.
+    pub fn for_claude(&self) -> usize {
+        self.files.iter().map(|f| (0..f.conflicts()).filter(|ci| !f.only_spaces(*ci)).count()).sum()
+    }
+
     /// Write every file with its choices and stage it. Nothing is committed.
     pub fn write_all(&self) -> Result<()> {
         if self.unresolved() > 0 {
@@ -525,6 +559,7 @@ impl Session {
     }
 
     /// The conflicts as text for Claude: each block's two sides and its current choice.
+    /// Blocks that differ only in spaces and line endings are left out (their numbers stay).
     pub fn describe(&self) -> String {
         let block = |lines: &[String]| {
             let mut t: Vec<&str> = lines.iter().take(DESCRIBE_LINES).map(String::as_str).collect();
@@ -537,6 +572,9 @@ impl Session {
         };
         let mut out = String::new();
         for f in &self.files {
+            if (0..f.conflicts()).all(|ci| f.only_spaces(ci)) {
+                continue;
+            }
             out.push_str(&format!("\n## {}\n", f.path));
             if let Some(w) = &f.whole {
                 let what = match (w.left_exists, w.right_exists) {
@@ -550,6 +588,9 @@ impl Session {
             for seg in &f.segs {
                 let Seg::Conflict { left, right, choice, .. } = seg else { continue };
                 ci += 1;
+                if f.only_spaces(ci - 1) {
+                    continue;
+                }
                 out.push_str(&format!(
                     "\n### conflict {ci} (current choice: {})\nLEFT ({}):\n{}\nRIGHT ({}):\n{}\n",
                     choice.name(),
@@ -740,6 +781,27 @@ mod tests {
         assert!(d.contains("## x.txt") && d.contains("### conflict 1 (current choice: custom)"), "{d}");
         assert!(d.contains("LEFT (main):\n````\nmine 1\nmine 2\n````") && d.contains("RIGHT (feat):\n````\ntheirs\n````"), "{d}");
         assert!(d.contains("Current custom text:\n````\nmine 1, fixed\n````"), "{d}");
+    }
+
+    #[test]
+    fn conflicts_of_spaces_only_are_picked_and_not_sent() {
+        let t = "a\n<<<<<<< HEAD\nx = 1;  \ny\r\n=======\nx = 1;\ny\n>>>>>>> t\nb\n<<<<<<< HEAD\nmine\n=======\ntheirs\n>>>>>>> t\n";
+        let spaces = "<<<<<<< HEAD\nz \n=======\nz\n>>>>>>> t\n";
+        let mut s = session(vec![parse("x.txt", t).unwrap(), parse("y.txt", spaces).unwrap()]);
+        assert!(s.files[0].only_spaces(0) && !s.files[0].only_spaces(1));
+        assert_eq!(s.for_claude(), 1);
+        let d = s.describe();
+        assert!(d.contains("### conflict 2") && !d.contains("### conflict 1") && !d.contains("y.txt"), "{d}");
+        assert_eq!(s.pick_spaces(), vec![(0, 0), (1, 0)]);
+        assert_eq!((s.files[0].choice(0), s.files[0].choice(1), s.files[1].choice(0)), (Choice::Left, Choice::None, Choice::Left));
+        assert_eq!(s.unresolved(), 1, "a suggestion only: the real conflict still waits");
+        assert!(s.pick_spaces().is_empty(), "picked once");
+        // When every block is only spaces, nothing is left for Claude.
+        let all = session(vec![parse("y.txt", spaces).unwrap()]);
+        assert_eq!(all.for_claude(), 0);
+        assert!(!all.describe().contains("###"));
+        // A different number of lines is a real conflict.
+        assert!(!only_spaces(&["a".into()], &["a".into(), "".into()]));
     }
 
     #[test]

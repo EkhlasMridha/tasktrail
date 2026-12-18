@@ -412,7 +412,7 @@ TaskTrail runs agents through the CLI of your choice:
 - **A card's provider** is set in the Run agent panel's **Provider** row (**← →**). Each card and role can use a different provider, so one task can run on Claude while another runs on opencode. Changing a card's provider starts a new session; the earlier one stays in the card's timeline.
 - **Installation status** is shown in the panel as ✓ or ✗ for each CLI. A provider that isn't installed can't be started, and the panel says how to install it.
 - **Codex** asks you once to trust the hooks TaskTrail adds. Run `tasktrail codex-hooks`, type `/hooks` and trust them. TaskTrail doesn't skip that step. Without them, a Codex agent's rules can't be checked, so TaskTrail stops it.
-- **Fetcher and resolver:** Fetching VivaOS cards and resolving merge conflicts always use Claude.
+- **Fetcher and resolver:** Fetching VivaOS cards and resolving merge conflicts always use Claude. These side runs are kept small: they start without the repo's `CLAUDE.md` and project settings, without slash commands and with a one-line system prompt. The VivaOS calls also load only the vivaos MCP server (its entry from Claude Code's own config, the repo's `.mcp.json` or the user's) and no built-in tools; the resolver loads no MCP servers and keeps its read-only tools. Each of these flags is used only when the installed Claude Code lists it in `claude --help` (read once per daemon start); without the vivaos entry, the VivaOS calls keep their MCP servers and settings.
 
 ### The task's time
 
@@ -452,7 +452,7 @@ Several cards can work on one branch in one worktree, for example a feature spli
   - **This task's commits only:** TaskTrail cherry-picks the card's own commits onto a helper branch and merges that. If the commits build on another card's commits (they come after them and change the same files), the dialog names that card.
   - **This task's commits and the cards it builds on:** picks those cards' commits too, and they move with it.
   - The same choice comes up for a branch with commits from outside TaskTrail.
-- **Conflicts:** **`R`** opens the built-in resolver. This includes conflicts while TaskTrail cherry-picks a card's commits; once they're resolved, it picks the rest and merges. Keys **1-4** keep a side, **v** chooses individual lines, **e** edits, **c** asks Claude, and **s** commits. Alternatively, **E** opens the merge in your editor, **C** commits it and **X** cancels it.
+- **Conflicts:** **`R`** opens the built-in resolver. This includes conflicts while TaskTrail cherry-picks a card's commits; once they're resolved, it picks the rest and merges. Keys **1-4** keep a side, **v** chooses individual lines, **e** edits, **c** asks Claude, and **s** commits. A conflict whose two sides differ only in trailing spaces or line endings is not a real one: the resolver picks LEFT for it when it opens (marked *only spaces differ*, and you can change it), and it isn't sent to Claude. When every conflict is like that, **c** starts no Claude run. Alternatively, **E** opens the merge in your editor, **C** commits it and **X** cancels it.
 - **Reopening:** moving a merged card back to Work in Progress recreates its worktree from the task branch.
 - **Checking where a task is:** **`F`** fetches, then checks which branches contain each task. In a destination column, **`f`** shows what that branch has that the next stage doesn't yet.
 - **Cleaning up:** **`D`** on a finished card removes its worktrees, local branches and port block.

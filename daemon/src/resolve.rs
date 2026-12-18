@@ -112,7 +112,7 @@ impl Daemon {
         self.resolve_runs.insert(key, ctl.clone());
         let events = self.events.clone();
         tokio::task::spawn_blocking(move || {
-            let result = claude::fix_conflicts(job, claude_process, &ctl).map_err(|e| format!("{e:#}"));
+            let result = claude::fix_conflicts(job, crate::slim::resolver_claude, &ctl).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Merge(MergeEvent::Fixes { client, project, card, branch, result }));
         });
         Ok(())

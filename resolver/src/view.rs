@@ -49,6 +49,8 @@ pub struct Resolver {
     pub line: usize,
     /// Picking single lines (true) or whole blocks (false).
     pub by_line: bool,
+    /// Conflicts pre-picked because their sides differ only in spaces or line endings.
+    pub spaces: std::collections::HashSet<(usize, usize)>,
 }
 
 impl std::fmt::Debug for Resolver {
@@ -74,6 +76,7 @@ impl Resolver {
             claude: ClaudeState::default(),
             line: 0,
             by_line: false,
+            spaces: Default::default(),
         };
         r.reveal();
         r
@@ -147,6 +150,18 @@ impl Resolver {
     /// Claude's note on the current conflict, if it resolved it.
     pub fn note(&self) -> Option<&str> {
         self.claude.notes.get(&(self.file, self.conflict)).map(String::as_str)
+    }
+
+    /// Picks LEFT for the conflicts that are only spaces or line endings (a suggestion the
+    /// user can change). How many.
+    pub fn pick_spaces(&mut self, hl: Option<&Highlighter>) -> usize {
+        let picked = self.session.pick_spaces();
+        let n = picked.len();
+        self.spaces.extend(picked);
+        if n > 0 {
+            self.rows = self.session.files.get(self.file).map(|f| f.rows(hl)).unwrap_or_default();
+        }
+        n
     }
 
     /// Put Claude's resolutions in place, as choices the user can still change.

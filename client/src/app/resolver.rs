@@ -195,6 +195,7 @@ impl App {
         let hl = Some(highlighter());
         let total = session.total();
         let mut r = Resolver::new(session, hl);
+        let spaces = r.pick_spaces(hl);
         if let Some((path, ci)) = saved.as_ref().and_then(|p| p.at.clone()) {
             r.go_to(&path, ci, hl);
         }
@@ -204,6 +205,10 @@ impl App {
             Some((n, k)) if k > 0 => format!("{n} earlier choice(s) restored; {k} conflict(s) changed since and need a new choice"),
             _ => format!("{total} conflict(s) merging into {branch}: 1–4 keep a side, v picks lines, e edits, c asks Claude, s commits"),
         });
+        if spaces > 0 {
+            let m = self.message.take().unwrap_or_default();
+            self.message = Some(format!("{m}. {spaces} differ only in spaces or line endings: LEFT is picked for them, which you can change"));
+        }
         let mut v = ResolverView { project, card, branch, r, popup: None, saved };
         v.fit(self.term_area.0, self.term_area.1);
         self.resolver = Some(Box::new(v));
@@ -269,6 +274,10 @@ impl App {
                 } else if save {
                     let instruction = Some(area.text()).filter(|t| !t.trim().is_empty());
                     v.popup = None;
+                    if v.r.session.for_claude() == 0 {
+                        self.message = Some("Every conflict differs only in spaces or line endings, so Claude isn't needed: LEFT is picked for each".into());
+                        return vec![];
+                    }
                     v.r.claude.running = Some(tasktrail_core::model::now());
                     let label = v.r.claude.model.clone().unwrap_or_else(|| "the default model".into());
                     self.message = Some(format!("Claude ({label}) is reading the conflicts… K stops it"));
@@ -615,6 +624,22 @@ mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Char('d')));
         assert!(matches!(sent(&effects)[..], [ClientMsg::SaveResolver { progress: None, .. }]), "{effects:?}");
         assert_eq!(app.screen, Screen::Card);
+    }
+
+    #[test]
+    fn conflicts_of_spaces_only_need_no_claude_run() {
+        let (mut app, card) = with_conflict();
+        let spaces = "a\n<<<<<<< HEAD\nkeep \r\n=======\nkeep\n>>>>>>> t\nb\n";
+        let s = ConflictSession { dir: "D:/m".into(), task: "feat".into(), into: "dev".into(), files: vec![parse("z.txt", spaces).unwrap()] };
+        app.on_daemon(DaemonMsg::ResolverOpened { project: "p".into(), card, branch: "dev".into(), session: s, saved: None });
+        let v = app.resolver.as_ref().unwrap();
+        assert_eq!((v.r.session.unresolved(), v.r.session.files[0].choice(0)), (0, Choice::Left), "picked as a suggestion");
+        assert!(app.message.as_deref().unwrap().contains("differ only in spaces"), "{:?}", app.message);
+        app.on_key(Key::plain(KeyCode::Char('c')));
+        let effects = app.on_key(Key::ctrl('s'));
+        assert!(sent(&effects).is_empty(), "no Claude run: {effects:?}");
+        assert!(app.message.as_deref().unwrap().contains("Claude isn't needed"));
+        assert!(app.resolver.as_ref().unwrap().r.claude.running.is_none());
     }
 
     #[test]

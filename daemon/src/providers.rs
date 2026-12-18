@@ -127,7 +127,7 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
 }
 
 /// The folder as the CLIs key it: forward slashes, no trailing slash.
-fn trust_key(dir: &Path) -> String {
+pub(crate) fn trust_key(dir: &Path) -> String {
     slashes(dir).trim_end_matches('/').to_string()
 }
 
@@ -139,7 +139,7 @@ fn codex_trust(dir: &Path) -> String {
 
 /// Claude Code's own config file: `.claude.json` in `CLAUDE_CONFIG_DIR` when that is set,
 /// else in the home folder.
-fn claude_config_file() -> Result<PathBuf> {
+pub(crate) fn claude_config_file() -> Result<PathBuf> {
     match std::env::var_os("CLAUDE_CONFIG_DIR") {
         Some(dir) if !dir.is_empty() => Ok(PathBuf::from(dir).join(".claude.json")),
         _ => {
