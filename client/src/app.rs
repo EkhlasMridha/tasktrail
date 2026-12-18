@@ -280,6 +280,8 @@ pub struct App {
     pub config: Option<ConfigView>,
     /// The agent CLIs installed here, once asked for (PLAN.md, section 19).
     pub providers: Option<Vec<tasktrail_proto::ProviderInfo>>,
+    /// The CLIs at their usage limit now (PLAN-30.md, 30.17b).
+    pub limits: Vec<tasktrail_proto::UsageLimit>,
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
     /// Quick start (`W`) waiting for the branches, with no dialog shown.
@@ -628,6 +630,14 @@ impl App {
             DaemonMsg::Queue { list } => self.queue = list,
             DaemonMsg::Providers { list } => self.providers = Some(list),
             msg @ DaemonMsg::Switched { .. } => self.on_switched(&msg),
+            DaemonMsg::Limits { list } => {
+                // A limit that is over: going back is offered on the same key (decision 19).
+                let over: Vec<tasktrail_proto::Provider> = self.limits.iter().map(|l| l.provider).filter(|p| !list.iter().any(|l| l.provider == *p)).collect();
+                if let Some(p) = over.first() {
+                    self.message = Some(format!("{} is available again: O on a card switched away goes back to it", p.name()));
+                }
+                self.limits = list;
+            }
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
             msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. } | DaemonMsg::LookupResults { .. }) => self.on_tracker_daemon(msg),
             DaemonMsg::FetchFailed { .. } => {}

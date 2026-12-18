@@ -370,6 +370,8 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
         AgentStatus::Queued => ("…", "queued", Style::default().fg(DIM)),
         AgentStatus::Starting => ("◌", "starting", Style::default().fg(Color::Yellow)),
         AgentStatus::Stalled => ("⚠", "no activity", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        // At its CLI's usage limit (PLAN-30.md, 30.17b).
+        AgentStatus::Limited { .. } => ("⏳", "at its limit", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
     };
     // The CLI, when it isn't Claude: cards on different providers tell apart at a glance.
     let who = match card.provider {

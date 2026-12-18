@@ -60,6 +60,10 @@ pub enum Event {
     CommitTurnDone { session: SessionId, clean: bool },
     /// A project's git refs changed on disk (not yet settled).
     GitRefs { project: tasktrail_proto::ProjectId },
+    /// A usage limit's reset time came (PLAN-30.md, 30.17b).
+    LimitReset { provider: tasktrail_core::model::Provider, at: u64 },
+    /// Some time after a reset: an agent that waited, if it hasn't carried on by itself.
+    LimitNudge { session: SessionId },
     /// The refs have been quiet for a moment: check the cards' branches.
     GitSettled { project: tasktrail_proto::ProjectId },
     /// Once a minute: is a project due for its background fetch?
@@ -121,6 +125,11 @@ impl Session {
     /// The terminal's width.
     pub(crate) fn cols(&self) -> u16 {
         self.parser.screen().size().1
+    }
+
+    /// What the terminal shows now, as text.
+    pub(crate) fn screen_text(&self) -> String {
+        self.parser.screen().contents()
     }
 
     /// The terminal's height.
@@ -190,6 +199,13 @@ pub struct Daemon {
     pub(crate) pending_switches: HashMap<SessionId, crate::switch::PendingSwitch>,
     /// Agents stopped for a switch: they start again on the new CLI once they have ended.
     pub(crate) switch_restarts: HashMap<SessionId, (u16, u16)>,
+    /// The CLIs at their usage limit (PLAN-30.md, 30.17b).
+    pub(crate) limits: HashMap<tasktrail_core::model::Provider, crate::limit::Limit>,
+    /// Commit & log runs waiting for Claude's limit to reset (decision 21).
+    pub(crate) waiting_commits: Vec<crate::limit::WaitingCommit>,
+    /// The screen each agent showed when its limit was found, so the same message isn't
+    /// taken for a new limit after the reset.
+    pub(crate) limit_screens: HashMap<SessionId, u64>,
     /// Text to type into a session once it is idle (a resumed agent takes no prompt).
     pub(crate) pending_input: HashMap<SessionId, crate::review::PendingInput>,
     /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends, with
@@ -239,6 +255,9 @@ impl Daemon {
             finished_starts: Default::default(),
             pending_switches: HashMap::new(),
             switch_restarts: HashMap::new(),
+            limits: HashMap::new(),
+            waiting_commits: Vec::new(),
+            limit_screens: HashMap::new(),
             pending_input: HashMap::new(),
             review_after_commit: HashMap::new(),
             after_remake: HashMap::new(),
@@ -369,6 +388,8 @@ impl Daemon {
             Event::GitTick => self.on_git_tick(),
             Event::Checked(done) => self.on_checked(done),
             Event::DeliverInput { session } => self.deliver_input(&session),
+            Event::LimitReset { provider, at } => self.on_limit_timer(provider, at),
+            Event::LimitNudge { session } => self.on_limit_nudge(&session),
             Event::IdleCheck { generation } => {
                 if generation == self.idle_generation && self.is_idle() {
                     info!("nothing running, exiting");
@@ -402,6 +423,11 @@ impl Daemon {
                 if kind == ClientKind::Ui {
                     // A front end is open: cancel a pending idle exit.
                     self.idle_generation += 1;
+                    // The CLIs at their usage limit, for its banner (PLAN-30.md, 30.17b).
+                    if !self.limits.is_empty() {
+                        let list = self.limits_list();
+                        self.send(client, &DaemonMsg::Limits { list });
+                    }
                 }
             }
             ClientMsg::ListSessions => {
@@ -704,6 +730,8 @@ impl Daemon {
                 notify_text = Some(message);
             }
             "PostToolUse" | "UserPromptSubmit" => s.info.status = AgentStatus::Working,
+            // A Stop after the usage limit isn't the end of the work (PLAN-30.md, 30.17b).
+            "Stop" if matches!(old, AgentStatus::Limited { .. }) => {}
             "Stop" => s.info.status = AgentStatus::Idle,
             // Codex picks its own session id: keep it to resume the session later.
             "SessionStart" => {
@@ -730,6 +758,11 @@ impl Daemon {
         if event == "PreToolUse" && blocked.is_none() {
             self.note_step(session, payload);
         }
+        // Working again after the usage limit: the limit is over (PLAN-30.md, 30.17b).
+        let was_limited = matches!(old, AgentStatus::Limited { .. });
+        if was_limited && matches!(event, "PreToolUse" | "UserPromptSubmit" | "PostToolUse") {
+            self.limit_lifted_for(session);
+        }
         if let Some(path) = payload["transcript_path"].as_str().filter(|p| !p.is_empty()) {
             self.note_transcript(session, path);
         }
@@ -741,9 +774,16 @@ impl Daemon {
         match event {
             "Stop" => {
                 self.write_context(session);
-                self.on_worker_turn(session, crate::agents::Turn::Finished);
+                // At the usage limit, the turn isn't finished: no checks, no Commit & log.
+                if !was_limited {
+                    self.on_worker_turn(session, crate::agents::Turn::Finished);
+                    self.switch_at_turn_end(session);
+                }
                 self.refresh_commits_of(session);
-                self.switch_at_turn_end(session);
+            }
+            "StopFailure" => {
+                self.write_context(session);
+                self.on_stop_failure(session, payload);
             }
             "UserPromptSubmit" => self.on_worker_turn(session, crate::agents::Turn::Started),
             _ => {}

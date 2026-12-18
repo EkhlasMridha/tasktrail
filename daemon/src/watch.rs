@@ -55,6 +55,8 @@ impl Daemon {
 
     pub(crate) fn on_watchdog(&mut self) {
         self.watch_ticks += 1;
+        // A usage limit on an agent's screen (PLAN-30.md, 30.17b), before it looks stuck.
+        self.check_limits_on_screen();
         let stalled: Vec<(SessionId, String)> = self
             .agent_links
             .keys()

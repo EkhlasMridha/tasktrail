@@ -90,6 +90,12 @@ export default {
         for await (const ev of ctx.event.subscribe({ signal: stop.signal })) {
           const data = ev.data || {}
           if (!mine(data.sessionID)) continue
+          // A usage or rate limit, as TaskTrail hears it from Claude Code (PLAN-30, 30.17b).
+          // The event's shape is to be checked on the user's machine.
+          if (ev.type === "session.execution.failed" || ev.type === "session.error") {
+            const text = JSON.stringify(data.error || data).slice(0, 2000)
+            if (/rate.?limit|usage.?limit|quota|\b429\b/i.test(text)) send({ hook_event_name: "StopFailure", error: "rate_limit", message: text })
+          }
           if (ENDED.has(ev.type)) send({ hook_event_name: "Stop" })
           else if (ASKS.has(ev.type)) send({ hook_event_name: "Notification", message: ev.type === "form.created" ? "has a question for you" : "needs your permission" })
         }

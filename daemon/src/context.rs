@@ -537,6 +537,7 @@ pub(crate) fn handover(meta: &CardMeta, role: AgentRole, sw: &tasktrail_core::mo
     let why = match sw.reason {
         tasktrail_core::model::SwitchReason::User => format!("the user switched it from {} to {}", sw.from.name(), sw.to.name()),
         tasktrail_core::model::SwitchReason::UsageLimit => format!("{} hit its usage limit, so it moved to {}", sw.from.name(), sw.to.name()),
+        tasktrail_core::model::SwitchReason::LimitReset => format!("{}'s usage limit was over, so it moved back from {}", sw.to.name(), sw.from.name()),
     };
     let mut out = format!("## Carrying on from {}\n\nYou carry on the {who}'s work on this card, which stopped because {why}. The work isn't done.", sw.from.name());
     let last = sw.last_session.and_then(|n| meta.session(n));

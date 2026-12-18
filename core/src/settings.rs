@@ -468,11 +468,31 @@ pub struct AgentLimits {
     /// The Worker's first start carries on the Planner's conversation (same provider), on
     /// the Worker's model, instead of a new one.
     pub worker_continues_planner: bool,
+    /// What happens when an agent's CLI hits its usage limit (PLAN-30.md, 30.17b,
+    /// decision 17): ask (a banner and `O`), switch to another CLI by itself, or wait.
+    pub at_limit: AtLimit,
+    /// After the reset, agents switched away at the limit go back by themselves, between
+    /// turns (decision 19; off: TaskTrail offers it).
+    pub back_after_reset: bool,
+}
+
+/// What TaskTrail does when an agent's CLI hits its usage limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AtLimit {
+    #[default]
+    Ask,
+    Switch,
+    Wait,
+}
+
+impl AtLimit {
+    pub const KEYS: [&'static str; 3] = ["ask", "switch", "wait"];
 }
 
 impl Default for AgentLimits {
     fn default() -> Self {
-        AgentLimits { max_workers: 3, resume_after_restart: true, worker_continues_planner: true }
+        AgentLimits { max_workers: 3, resume_after_restart: true, worker_continues_planner: true, at_limit: AtLimit::Ask, back_after_reset: false }
     }
 }
 

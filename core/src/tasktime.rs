@@ -194,7 +194,10 @@ pub fn waits_secs(waits: &[Wait], from: u64, to: u64) -> u64 {
 /// Why the card waits now, if it does: on the user (a ready plan, `waits`, a send-back
 /// brake) or on a free Worker slot.
 pub fn wait_reason(card: &CardMeta) -> Option<&'static str> {
-    if card.waits.is_some() || card.brake {
+    if card.agents.iter().any(|a| matches!(a.status, AgentStatus::Limited { .. })) {
+        // Waiting on the CLI's usage limit isn't worked time (PLAN-30.md, decision 20).
+        Some("the usage limit")
+    } else if card.waits.is_some() || card.brake {
         Some("you")
     } else if card.agents.iter().any(|a| a.status == AgentStatus::Queued) {
         Some("the queue")
@@ -633,6 +636,20 @@ mod tests {
         assert_eq!(editor_note(&c).as_deref(), Some("open in VS Code since Thu 1 Jan 00:00"));
         c.editor = None;
         assert_eq!(editor_line(&c, 1_200).as_deref(), Some("5 m focused"));
+    }
+
+
+    #[test]
+    fn the_usage_limit_is_a_wait() {
+        use crate::model::{AgentRecord, Provider};
+        let mut c = CardMeta { id: "TT-1".into(), started_at: Some(0), ..Default::default() };
+        c.agents.push(AgentRecord { role: AgentRole::Worker, provider: Provider::Claude, model: String::new(), session_id: String::new(), status: AgentStatus::Limited { provider: Provider::Claude, resets_at: None, resets: None }, started_at: 0 });
+        assert_eq!(wait_reason(&c), Some("the usage limit"));
+        track(&mut c, 100);
+        c.agents[0].status = AgentStatus::Working;
+        track(&mut c, 400);
+        assert_eq!(c.waits_log.last().map(|w| (w.why.as_str(), w.from, w.to)), Some(("the usage limit", 100, Some(400))));
+        assert_eq!(waits_secs(&c.waits_log, 0, 1000), 300, "left out of the task's time");
     }
 
 }

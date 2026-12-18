@@ -43,6 +43,51 @@ fn f_role(o: &SwitchOption) -> &'static str {
 }
 
 impl App {
+    /// The banner on the board while a CLI is at its usage limit (PLAN-30.md, 30.17b).
+    pub fn limit_banner(&self) -> Option<String> {
+        let l = self.limits.first()?;
+        let now = tasktrail_core::model::now();
+        let to = [Provider::Opencode, Provider::Codex, Provider::Claude]
+            .into_iter()
+            .find(|p| *p != l.provider && self.provider_info(*p).is_some_and(|i| i.problem.is_none()) && !self.limits.iter().any(|x| x.provider == *p));
+        let paused = match l.agents.len() {
+            0 => String::new(),
+            1 => ": 1 agent paused".into(),
+            n => format!(": {n} agents paused"),
+        };
+        let offer = match to {
+            Some(p) => format!(". O switches them to {}, or wait.", p.name()),
+            None => ". Wait for the reset.".into(),
+        };
+        Some(format!("{}{paused}{offer}", l.text(now)))
+    }
+
+    /// Starting an agent on a CLI at its usage limit: offer another CLI first, so it doesn't
+    /// start only to stop at once (PLAN-30.md, 30.17b). `None`: start as usual.
+    pub(super) fn offer_fallback(&mut self, card: &CardId, role: AgentRole, start: ClientMsg) -> Option<Vec<Effect>> {
+        let meta = self.model()?.cards.get(card)?;
+        let current = self.card_provider(meta, role);
+        let limit = self.limits.iter().find(|l| l.provider == current)?;
+        let text = limit.text(tasktrail_core::model::now());
+        let project = self.project_id()?;
+        let mut options: Vec<SwitchOption> = [Provider::Opencode, Provider::Codex, Provider::Claude]
+            .into_iter()
+            .filter(|p| *p != current && self.provider_info(*p).is_some_and(|i| i.problem.is_none()) && !self.limits.iter().any(|l| l.provider == *p))
+            .map(|p| SwitchOption {
+                label: format!("Start on {} · {} instead", p.name(), self.default_model(p, role).unwrap_or_else(|| "its default model".into())),
+                provider: p,
+                model: None,
+                role: Some(role),
+                all: false,
+                now: false,
+                later: vec![ClientMsg::SwitchAgent { project: project.clone(), card: card.clone(), role: Some(role), all: false, provider: p, model: None, now: false }, start.clone()],
+            })
+            .collect();
+        options.push(SwitchOption { label: format!("Start on {} anyway ({text})", current.name()), provider: current, model: None, role: Some(role), all: false, now: false, later: vec![start] });
+        self.dialog = Some(Dialog::Switch(Box::new(SwitchForm { card: card.clone(), role, options, index: 0 })));
+        Some(vec![])
+    }
+
     /// The Run agent panel changed a running agent's CLI: switch now, or only from its
     /// next start (PLAN-30.md, 30.17a).
     pub(super) fn ask_switch_now(&mut self, card: CardId, role: AgentRole, provider: Provider, model: Option<String>, later: Vec<ClientMsg>) {
@@ -68,13 +113,17 @@ impl App {
         let current = self.card_provider(meta, role);
         let runs = |p: Provider| self.provider_info(p).is_some_and(|i| i.problem.is_none());
         let mut order: Vec<Provider> = Vec::new();
-        // The CLI it switched from last comes first: going back.
+        let limited = |p: Provider| self.limits.iter().any(|l| l.provider == p);
+        // At a limit, opencode then Codex come first; by hand, the CLI it switched from
+        // last: going back (decision 18). A CLI at its own limit comes last.
+        let at_limit = limited(current);
         if let Some(sw) = meta.switches.get(&role) {
-            if sw.from != current {
+            if sw.from != current && !at_limit && !limited(sw.from) {
                 order.push(sw.from);
             }
         }
-        for p in [Provider::Claude, Provider::Opencode, Provider::Codex] {
+        let all = if at_limit { [Provider::Opencode, Provider::Codex, Provider::Claude] } else { [Provider::Claude, Provider::Opencode, Provider::Codex] };
+        for p in all.into_iter().filter(|p| !limited(*p)).chain(all.into_iter().filter(|p| limited(*p))) {
             if p != current && !order.contains(&p) {
                 order.push(p);
             }
@@ -100,6 +149,28 @@ impl App {
             let shown = model.clone().unwrap_or_else(|| "its default model".into());
             let lead = if Some(*p) == back { format!("Back to {}", p.name()) } else { p.name().to_string() };
             out.push(SwitchOption { label: format!("{lead} · {shown}, for the {}", role.name()), provider: *p, model, role: Some(role), all: false, now: false, later: vec![] });
+        }
+        // Every agent waiting at the limit, on any card (the banner's key).
+        let runs_free = |p: Provider| runs(p) && !limited(p);
+        let banner = self.limits.iter().find(|l| !l.agents.is_empty()).and_then(|l| {
+            let to = [Provider::Opencode, Provider::Codex, Provider::Claude].into_iter().find(|p| *p != l.provider && runs_free(*p))?;
+            Some((l, to))
+        });
+        if let Some((limit, first)) = banner {
+            let first = &first;
+            out.push(SwitchOption {
+                label: format!("{}, for the {} agent(s) at {}'s limit", first.name(), limit.agents.len(), limit.provider.name()),
+                provider: *first,
+                model: None,
+                role: None,
+                all: false,
+                now: false,
+                later: limit
+                    .agents
+                    .iter()
+                    .filter_map(|(c, r)| Some(ClientMsg::SwitchAgent { project: self.project_id()?, card: c.clone(), role: Some(*r), all: false, provider: *first, model: None, now: false }))
+                    .collect(),
+            });
         }
         if let Some(first) = order.first() {
             out.push(SwitchOption {
@@ -143,7 +214,13 @@ impl App {
                 self.dialog = None;
                 let Some(project) = self.project_id() else { return vec![] };
                 if !o.later.is_empty() {
-                    self.message = Some(format!("{card}: the {} uses {} from its next start", f_role(&o), o.provider.name()));
+                    let starts = o.later.iter().any(|m| matches!(m, ClientMsg::StartAgent { .. }));
+                    let switches = o.later.iter().filter(|m| matches!(m, ClientMsg::SwitchAgent { .. })).count();
+                    self.message = Some(match (starts, switches) {
+                        (true, _) => format!("Starting the {} on {}…", f_role(&o), o.provider.name()),
+                        (false, 0) => format!("{card}: the {} uses {} from its next start", f_role(&o), o.provider.name()),
+                        (false, n) => format!("Switching {n} agents to {}…", o.provider.name()),
+                    });
                     return o.later.into_iter().map(Effect::Send).collect();
                 }
                 self.message = Some(format!("Switching to {}…", o.provider.name()));
@@ -208,4 +285,51 @@ mod tests {
         assert_eq!(pending_to(Some("switches to Codex after this turn")), Some(Provider::Codex));
         assert_eq!(pending_to(Some("Editing a.rs")), None);
     }
+
+    fn limit(card: &str, n: usize) -> tasktrail_proto::UsageLimit {
+        tasktrail_proto::UsageLimit {
+            provider: Provider::Claude,
+            resets_at: Some(tasktrail_core::model::now() + 7200),
+            resets: None,
+            agents: (0..n).map(|i| (if i == 0 { card.to_string() } else { format!("TT-{}", 90 + i) }, AgentRole::Worker)).collect(),
+        }
+    }
+
+    #[test]
+    fn at_a_limit_the_banner_offers_opencode_for_every_paused_agent() {
+        let (mut app, _) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        providers(&mut app, false);
+        assert!(app.limit_banner().is_none());
+        app.on_daemon(DaemonMsg::Limits { list: vec![limit(&card, 3)] });
+        let banner = app.limit_banner().unwrap();
+        assert!(banner.starts_with("Claude limit · resets in 2h") && banner.contains("3 agents paused. O switches them to opencode, or wait."), "{banner}");
+        // On a card at the limit: opencode first, then Codex (decision 18), and every paused agent.
+        let opts = app.switch_options(&card, AgentRole::Planner);
+        assert!(opts[0].label.starts_with("opencode") && opts[1].label.starts_with("Codex"), "{opts:?}");
+        let every = opts.iter().find(|o| o.label.contains("3 agent(s) at Claude's limit")).expect("the banner's choice");
+        assert_eq!(every.later.len(), 3);
+        assert!(every.later.iter().all(|m| matches!(m, ClientMsg::SwitchAgent { provider: Provider::Opencode, .. })), "{:?}", every.later);
+        // The reset: going back is offered on the same key.
+        app.on_daemon(DaemonMsg::Limits { list: vec![] });
+        assert!(app.limit_banner().is_none());
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("Claude is available again")), "{:?}", app.message);
+    }
+
+    #[test]
+    fn starting_an_agent_on_a_cli_at_its_limit_offers_another_first() {
+        let (mut app, _) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        providers(&mut app, true);
+        app.on_daemon(DaemonMsg::Limits { list: vec![limit(&card, 1)] });
+        // c on a card no agent has worked on would start its Planner at once.
+        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Send(ClientMsg::StartAgent { .. }))), "{effects:?}");
+        let Some(Dialog::Switch(f)) = &app.dialog else { panic!("{:?}", app.dialog) };
+        assert!(f.options[0].label.starts_with("Start on opencode") && f.options.last().unwrap().label.starts_with("Start on Claude anyway"), "{:?}", f.options);
+        assert!(!f.options.iter().any(|o| o.provider == Provider::Codex), "Codex doesn't run here");
+        let out = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(&out[..], [Effect::Send(ClientMsg::SwitchAgent { provider: Provider::Opencode, .. }), Effect::Send(ClientMsg::StartAgent { .. })]), "{out:?}");
+    }
+
 }

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::tasktime::{self, SizeSet, TaskSize, TaskTime};
@@ -357,6 +357,9 @@ pub enum DaemonMsg {
     Notice { text: String },
     /// The agent CLIs, on ListProviders.
     Providers { list: Vec<ProviderInfo> },
+    /// The CLIs at their usage limit now (PLAN-30.md, 30.17b), sent to every window when it
+    /// changes and when one connects: the board's banner.
+    Limits { list: Vec<UsageLimit> },
     /// What a SwitchAgent did, one line per agent switched (PLAN-30.md, 30.17a).
     Switched { project: ProjectId, card: CardId, text: String },
     /// StartAgent couldn't start the Worker now: every slot is taken by a Worker that

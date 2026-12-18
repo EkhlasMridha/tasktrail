@@ -379,6 +379,11 @@ impl Daemon {
         // The app's address, as the card's agents have it (PLAN-29, 29.10).
         let urls = self.task_urls(project, card).map(|u| u.env()).unwrap_or_default();
         let id = if action.starts_with('/') {
+            // Claude's skill: while Claude is at its limit, it waits and runs at the reset
+            // (PLAN-30.md, 30.17b, decision 21).
+            if self.commit_waits_for_limit(project, card, why, time) {
+                bail!("Commit & log waits for Claude's usage limit: it runs at the reset, and the changes stay in the worktree");
+            }
             let model = commit.model.trim().to_string();
             if let Some(why) = tasktrail_core::settings::model_problem(&model) {
                 bail!("the Commit & log model: {why}");

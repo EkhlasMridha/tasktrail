@@ -46,6 +46,36 @@ fn slim() -> &'static Slim {
     })
 }
 
+static VERSION: OnceLock<Option<(u32, u32, u32)>> = OnceLock::new();
+
+/// The installed Claude Code's version (`claude --version`), once per daemon start.
+pub(crate) fn claude_version() -> Option<(u32, u32, u32)> {
+    *VERSION.get_or_init(|| {
+        let mut v = crate::resolve::claude_process();
+        v.arg("--version").stdin(Stdio::null()).env_remove("CLAUDECODE");
+        let text = tasktrail_core::proc::run_code(v, Duration::from_secs(20)).map(|(_, t)| t).unwrap_or_default();
+        let found = parse_version(&text);
+        info!(version = ?found, "Claude Code's version");
+        found
+    })
+}
+
+/// "2.1.353 (Claude Code)" → (2, 1, 353).
+pub(crate) fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let word = text.split_whitespace().find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()) && w.contains('.'))?;
+    let mut parts = word.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
+}
+
+/// The first version known here to have the `StopFailure` hook event (PLAN-30.md, 30.17b;
+/// 2.1.352 had it). An older one doesn't get it in its settings file, so it doesn't stop
+/// on an unknown event; the screen check still finds its limit.
+const STOP_FAILURE_SINCE: (u32, u32, u32) = (2, 1, 300);
+
+pub(crate) fn has_stop_failure(version: Option<(u32, u32, u32)>) -> bool {
+    version.is_some_and(|v| v >= STOP_FAILURE_SINCE)
+}
+
 /// Whether `help` lists `flag` as an option of its own.
 fn lists(help: &str, flag: &str) -> bool {
     help.split(|c: char| c.is_whitespace() || c == ',').any(|t| t == flag)

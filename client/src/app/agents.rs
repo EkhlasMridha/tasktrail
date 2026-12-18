@@ -580,6 +580,15 @@ impl App {
             out.extend(self.open_plan_work(f.card.clone()));
             return out;
         }
+        if run && !running {
+            // Its CLI is at its usage limit: another CLI first (PLAN-30.md, 30.17b).
+            let (cols, rows) = self.term_area;
+            let start = ClientMsg::StartAgent { project: project.clone(), card: f.card.clone(), role: f.role, cols, rows };
+            if let Some(effects) = self.offer_fallback(&f.card, f.role, start) {
+                out.extend(effects);
+                return out;
+            }
+        }
         if run {
             let (cols, rows) = self.term_area;
             self.focus = Some(f.card.clone());

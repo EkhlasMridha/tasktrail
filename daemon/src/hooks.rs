@@ -18,7 +18,8 @@ pub fn write_settings(session: &str, guarded: bool, auto: bool) -> Result<PathBu
     let dir = tasktrail_core::paths::daemon_dir().join("sessions").join(session);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("settings.json");
-    std::fs::write(&path, serde_json::to_vec_pretty(&settings(&hook_command(), guarded, auto))?)
+    let stop_failure = crate::slim::has_stop_failure(crate::slim::claude_version());
+    std::fs::write(&path, serde_json::to_vec_pretty(&settings(&hook_command(), guarded, auto, stop_failure))?)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
@@ -27,14 +28,17 @@ pub(crate) fn hook_command() -> String {
     tasktrail_core::agent_cli::hook_command()
 }
 
-fn settings(command: &str, guarded: bool, auto: bool) -> Value {
+/// `stop_failure`: the installed Claude Code has the `StopFailure` event (a turn that
+/// ended on an error, such as the usage limit; PLAN-30.md, 30.17b).
+fn settings(command: &str, guarded: bool, auto: bool, stop_failure: bool) -> Value {
     let mut hooks = serde_json::Map::new();
-    for event in EVENTS {
+    let events = EVENTS.iter().copied().chain(stop_failure.then_some("StopFailure"));
+    for event in events {
         let mut entry = json!({ "hooks": [{ "type": "command", "command": command, "timeout": 5 }] });
-        if matches!(*event, "PreToolUse" | "PostToolUse") {
+        if matches!(event, "PreToolUse" | "PostToolUse") {
             entry["matcher"] = json!("*");
         }
-        if guarded && *event == "PreToolUse" {
+        if guarded && event == "PreToolUse" {
             entry["hooks"][0]["timeout"] = json!(10);
             entry["hooks"][0]["onFailure"] = json!("block");
         }
@@ -72,7 +76,7 @@ mod tests {
 
     #[test]
     fn settings_cover_every_event() {
-        let s = settings("\"C:/x/tasktrail.exe\" hook", false, false);
+        let s = settings("\"C:/x/tasktrail.exe\" hook", false, false, false);
         for e in EVENTS {
             assert_eq!(s["hooks"][e][0]["hooks"][0]["command"], "\"C:/x/tasktrail.exe\" hook");
         }
@@ -80,11 +84,17 @@ mod tests {
         assert!(s["hooks"]["Stop"][0].get("matcher").is_none());
         assert!(s["hooks"]["PreToolUse"][0]["hooks"][0].get("onFailure").is_none());
         // Under rules, a check that fails stops the call.
-        let g = settings("x", true, true);
+        let g = settings("x", true, true, false);
         assert_eq!(g["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
         assert!(g["hooks"]["PostToolUse"][0]["hooks"][0].get("onFailure").is_none());
         assert_eq!(g["permissions"]["defaultMode"], "bypassPermissions");
-        assert!(settings("x", true, false).get("permissions").is_none());
+        assert!(settings("x", true, false, false).get("permissions").is_none());
+        // StopFailure only for a Claude Code that has it (PLAN-30.md, 30.17b).
+        assert!(s["hooks"].get("StopFailure").is_none());
+        assert_eq!(settings("x", false, false, true)["hooks"]["StopFailure"][0]["hooks"][0]["command"], "x");
+        assert!(crate::slim::has_stop_failure(crate::slim::parse_version("2.1.353 (Claude Code)")));
+        assert!(!crate::slim::has_stop_failure(crate::slim::parse_version("1.0.90 (Claude Code)")));
+        assert!(!crate::slim::has_stop_failure(None));
     }
 
     #[test]

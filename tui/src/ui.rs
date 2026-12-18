@@ -262,6 +262,16 @@ fn draw_board(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     if columns.is_empty() || area.width < 4 {
         return;
     }
+    // A CLI at its usage limit: one line above the columns (PLAN-30.md, 30.17b).
+    let area = match app.limit_banner() {
+        Some(text) if area.height > 4 => {
+            let [banner, rest] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+            let style = Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
+            frame.render_widget(Paragraph::new(format!(" ⏳ {}", clip(&text, banner.width.saturating_sub(4) as usize))).style(style), banner);
+            rest
+        }
+        _ => area,
+    };
     let widths: Vec<u16> = columns.iter().map(|c| if c.minimized { MINIMIZED_COLUMN } else { MIN_COLUMN }).collect();
     let focus = app.moving.as_ref().map(|m| m.target).unwrap_or(app.col).min(columns.len() - 1);
     let shown = visible_columns(&widths, focus, area.width);
@@ -978,6 +988,7 @@ fn agent_state(s: &AgentStatus) -> (&'static str, Color) {
         AgentStatus::Done | AgentStatus::Exited { code: 0 } => ("done", Color::Cyan),
         AgentStatus::Failed | AgentStatus::Exited { .. } => ("failed", Color::Red),
         AgentStatus::Interrupted => ("stopped", Color::Red),
+        AgentStatus::Limited { .. } => ("at its limit", Color::Yellow),
     }
 }
 

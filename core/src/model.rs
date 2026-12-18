@@ -362,6 +362,8 @@ pub enum SwitchReason {
     User,
     /// Its CLI hit a usage limit (30.17b).
     UsageLimit,
+    /// Back to its CLI after that CLI's usage limit reset (30.17b).
+    LimitReset,
 }
 
 impl SwitchReason {
@@ -370,6 +372,7 @@ impl SwitchReason {
         match self {
             SwitchReason::User => "you".to_string(),
             SwitchReason::UsageLimit => format!("{}'s usage limit", from.name()),
+            SwitchReason::LimitReset => "the usage limit reset".to_string(),
         }
     }
 }
@@ -1060,6 +1063,15 @@ pub enum AgentStatus {
     Failed,
     Interrupted,
     Exited { code: u32 },
+    /// Its CLI hit a usage limit (PLAN-30.md, 30.17b): it waits for the reset, or a switch.
+    /// `resets_at` when the reset time is known; `resets` as the CLI said it ("3pm").
+    Limited {
+        provider: Provider,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets_at: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resets: Option<String>,
+    },
 }
 
 impl AgentStatus {
@@ -1075,6 +1087,7 @@ impl AgentStatus {
             AgentStatus::Failed => "failed".into(),
             AgentStatus::Interrupted => "interrupted".into(),
             AgentStatus::Exited { code } => format!("exited ({code})"),
+            AgentStatus::Limited { provider, resets_at, resets } => limit_text(*provider, *resets_at, resets.as_deref(), now()),
         }
     }
 
@@ -1083,6 +1096,36 @@ impl AgentStatus {
     }
 }
 
+
+/// A CLI at its usage limit, as the daemon knows it (PLAN-30.md, 30.17b): for the board's
+/// banner, and for offering another CLI before an agent starts on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsageLimit {
+    pub provider: Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<String>,
+    /// The agents waiting on it now: (card, role).
+    #[serde(default)]
+    pub agents: Vec<(CardId, AgentRole)>,
+}
+
+impl UsageLimit {
+    pub fn text(&self, now: u64) -> String {
+        limit_text(self.provider, self.resets_at, self.resets.as_deref(), now)
+    }
+}
+
+/// "Claude limit · resets in 2h 10m", "Claude limit · resets 3pm", "Claude limit".
+pub fn limit_text(provider: Provider, resets_at: Option<u64>, resets: Option<&str>, now: u64) -> String {
+    match (resets_at, resets) {
+        (Some(at), _) if at > now => format!("{} limit · resets in {}", provider.name(), duration_text(at - now)),
+        (Some(_), _) => format!("{} limit · resetting now", provider.name()),
+        (None, Some(r)) => format!("{} limit · resets {r}", provider.name()),
+        (None, None) => format!("{} limit", provider.name()),
+    }
+}
 
 /// A task's branch and worktree, with its environment and port.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1275,6 +1275,7 @@ fn status_label(s: &AgentStatus) -> String {
         AgentStatus::Failed => "failed".into(),
         AgentStatus::Interrupted => "interrupted".into(),
         AgentStatus::Exited { code } => format!("exited ({code})"),
+        limited @ AgentStatus::Limited { .. } => limited.label(),
     }
 }
 

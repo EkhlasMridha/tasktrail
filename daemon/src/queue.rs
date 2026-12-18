@@ -221,6 +221,19 @@ impl Daemon {
                 skipped.push((project, card));
                 continue;
             }
+            // Its CLI is at its usage limit: it waits for the user's answer (switch, or wait
+            // for the reset), and starts at the reset (PLAN-30.md, 30.17b).
+            let role = self.queue.iter().find(|w| w.project == project && w.card == card).map(|w| w.role);
+            let provider = role.and_then(|r| {
+                let c = self.projects.get(&project)?.state.cards.get(&card)?;
+                Some(c.providers.get(&r).copied().unwrap_or(self.store.global_settings().provider))
+            });
+            if let Some(limit) = provider.and_then(|p| self.limits.get(&p).map(|l| (p, l.resets_at, l.resets.clone()))) {
+                let text = tasktrail_core::model::limit_text(limit.0, limit.1, limit.2.as_deref(), tasktrail_core::model::now());
+                self.set_waits(&project, &card, Some(format!("waits: {text} (O switches it)")));
+                skipped.push((project, card));
+                continue;
+            }
             if let Some(block) = self.worktree_block(&project, &card) {
                 if let Some(id) = self.idle_holder(&block) {
                     self.close_holder(&id, &card);
