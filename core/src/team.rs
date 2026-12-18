@@ -33,8 +33,8 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
     format!(
         "{finished} \
          If you need the user instead (a question, or something blocks you), run `{exe} agent stay --reason \"<why>\"`, then end your turn.\n\
-         Record where you are as you go: after each step, run `{exe} agent state \"<what is done, what you are doing now, what comes next>\"`. \
-         If TaskTrail has to start you again (after a crash or a restart), it gives you this back so you can carry on.\n\
+         When you finish a large part of the work, you can record where you are with `{exe} agent state \"<what is done, what you are doing now, what comes next>\"`; \
+         TaskTrail also keeps a note of your last steps. If TaskTrail has to start you again (after a crash or a restart), it gives you both back so you can carry on.\n\
          To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`."
     )
 }
@@ -157,6 +157,9 @@ pub fn session_line(s: &SessionRecord, card_dir: &Path) -> String {
     if !s.moves.is_empty() {
         parts.push(format!("moved to {}", s.moves.join(", ")));
     }
+    if let Some(u) = s.usage.filter(|u| !u.is_empty()) {
+        parts.push(u.text());
+    }
     let log = card_dir.join("sessions").join(s.log_name());
     if log.is_file() {
         parts.push(format!("log {}", log.display()));
@@ -221,6 +224,7 @@ mod tests {
             blocked: 2,
             moves: vec![],
             transcript: None,
+            usage: Some(crate::transcript::TokenUsage { input: 40_000, output: 3_000, cache_read: 1_200_000, cache_write: 600 }),
         });
         card.commits.push(CommitRecord { hash: "0123456789abcdef".into(), subject: "#TT-1: first".into(), at: now(), gone: false });
         card.commits.push(CommitRecord { hash: "fedcba9876543210".into(), subject: "#TT-1: amended away".into(), at: now(), gone: true });
@@ -230,7 +234,7 @@ mod tests {
         assert!(text.contains("Worker · board Work in Progress"), "{text}");
         assert!(text.contains("Reviewer · board"), "{text}");
         assert!(text.contains("#1 2025-12-14"), "{text}");
-        assert!(text.contains("Claude opus · done · 2 step(s) stopped by rules"), "{text}");
+        assert!(text.contains("Claude opus · done · 2 step(s) stopped by rules · 41k in · 3k out · 1.2M cached"), "{text}");
         assert!(text.contains("0123456789 #TT-1: first"), "{text}");
         assert!(text.contains("1 earlier commit(s) are no longer on the branch"), "{text}");
         assert!(text.contains("plan only"), "the Planner's rules are named: {text}");

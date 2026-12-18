@@ -454,6 +454,7 @@ impl Daemon {
             self.edit_card(&link.project, &link.card, |c| {
                 c.review_rounds += 1;
                 c.sent_back_head = head.clone();
+                c.reviewed_head = head.clone();
                 round = c.review_rounds;
                 max = crate::sendback::round_cap(setting, c);
                 code = c.code().to_string();

@@ -547,7 +547,7 @@ impl Daemon {
                     let kind = if f.kind.eq_ignore_ascii_case("issue") { TaskKind::Issue } else { TaskKind::Task };
                     // VivaOS's id, as it answered (else as it was asked for): the card's own.
                     let vid = Some(f.id.trim().to_string()).filter(|i| !i.is_empty()).or_else(|| Some(id.trim().to_string()).filter(|i| !i.is_empty()));
-                    let t = Tracker { adapter: ADAPTER.into(), code: f.code.clone(), project: f.project.clone(), kind, id: vid.clone() };
+                    let t = Tracker { adapter: ADAPTER.into(), code: f.code.clone(), project: f.project.clone(), kind, id: vid.clone(), fetched_at: Some(now()) };
                     let vid = vid.map(|i| format!(", VivaOS id {i}")).unwrap_or_default();
                     let what = format!("from VivaOS: {} {} in {} ({}{vid})", kind.label(), f.code, f.project, f.status);
                     self.add_card(&project, &f.code, &f.title, &f.story, Some(t), &what)?;
@@ -563,7 +563,7 @@ impl Daemon {
             }
             TrackerEvent::Made { client, project, card, tracker_project, result } => {
                 let r = result.map_err(anyhow::Error::msg).and_then(|(code, notes)| {
-                    self.set_tracker(&project, &card, Tracker { adapter: ADAPTER.into(), code, project: tracker_project, kind: TaskKind::Task, id: None })?;
+                    self.set_tracker(&project, &card, Tracker { adapter: ADAPTER.into(), code, project: tracker_project, kind: TaskKind::Task, id: None, fetched_at: None })?;
                     Ok(notes)
                 });
                 (Some(client), r)

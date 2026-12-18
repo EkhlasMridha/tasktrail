@@ -41,14 +41,91 @@ fn slashes(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
+/// Lock files that are left out of the diffs the agents are given (PLAN-30.md, 30.5).
+pub(crate) const LOCK_FILES: [&str; 11] = [
+    "Cargo.lock",
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "bun.lockb",
+    "poetry.lock",
+    "uv.lock",
+    "Gemfile.lock",
+    "composer.lock",
+    "go.sum",
+    "Pipfile.lock",
+];
+
+/// What TaskTrail already knows about the work when an agent looks at it (PLAN-30.md,
+/// 30.3 and 30.5), worked out when its prompt is made.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ReviewFacts {
+    /// The check command that passed on exactly this code, when it did.
+    pub(crate) checked: Option<String>,
+    /// Lock files the task's change touched (paths as git gives them).
+    pub(crate) locks: Vec<String>,
+    /// The head the Reviewer last sent back: its next round looks at the commits after it.
+    pub(crate) since: Option<String>,
+}
+
+impl ReviewFacts {
+    /// Works the facts out from the worktree (a few quick git calls).
+    pub(crate) fn of(card: &CardMeta, ws: &Workspace, base: &str, command: Option<&str>) -> ReviewFacts {
+        let tree = Path::new(&ws.worktree);
+        let checked = match (&card.checks, command.map(str::trim).filter(|c| !c.is_empty())) {
+            (Some(c), Some(cmd)) if c.state == CheckState::Passed && c.fingerprint.is_some() && crate::checks::fingerprint(tree, base) == c.fingerprint => Some(cmd.replace("{base}", base)),
+            _ => None,
+        };
+        let names = tasktrail_core::proc::git(tree, &["diff", "--name-only", &format!("{base}...HEAD")]).unwrap_or_default();
+        ReviewFacts { checked, locks: lock_files(&names), since: card.reviewed_head.clone() }
+    }
+
+    /// The diff command for the task's change, lock files left out.
+    pub(crate) fn diff(&self, range: &str) -> String {
+        if self.locks.is_empty() {
+            return format!("git diff {range}");
+        }
+        let skip: Vec<String> = self.locks.iter().map(|l| format!("':(exclude){l}'")).collect();
+        format!("git diff {range} -- . {}", skip.join(" "))
+    }
+
+    /// The line that says which lock files were left out, and how to see them.
+    pub(crate) fn locks_line(&self, range: &str) -> String {
+        if self.locks.is_empty() {
+            return String::new();
+        }
+        format!(" Lock files changed too ({0}): `git diff {range} -- {0}` shows them.", self.locks.join(" "))
+    }
+
+    /// What the agent is told about the checks that already ran on this code.
+    fn checked_line(&self) -> Option<String> {
+        self.checked.as_ref().map(|cmd| {
+            format!(" TaskTrail ran `{cmd}` on exactly this code and it passed (output in checks.log). Don't run that command again; run other tests if your review needs them.")
+        })
+    }
+}
+
+/// The lock files among `git diff --name-only`'s paths.
+pub(crate) fn lock_files(names: &str) -> Vec<String> {
+    names
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .filter(|l| LOCK_FILES.contains(&l.rsplit('/').next().unwrap_or(l)))
+        .map(str::to_string)
+        .collect()
+}
+
 /// What the Reviewer is told at the start of its session.
 /// `shared`: the other cards on the same branch (PLAN.md, 23.6), whose commits aren't
 /// this review's.
-pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], own: Option<&str>) -> String {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], own: Option<&str>, facts: &ReviewFacts) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
+    let range = format!("{base}...HEAD");
     let changes = if shared.is_empty() {
         let own = if commits.is_empty() { String::new() } else { format!(" Its own commits: {}.", commits.join(", ")) };
-        format!(" Its changes: `git log --oneline {base}..HEAD` and `git diff {base}...HEAD`.{own}")
+        format!(" Its changes: `git log --oneline {base}..HEAD` and `{}`.{own}{}", facts.diff(&range), facts.locks_line(&range))
     } else if commits.is_empty() {
         format!(" {} share this branch, and this task has no commits of its own yet: say so in your review.", shared.join(", "))
     } else {
@@ -58,11 +135,15 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
             commits.join(", ")
         )
     };
-    let checks = match &card.checks {
+    let mut checks = match &card.checks {
         Some(c) if c.state == CheckState::Passed => format!(" TaskTrail's checks passed after the Worker's turn ({} files, +{} −{}).", c.files, c.added, c.removed),
         Some(c) if c.state == CheckState::None => " No check command is set for this project, so nothing has been run yet.".to_string(),
         _ => String::new(),
     };
+    let checked = facts.checked_line();
+    if let Some(line) = &checked {
+        checks.push_str(line);
+    }
     if let Some(own) = own {
         return format!(
             "You are the Reviewer for task {id} \"{title}\". The Worker's work is in this worktree (branch {branch}); the plan \
@@ -79,8 +160,7 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
     }
     format!(
         "You are the Reviewer for task {id} \"{title}\". Review the Worker's work in this worktree (branch {branch}) against \
-         the plan in {plan} and the story in {story}.{tracker}{changes}{checks} Run the project's tests and checks, and follow the review steps in your job, \
-         if it has any. Don't change code. Write your review as Markdown to {review}, replacing the whole file: first a line \
+         the plan in {plan} and the story in {story}.{tracker}{changes}{checks} {run}Don't change code. Write your review as Markdown to {review}, replacing the whole file: first a line \
          `Verdict: approve` or `Verdict: changes needed`, then what you checked, and for changes, each problem with where it \
          is and what to do.",
         id = card.code(),
@@ -89,16 +169,22 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
         plan = slashes(&dir.join("plan.md")),
         story = slashes(&dir.join("story.md")),
         review = slashes(&dir.join("review.md")),
+        run = if checked.is_some() {
+            "Follow the review steps in your job, if it has any. "
+        } else {
+            "Run the project's tests and checks, and follow the review steps in your job, if it has any. "
+        },
     )
 }
 
 /// What one of the user's own agents is told at the start of its session (PLAN.md, 23.7
 /// phase 6): where the work is; its job (from the rules, added after this) says what to do.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String]) -> String {
+pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], facts: &ReviewFacts) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
+    let range = format!("{base}...HEAD");
     let changes = if shared.is_empty() {
-        format!(" The task's changes: `git log --oneline {base}..HEAD` and `git diff {base}...HEAD`.")
+        format!(" The task's changes: `git log --oneline {base}..HEAD` and `{}`.{}", facts.diff(&range), facts.locks_line(&range))
     } else if commits.is_empty() {
         format!(" {} share this branch, and this task has no commits of its own yet.", shared.join(", "))
     } else {
@@ -115,16 +201,34 @@ pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Worksp
     )
 }
 
+/// "Its new commits: `git log --oneline <head>..HEAD` and `git diff <head>..HEAD`.",
+/// when the head the agent last looked at is known.
+fn new_commits(facts: &ReviewFacts) -> String {
+    match &facts.since {
+        Some(h) => {
+            let head: String = h.chars().take(12).collect();
+            let range = format!("{head}..HEAD");
+            format!(" Its new commits: `git log --oneline {range}` and `{}`.{}", facts.diff(&range), facts.locks_line(&range))
+        }
+        None => String::new(),
+    }
+}
+
 /// One of the user's agents gets the card again after the Worker changed it (one line).
-pub(crate) fn again_prompt(round: u32) -> String {
-    format!("The Worker has changed the work since your last look (round {round}). Look at its new commits and do your job again.")
+pub(crate) fn again_prompt(round: u32, facts: &ReviewFacts) -> String {
+    format!("The Worker has changed the work since your last look (round {round}).{} Look at its new commits and do your job again.", new_commits(facts))
 }
 
 /// The Reviewer's next round, typed into its session (one line).
-pub(crate) fn next_round_prompt(dir: &Path, round: u32) -> String {
+pub(crate) fn next_round_prompt(dir: &Path, round: u32, facts: &ReviewFacts) -> String {
+    let (tests, checked) = match facts.checked_line() {
+        Some(line) => (String::new(), line),
+        None => (" run the tests again,".to_string(), String::new()),
+    };
     format!(
-        "The Worker has worked on your findings (review round {round}). Review its new commits, run the tests again, \
+        "The Worker has worked on your findings (review round {round}).{}{checked} Review its new commits,{tests} \
          rewrite {}, then approve the card or send it back.",
+        new_commits(facts),
         slashes(&dir.join("review.md"))
     )
 }
@@ -158,9 +262,13 @@ impl Daemon {
             return;
         }
         // An agent that ran before on this card gets the next round; a new one, its prompt.
-        let followup = (meta.review_rounds > 0 || meta.agent(role).is_some()).then(|| match role {
-            AgentRole::Reviewer => next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1),
-            _ => again_prompt(meta.review_rounds + 1),
+        let followup = (meta.review_rounds > 0 || meta.agent(role).is_some()).then(|| {
+            let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
+            let facts = meta.workspace.as_ref().map(|ws| ReviewFacts::of(&meta, ws, &crate::checks::base_of(ws), command.as_deref())).unwrap_or_default();
+            match role {
+                AgentRole::Reviewer => next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1, &facts),
+                _ => again_prompt(meta.review_rounds + 1, &facts),
+            }
         });
         info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
         self.arrived_with(project, card, &meta.home_board.clone(), followup);
@@ -349,8 +457,38 @@ mod tests {
         let dir = Path::new("C:\\data\\cards\\TT-1");
         let w = findings_prompt("Reviewer", "TT-1", dir, 2, 3, "tasktrail");
         assert!(!w.contains('\n') && w.contains("C:/data/cards/TT-1/findings.md") && w.contains("round 2 of 3") && w.contains("tasktrail agent done"), "{w}");
-        let r = next_round_prompt(dir, 2);
+        let r = next_round_prompt(dir, 2, &ReviewFacts::default());
         assert!(!r.contains('\n') && r.contains("C:/data/cards/TT-1/review.md") && r.contains("round 2"), "{r}");
+        assert!(r.contains("run the tests again"), "{r}");
+    }
+
+    #[test]
+    fn lock_files_stay_out_of_the_diffs() {
+        let names = "src/main.rs\nCargo.lock\nweb/package-lock.json\nlocks/Cargo.lock.md\n";
+        let locks = lock_files(names);
+        assert_eq!(locks, vec!["Cargo.lock".to_string(), "web/package-lock.json".to_string()]);
+        let facts = ReviewFacts { locks, ..Default::default() };
+        assert_eq!(facts.diff("main...HEAD"), "git diff main...HEAD -- . ':(exclude)Cargo.lock' ':(exclude)web/package-lock.json'");
+        assert!(facts.locks_line("main...HEAD").contains("Lock files changed too (Cargo.lock web/package-lock.json): `git diff main...HEAD -- Cargo.lock web/package-lock.json`"));
+        // No lock file: the diff is as it was.
+        let none = ReviewFacts::default();
+        assert_eq!(none.diff("main...HEAD"), "git diff main...HEAD");
+        assert_eq!(none.locks_line("main...HEAD"), "");
+        assert!(lock_files("src/a.rs\n").is_empty());
+    }
+
+    #[test]
+    fn a_second_round_gets_the_range_and_the_checks_that_ran() {
+        let dir = Path::new("/data/cards/TT-1");
+        let facts = ReviewFacts { since: Some("0123456789abcdef".into()), checked: Some("cargo test".into()), locks: vec![] };
+        let r = next_round_prompt(dir, 2, &facts);
+        assert!(r.contains("Its new commits: `git log --oneline 0123456789ab..HEAD` and `git diff 0123456789ab..HEAD`."), "{r}");
+        assert!(r.contains("TaskTrail ran `cargo test` on exactly this code and it passed"), "{r}");
+        assert!(!r.contains("run the tests again"), "{r}");
+        assert!(!r.contains('\n'));
+        let a = again_prompt(3, &facts);
+        assert!(a.contains("0123456789ab..HEAD") && !a.contains('\n'), "{a}");
+        assert_eq!(again_prompt(3, &ReviewFacts::default()), "The Worker has changed the work since your last look (round 3). Look at its new commits and do your job again.");
     }
 
     #[test]

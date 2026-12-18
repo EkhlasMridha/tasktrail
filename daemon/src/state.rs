@@ -54,6 +54,8 @@ pub enum Event {
     Providers(Vec<tasktrail_proto::ProviderInfo>),
     /// A card's commits, read off the event loop (PLAN.md, 23.5).
     CardCommits { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, found: Result<Vec<tasktrail_core::model::CommitRecord>, String> },
+    /// The tokens a session spent, read from its transcript after it ended (PLAN-30.md, 30.10).
+    SessionUsage { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, n: u32, usage: tasktrail_core::transcript::TokenUsage },
     /// A Commit & log run finished its turn: whether its worktree has nothing left to commit.
     CommitTurnDone { session: SessionId, clean: bool },
     /// A project's git refs changed on disk (not yet settled).
@@ -132,6 +134,8 @@ pub struct Daemon {
     pub(crate) busy: HashSet<String>,
     /// Sessions that are card agents.
     pub(crate) agent_links: HashMap<SessionId, crate::agents::AgentLink>,
+    /// The daemon's own progress note per agent session (PLAN-30, 30.2).
+    pub(crate) auto_notes: HashMap<SessionId, crate::restart::AutoNote>,
     /// Cards whose Planner is about to start as a re-plan (`project`, `card`): it may run
     /// past Planning, once.
     pub(crate) replans: HashSet<(String, String)>,
@@ -196,6 +200,7 @@ impl Daemon {
             store: tasktrail_core::store::Store::open_default(),
             busy: HashSet::new(),
             agent_links: HashMap::new(),
+            auto_notes: HashMap::new(),
             replans: HashSet::new(),
             plans_seen: HashMap::new(),
             stopped_agents: HashSet::new(),
@@ -336,6 +341,7 @@ impl Daemon {
             Event::BoardMoved(done) => self.on_board_event_done(done),
             Event::Providers(list) => self.on_providers(list),
             Event::CardCommits { project, card, found } => self.on_card_commits(project, card, found),
+            Event::SessionUsage { project, card, n, usage } => self.on_session_usage(&project, &card, n, usage),
             Event::CommitTurnDone { session, clean } => self.on_commit_turn_done(&session, clean),
             Event::Send { client, msg } => self.send(client, &msg),
             Event::Watchdog => self.on_watchdog(),
@@ -696,6 +702,9 @@ impl Daemon {
             if let Some(id) = payload["session_id"].as_str().filter(|i| !i.is_empty()) {
                 self.note_run_session_id(session, id);
             }
+        }
+        if event == "PreToolUse" && blocked.is_none() {
+            self.note_step(session, payload);
         }
         if let Some(path) = payload["transcript_path"].as_str().filter(|p| !p.is_empty()) {
             self.note_transcript(session, path);

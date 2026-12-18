@@ -293,6 +293,10 @@ pub struct CardMeta {
     /// with the same HEAD and a clean worktree changed nothing (PLAN-29, 29.9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_back_head: Option<String>,
+    /// The same HEAD, kept after the Worker's "done": the Reviewer's next round is told
+    /// to look at the commits after it (PLAN-30.md, 30.5). Cleared with the rounds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewed_head: Option<String>,
     /// When the task started: the Planner's first run, else its first agent's (PLAN-29,
     /// 29.8). Set once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -379,6 +383,9 @@ pub struct SessionRecord {
     /// The CLI's own transcript file, when its hooks tell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// The tokens it spent, read from its transcript when it ended (PLAN-30.md, 30.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::transcript::TokenUsage>,
 }
 
 impl SessionRecord {
@@ -555,6 +562,10 @@ pub struct Checks {
     /// The failure's last lines (the whole output is in the card's `checks.log`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub summary: String,
+    /// When they passed: a fingerprint of the code they ran on, so the Reviewer isn't
+    /// told to run them again on the same code (PLAN-30.md, 30.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -612,6 +623,10 @@ pub struct Tracker {
     /// projects, where the code is not (two projects can both have an ST-0050).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// When its description and comments were read into the story (the import), so a
+    /// later agent knows how old they are (PLAN-30.md, 30.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetched_at: Option<u64>,
 }
 
 impl Tracker {

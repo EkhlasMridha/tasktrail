@@ -150,6 +150,7 @@ mod tests {
             blocked: 0,
             moves: vec![],
             transcript: None,
+            usage: None,
         }
     }
 

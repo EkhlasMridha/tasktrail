@@ -13,6 +13,7 @@ pub mod repo;
 pub mod rules;
 pub mod tasktime;
 pub mod team;
+pub mod transcript;
 pub mod urls;
 pub mod settings;
 pub mod store;

@@ -598,7 +598,7 @@ mod tests {
         assert_eq!(get("Total"), "5 h 00 m");
         assert!(lines.iter().all(|(k, _)| *k != "Waits"), "no waits, no line");
         let mut cards = std::collections::HashMap::new();
-        let orig = CardMeta { id: "TT-1".into(), tracker: Some(crate::model::Tracker { adapter: "vivaos".into(), code: "TK-1".into(), project: "x".into(), kind: Default::default(), id: None }), ..Default::default() };
+        let orig = CardMeta { id: "TT-1".into(), tracker: Some(crate::model::Tracker { adapter: "vivaos".into(), code: "TK-1".into(), project: "x".into(), kind: Default::default(), id: None, fetched_at: None }), ..Default::default() };
         let clone = CardMeta { id: "TT-2".into(), cloned_from: Some("TT-1".into()), ..Default::default() };
         let twice = CardMeta { id: "TT-3".into(), cloned_from: Some("TT-2".into()), ..Default::default() };
         for c in [&orig, &clone, &twice] {

@@ -574,7 +574,7 @@ mod tests {
     fn each_tracker_card_has_an_id_of_its_own() {
         use crate::model::Tracker;
         let mut p = project();
-        let t = |project: &str, id: Option<&str>| Tracker { adapter: "vivaos".into(), code: "ST-0050".into(), project: project.into(), kind: Default::default(), id: id.map(str::to_string) };
+        let t = |project: &str, id: Option<&str>| Tracker { adapter: "vivaos".into(), code: "ST-0050".into(), project: project.into(), kind: Default::default(), id: id.map(str::to_string), fetched_at: None };
         let a = p.import_card("Stock", 0, t("Financfy", Some("11"))).unwrap();
         // The same code in another project: another card, with an id of its own.
         let b = p.import_card("Stock export", 0, t("Garments", Some("22"))).unwrap();
@@ -624,7 +624,7 @@ mod tests {
         o.prompt_ready = true;
         o.models.insert(crate::model::AgentRole::Worker, "opus".into());
         o.review_rounds = 2;
-        o.tracker = Some(crate::model::Tracker { adapter: "vivaos".into(), code: "ST-1".into(), project: "p".into(), kind: Default::default(), id: None });
+        o.tracker = Some(crate::model::Tracker { adapter: "vivaos".into(), code: "ST-1".into(), project: "p".into(), kind: Default::default(), id: None, fetched_at: None });
         let c = p.clone_card(&a.id, 5).unwrap();
         assert_ne!(c.id, a.id);
         assert_eq!((c.title.as_str(), c.cloned_from.as_deref(), c.stage), ("Invoice export", Some(a.id.as_str()), crate::model::CardStage::Planning));

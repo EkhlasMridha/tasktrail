@@ -188,7 +188,7 @@ mod tests {
         let mut c = CardMeta { id: "TK-0084".into(), started_at: Some(0), ended_at: Some(4 * h), ..Default::default() };
         let table = BufferTable::default();
         assert_eq!(time_left(&c, &table, 0), LogTime::NoTime, "no tracker task");
-        c.tracker = Some(Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Financfy".into(), kind: Default::default(), id: None });
+        c.tracker = Some(Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Financfy".into(), kind: Default::default(), id: None, fetched_at: None });
         assert_eq!(time_left(&c, &table, 0), LogTime::Time(4 * h + 50 * 60), "4 h + the M buffer, 48 m rounded up");
         c.logged_secs = 10 * h;
         assert_eq!(time_left(&c, &table, 0), LogTime::NoTime, "nothing left to log");

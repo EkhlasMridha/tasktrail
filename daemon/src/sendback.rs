@@ -97,6 +97,7 @@ impl Daemon {
             if !in_wip {
                 c.review_rounds += 1;
                 c.sent_back_head = head.clone();
+                c.reviewed_head = head.clone();
             }
             round = c.review_rounds;
             true
@@ -114,11 +115,12 @@ impl Daemon {
     /// Rounds start again: at Ready to merge, when the story is edited, at a re-plan.
     pub(crate) fn reset_rounds(&mut self, project: &str, card: &str) {
         self.edit_card(project, card, |c| {
-            let changed = c.review_rounds != 0 || c.extra_rounds != 0 || c.brake || c.sent_back_head.is_some();
+            let changed = c.review_rounds != 0 || c.extra_rounds != 0 || c.brake || c.sent_back_head.is_some() || c.reviewed_head.is_some();
             c.review_rounds = 0;
             c.extra_rounds = 0;
             c.brake = false;
             c.sent_back_head = None;
+            c.reviewed_head = None;
             changed
         });
     }

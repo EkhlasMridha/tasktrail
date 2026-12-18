@@ -3726,7 +3726,7 @@ mod tests {
         });
         p.meta.settings.adapter = Adapter::Vivaos;
         p.add_destination("dev", Stage::Dev).unwrap();
-        let t = Tracker { adapter: "vivaos".into(), code: "ST-0099".into(), project: "Financfy".into(), kind: TaskKind::Task, id: None };
+        let t = Tracker { adapter: "vivaos".into(), code: "ST-0099".into(), project: "Financfy".into(), kind: TaskKind::Task, id: None, fetched_at: None };
         p.create_card_with_id("NV-0A1B2C", "Login page", 0, Some(t)).unwrap();
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {

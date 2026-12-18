@@ -541,7 +541,7 @@ mod tests {
         // PLAN-29, 29.2.
         let (mut app, mut p) = vivaos_app();
         // ST-0050 of Financfy is on the board; the same code in another project is not it.
-        let vivaos = |project: &str| tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "ST-0050".into(), project: project.into(), kind: Default::default(), id: None };
+        let vivaos = |project: &str| tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "ST-0050".into(), project: project.into(), kind: Default::default(), id: None, fetched_at: None };
         let on = p.import_card("Stock", 0, vivaos("Financfy")).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: on.clone() });
         assert!(app.on_board(&CardHit { code: "ST-0050".into(), project: "Financfy".into(), ..Default::default() }));

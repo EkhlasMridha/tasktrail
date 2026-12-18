@@ -228,6 +228,18 @@ impl Daemon {
         let repo = p.state.meta.repo_path.clone();
         let dir = store.card_dir(project, card);
         let checkout = repo.clone();
+        let provider = meta.providers.get(&role).copied().unwrap_or(global.provider);
+        // The card's model belongs to its provider; else that provider's default.
+        let model = meta.models.get(&role).cloned().or_else(|| global.default_model(provider, role)).unwrap_or_default();
+        if let Some(why) = tasktrail_core::settings::model_problem(&model) {
+            anyhow::bail!("the {}'s model: {why}; pick another in the Run agent panel (p)", role.name());
+        }
+        let previous = meta.agent(role).cloned();
+        // The Worker's first start carries on the Planner's conversation on the Worker's
+        // model (same CLI only): it knows the plan as the Planner worked it out, and gets
+        // its own prompt as the next message.
+        let planner = meta.agent(AgentRole::Planner).filter(|p| p.provider == provider && providers::can_resume(provider, &p.session_id)).cloned();
+        let continues = role == AgentRole::Worker && previous.is_none() && global.agents.worker_continues_planner && planner.is_some();
         // The user's own instructions for this agent replace its job (agents\<agent>.md).
         let own_raw = tasktrail_core::agent_files::read(store.data_dir(), role).map(|(_, text)| text);
         let (cwd, prompt) = match role {
@@ -258,7 +270,13 @@ impl Daemon {
                 let commit = self.projects.get(project).map(|p| p.state.meta.settings.commit.clone()).unwrap_or_default();
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
                 let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
-                let prompt = worker_prompt(&meta, &ws, &brief, &commit, &shared, own.as_deref());
+                // Carrying on the Planner: the plan and story are already in the
+                // conversation, unless the plan was changed by hand since (PLAN-30.md, 30.7).
+                let plan = continues.then(|| {
+                    let written = self.plans_seen.get(&format!("{project}/{card}"));
+                    written.is_some() && written.cloned() == store.read_plan(project, card)
+                });
+                let prompt = worker_prompt(&meta, &ws, &brief, &commit, &shared, own.as_deref(), plan);
                 (ws.worktree.clone(), prompt)
             }
             AgentRole::Reviewer => {
@@ -271,7 +289,9 @@ impl Daemon {
                 let base = crate::checks::base_of(&ws);
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
                 let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
-                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta), &shared, own.as_deref());
+                let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
+                let facts = crate::review::ReviewFacts::of(&meta, &ws, &base, command.as_deref());
+                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, own.as_deref(), &facts);
                 (ws.worktree.clone(), prompt)
             }
             AgentRole::Custom(name) => {
@@ -287,7 +307,8 @@ impl Daemon {
                 let base = crate::checks::base_of(&ws);
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
                 let board = self.board_name(project, role.board());
-                let mut prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta), &shared);
+                let facts = crate::review::ReviewFacts::of(&meta, &ws, &base, None);
+                let mut prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, &facts);
                 if let Some(own) = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir) {
                     prompt = format!("{prompt}\n\n{}", job_heading(&own));
                 }
@@ -298,7 +319,13 @@ impl Daemon {
         let prompt = match meta.cloned_from.as_deref() {
             Some(from) => {
                 let original = self.projects.get(project).and_then(|p| p.state.cards.get(from)).cloned();
-                let part = clone_part(from, original.as_ref(), meta.workspace.as_ref(), &store.card_dir(project, from), &store.sessions_dir(project, from));
+                // The lock files the original changed stay out of its diff (PLAN-30.md, 30.5).
+                let locks = original.as_ref().and_then(|o| o.workspace.as_ref()).map(|w| {
+                    let range = format!("{}...{}", crate::checks::base_of(w), w.branch);
+                    let names = tasktrail_core::proc::git(std::path::Path::new(&checkout), &["diff", "--name-only", &range]).unwrap_or_default();
+                    crate::review::lock_files(&names)
+                });
+                let part = clone_part(from, original.as_ref(), meta.workspace.as_ref(), &store.card_dir(project, from), &store.sessions_dir(project, from), &locks.unwrap_or_default());
                 format!("{prompt}\n\n{part}")
             }
             None => prompt,
@@ -329,18 +356,6 @@ impl Daemon {
             global.default_template(meta.kind()).and_then(|n| global.template(n))
         });
         let prompt = compose(meta.instruction.as_deref(), template.map(|t| t.text.as_str()), prompt);
-        let provider = meta.providers.get(&role).copied().unwrap_or(global.provider);
-        // The card's model belongs to its provider; else that provider's default.
-        let model = meta.models.get(&role).cloned().or_else(|| global.default_model(provider, role)).unwrap_or_default();
-        if let Some(why) = tasktrail_core::settings::model_problem(&model) {
-            anyhow::bail!("the {}'s model: {why}; pick another in the Run agent panel (p)", role.name());
-        }
-        let previous = meta.agent(role).cloned();
-        // The Worker's first start carries on the Planner's conversation on the Worker's
-        // model (same CLI only): it knows the plan as the Planner worked it out, and gets
-        // its own prompt as the next message.
-        let planner = meta.agent(AgentRole::Planner).filter(|p| p.provider == provider && providers::can_resume(provider, &p.session_id)).cloned();
-        let continues = role == AgentRole::Worker && previous.is_none() && global.agents.worker_continues_planner && planner.is_some();
         // Resume only the same CLI on the same model, and only a conversation the CLI saved:
         // an agent that never got its prompt left none, so it starts afresh.
         // A conversation another agent of the card has open now (the Worker carrying on the
@@ -923,6 +938,7 @@ fn clone_part(
     here: Option<&tasktrail_core::model::Workspace>,
     dir: &std::path::Path,
     sessions: &std::path::Path,
+    locks: &[String],
 ) -> String {
     let slash = |p: &std::path::Path| p.display().to_string().replace('\\', "/");
     let Some(o) = original else {
@@ -953,7 +969,14 @@ fn clone_part(
     );
     if let Some(ws) = &o.workspace {
         let base = crate::checks::base_of(ws);
-        text.push_str(&format!("\n- What it changed: `git log --oneline {base}..{b}` and `git diff {base}...{b}` (the branches are in this repo).", b = ws.branch));
+        let facts = crate::review::ReviewFacts { locks: locks.to_vec(), ..Default::default() };
+        let range = format!("{base}...{}", ws.branch);
+        text.push_str(&format!(
+            "\n- What it changed: `git log --oneline {base}..{b}` and `{diff}` (the branches are in this repo).{locks}",
+            b = ws.branch,
+            diff = facts.diff(&range),
+            locks = facts.locks_line(&range),
+        ));
     } else if !o.commits.is_empty() {
         text.push_str(&format!("\n- Its commits are tagged {code}: `git log --oneline --all --grep {code}`."));
     }
@@ -1031,11 +1054,23 @@ fn brief_text(title: &str, plan: Option<&str>, story: &str) -> String {
 }
 
 /// Where the task lives in its tracker, and how to see what the brief can't carry: the
-/// card's screenshots, attachments and newest comments.
-fn tracker_part(card: &CardMeta) -> String {
+/// card's screenshots, attachments and newest comments. The Planner (`first`) is told to
+/// read the card; the agents after it, that the story already holds it as it was when it
+/// was imported, and that they can read it when they need more (PLAN-30.md, 30.6).
+fn tracker_part(card: &CardMeta, first: bool) -> String {
     let Some(t) = &card.tracker else { return String::new() };
     if t.adapter != tasktrail_vivaos::ADAPTER {
         return format!(" The task is {} in {}.", t.code, t.adapter);
+    }
+    if !first {
+        let when = t.fetched_at.map(|at| format!("on {}", &tasktrail_core::model::utc_time(at)[..10])).unwrap_or_else(|| "when it was imported".into());
+        return format!(
+            " The task is VivaOS card {code} (project \"{project}\"). The VivaOS card's description and comments, as they were \
+             {when}, are in the story. If you need its screenshots or later comments, read it with vivaos_get_item \
+             (include [\"images\"]). Change nothing in VivaOS.",
+            code = t.code,
+            project = t.project.replace('"', "'"),
+        );
     }
     format!(
         " The task is VivaOS card {code} (project \"{project}\"). If you have the VivaOS tools, first read the card with \
@@ -1113,7 +1148,7 @@ pub(crate) fn job_heading(own: &str) -> String {
 fn planner_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> String {
     let story = dir.join("story.md");
     let plan = dir.join("plan.md");
-    let tracker = tracker_part(card);
+    let tracker = tracker_part(card, true);
     if let Some(own) = own {
         return format!(
             "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
@@ -1158,7 +1193,7 @@ fn replan_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> S
             title = card.title.replace('"', "'"),
             plan = plan.display(),
             story = story.display(),
-            tracker = tracker_part(card),
+            tracker = tracker_part(card, true),
             job = job_heading(own),
         );
     }
@@ -1172,7 +1207,7 @@ fn replan_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> S
         title = card.title.replace('"', "'"),
         plan = plan.display(),
         story = story.display(),
-        tracker = tracker_part(card),
+        tracker = tracker_part(card, true),
     )
 }
 
@@ -1199,7 +1234,17 @@ impl Daemon {
     }
 }
 
-fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path, commit: &tasktrail_core::settings::CommitSettings, shared: &[String], own: Option<&str>) -> String {
+/// `continued`: the Worker carries on the Planner's conversation, and the plan is still
+/// the one it wrote there (`Some(true)`) or was changed by hand since (`Some(false)`).
+fn worker_prompt(
+    card: &CardMeta,
+    ws: &tasktrail_core::model::Workspace,
+    brief: &std::path::Path,
+    commit: &tasktrail_core::settings::CommitSettings,
+    shared: &[String],
+    own: Option<&str>,
+    continued: Option<bool>,
+) -> String {
     let mut run = String::new();
     if !shared.is_empty() {
         // PLAN.md, 23.6: one agent at a time works here, and commits are told apart by card.
@@ -1215,26 +1260,32 @@ fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: 
     } else {
         "Commit your work on this branch with clear messages as you go (TaskTrail tags them with the task id).".to_string()
     };
+    let brief = match continued {
+        Some(true) => format!(
+            "the plan you wrote in this conversation, with the story you planned from (both also in {}, which you don't need to read again)",
+            brief.display()
+        ),
+        Some(false) => format!("in {}: the plan was changed by hand after you wrote it in this conversation, so read it again", brief.display()),
+        None => format!("in {}", brief.display()),
+    };
     if let Some(own) = own {
         return format!(
-            "You are the Worker for task {id} \"{title}\". Your brief is in {brief}; you work in this worktree, on branch \
+            "You are the Worker for task {id} \"{title}\". Your brief is {brief}; you work in this worktree, on branch \
              {branch}.{run} {commits}{tracker}\n\n{job}",
             id = card.id,
             title = card.title.replace('"', "'"),
-            brief = brief.display(),
             branch = ws.branch,
-            tracker = tracker_part(card),
+            tracker = tracker_part(card, false),
             job = job_heading(own),
         );
     }
     format!(
-        "You are the Worker for task {id} \"{title}\". Your brief is in {brief}: do that work in this worktree, \
+        "You are the Worker for task {id} \"{title}\". Your brief is {brief}: do that work in this worktree, \
          on branch {branch}.{run} {commits} When you are done, say what you changed and what is left.{tracker}",
         id = card.id,
         title = card.title.replace('"', "'"),
-        brief = brief.display(),
         branch = ws.branch,
-        tracker = tracker_part(card),
+        tracker = tracker_part(card, false),
     )
 }
 
@@ -1260,10 +1311,53 @@ mod tests {
     #[test]
     fn vivaos_cards_point_the_agent_at_their_screenshots() {
         let mut card: tasktrail_core::model::CardMeta = serde_json::from_str(r#"{"id":"TK-0084","title":"x","stage":"planning","home_board":"planning","created_at":1,"updated_at":1}"#).unwrap();
-        assert_eq!(tracker_part(&card), "", "a local card has no tracker");
-        card.tracker = Some(tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Garments".into(), kind: Default::default(), id: None });
-        let t = tracker_part(&card);
+        assert_eq!(tracker_part(&card, true), "", "a local card has no tracker");
+        card.tracker = Some(tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Garments".into(), kind: Default::default(), id: None, fetched_at: None });
+        let t = tracker_part(&card, true);
         assert!(t.contains("VivaOS card TK-0084") && t.contains("[\"images\"]") && t.contains("Change nothing"), "{t}");
+        assert!(t.contains("first read the card"), "the Planner reads it: {t}");
+        // The agents after the Planner: the story has it, as of the import.
+        let later = tracker_part(&card, false);
+        assert!(later.contains("as they were when it was imported") && later.contains("[\"images\"]") && !later.contains("first read"), "{later}");
+        card.tracker.as_mut().unwrap().fetched_at = Some(1_797_283_126);
+        let later = tracker_part(&card, false);
+        assert!(later.contains("as they were on 2026-12-14, are in the story"), "{later}");
+        assert!(later.contains("Change nothing in VivaOS."), "{later}");
+    }
+
+    pub(crate) fn test_ws(branch: &str) -> tasktrail_core::model::Workspace {
+        tasktrail_core::model::Workspace {
+            branch: branch.into(),
+            worktree: "/w".into(),
+            origin: tasktrail_core::model::WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            host: None,
+            host_unlisted: false,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+        }
+    }
+
+    #[test]
+    fn a_worker_carrying_on_the_planner_isnt_given_the_plan_again() {
+        let card: tasktrail_core::model::CardMeta = serde_json::from_str(r#"{"id":"TK-1","title":"x","stage":"work_in_progress","home_board":"wip","created_at":1,"updated_at":1}"#).unwrap();
+        let ws = test_ws("feature/TK-1");
+        let brief = std::path::Path::new("/cards/TK-1/brief.md");
+        let commit = tasktrail_core::settings::CommitSettings::default();
+        let same = super::worker_prompt(&card, &ws, brief, &commit, &[], None, Some(true));
+        assert!(same.contains("Your brief is the plan you wrote in this conversation, with the story you planned from (both also in /cards/TK-1/brief.md, which you don't need to read again): do that work"), "{same}");
+        let edited = super::worker_prompt(&card, &ws, brief, &commit, &[], None, Some(false));
+        assert!(edited.contains("Your brief is in /cards/TK-1/brief.md: the plan was changed by hand"), "{edited}");
+        let usual = super::worker_prompt(&card, &ws, brief, &commit, &[], None, None);
+        assert!(usual.contains("Your brief is in /cards/TK-1/brief.md: do that work in this worktree"), "{usual}");
+        let own = super::worker_prompt(&card, &ws, brief, &commit, &[], Some("Do it my way."), Some(true));
+        assert!(own.contains("Your brief is the plan you wrote in this conversation") && own.contains("Do it my way."), "{own}");
     }
 
     #[test]
@@ -1326,15 +1420,18 @@ mod tests {
             blocked: 0,
             moves: vec![],
             transcript: None,
+            usage: None,
         };
         // Session 1 left no output: only session 2 is listed.
         o.sessions = vec![run(1, AgentRole::Planner), run(2, AgentRole::Worker)];
         let here = ws("feature/client-b@tt-2", "client-b", None);
-        let t = super::clone_part(&o.id, Some(&o), Some(&here), &tmp, &sessions);
+        let t = super::clone_part(&o.id, Some(&o), Some(&here), &tmp, &sessions, &[]);
         assert!(t.contains("on branch feature/client-a@tt-1 (made from client-a)") && t.contains("on branch feature/client-b@tt-2 (made from client-b)"), "{t}");
         assert!(t.contains("don't cherry-pick") && t.contains("git diff abc123...feature/client-a@tt-1"), "{t}");
         assert!(t.contains("plan.md (this card's plan started as a copy") && t.contains("Worker session 2:") && !t.contains("Planner session 1"), "{t}");
-        let gone = super::clone_part("TT-9", None, None, &tmp, &sessions);
+        let gone = super::clone_part("TT-9", None, None, &tmp, &sessions, &[]);
+        let locked = super::clone_part(&o.id, Some(&o), Some(&here), &tmp, &sessions, &["Cargo.lock".to_string()]);
+        assert!(locked.contains("':(exclude)Cargo.lock'") && locked.contains("Lock files changed too (Cargo.lock)"), "{locked}");
         assert!(gone.contains("TT-9 is no longer on the board"), "{gone}");
         let _ = std::fs::remove_dir_all(&tmp);
     }

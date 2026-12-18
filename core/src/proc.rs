@@ -138,7 +138,17 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// Runs a command to the end, at most `limit`; returns its combined output, or fails with it.
-pub fn run(mut cmd: Command, limit: Duration) -> Result<String> {
+pub fn run(cmd: Command, limit: Duration) -> Result<String> {
+    let (code, text) = run_code(cmd, limit)?;
+    if code != Some(0) {
+        bail!("{}", text.trim());
+    }
+    Ok(text)
+}
+
+/// As `run`, but a command that ran and failed is not an error: its exit code (`None`
+/// when it had none) and its output come back.
+pub fn run_code(mut cmd: Command, limit: Duration) -> Result<(Option<i32>, String)> {
     use std::io::Read;
     let line = describe(&cmd);
     let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("starting it")?;
@@ -168,10 +178,7 @@ pub fn run(mut cmd: Command, limit: Duration) -> Result<String> {
     };
     let text = reader.join().unwrap_or_default() + &err_reader.join().unwrap_or_default();
     record(&line, &format!("exit {}", status.code().unwrap_or(-1)), start.elapsed(), &text);
-    if !status.success() {
-        bail!("{}", text.trim());
-    }
-    Ok(text)
+    Ok((if status.success() { Some(0) } else { status.code().filter(|c| *c != 0).or(Some(-1)) }, text))
 }
 
 #[cfg(test)]

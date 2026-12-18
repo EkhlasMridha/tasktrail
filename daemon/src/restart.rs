@@ -31,17 +31,106 @@ pub(crate) fn read_state(card_dir: &Path, role: AgentRole) -> Option<String> {
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-/// What an agent that was working is told when it is started again.
-pub(crate) fn carry_on_prompt(state: Option<&str>) -> String {
-    let last = match state {
+/// How many of an agent's last steps the daemon's own note keeps.
+const STEPS_KEPT: usize = 10;
+
+/// Where the daemon's own note on an agent is: `worker.auto-state.md` in the card's folder.
+pub(crate) fn auto_state_file(card_dir: &Path, role: AgentRole) -> PathBuf {
+    let name = tasktrail_core::agent_files::file_name(role);
+    card_dir.join(name.replace(".md", ".auto-state.md"))
+}
+
+/// The daemon's own last note on the agent, if it kept one.
+pub(crate) fn read_auto_state(card_dir: &Path, role: AgentRole) -> Option<String> {
+    let text = std::fs::read_to_string(auto_state_file(card_dir, role)).ok()?;
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// What the daemon notes of an agent's work from its hooks (PLAN-30, 30.2): its last
+/// to-do list and its last steps, so that the agent needn't record them itself.
+#[derive(Default, Debug)]
+pub(crate) struct AutoNote {
+    todos: Option<String>,
+    steps: std::collections::VecDeque<String>,
+}
+
+impl AutoNote {
+    /// One tool call (a `PreToolUse` payload).
+    pub(crate) fn add(&mut self, payload: &serde_json::Value) {
+        if let Some(todos) = todo_list(payload) {
+            self.todos = Some(todos);
+        }
+        if self.steps.len() == STEPS_KEPT {
+            self.steps.pop_front();
+        }
+        self.steps.push_back(crate::hooks::describe_tool(payload));
+    }
+
+    /// The note as written to `<role>.auto-state.md`.
+    pub(crate) fn text(&self, at: u64) -> String {
+        let mut out = format!("TaskTrail's note of your last steps (as of {} UTC).\n", tasktrail_core::model::utc_time(at));
+        if let Some(t) = &self.todos {
+            out.push_str("\nYour to-do list:\n");
+            out.push_str(t);
+            out.push('\n');
+        }
+        out.push_str("\nYour last steps, oldest first:\n");
+        for s in &self.steps {
+            out.push_str(&format!("- {s}\n"));
+        }
+        out
+    }
+}
+
+/// A to-do list tool's input (Claude's `TodoWrite`, opencode's `todowrite`) as lines.
+fn todo_list(payload: &serde_json::Value) -> Option<String> {
+    let tool = payload["tool_name"].as_str()?;
+    if !tool.eq_ignore_ascii_case("todowrite") {
+        return None;
+    }
+    let todos = payload["tool_input"]["todos"].as_array()?;
+    let lines: Vec<String> = todos
+        .iter()
+        .filter_map(|t| {
+            let what = t["content"].as_str().or_else(|| t["text"].as_str())?.trim();
+            let mark = match t["status"].as_str().unwrap_or("") {
+                "completed" | "done" => "[x]",
+                "in_progress" => "[~]",
+                "cancelled" => "[-]",
+                _ => "[ ]",
+            };
+            Some(format!("- {mark} {}", what.chars().take(200).collect::<String>()))
+        })
+        .collect();
+    Some(lines.join("\n")).filter(|l| !l.is_empty())
+}
+
+/// What an agent that was working is told when it is started again: its own note first,
+/// then the daemon's.
+pub(crate) fn carry_on_prompt(state: Option<&str>, auto: Option<&str>) -> String {
+    let own = match state {
         Some(s) => format!("What you last recorded with `tasktrail agent state`:\n\n{s}\n\n"),
         None => "You recorded no progress with `tasktrail agent state` before it stopped.\n\n".to_string(),
     };
+    let theirs = auto.map(|a| format!("{a}\n\n")).unwrap_or_default();
     format!(
         "TaskTrail stopped unexpectedly while you were working on this task, and has started you again in the same \
-         conversation. {last}Check what is already done (the files, `git status`, your plan or brief), then carry on \
-         from where you were. Keep recording your progress as you go."
+         conversation. {own}{theirs}Check what is already done (the files, `git status`, your plan or brief), then carry on \
+         from where you were."
     )
+}
+
+impl Daemon {
+    /// An agent is about to run a tool: add it to the daemon's note and write the note.
+    pub(crate) fn note_step(&mut self, session: &tasktrail_proto::SessionId, payload: &serde_json::Value) {
+        let Some(link) = self.agent_links.get(session) else { return };
+        let path = auto_state_file(&self.store.card_dir(&link.project, &link.card), link.role);
+        let note = self.auto_notes.entry(session.clone()).or_default();
+        note.add(payload);
+        if let Err(e) = std::fs::write(&path, note.text(now())) {
+            warn!(path = %path.display(), "writing the progress note: {e:#}");
+        }
+    }
 }
 
 /// Was running when the daemon stopped: its process was open.
@@ -148,7 +237,7 @@ impl Daemon {
         }
         let dir = self.store.card_dir(project, card);
         if working {
-            self.followups.insert((card.to_string(), role), carry_on_prompt(read_state(&dir, role).as_deref()));
+            self.followups.insert((card.to_string(), role), carry_on_prompt(read_state(&dir, role).as_deref(), read_auto_state(&dir, role).as_deref()));
         }
         match self.start_agent(project, card, role, COLS, ROWS, false) {
             Ok(started) => {
@@ -181,11 +270,59 @@ mod tests {
         assert_eq!(state_file(&dir, AgentRole::Worker), dir.join("worker.state.md"));
         assert!(read_state(&dir, AgentRole::Worker).is_none());
         std::fs::write(state_file(&dir, AgentRole::Worker), "step 2 of 4 done\n").unwrap();
-        let p = carry_on_prompt(read_state(&dir, AgentRole::Worker).as_deref());
+        let p = carry_on_prompt(read_state(&dir, AgentRole::Worker).as_deref(), None);
         assert!(p.contains("step 2 of 4 done") && p.contains("carry on"), "{p}");
-        assert!(carry_on_prompt(None).contains("recorded no progress"));
+        assert!(carry_on_prompt(None, None).contains("recorded no progress"));
         assert!(was_running(&AgentStatus::WaitingForInput) && !was_working(&AgentStatus::WaitingForInput));
         assert!(!was_running(&AgentStatus::Done) && !was_running(&AgentStatus::Interrupted));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_daemon_notes_the_last_steps_and_the_todo_list() {
+        let mut note = AutoNote::default();
+        for (tool, input) in [
+            ("Read", serde_json::json!({"file_path": "src/main.rs"})),
+            ("Edit", serde_json::json!({"file_path": "src/lib.rs"})),
+            ("Bash", serde_json::json!({"command": "cargo test\nmore"})),
+            ("Grep", serde_json::json!({"pattern": "fn main"})),
+            ("Write", serde_json::json!({"file_path": "notes.md"})),
+        ] {
+            note.add(&serde_json::json!({"tool_name": tool, "tool_input": input}));
+        }
+        let t = note.text(0);
+        assert!(t.contains("- Read: src/main.rs\n- Edit: src/lib.rs\n- Bash: cargo test\n- Grep: fn main\n- Write: notes.md"), "{t}");
+        assert!(!t.contains("to-do") && t.contains("1970-01-01 00:00"), "{t}");
+        note.add(&serde_json::json!({"tool_name": "TodoWrite", "tool_input": {"todos": [
+            {"content": "Add the column", "status": "completed"},
+            {"content": "Write the tests", "status": "in_progress"},
+            {"content": "Update the docs", "status": "pending"},
+        ]}}));
+        let t = note.text(0);
+        assert!(t.contains("- [x] Add the column\n- [~] Write the tests\n- [ ] Update the docs"), "{t}");
+        for i in 0..20 {
+            note.add(&serde_json::json!({"tool_name": "Bash", "tool_input": {"command": format!("step {i}")}}));
+        }
+        assert_eq!(note.steps.len(), STEPS_KEPT);
+        assert_eq!(note.steps.back().map(String::as_str), Some("Bash: step 19"));
+        assert!(note.text(0).contains("Write the tests"), "the to-do list stays");
+    }
+
+    #[test]
+    fn a_restart_gives_the_agents_note_then_the_daemons() {
+        let dir = std::env::temp_dir().join(format!("tt-auto-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(auto_state_file(&dir, AgentRole::Worker), dir.join("worker.auto-state.md"));
+        std::fs::write(state_file(&dir, AgentRole::Worker), "tests written, docs next").unwrap();
+        let mut note = AutoNote::default();
+        note.add(&serde_json::json!({"tool_name": "Bash", "tool_input": {"command": "cargo test"}}));
+        std::fs::write(auto_state_file(&dir, AgentRole::Worker), note.text(0)).unwrap();
+        let p = carry_on_prompt(read_state(&dir, AgentRole::Worker).as_deref(), read_auto_state(&dir, AgentRole::Worker).as_deref());
+        let (own, auto) = (p.find("tests written").unwrap(), p.find("- Bash: cargo test").unwrap());
+        assert!(own < auto, "{p}");
+        let p = carry_on_prompt(None, read_auto_state(&dir, AgentRole::Worker).as_deref());
+        assert!(p.contains("recorded no progress") && p.contains("cargo test"), "{p}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,7 +5,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CommitRecord, SessionRecord};
+use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CommitRecord, Provider, SessionRecord};
+use tasktrail_core::transcript::TokenUsage;
 use tasktrail_proto::{CardId, DaemonMsg, ProjectId, SessionId};
 use tracing::{info, warn};
 
@@ -130,6 +131,7 @@ impl Daemon {
                 blocked: 0,
                 moves: Vec::new(),
                 transcript: None,
+                usage: None,
             });
             true
         });
@@ -176,14 +178,38 @@ impl Daemon {
             }
             true
         });
-        if ended.is_some() {
+        if let Some(meta) = ended {
             let dir = self.store.sessions_dir(&link.project, &link.card);
             let (raw, log) = (dir.join(format!("{}.raw", link.run)), dir.join(format!("{}.log", link.run)));
+            let record = meta.session(link.run).cloned();
+            let events = self.events.clone();
+            let (project, card, n) = (link.project.clone(), link.card.clone(), link.run);
             tokio::task::spawn_blocking(move || {
                 if let Err(e) = write_log(&raw, &log, cols) {
                     warn!(log = %log.display(), "session log not written: {e:#}");
                 }
+                if let Some(usage) = record.as_ref().and_then(session_usage) {
+                    let _ = events.blocking_send(Event::SessionUsage { project, card, n, usage });
+                }
             });
+        }
+    }
+
+    /// The tokens a session spent, once its transcript was read: kept on its record and
+    /// written on the card's timeline (PLAN-30.md, 30.10).
+    pub(crate) fn on_session_usage(&mut self, project: &str, card: &str, n: u32, usage: TokenUsage) {
+        let mut role = None;
+        let changed = self.edit_card(project, card, |c| match c.session_mut(n) {
+            Some(r) if r.usage != Some(usage) => {
+                r.usage = Some(usage);
+                role = Some(r.role);
+                true
+            }
+            _ => false,
+        });
+        if changed.is_some() {
+            let who = role.map(|r| r.name()).unwrap_or("Agent");
+            timeline(&self.store, project, card, now(), "tokens", &format!("{who} session {n}: {}", usage.text()));
         }
     }
 
@@ -425,6 +451,15 @@ impl Daemon {
     }
 }
 
+/// What a finished session spent, from its CLI's transcript: Claude's only, for now.
+pub(crate) fn session_usage(r: &SessionRecord) -> Option<TokenUsage> {
+    if r.provider != Provider::Claude {
+        return None;
+    }
+    let path = r.transcript.as_ref()?;
+    tasktrail_core::transcript::claude_usage(Path::new(path), r.started_at)
+}
+
 fn read_log(raw: &Path, log: &Path, cols: u16, running: bool) -> Result<String> {
     if !running {
         if let Ok(text) = std::fs::read_to_string(log) {
@@ -444,6 +479,46 @@ fn short(hash: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::render;
+
+    #[test]
+    fn a_claude_sessions_tokens_come_from_its_transcript() {
+        use tasktrail_core::model::{AgentRole, Provider, SessionRecord};
+        let dir = std::env::temp_dir().join(format!("tt-usage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("abc.jsonl");
+        let line = |id: &str, out: u64| {
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-18T10:00:00Z", "message": {"id": id,
+                "usage": {"input_tokens": 5, "output_tokens": out, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 20}}})
+            .to_string()
+        };
+        std::fs::write(&path, [line("a", 1), line("a", 4), line("b", 6)].join("\n")).unwrap();
+        let mut r = SessionRecord {
+            n: 1,
+            role: AgentRole::Worker,
+            provider: Provider::Claude,
+            model: String::new(),
+            session_id: "abc".into(),
+            started_at: 0,
+            ended_at: Some(1),
+            outcome: None,
+            last: None,
+            resumed: false,
+            blocked: 0,
+            moves: vec![],
+            transcript: Some(path.display().to_string()),
+            usage: None,
+        };
+        let u = super::session_usage(&r).expect("usage read");
+        assert_eq!((u.input, u.output, u.cache_read, u.cache_write), (10, 10, 200, 40));
+        // No transcript: nothing shown.
+        r.transcript = None;
+        assert_eq!(super::session_usage(&r), None);
+        // Codex and opencode: not read yet.
+        r.transcript = Some(path.display().to_string());
+        r.provider = Provider::Codex;
+        assert_eq!(super::session_usage(&r), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn printed_lines_stay_and_redrawn_lines_show_once() {
