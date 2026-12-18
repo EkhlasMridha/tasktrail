@@ -395,8 +395,42 @@ pub fn daemon_status() -> Result<()> {
         println!("  open windows:     {}", status.ui_clients);
         println!("  running sessions: {}", status.sessions);
         println!("  memory:           {:.1} MB", status.memory_bytes as f64 / 1_048_576.0);
+        println!();
+        print!("{}", running_table(&status.running));
         Ok(())
     })
+}
+
+/// What the daemon is doing now, as a table for `daemon status`. Finished work isn't in it.
+fn running_table(ops: &[tasktrail_proto::RunningOp]) -> String {
+    if ops.is_empty() {
+        return "Nothing is running.\n".to_string();
+    }
+    let rows: Vec<[String; 5]> = ops
+        .iter()
+        .map(|o| {
+            let time = match o.secs {
+                Some(s) if s < 60 => format!("{s}s"),
+                Some(s) => tasktrail_proto::duration_text(s),
+                None => String::new(),
+            };
+            let dash = || "-".to_string();
+            [o.project.clone().unwrap_or_else(dash), o.card.clone().unwrap_or_else(dash), o.what.clone(), o.state.clone(), time]
+        })
+        .collect();
+    let head = ["PROJECT", "CARD", "WHAT", "STATE", "FOR"];
+    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0);
+    let widths: Vec<usize> = (0..5).map(width).collect();
+    let line = |cells: [&str; 5]| {
+        let text: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+        format!("{}\n", text.join("  ").trim_end())
+    };
+    let mut out = format!("Running now ({}):\n", ops.len());
+    out.push_str(&line(head));
+    for r in &rows {
+        out.push_str(&line([&r[0], &r[1], &r[2], &r[3], &r[4]]));
+    }
+    out
 }
 
 pub fn daemon_stop() -> Result<()> {
@@ -427,4 +461,35 @@ pub async fn round_trip(c: &mut Connected) -> Result<()> {
         }
     }
     anyhow::bail!("connection closed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::running_table;
+    use tasktrail_proto::RunningOp;
+
+    #[test]
+    fn the_running_table_lines_up_and_says_when_nothing_runs() {
+        assert_eq!(running_table(&[]), "Nothing is running.\n");
+        let op = |project: Option<&str>, card: Option<&str>, what: &str, state: &str, secs| RunningOp {
+            project: project.map(str::to_string),
+            card: card.map(str::to_string),
+            what: what.into(),
+            state: state.into(),
+            secs,
+        };
+        let table = running_table(&[
+            op(Some("invoice"), Some("TT-12"), "Worker", "working", Some(130)),
+            op(Some("invoice"), Some("TT-3"), "checks", "running", None),
+            op(None, None, "agent CLI check", "running", Some(5)),
+        ]);
+        assert_eq!(
+            table,
+            "Running now (3):\n\
+             PROJECT  CARD   WHAT             STATE    FOR\n\
+             invoice  TT-12  Worker           working  3m\n\
+             invoice  TT-3   checks           running\n\
+             -        -      agent CLI check  running  5s\n"
+        );
+    }
 }

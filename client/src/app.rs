@@ -1682,7 +1682,11 @@ impl App {
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROVIDER => return "←→ Claude · opencode · Codex · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
+                let envs = !f.environments().is_empty();
                 return match f.tab {
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs && f.clone => "type to filter · ↑↓ pick the start · ←→ env · Enter clone onto Planning with this branch · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs && f.plan => "type to filter · ↑↓ pick the start · ←→ env · Enter create the worktree, then the Planner · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs => "type to filter · ↑↓ pick the start · ←→ env · Enter create the branch and start · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.clone => "type to filter · ↑↓ pick the start · Enter clone onto Planning with this branch · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.plan => "type to filter · ↑↓ pick the start · Enter create the worktree, then the Planner · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter create the branch and start · Tab existing branch · Esc cancel",

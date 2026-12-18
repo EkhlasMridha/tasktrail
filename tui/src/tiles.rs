@@ -339,15 +339,11 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
     if card.busy.is_some() {
         return (spinner().to_string(), Style::default().fg(Color::Yellow));
     }
-    // Commit & log runs, and no agent works on the card meanwhile: that's what it does now.
+    // Commit & log runs, and no agent works on the card meanwhile: the context line below
+    // says so, and the chip stays empty rather than say it twice.
     let agent_works = card.live && matches!(&card.agent, Some((_, AgentStatus::Working | AgentStatus::WaitingForInput | AgentStatus::Starting | AgentStatus::Stalled)));
-    if let Some(status) = card.committing.as_ref().filter(|_| !agent_works) {
-        if matches!(status, AgentStatus::WaitingForInput | AgentStatus::Stalled) {
-            let text = if short { " ◆ commit " } else { " ◆ commit needs you " };
-            return (text.to_string(), Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD));
-        }
-        let text = if short { format!("{} commit", spinner()) } else { format!("{} committing", spinner()) };
-        return (text, Style::default().fg(Color::Yellow));
+    if card.committing.is_some() && !agent_works {
+        return (String::new(), Style::default());
     }
     // The Worker waits for a free slot: its place in the queue.
     if let Some(pos) = card.queued {

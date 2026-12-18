@@ -259,6 +259,25 @@ fn worker_status_checks_time_and_missing_worktrees() {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
 
+        // Commit & log commits and its turn ends: nothing is left to commit, so its session
+        // closes and the card stops saying it commits.
+        c.link.send(ClientMsg::ListSessions);
+        let DaemonMsg::Sessions { list } = next(&mut c, "Sessions", |m| matches!(m, DaemonMsg::Sessions { .. })).await else { unreachable!() };
+        let run = list.iter().find(|s| tasktrail_proto::is_commit_session(s) && s.status.is_running()).expect("the Commit & log run").id.clone();
+        git(&tree, &["add", "."]);
+        git(&tree, &["commit", "-q", "-m", "feature"]);
+        hook(&run, r#"{"hook_event_name":"Stop"}"#);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            c.link.send(ClientMsg::ListSessions);
+            let DaemonMsg::Sessions { list } = next(&mut c, "Sessions", |m| matches!(m, DaemonMsg::Sessions { .. })).await else { unreachable!() };
+            if list.iter().find(|s| s.id == run).is_some_and(|s| !s.status.is_running()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the finished Commit & log run keeps running");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
         // The worktree folder goes away: the card says so, and w makes it again.
         // On Ready to merge no agent works (PLAN.md 27), so none starts and remakes the
         // folder meanwhile (the Reviewer would, once Commit & log ends).

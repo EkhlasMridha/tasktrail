@@ -54,6 +54,8 @@ pub enum Event {
     Providers(Vec<tasktrail_proto::ProviderInfo>),
     /// A card's commits, read off the event loop (PLAN.md, 23.5).
     CardCommits { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, found: Result<Vec<tasktrail_core::model::CommitRecord>, String> },
+    /// A Commit & log run finished its turn: whether its worktree has nothing left to commit.
+    CommitTurnDone { session: SessionId, clean: bool },
     /// A project's git refs changed on disk (not yet settled).
     GitRefs { project: tasktrail_proto::ProjectId },
     /// The refs have been quiet for a moment: check the cards' branches.
@@ -334,6 +336,7 @@ impl Daemon {
             Event::BoardMoved(done) => self.on_board_event_done(done),
             Event::Providers(list) => self.on_providers(list),
             Event::CardCommits { project, card, found } => self.on_card_commits(project, card, found),
+            Event::CommitTurnDone { session, clean } => self.on_commit_turn_done(&session, clean),
             Event::Send { client, msg } => self.send(client, &msg),
             Event::Watchdog => self.on_watchdog(),
             Event::GitRefs { project } => self.on_git_refs(project),
@@ -819,6 +822,7 @@ impl Daemon {
             ui_clients: self.clients.values().filter(|c| c.kind == ClientKind::Ui).count(),
             sessions: self.sessions.values().filter(|s| s.pty.is_some()).count(),
             memory_bytes: mem::working_set(),
+            running: self.running_ops(),
         }
     }
 }

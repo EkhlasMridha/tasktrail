@@ -776,6 +776,7 @@ impl Daemon {
     pub(crate) fn on_worker_turn(&mut self, session: &SessionId, turn: Turn) {
         if turn == Turn::Finished {
             self.commit_run_ended(session);
+            self.commit_turn_ended(session);
         }
         let Some(link) = self.agent_links.get(session).cloned() else { return };
         // What the agent asked for with `tasktrail agent …` comes first (PLAN.md, 23.4).

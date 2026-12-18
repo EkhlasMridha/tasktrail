@@ -2094,12 +2094,31 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                     hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
                 }
             } else {
+                // The environment is always in view: every choice, the picked one marked,
+                // switched with ←→ right from the source list.
+                let mut env_line = vec![Span::raw(format!("   {:<9} ", "Env"))];
+                if list.environments.is_empty() {
+                    env_line.push(Span::styled("none: no env files in the main checkout (s → Env file per environment)", Style::default().fg(DIM)));
+                } else {
+                    for (i, e) in list.environments.iter().enumerate() {
+                        if i == form.env {
+                            env_line.push(Span::styled(format!("‹ {e} ›"), Style::default().fg(ACCENT).bg(SELECTED_BG).add_modifier(Modifier::BOLD)));
+                        } else {
+                            env_line.push(Span::styled(format!("  {e}  "), Style::default().fg(DIM)));
+                        }
+                    }
+                    env_line.push(Span::styled("   ←→ change", Style::default().fg(DIM)));
+                }
+                let more_hint = if form.clone { "   ↓ past the list: prefix and feature" } else { "   ↓ past the list: prefix" };
                 frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::raw("   "),
-                        Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD)),
-                        Span::styled(if form.clone { "   ↓ to change the prefix, environment or feature" } else { "   ↓ to change the prefix or environment" }, Style::default().fg(DIM)),
-                    ])),
+                    Paragraph::new(vec![
+                        Line::from(vec![
+                            Span::raw(format!("   {:<9} ", "Branch")),
+                            Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD)),
+                        ]),
+                        Line::from(env_line),
+                        Line::from(Span::styled(more_hint, Style::default().fg(DIM))),
+                    ]),
                     fields,
                 );
             }
@@ -3175,7 +3194,7 @@ mod tests {
         let s = screen(&app, 100, 24);
         let branch = format!("fix/dev@{}", c.code().to_lowercase());
         assert!(s.contains("New branch") && s.contains("develop") && s.contains(&format!("Creates {branch} from develop")), "{s}");
-        assert!(s.contains("main  your checkout") && s.contains(&branch) && s.contains("↓ to change the prefix or environment") && s.contains("c then starts the Worker"), "{s}");
+        assert!(s.contains("main  your checkout") && s.contains(&branch) && s.contains("‹ dev ›") && s.contains("←→ change") && s.contains("↓ past the list: prefix") && s.contains("c then starts the Worker"), "{s}");
         assert!(!s.contains("the task number"), "the name's parts stay closed: {s}");
         app.on_key(Key::plain(KeyCode::Tab));
         app.on_key(Key::plain(KeyCode::Enter));
@@ -3443,11 +3462,12 @@ mod tests {
         let title = format!("{}{} · Login page", c.id, tasktrail_proto::COMMIT_TITLE);
         app.on_daemon(DaemonMsg::SessionChanged { info: session("s2", title.clone(), AgentStatus::Working, None) });
         let s = screen(&app, 180, 12);
-        assert!(s.contains(" committing") && s.contains("committing (Commit & log)…") && !s.contains("Planner done"), "{s}");
+        // Said once, on the line below the title: no chip repeats it.
+        assert!(s.matches("committing").count() == 1 && s.contains("committing (Commit & log)…") && !s.contains("Planner done"), "{s}");
         // It asks something: the card says it needs you.
         app.on_daemon(DaemonMsg::SessionChanged { info: session("s2", title.clone(), AgentStatus::WaitingForInput, None) });
         let s = screen(&app, 180, 12);
-        assert!(s.contains("◆ commit needs you") && s.contains("◆ commit needs you · a sessions"), "{s}");
+        assert!(s.matches("commit needs you").count() == 1 && s.contains("◆ commit needs you · a sessions"), "{s}");
         // The card view says it too.
         app.on_key(Key::plain(KeyCode::Enter));
         app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });

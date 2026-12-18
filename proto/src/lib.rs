@@ -577,6 +577,25 @@ pub struct DaemonStatus {
     pub sessions: usize,
     /// Working set of the daemon process, in bytes (0 when unknown).
     pub memory_bytes: u64,
+    /// What the daemon is doing now, across every project; finished work is left out.
+    #[serde(default)]
+    pub running: Vec<RunningOp>,
+}
+
+/// One thing the daemon is doing now: an open session, a queued Worker, a check run, a
+/// workspace being made, a merge, a wait (`tasktrail daemon status`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunningOp {
+    /// The project's name (its id when it isn't loaded); `None`: not tied to a project.
+    pub project: Option<String>,
+    pub card: Option<CardId>,
+    /// What it is: "Worker", "Commit & log", "checks", "dev server", ...
+    pub what: String,
+    /// Its state: "working", "waiting for you", "queued (2nd)", "running", ...
+    pub state: String,
+    /// How long it has been in this state or running, in seconds, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]

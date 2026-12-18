@@ -35,6 +35,7 @@ mod editor;
 mod find;
 mod tasktime;
 mod restart;
+mod ops;
 
 use std::time::Duration;
 

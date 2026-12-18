@@ -177,6 +177,37 @@ impl Daemon {
         self.review_after_wait(&project, &card, None);
     }
 
+    /// A Commit & log run's turn ended: when its worktree has nothing left to commit, the run
+    /// is done and its session closes, so the card stops saying it commits. A turn that
+    /// ended with changes still there (it asked something) keeps the session for the user.
+    pub(crate) fn commit_turn_ended(&mut self, session: &SessionId) {
+        let Some(key) = self.commit_runs.iter().find(|(_, id)| *id == session).map(|(k, _)| k.clone()) else { return };
+        if !self.sessions.get(session).is_some_and(|s| s.pty.is_some()) {
+            return;
+        }
+        let Some((project, card)) = key.split_once('/') else { return };
+        let Some(tree) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.workspace.as_ref()).map(|w| w.worktree.clone()) else {
+            return;
+        };
+        let events = self.events.clone();
+        let session = session.clone();
+        tokio::task::spawn_blocking(move || {
+            let clean = tasktrail_core::proc::git(Path::new(&tree), &["status", "--porcelain"]).is_ok_and(|o| o.trim().is_empty());
+            let _ = events.blocking_send(Event::CommitTurnDone { session, clean });
+        });
+    }
+
+    pub(crate) fn on_commit_turn_done(&mut self, session: &SessionId, clean: bool) {
+        if !clean || !self.commit_runs.values().any(|id| id == session) {
+            return;
+        }
+        if let Some(pty) = self.sessions.get_mut(session).and_then(|s| s.pty.as_mut()) {
+            info!(session, "commit & log is done: its session closes");
+            pty.stop();
+            self.stopped_agents.insert(session.clone());
+        }
+    }
+
     /// The Reviewer's wait for Commit & log is over: the card's note goes, and the Reviewer
     /// starts if the card is still on its board. `why`: a line for the timeline.
     pub(crate) fn review_after_wait(&mut self, project: &str, card: &str, why: Option<&str>) {

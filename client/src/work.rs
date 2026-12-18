@@ -54,7 +54,7 @@ pub struct WorkForm {
     /// The prefix and environment rows are open (↓ from the source list). Closed, the
     /// dialog asks one thing: where the branch starts; the name follows last time's choices.
     pub more: bool,
-    /// Typing narrows the source branches; ←→ moves through the matches.
+    /// Typing narrows the source branches; ←→ there change the environment.
     pub source_filter: TextInput,
     pub source: usize,
     pub prefix: TextInput,
@@ -363,7 +363,9 @@ impl WorkForm {
                 }
                 return FormResult::Submit(self.new_choice());
             }
-            KeyCode::Left | KeyCode::Right if self.field == NewField::Env => {
+            // ←→ change the environment on the source list too, so the whole name can be
+            // set without leaving it.
+            KeyCode::Left | KeyCode::Right if matches!(self.field, NewField::Env | NewField::Source) => {
                 let count = self.environments().len();
                 if count > 0 {
                     self.env = if key.code == KeyCode::Left { (self.env + count - 1) % count } else { (self.env + 1) % count };
@@ -544,6 +546,18 @@ mod tests {
         press(&mut f, KeyCode::Right);
         let FormResult::Submit(WorkChoice::New { branch, .. }) = press(&mut f, KeyCode::Enter) else { panic!() };
         assert_eq!(branch, "fix/stylent@tk-0084");
+
+        // ←→ on the source list change the environment, without leaving the list.
+        let mut f = WorkForm::new("TT-1".into(), "TK-0084", LastChoice { prefix: Some("feature"), ..Default::default() }, "{prefix}/{env}@{feature}");
+        f.list = Some(list());
+        press(&mut f, KeyCode::Right);
+        assert_eq!((f.field, f.more), (NewField::Source, false));
+        assert_eq!(f.branch_name(), "feature/stylent@tk-0084");
+        press(&mut f, KeyCode::Right);
+        assert_eq!(f.branch_name(), "feature/dev@tk-0084", "→ goes round");
+        press(&mut f, KeyCode::Left);
+        let FormResult::Submit(WorkChoice::New { branch, .. }) = press(&mut f, KeyCode::Enter) else { panic!() };
+        assert_eq!(branch, "feature/stylent@tk-0084");
 
         // A name that exists already opens the prefix instead of making the branch.
         let mut f = WorkForm::new("TT-1".into(), "old", LastChoice { prefix: Some("feature"), ..Default::default() }, "{prefix}/{env}@{feature}");

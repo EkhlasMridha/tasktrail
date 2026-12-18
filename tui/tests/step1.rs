@@ -147,6 +147,16 @@ async fn sessions_outlive_windows_hooks_update_status_and_the_daemon_exits() {
     };
     assert_eq!(info.last_event.as_deref(), Some("Claude needs your permission"));
 
+    // `daemon status` lists what runs now, with its state.
+    b.link.send(ClientMsg::Status);
+    let DaemonMsg::Status(status) = next(&mut b, "status", |m| matches!(m, DaemonMsg::Status(_))).await else { unreachable!() };
+    assert_eq!(status.running.len(), 1, "{:?}", status.running);
+    assert_eq!((status.running[0].what.as_str(), status.running[0].state.as_str()), ("session \"shell\"", "waiting for you"));
+    let out = Command::new(env!("CARGO_BIN_EXE_tasktrail")).args(["daemon", "status"]).output().unwrap();
+    let out = String::from_utf8_lossy(&out.stdout);
+    println!("--- daemon status ---\n{out}");
+    assert!(out.contains("Running now (1):") && out.contains("session \"shell\"  waiting for you"), "{out}");
+
     // Watching the session: the next notification is skipped (the badge still updates).
     b.link.send(ClientMsg::Focus { session: Some(id.clone()) });
     b.link.send(ClientMsg::Ping { id: 1 });
@@ -160,6 +170,10 @@ async fn sessions_outlive_windows_hooks_update_status_and_the_daemon_exits() {
     // 5. Nothing running and no window: the daemon exits by itself (idle exit set to 2 s).
     b.link.send(ClientMsg::KillSession { session: id.clone() });
     next(&mut b, "session exit", |m| matches!(m, DaemonMsg::SessionChanged { info } if !info.status.is_running())).await;
+    // A finished session is left out of the list.
+    b.link.send(ClientMsg::Status);
+    let DaemonMsg::Status(status) = next(&mut b, "status after exit", |m| matches!(m, DaemonMsg::Status(_))).await else { unreachable!() };
+    assert!(status.running.is_empty(), "{:?}", status.running);
     drop(b);
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
