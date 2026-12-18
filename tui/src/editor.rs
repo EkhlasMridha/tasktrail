@@ -125,12 +125,15 @@ pub fn install(vsix: Option<String>) -> Result<()> {
         anyhow::bail!("not installed: the editor command `{editor}` doesn't take --install-extension (VS Code, Cursor and VSCodium do). Settings → Editor sets it");
     }
     // Through the shell: on Windows `code` is `code.cmd`, which only the shell finds.
-    let status = tasktrail_core::proc::shell(&format!("\"{program}\" --install-extension \"{}\" --force", vsix.display()))
+    // Quoted only when it has to be: cmd gives a batch file called by a quoted bare name
+    // (`"code"`) the current folder as `%~dp0`, so code.cmd looks for Code.exe there.
+    let quoted = if program.contains(' ') { format!("\"{program}\"") } else { program.clone() };
+    let status = tasktrail_core::proc::shell(&format!("{quoted} --install-extension \"{}\" --force", vsix.display()))
         .status()
         .with_context(|| format!("couldn't run `{program}`: is it installed and on PATH?"))?;
     // 127 (sh) and 9009 (cmd): the shell didn't find the program.
     if matches!(status.code(), Some(127) | Some(9009)) {
-        anyhow::bail!("`{program}` isn't on PATH: install VS Code's command (in VS Code: Shell Command: Install 'code' command in PATH), then run `tasktrail editor install`");
+        anyhow::bail!("`{program}` isn't on PATH: install VS Code's command (Windows: reinstall VS Code with \"Add to PATH\"; macOS: in VS Code, Shell Command: Install 'code' command in PATH), open a new terminal, then run `tasktrail editor install`");
     }
     if !status.success() {
         anyhow::bail!("`{program} --install-extension` failed ({status})");
