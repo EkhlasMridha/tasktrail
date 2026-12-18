@@ -100,6 +100,7 @@ fn run(config: state::Config) -> Result<()> {
             }
         };
         write_pid_file();
+        rotate_log();
         info!(pid = std::process::id(), pipe = tasktrail_core::paths::pipe_name(), "daemon started");
 
         // Large enough for bursts, small enough that a flood of pty output waits
@@ -115,6 +116,27 @@ fn run(config: state::Config) -> Result<()> {
     std::process::exit(0);
 }
 
+/// `daemon.log` past this size at start becomes `daemon.log.1` (PLAN-30, 30.16).
+const LOG_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+
+/// The open `daemon.log`, so that it can be rotated once this is known to be the only daemon.
+static LOG: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+
+struct LogWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).flush()
+    }
+}
+
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
 fn init_logging(foreground: bool) -> Result<()> {
     let builder = tracing_subscriber::fmt().with_ansi(false).with_target(false);
     if foreground {
@@ -123,13 +145,29 @@ fn init_logging(foreground: bool) -> Result<()> {
     }
     let dir = tasktrail_core::paths::daemon_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join("daemon.log"))
-        .context("opening daemon.log")?;
-    builder.with_writer(std::sync::Mutex::new(file)).init();
+    let file = std::sync::Arc::new(std::sync::Mutex::new(open_log(&dir.join("daemon.log")).context("opening daemon.log")?));
+    let _ = LOG.set(file.clone());
+    builder.with_writer(move || LogWriter(file.clone())).init();
     Ok(())
+}
+
+/// `log` over `limit` bytes becomes `log.1` (replacing the older one). Whether it did.
+fn rotate_if_big(log: &std::path::Path, limit: u64) -> bool {
+    let big = std::fs::metadata(log).is_ok_and(|m| m.len() > limit);
+    big && std::fs::rename(log, log.with_extension("log.1")).is_ok()
+}
+
+/// Rotates `daemon.log` when it has grown big, once this daemon is the only one: the
+/// writer moves to the new file, and nothing changes while it runs.
+fn rotate_log() {
+    let Some(file) = LOG.get() else { return };
+    let path = tasktrail_core::paths::daemon_dir().join("daemon.log");
+    let mut f = file.lock().unwrap_or_else(|e| e.into_inner());
+    if rotate_if_big(&path, LOG_ROTATE_BYTES) {
+        if let Ok(new) = open_log(&path) {
+            *f = new;
+        }
+    }
 }
 
 fn write_pid_file() {
@@ -140,4 +178,24 @@ fn write_pid_file() {
 
 fn remove_pid_file() {
     let _ = std::fs::remove_file(tasktrail_core::paths::daemon_dir().join("daemon.pid"));
+}
+
+#[cfg(test)]
+mod log_tests {
+    #[test]
+    fn a_big_daemon_log_is_rotated_and_a_small_one_left() {
+        let dir = std::env::temp_dir().join(format!("tt-log-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("daemon.log");
+        std::fs::write(&log, "small").unwrap();
+        assert!(!super::rotate_if_big(&log, 10));
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "small");
+        std::fs::write(dir.join("daemon.log.1"), "older").unwrap();
+        std::fs::write(&log, "x".repeat(20)).unwrap();
+        assert!(super::rotate_if_big(&log, 10));
+        assert!(!log.exists());
+        assert_eq!(std::fs::read_to_string(dir.join("daemon.log.1")).unwrap(), "x".repeat(20), "the older one is replaced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

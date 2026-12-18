@@ -242,7 +242,7 @@ impl Daemon {
         let continues = role == AgentRole::Worker && previous.is_none() && global.agents.worker_continues_planner && planner.is_some();
         // The user's own instructions for this agent replace its job (agents\<agent>.md).
         let own_raw = tasktrail_core::agent_files::read(store.data_dir(), role).map(|(_, text)| text);
-        let (cwd, prompt) = match role {
+        let (cwd, prompt, own) = match role {
             AgentRole::Planner => {
                 if meta.stage != CardStage::Planning && !replan {
                     bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
@@ -251,8 +251,8 @@ impl Daemon {
                 // Always in the card's worktree when it has one; before the branch, the checkout.
                 let cwd = meta.workspace.as_ref().filter(|w| std::path::Path::new(&w.worktree).exists()).map(|w| w.worktree.clone()).unwrap_or(repo);
                 let own = own_job(own_raw.as_deref(), &meta, &cwd, &checkout, &dir);
-                let job = if replan { replan_prompt(&meta, &dir, own.as_deref()) } else { planner_prompt(&meta, &dir, own.as_deref()) };
-                (cwd, format!("{}\n\n---\n\n{}", story_part(&story, &meta.title, &dir), job))
+                let job = if replan { replan_prompt(&meta, &dir, own.is_some()) } else { planner_prompt(&meta, &dir, own.is_some()) };
+                (cwd, format!("{}\n\n---\n\n{}", story_part(&story, &meta.title, &dir), job), own)
             }
             AgentRole::Worker => {
                 let Some(ws) = meta.workspace.clone() else {
@@ -276,8 +276,8 @@ impl Daemon {
                     let written = self.plans_seen.get(&format!("{project}/{card}"));
                     written.is_some() && written.cloned() == store.read_plan(project, card)
                 });
-                let prompt = worker_prompt(&meta, &ws, &brief, &commit, &shared, own.as_deref(), plan);
-                (ws.worktree.clone(), prompt)
+                let prompt = worker_prompt(&meta, &ws, &brief, &commit, &shared, own.is_some(), plan);
+                (ws.worktree.clone(), prompt, own)
             }
             AgentRole::Reviewer => {
                 let Some(ws) = meta.workspace.clone() else {
@@ -291,8 +291,8 @@ impl Daemon {
                 let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
                 let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
                 let facts = crate::review::ReviewFacts::of(&meta, &ws, &base, command.as_deref());
-                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, own.as_deref(), &facts);
-                (ws.worktree.clone(), prompt)
+                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, own.is_some(), &facts);
+                (ws.worktree.clone(), prompt, own)
             }
             AgentRole::Custom(name) => {
                 if !self.custom_agents(project).iter().any(|a| a.role() == role) {
@@ -308,11 +308,9 @@ impl Daemon {
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
                 let board = self.board_name(project, role.board());
                 let facts = crate::review::ReviewFacts::of(&meta, &ws, &base, None);
-                let mut prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, &facts);
-                if let Some(own) = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir) {
-                    prompt = format!("{prompt}\n\n{}", job_heading(&own));
-                }
-                (ws.worktree.clone(), prompt)
+                let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
+                let prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, &facts, own.is_some());
+                (ws.worktree.clone(), prompt, own)
             }
         };
         // A clone: what the original's agents did, to do the same here.
@@ -356,6 +354,11 @@ impl Daemon {
             global.default_template(meta.kind()).and_then(|n| global.template(n))
         });
         let prompt = compose(meta.instruction.as_deref(), template.map(|t| t.text.as_str()), prompt);
+        // The user's own file is who the agent is: it opens the prompt (PLAN-30, 30.18).
+        let prompt = match &own {
+            Some(own) => who_you_are(own, prompt),
+            None => prompt,
+        };
         // Resume only the same CLI on the same model, and only a conversation the CLI saved:
         // an agent that never got its prompt left none, so it starts afresh.
         // A conversation another agent of the card has open now (the Worker carrying on the
@@ -1140,24 +1143,26 @@ fn own_job(raw: Option<&str>, meta: &CardMeta, cwd: &str, repo: &str, dir: &std:
     Some(places.fill(&text))
 }
 
-/// The user's instructions under their heading in a prompt.
-pub(crate) fn job_heading(own: &str) -> String {
-    format!("## Your job (the user's instructions)\n\n{}", own.trim())
+/// The user's own file for the agent first, as who it is, then the rest of the prompt.
+pub(crate) fn who_you_are(own: &str, rest: String) -> String {
+    format!("## Who you are\n\n{}\n\n---\n\n{rest}", own.trim())
 }
 
-fn planner_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> String {
+/// The heading over what TaskTrail adds when the user's own file is the agent's identity.
+pub(crate) const THIS_TASK: &str = "## This task (from TaskTrail)";
+
+fn planner_prompt(card: &CardMeta, dir: &std::path::Path, own: bool) -> String {
     let story = dir.join("story.md");
     let plan = dir.join("plan.md");
     let tracker = tracker_part(card, true);
-    if let Some(own) = own {
+    if own {
         return format!(
-            "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
-             Write the plan as Markdown to {plan}, replacing the whole file each time.{tracker}\n\n{job}",
+            "{THIS_TASK}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's Planner. The story above is \
+             also in {story} (leave that file unchanged). Write the plan as Markdown to {plan}, replacing the whole file each time.{tracker}",
             id = card.id,
             title = card.title.replace('"', "'"),
             story = story.display(),
             plan = plan.display(),
-            job = job_heading(own),
         );
     }
     format!(
@@ -1175,7 +1180,7 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> 
 }
 
 /// The Planner's job when the work has begun: the plan changes, the code doesn't.
-fn replan_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> String {
+fn replan_prompt(card: &CardMeta, dir: &std::path::Path, own: bool) -> String {
     let plan = dir.join("plan.md");
     let story = dir.join("story.md");
     let work = card
@@ -1183,18 +1188,17 @@ fn replan_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> S
         .as_ref()
         .map(|w| format!(" The work is on branch {} in {}; read what was done so far with `git log` and `git diff` from where it started.", w.branch, w.worktree))
         .unwrap_or_default();
-    if let Some(own) = own {
+    if own {
         return format!(
-            "You are the Planner for task {id} \"{title}\", planning again: the work has already begun.{work} \
-             The current plan is in {plan} (the story is in {story}; leave that file unchanged). Don't change any code. \
-             Replace the whole of {plan} with the updated plan. When the plan is right, run `tasktrail agent done`: the \
-             Worker is then told to read it.{tracker}\n\n{job}",
+            "{THIS_TASK}\n\nThis is task {id} \"{title}\", planned again: the work has already begun.{work} On TaskTrail's board \
+             you are this card's Planner. The current plan is in {plan} (the story is in {story}; leave that file unchanged). \
+             Don't change any code. Replace the whole of {plan} with the updated plan. When the plan is right, run \
+             `tasktrail agent done`: the Worker is then told to read it.{tracker}",
             id = card.id,
             title = card.title.replace('"', "'"),
             plan = plan.display(),
             story = story.display(),
             tracker = tracker_part(card, true),
-            job = job_heading(own),
         );
     }
     format!(
@@ -1242,7 +1246,7 @@ fn worker_prompt(
     brief: &std::path::Path,
     commit: &tasktrail_core::settings::CommitSettings,
     shared: &[String],
-    own: Option<&str>,
+    own: bool,
     continued: Option<bool>,
 ) -> String {
     let mut run = String::new();
@@ -1268,15 +1272,14 @@ fn worker_prompt(
         Some(false) => format!("in {}: the plan was changed by hand after you wrote it in this conversation, so read it again", brief.display()),
         None => format!("in {}", brief.display()),
     };
-    if let Some(own) = own {
+    if own {
         return format!(
-            "You are the Worker for task {id} \"{title}\". Your brief is {brief}; you work in this worktree, on branch \
-             {branch}.{run} {commits}{tracker}\n\n{job}",
+            "{THIS_TASK}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's Worker. Your brief is {brief}; \
+             you work in this worktree, on branch {branch}.{run} {commits}{tracker}",
             id = card.id,
             title = card.title.replace('"', "'"),
             branch = ws.branch,
             tracker = tracker_part(card, false),
-            job = job_heading(own),
         );
     }
     format!(
@@ -1350,14 +1353,54 @@ mod tests {
         let ws = test_ws("feature/TK-1");
         let brief = std::path::Path::new("/cards/TK-1/brief.md");
         let commit = tasktrail_core::settings::CommitSettings::default();
-        let same = super::worker_prompt(&card, &ws, brief, &commit, &[], None, Some(true));
+        let same = super::worker_prompt(&card, &ws, brief, &commit, &[], false, Some(true));
         assert!(same.contains("Your brief is the plan you wrote in this conversation, with the story you planned from (both also in /cards/TK-1/brief.md, which you don't need to read again): do that work"), "{same}");
-        let edited = super::worker_prompt(&card, &ws, brief, &commit, &[], None, Some(false));
+        let edited = super::worker_prompt(&card, &ws, brief, &commit, &[], false, Some(false));
         assert!(edited.contains("Your brief is in /cards/TK-1/brief.md: the plan was changed by hand"), "{edited}");
-        let usual = super::worker_prompt(&card, &ws, brief, &commit, &[], None, None);
+        let usual = super::worker_prompt(&card, &ws, brief, &commit, &[], false, None);
         assert!(usual.contains("Your brief is in /cards/TK-1/brief.md: do that work in this worktree"), "{usual}");
-        let own = super::worker_prompt(&card, &ws, brief, &commit, &[], Some("Do it my way."), Some(true));
-        assert!(own.contains("Your brief is the plan you wrote in this conversation") && own.contains("Do it my way."), "{own}");
+        let own = super::worker_prompt(&card, &ws, brief, &commit, &[], true, Some(true));
+        assert!(own.contains("Your brief is the plan you wrote in this conversation") && own.contains("this card's Worker"), "{own}");
+    }
+
+    #[test]
+    fn the_users_file_is_who_the_agent_is_and_the_task_stays() {
+        let mut card: tasktrail_core::model::CardMeta = serde_json::from_str(r#"{"id":"TK-7","title":"Totals","stage":"work_in_progress","home_board":"wip","created_at":1,"updated_at":1}"#).unwrap();
+        card.tracker = Some(tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "TK-7".into(), project: "Garments".into(), kind: Default::default(), id: None, fetched_at: None });
+        card.workspace = Some(test_ws("feature/TK-7"));
+        card.checks = Some(tasktrail_core::model::Checks { state: tasktrail_core::model::CheckState::Passed, at: 1, files: 1, added: 2, removed: 0, summary: String::new(), fingerprint: None });
+        let ws = test_ws("feature/TK-7");
+        let dir = std::path::Path::new("/cards/TK-7");
+        let brief = dir.join("brief.md");
+        let commit = tasktrail_core::settings::CommitSettings::default();
+        let shared = vec!["TK-8".to_string()];
+        let facts = crate::review::ReviewFacts { checked: Some("cargo test".into()), locks: vec!["Cargo.lock".into()], since: None };
+        let tracker = tracker_part(&card, false);
+        // Each role's prompt, without the user's file and with it, and what it must still hold.
+        let parts: Vec<(&str, Box<dyn Fn(bool) -> String>, Vec<&str>)> = vec![
+            ("Planner", Box::new(|own| super::planner_prompt(&card, dir, own)), vec!["/cards/TK-7/story.md", "/cards/TK-7/plan.md", "replacing the whole file", "VivaOS card TK-7"]),
+            ("Planner", Box::new(|own| super::replan_prompt(&card, dir, own)), vec!["/cards/TK-7/plan.md", "/cards/TK-7/story.md", "feature/TK-7", "tasktrail agent done", "Don't change any code", "VivaOS card TK-7"]),
+            ("Worker", Box::new(|own| super::worker_prompt(&card, &ws, &brief, &commit, &shared, own, None)), vec!["/cards/TK-7/brief.md", "feature/TK-7", "TK-8 share this branch", "Commit your work", "VivaOS card TK-7"]),
+            ("Reviewer", Box::new(|own| crate::review::reviewer_prompt(&card, &ws, dir, "abc", &tracker, &[], own, &facts)), vec![
+                "feature/TK-7", "/cards/TK-7/plan.md", "/cards/TK-7/story.md", "abc...HEAD", "Cargo.lock", "checks passed", "Don't run that command again",
+                "Verdict: approve", "/cards/TK-7/review.md", "VivaOS card TK-7",
+            ]),
+            ("Security", Box::new(|own| crate::review::custom_prompt("Security", "Audit", &card, &ws, dir, "abc", &tracker, &[], &facts, own)), vec![
+                "Audit board", "feature/TK-7", "/cards/TK-7/plan.md", "/cards/TK-7/story.md", "abc...HEAD", "Cargo.lock", "VivaOS card TK-7",
+            ]),
+        ];
+        for (role, prompt, needed) in &parts {
+            let (theirs, mine) = (prompt(false), prompt(true));
+            assert!(theirs.contains(&format!("You are the {role}")), "{theirs}");
+            assert!(!mine.contains("You are the") && mine.starts_with(super::THIS_TASK), "{mine}");
+            assert!(mine.contains("This is task TK-7") && mine.contains(&format!("On TaskTrail's board you are this card's {role}")), "{mine}");
+            for n in needed {
+                assert!(theirs.contains(n) && mine.contains(n), "{role}: {n} missing\n{theirs}\n---\n{mine}");
+            }
+        }
+        // The file opens the prompt, ahead of the card's instruction and template.
+        let whole = super::who_you_are("  I am the careful one.\n", compose(Some("Keep the API."), None, super::worker_prompt(&card, &ws, &brief, &commit, &[], true, None)));
+        assert!(whole.starts_with("## Who you are\n\nI am the careful one.\n\n---\n\nKeep the API.\n\n---\n\n## This task (from TaskTrail)"), "{whole}");
     }
 
     #[test]

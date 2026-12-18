@@ -120,7 +120,7 @@ pub(crate) fn lock_files(names: &str) -> Vec<String> {
 /// `shared`: the other cards on the same branch (PLAN.md, 23.6), whose commits aren't
 /// this review's.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], own: Option<&str>, facts: &ReviewFacts) -> String {
+pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], own: bool, facts: &ReviewFacts) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
     let range = format!("{base}...HEAD");
     let changes = if shared.is_empty() {
@@ -144,18 +144,19 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
     if let Some(line) = &checked {
         checks.push_str(line);
     }
-    if let Some(own) = own {
+    if own {
         return format!(
-            "You are the Reviewer for task {id} \"{title}\". The Worker's work is in this worktree (branch {branch}); the plan \
-             is in {plan} and the story in {story}.{tracker}{changes}{checks} Write your review as Markdown to {review}, \
-             replacing the whole file: first a line `Verdict: approve` or `Verdict: changes needed`, then the rest.\n\n{job}",
+            "{this}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's Reviewer. The Worker's work is in \
+             this worktree (branch {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes}{checks} Write your \
+             review as Markdown to {review}, replacing the whole file: first a line `Verdict: approve` or `Verdict: changes \
+             needed`, then the rest.",
+            this = crate::agents::THIS_TASK,
             id = card.code(),
             title = card.title.replace('"', "'"),
             branch = ws.branch,
             plan = slashes(&dir.join("plan.md")),
             story = slashes(&dir.join("story.md")),
             review = slashes(&dir.join("review.md")),
-            job = crate::agents::job_heading(own),
         );
     }
     format!(
@@ -180,7 +181,7 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
 /// What one of the user's own agents is told at the start of its session (PLAN.md, 23.7
 /// phase 6): where the work is; its job (from the rules, added after this) says what to do.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], facts: &ReviewFacts) -> String {
+pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], facts: &ReviewFacts, own: bool) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
     let range = format!("{base}...HEAD");
     let changes = if shared.is_empty() {
@@ -190,6 +191,18 @@ pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Worksp
     } else {
         format!(" {} share this branch: look only at this task's own commits, {} (`git show <hash>` for each).", shared.join(", "), commits.join(", "))
     };
+    if own {
+        return format!(
+            "{this}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's {who}, on the {board} board. The \
+             Worker's work is in this worktree (branch {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes}",
+            this = crate::agents::THIS_TASK,
+            id = card.code(),
+            title = card.title.replace('"', "'"),
+            branch = ws.branch,
+            plan = slashes(&dir.join("plan.md")),
+            story = slashes(&dir.join("story.md")),
+        );
+    }
     format!(
         "You are the {who} for task {id} \"{title}\", on the {board} board. The Worker's work is in this worktree (branch \
          {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes} Do your job below on this task.",

@@ -95,6 +95,27 @@ fn write_log(raw: &Path, log: &Path, cols: u16) -> Result<String> {
     Ok(text)
 }
 
+/// Writes an ended session's text log, then deletes its raw output, which nothing reads
+/// once the log is there (PLAN-30, 30.16). When the log can't be written, the raw stays.
+/// A raw that can't be deleted now (open elsewhere) goes in the next start's sweep.
+fn finish_log(raw: &Path, log: &Path, cols: u16) -> Result<String> {
+    let text = write_log(raw, log, cols)?;
+    if let Err(e) = std::fs::remove_file(raw) {
+        warn!(raw = %raw.display(), "raw output kept for now: {e}");
+    }
+    Ok(text)
+}
+
+/// The raw outputs of the ended runs `ended` that have their log: safe to delete.
+fn ended_raws(dir: &Path, ended: &[u32]) -> Vec<PathBuf> {
+    ended
+        .iter()
+        .map(|n| (dir.join(format!("{n}.raw")), dir.join(format!("{n}.log"))))
+        .filter(|(raw, log)| raw.exists() && log.exists())
+        .map(|(raw, _)| raw)
+        .collect()
+}
+
 impl Daemon {
     /// Changes a card and, when `f` says it changed, saves it and tells the windows.
     pub(crate) fn edit_card(&mut self, project: &str, card: &str, f: impl FnOnce(&mut CardMeta) -> bool) -> Option<CardMeta> {
@@ -185,7 +206,7 @@ impl Daemon {
             let events = self.events.clone();
             let (project, card, n) = (link.project.clone(), link.card.clone(), link.run);
             tokio::task::spawn_blocking(move || {
-                if let Err(e) = write_log(&raw, &log, cols) {
+                if let Err(e) = finish_log(&raw, &log, cols) {
                     warn!(log = %log.display(), "session log not written: {e:#}");
                 }
                 if let Some(usage) = record.as_ref().and_then(session_usage) {
@@ -295,10 +316,21 @@ impl Daemon {
             let log = dir.join(format!("{n}.log"));
             if raw.exists() && !log.exists() {
                 tokio::task::spawn_blocking(move || {
-                    let _ = write_log(&raw, &log, DEFAULT_COLS);
+                    let _ = finish_log(&raw, &log, DEFAULT_COLS);
                 });
             }
         }
+        // The raws an earlier start couldn't delete: ended runs that have their log.
+        let ended: Vec<(PathBuf, Vec<u32>)> = self.projects.get(project).map_or_else(Vec::new, |p| {
+            p.state.cards.values().map(|c| (self.store.sessions_dir(project, &c.id), c.sessions.iter().filter(|r| !r.running()).map(|r| r.n).collect())).collect()
+        });
+        tokio::task::spawn_blocking(move || {
+            for (dir, ns) in ended {
+                for raw in ended_raws(&dir, &ns) {
+                    let _ = std::fs::remove_file(raw);
+                }
+            }
+        });
     }
 
     /// One session's output as text: from the running terminal's kept output, else from
@@ -467,7 +499,7 @@ fn read_log(raw: &Path, log: &Path, cols: u16, running: bool) -> Result<String> 
         }
     }
     if raw.exists() {
-        return if running { Ok(render(&std::fs::read(raw)?, cols)) } else { write_log(raw, log, cols) };
+        return if running { Ok(render(&std::fs::read(raw)?, cols)) } else { finish_log(raw, log, cols) };
     }
     bail!("no output was kept for this session")
 }
@@ -479,6 +511,52 @@ fn short(hash: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::render;
+
+    #[test]
+    fn an_ended_sessions_raw_goes_once_its_log_is_written() {
+        let dir = std::env::temp_dir().join(format!("tt-raw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (raw, log) = (dir.join("1.raw"), dir.join("1.log"));
+        std::fs::write(&raw, b"hello\r\n\x1b[1mworld\x1b[0m\r\n").unwrap();
+        // The live view renders the raw, which stays.
+        let live = super::read_log(&raw, &log, 80, true).unwrap();
+        assert!(raw.exists() && !log.exists());
+        // It ends: the log is written, the raw is gone, and the view shows the same text.
+        let ended = super::finish_log(&raw, &log, 80).unwrap();
+        assert!(!raw.exists() && log.exists());
+        assert_eq!(super::read_log(&raw, &log, 80, false).unwrap(), ended);
+        assert_eq!(ended, live, "the same text before and after the delete");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_log_that_cant_be_written_keeps_the_raw() {
+        let dir = std::env::temp_dir().join(format!("tt-raw-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("2.raw");
+        std::fs::write(&raw, b"output\n").unwrap();
+        // The log's place is a folder: it can't be written.
+        let log = dir.join("2.log");
+        std::fs::create_dir_all(log.join("x")).unwrap();
+        assert!(super::finish_log(&raw, &log, 80).is_err());
+        assert!(raw.exists(), "the raw stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_sweep_takes_only_ended_runs_with_a_log() {
+        let dir = std::env::temp_dir().join(format!("tt-raw-sweep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["1.raw", "1.log", "2.raw", "3.raw", "3.log"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        // 1 ended with its log, 2 ended without one, 3 is still running.
+        assert_eq!(super::ended_raws(&dir, &[1, 2]), vec![dir.join("1.raw")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_claude_sessions_tokens_come_from_its_transcript() {

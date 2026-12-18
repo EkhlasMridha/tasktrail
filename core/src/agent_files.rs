@@ -1,8 +1,9 @@
 //! The user's own instructions for each agent: one Markdown file per agent in the data
 //! folder's `agents\` folder (`planner.md`, `worker.md`, `reviewer.md`, and
 //! `<name>.md` for each of the user's agents). A file that is there and not empty is that
-//! agent's job: it replaces what TaskTrail would tell the agent to do, while TaskTrail
-//! still adds what it needs to work (where the plan goes, `tasktrail agent done`, ...).
+//! agent's identity and job: it opens the prompt and replaces what TaskTrail would tell the
+//! agent it is and does, while TaskTrail still adds what it needs to work (where the plan
+//! goes, `tasktrail agent done`, ...) under its own heading.
 
 use std::path::{Path, PathBuf};
 
@@ -71,13 +72,45 @@ pub fn ensure(data: &Path) -> Result<PathBuf> {
     let dir = dir(data);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let readme = dir.join("README.md");
-    if !readme.exists() {
+    // The text written before the file became the agent's identity is replaced; a README
+    // the user changed is left alone.
+    let old = std::fs::read_to_string(&readme).ok();
+    if old.is_none() || old.as_deref() == Some(readme_text_before().as_str()) {
         crate::store::write_atomic(&readme, readme_text().as_bytes())?;
     }
     Ok(dir)
 }
 
 fn readme_text() -> String {
+    let places: String = PLACEHOLDERS.iter().map(|(k, v)| format!("- `{k}`: {v}\n")).collect();
+    format!(
+        "# Your agents' instructions\n\n\
+         Write who an agent is and how it works in its own file here, and TaskTrail gives it to that agent\n\
+         as its identity and job, at the top of its prompt, every time it starts:\n\n\
+         - `planner.md`: the Planner (also when it plans again after the work has begun)\n\
+         - `worker.md`: the Worker\n\
+         - `reviewer.md`: the Reviewer\n\
+         - `<name>.md`: one of your own agents, by the name in its rules (lower case, spaces as `-`)\n\n\
+         A file replaces what TaskTrail would tell that agent it is and does (\"You are the Worker ...\"), and\n\
+         the agent's job from Settings -> Agent rules. Under \"This task (from TaskTrail)\", TaskTrail still tells\n\
+         it what it needs to work with TaskTrail: which task it is and its place on the board (\"this card's\n\
+         Worker\"), where the story, plan and brief are, where its result goes (the plan, the review), the\n\
+         branch, committing, how to finish (`tasktrail agent done`) and how to record its progress. The\n\
+         rules' permissions still apply.\n\
+         No file, or an empty one: TaskTrail's own instructions. A change counts from the agent's next start.\n\n\
+         ## Placeholders\n\n{places}\n\
+         ## Example: worker.md\n\n\
+         ```markdown\n\
+         1. Read the brief in {{brief}} and the files it names.\n\
+         2. Write a failing test first, then make it pass.\n\
+         3. Run `npm run lint` and `npx tsc --noEmit` before you finish.\n\
+         4. Say what you changed and what is left.\n\
+         ```\n"
+    )
+}
+
+/// The README as written before PLAN-30, 30.18, to replace it when unchanged.
+fn readme_text_before() -> String {
     let places: String = PLACEHOLDERS.iter().map(|(k, v)| format!("- `{k}`: {v}\n")).collect();
     format!(
         "# Your agents' instructions\n\n\
@@ -116,6 +149,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&data);
         let dir = ensure(&data).unwrap();
         assert!(dir.join("README.md").exists());
+        assert!(std::fs::read_to_string(dir.join("README.md")).unwrap().contains("identity"));
+        // The old text is replaced; the user's own README stays.
+        std::fs::write(dir.join("README.md"), readme_text_before()).unwrap();
+        ensure(&data).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), readme_text());
+        std::fs::write(dir.join("README.md"), "mine").unwrap();
+        ensure(&data).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), "mine");
         assert!(read(&data, AgentRole::Worker).is_none(), "no file: TaskTrail's own job");
         std::fs::write(dir.join("worker.md"), "\u{feff}  \n").unwrap();
         assert!(read(&data, AgentRole::Worker).is_none(), "an empty file counts as none");
