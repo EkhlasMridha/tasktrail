@@ -177,6 +177,24 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     if let Some(busy) = &card.busy {
         return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled(busy.clone(), bg.fg(Color::Yellow))]);
     }
+    // Commit & log commits the agent's changes: the card isn't idle (the Reviewer waits).
+    if let Some(status) = &card.committing {
+        let warn = bg.fg(Color::Yellow);
+        return Some(match status {
+            AgentStatus::WaitingForInput | AgentStatus::Stalled => {
+                // The session list (a) is where it is answered.
+                let mut line = vec![Span::styled("◆ commit needs you", warn)];
+                if inner >= 31 {
+                    line.extend([Span::styled(" · ", warn), Span::styled("a", warn.add_modifier(Modifier::BOLD)), Span::styled(" sessions", warn)]);
+                }
+                line
+            }
+            _ => {
+                let what = if inner >= 30 { "committing (Commit & log)…" } else { "committing…" };
+                vec![Span::styled(format!("{} ", spinner()), warn), Span::styled(what, warn)]
+            }
+        });
+    }
     match &card.agent {
         Some((_, AgentStatus::WaitingForInput)) => {
             return Some(vec![Span::styled("needs your answer · ", bg.fg(Color::Yellow)), Span::styled("c ↵", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
@@ -296,6 +314,7 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
 /// flight: mirrors [`context_line`].
 fn context_shows_branch(card: &CardRow) -> bool {
     let busy_line = card.busy.is_some()
+        || card.committing.is_some()
         || card.queued.is_some()
         || matches!(&card.agent, Some((_, AgentStatus::WaitingForInput | AgentStatus::Stalled | AgentStatus::Starting)))
         || (matches!(&card.agent, Some((_, AgentStatus::Working))) && card.activity.is_some());
@@ -319,6 +338,16 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
     }
     if card.busy.is_some() {
         return (spinner().to_string(), Style::default().fg(Color::Yellow));
+    }
+    // Commit & log runs, and no agent works on the card meanwhile: that's what it does now.
+    let agent_works = card.live && matches!(&card.agent, Some((_, AgentStatus::Working | AgentStatus::WaitingForInput | AgentStatus::Starting | AgentStatus::Stalled)));
+    if let Some(status) = card.committing.as_ref().filter(|_| !agent_works) {
+        if matches!(status, AgentStatus::WaitingForInput | AgentStatus::Stalled) {
+            let text = if short { " ◆ commit " } else { " ◆ commit needs you " };
+            return (text.to_string(), Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD));
+        }
+        let text = if short { format!("{} commit", spinner()) } else { format!("{} committing", spinner()) };
+        return (text, Style::default().fg(Color::Yellow));
     }
     // The Worker waits for a free slot: its place in the queue.
     if let Some(pos) = card.queued {

@@ -38,8 +38,10 @@ pub enum NewField {
     Feature,
 }
 
-/// The fields the user sets, in order; the feature is the task number, not typed.
+/// The fields the user sets, in order; the feature is the task number, not typed (a
+/// clone's can be: see `WorkForm::fields`).
 const FIELDS: [NewField; 3] = [NewField::Source, NewField::Prefix, NewField::Env];
+const CLONE_FIELDS: [NewField; 4] = [NewField::Source, NewField::Prefix, NewField::Env, NewField::Feature];
 
 #[derive(Debug, Clone)]
 pub struct WorkForm {
@@ -74,6 +76,12 @@ pub struct WorkForm {
     pub share: usize,
     /// Cloning `card` (`Y`): the branch is the clone's, made now; the clone stays on Planning.
     pub clone: bool,
+    /// The original's branch, when cloning: the clone can't work on it.
+    pub original_branch: Option<String>,
+    /// The user typed the clone's feature: it is used as typed.
+    pub feature_typed: bool,
+    /// Made for planning: the card stays on Planning and its Planner starts in the worktree.
+    pub plan: bool,
 }
 
 /// What a new branch starts from by default: the choices made last time.
@@ -115,6 +123,9 @@ impl WorkForm {
             shares: Vec::new(),
             share: 0,
             clone: false,
+            original_branch: None,
+            feature_typed: false,
+            plan: false,
         }
     }
 
@@ -183,10 +194,46 @@ impl WorkForm {
         self.environments().get(self.env).cloned()
     }
 
+    /// The fields in order: a clone's feature can be typed too.
+    pub fn fields(&self) -> &'static [NewField] {
+        if self.clone {
+            &CLONE_FIELDS
+        } else {
+            &FIELDS
+        }
+    }
+
+    fn name_with(&self, feature: &str) -> String {
+        let parts = BranchParts { prefix: self.prefix.text(), env: self.chosen_env(), feature: feature.to_string() };
+        naming::build(&self.pattern, &parts)
+    }
+
+    fn taken(&self, name: &str) -> bool {
+        self.list.as_ref().is_some_and(|l| l.branches.iter().any(|b| b.name == name))
+    }
+
+    /// The branch's feature part. A clone's is the original's task number, so its commits
+    /// are tagged with the same task; while that name is taken (the original's branch is
+    /// still there), the source branch is added to it: `tt-1-client-b`, then `-2`, `-3`.
+    pub fn feature_text(&self) -> String {
+        let base = self.feature.text();
+        if !self.clone || self.feature_typed || !self.taken(&self.name_with(&base)) {
+            return base;
+        }
+        let source = self.chosen_source().map(|s| naming::feature_from(s.trim_start_matches("origin/"))).unwrap_or_default();
+        let first = if source.is_empty() { base.clone() } else { format!("{base}-{source}") };
+        let mut candidate = first.clone();
+        let mut n = 2;
+        while self.taken(&self.name_with(&candidate)) && n < 100 {
+            candidate = format!("{first}-{n}");
+            n += 1;
+        }
+        candidate
+    }
+
     /// The branch option B makes.
     pub fn branch_name(&self) -> String {
-        let parts = BranchParts { prefix: self.prefix.text(), env: self.chosen_env(), feature: self.feature.text() };
-        naming::build(&self.pattern, &parts)
+        self.name_with(&self.feature_text())
     }
 
     pub fn existing_matches(&self) -> Vec<&BranchEntry> {
@@ -207,8 +254,17 @@ impl WorkForm {
         if let Some(p) = naming::branch_problem(&name) {
             return Some(p);
         }
+        if self.clone && self.original_branch.as_deref() == Some(name.as_str()) {
+            return Some(format!("{name} is the original's own branch: the clone needs a branch of its own; change the feature or the prefix"));
+        }
         if list.branches.iter().any(|b| b.name == name) {
+            if self.clone {
+                return Some(format!("{name} already exists: change the feature or the prefix (or Tab to use it under Existing branch)"));
+            }
             return Some(format!("{name} already exists: Tab, then pick it under Existing branch"));
+        }
+        if self.clone && self.feature_text().trim().is_empty() {
+            return Some("type the feature part of the clone's branch name".into());
         }
         None
     }
@@ -263,17 +319,18 @@ impl WorkForm {
     }
 
     fn on_key_new(&mut self, key: &Key) -> FormResult {
-        let at = FIELDS.iter().position(|f| *f == self.field).unwrap_or(0);
+        let fields = self.fields();
+        let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
         let sources = self.source_matches().len();
         match key.code {
             // In the list ↑↓ move the pick; past its end ↓ goes on to the name.
             KeyCode::Up if self.field == NewField::Source => self.source = self.source.saturating_sub(1),
             KeyCode::Down if self.field == NewField::Source && self.source + 1 < sources => self.source += 1,
-            KeyCode::Up => self.field = FIELDS[at.saturating_sub(1)],
+            KeyCode::Up => self.field = fields[at.saturating_sub(1)],
             // Past the end of the source list, ↓ opens the name's prefix and environment.
             KeyCode::Down => {
                 self.more = true;
-                self.field = FIELDS[(at + 1).min(FIELDS.len() - 1)];
+                self.field = fields[(at + 1).min(fields.len() - 1)];
             }
             KeyCode::Enter if self.field == NewField::Source && sources == 0 => {
                 self.problem = Some("no branch matches: Backspace widens the filter".into());
@@ -284,14 +341,20 @@ impl WorkForm {
                 None => return FormResult::Submit(self.new_choice()),
                 Some(p) => {
                     self.more = true;
-                    self.field = NewField::Prefix;
+                    // A clone changes its feature; another task its prefix.
+                    self.field = if self.clone { NewField::Feature } else { NewField::Prefix };
+                    if self.clone && !self.feature_typed {
+                        // What it showed is what gets edited.
+                        self.feature = TextInput::new(&self.feature_text());
+                        self.feature_typed = true;
+                    }
                     self.problem = Some(p);
                 }
             },
-            // Enter steps on to the next field; on the last one (Env, or Prefix with no env
-            // files to choose from) it creates the branch.
-            KeyCode::Enter if self.field == NewField::Source || (self.field == NewField::Prefix && !self.environments().is_empty()) => {
-                self.field = FIELDS[at + 1];
+            // Enter steps on to the next field (past Env when there are no env files to
+            // choose from); on the last one it creates the branch.
+            KeyCode::Enter if self.next_field(at).is_some() => {
+                self.field = self.next_field(at).unwrap_or(self.field);
             }
             KeyCode::Enter => {
                 if let Some(p) = self.new_problem() {
@@ -315,10 +378,24 @@ impl WorkForm {
                 NewField::Prefix => {
                     self.prefix.on_key(key);
                 }
+                NewField::Feature if self.clone => {
+                    if !self.feature_typed {
+                        self.feature = TextInput::new(&self.feature_text());
+                        self.feature_typed = true;
+                    }
+                    self.feature.on_key(key);
+                }
                 NewField::Env | NewField::Feature => {}
             },
         }
         FormResult::Stay
+    }
+
+    /// The field after `at` that Enter steps to, if any: Env only when there are env
+    /// files to pick from.
+    fn next_field(&self, at: usize) -> Option<NewField> {
+        let has_env = !self.environments().is_empty();
+        self.fields().iter().skip(at + 1).copied().find(|f| *f != NewField::Env || has_env)
     }
 
     fn on_key_existing(&mut self, key: &Key) -> FormResult {
@@ -331,6 +408,10 @@ impl WorkForm {
                     self.problem = Some("no branch matches".into());
                     return FormResult::Stay;
                 };
+                if self.clone && self.original_branch.as_deref() == Some(b.name.as_str()) {
+                    self.problem = Some(format!("{} is the original's own branch: the clone needs another one", b.name));
+                    return FormResult::Stay;
+                }
                 if b.in_primary && !self.confirm_primary {
                     self.confirm_primary = true;
                     return FormResult::Stay;
@@ -371,6 +452,67 @@ mod tests {
 
     fn press(f: &mut WorkForm, code: KeyCode) -> FormResult {
         f.on_key(&Key::plain(code))
+    }
+
+    /// A clone of TT-1, whose branch feature/tt-1 still exists, onto client-b.
+    fn clone_form() -> WorkForm {
+        let mut f = WorkForm::new("TT-1".into(), "TT-1", LastChoice { prefix: Some("feature"), ..Default::default() }, "{prefix}/{feature}");
+        f.clone = true;
+        f.original_branch = Some("feature/tt-1".into());
+        let entry = |name: &str| BranchEntry { name: name.into(), remote_only: false, worktree: None, in_primary: name == "main", card: None };
+        f.list = Some(BranchList {
+            branches: vec![entry("main"), entry("client-b"), entry("feature/tt-1"), entry("feature/tt-1-client-b")],
+            environments: vec![],
+            sources: vec!["main".into(), "client-b".into(), "origin/client-c".into()],
+            primary_branch: Some("main".into()),
+            destinations: vec![],
+        });
+        f
+    }
+
+    #[test]
+    fn a_clone_gets_a_branch_of_its_own() {
+        let mut f = clone_form();
+        // From client-c: the original's code with the source added, as the name is taken.
+        f.source = 2;
+        assert_eq!(f.branch_name(), "feature/tt-1-client-c");
+        let FormResult::Submit(WorkChoice::New { branch, source, .. }) = press(&mut f, KeyCode::Enter) else { panic!("{:?}", f.problem) };
+        assert_eq!((branch.as_str(), source.as_str()), ("feature/tt-1-client-c", "origin/client-c"));
+        // From client-b, whose suffixed name is taken too: a number follows.
+        let mut f = clone_form();
+        f.source = 1;
+        assert_eq!(f.branch_name(), "feature/tt-1-client-b-2");
+    }
+
+    #[test]
+    fn a_clones_feature_can_be_typed_and_never_the_originals_branch() {
+        let mut f = clone_form();
+        f.source = 1;
+        // The clone's fields end with the feature, after Env.
+        f.more = true;
+        f.field = NewField::Env;
+        press(&mut f, KeyCode::Down);
+        assert_eq!(f.field, NewField::Feature);
+        for _ in 0.."client-b-2".len() + 1 {
+            press(&mut f, KeyCode::Backspace);
+        }
+        assert_eq!(f.feature.text(), "tt-1");
+        let problem = f.new_problem().unwrap();
+        assert!(problem.contains("original's own branch") && problem.contains("change the feature"), "{problem}");
+        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
+        for c in "-b".chars() {
+            press(&mut f, KeyCode::Char(c));
+        }
+        let FormResult::Submit(WorkChoice::New { branch, .. }) = press(&mut f, KeyCode::Enter) else { panic!("{:?}", f.problem) };
+        assert_eq!(branch, "feature/tt-1-b");
+        // Under Existing branch, the original's is refused.
+        let mut f = clone_form();
+        press(&mut f, KeyCode::Tab);
+        for c in "feature/tt-1".chars() {
+            press(&mut f, KeyCode::Char(c));
+        }
+        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
+        assert!(f.problem.as_deref().is_some_and(|p| p.contains("original's own branch")), "{:?}", f.problem);
     }
 
     #[test]

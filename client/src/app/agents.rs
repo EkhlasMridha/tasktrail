@@ -560,10 +560,20 @@ impl App {
             }));
         }
         self.dialog = None;
+        // The Planner plans from the code: a card with no worktree gets one first.
+        if run && f.role == tasktrail_proto::AgentRole::Planner && self.planner_needs_branch(&f.card) {
+            out.extend(self.open_plan_work(f.card.clone()));
+            return out;
+        }
         if run {
             let (cols, rows) = self.term_area;
             self.focus = Some(f.card.clone());
-            self.set_busy(&f.card, format!("starting the {}…", f.role.name()), Until::Session);
+            let what = if f.role == tasktrail_proto::AgentRole::Planner && self.has_no_worktree(&f.card) {
+                "making the worktree, then the Planner…".to_string()
+            } else {
+                format!("starting the {}…", f.role.name())
+            };
+            self.set_busy(&f.card, what, Until::Session);
             out.push(Effect::Send(ClientMsg::StartAgent { project, card: f.card, role: f.role, cols, rows }));
         } else {
             self.message = Some(match &f.template {
@@ -608,7 +618,7 @@ mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Char('c')));
         assert!(app.dialog.is_none(), "{:?}", app.dialog);
         assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: AgentRole::Planner, .. }]), "{effects:?}");
-        assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("starting the Planner…"), "on the tile, not the status bar");
+        assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("making the worktree, then the Planner…"), "on the tile, not the status bar");
         assert!(app.message.is_none());
 
         // Running now: c lists it first, and Enter opens it.

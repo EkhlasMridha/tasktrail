@@ -117,6 +117,8 @@ impl Daemon {
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
         let ws = c.workspace.clone().with_context(|| format!("{card} has no worktree yet"))?;
         if ws.missing || !Path::new(&ws.worktree).exists() {
+            // The card says so at once, not at the folder watcher's next look.
+            self.check_worktrees(project);
             bail!("{card}'s worktree folder is gone: w makes it again");
         }
         let previous = c.checks.clone();
@@ -192,7 +194,10 @@ impl Daemon {
                         text = format!("{text} · committing with {}{on}", commit.action().unwrap_or_default());
                         // A skill commits in its own Claude session: the Reviewer waits for it.
                         if commit.action().is_some_and(|a| a.starts_with('/')) {
-                            self.review_after_commit.insert(key.clone());
+                            self.review_after_commit.insert(key.clone(), std::time::Instant::now());
+                            // Shown on the card, and kept there: after a restart the
+                            // Reviewer still starts (see `restart.rs`).
+                            self.set_waits(&project, &card, Some(crate::review::WAITS_FOR_COMMIT.into()));
                             review_now = false;
                         }
                     }

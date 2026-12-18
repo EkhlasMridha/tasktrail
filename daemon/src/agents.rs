@@ -35,6 +35,9 @@ pub enum Started {
     /// The card's worktree folder was gone: it is being made again from the branch, and
     /// the agent starts when it is there.
     Remaking { branch: String },
+    /// The card had no worktree: it is being made on Planning, so the Planner plans from
+    /// the code, and the Planner starts in it when it is there.
+    Making,
 }
 
 /// An agent to start once its card's worktree is made again (`Daemon::after_remake`).
@@ -85,6 +88,14 @@ impl Daemon {
                             a.client = Some(client);
                         }
                         let text = format!("{card}'s worktree folder was gone: making it again from {branch}; the {} starts after", role.name());
+                        self.send(client, &DaemonMsg::Notice { text });
+                    }
+                    Started::Making => {
+                        let key = format!("{project}/{card}");
+                        if let Some(a) = self.after_remake.get_mut(&key) {
+                            a.client = Some(client);
+                        }
+                        let text = format!("{card}: making its worktree first, so the {} plans from the code; it starts there after", role.name());
                         self.send(client, &DaemonMsg::Notice { text });
                     }
                 })
@@ -188,6 +199,14 @@ impl Daemon {
         }
         if let Some(id) = self.agent_session(card, role) {
             return Ok(Started::Session(id));
+        }
+        // The Planner plans from the code as it is: a card on Planning with no worktree
+        // gets one first (from the default source branch), then the Planner starts in it.
+        if role == AgentRole::Planner && !replan {
+            let has_ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.workspace.is_some());
+            if !has_ws {
+                return self.make_then_plan(project, card, cols, rows);
+            }
         }
         // Every agent but the Planner works in the card's worktree: a folder that went
         // missing is made again from the card's branch first, then the agent starts.
@@ -458,6 +477,25 @@ impl Daemon {
         Ok(Started::Remaking { branch: branch.to_string() })
     }
 
+    /// The card on Planning has no worktree: it is made now, staying on Planning, from the
+    /// default source branch (else last time's, else the checkout's branch), named as quick
+    /// start names it; the Planner starts in it when it is there.
+    fn make_then_plan(&mut self, project: &str, card: &str, cols: u16, rows: u16) -> Result<Started> {
+        let key = format!("{project}/{card}");
+        let client = self.after_remake.get(&key).and_then(|a| a.client);
+        self.after_remake.insert(key.clone(), AfterRemake { role: AgentRole::Planner, cols, rows, client });
+        // Already being made (by the branch dialog, or an earlier start): the Planner waits.
+        if !self.busy.contains(&key) {
+            if let Err(e) = self.auto_workspace(project, card, None, true) {
+                self.after_remake.remove(&key);
+                return Err(e);
+            }
+            info!(project, card, "no worktree yet: making it before the Planner starts");
+            timeline(&self.store.clone(), project, card, now(), "workspace", "no worktree yet: making it, so the Planner plans from the code");
+        }
+        Ok(Started::Making)
+    }
+
     /// The card's workspace was made (again), or making it failed: the agent waiting for
     /// it starts, or the card says why it didn't.
     pub(crate) fn started_after_remake(&mut self, project: &str, card: &str, made: Result<(), String>) {
@@ -476,7 +514,7 @@ impl Daemon {
             }
             Ok(Started::Queued(_)) => self.set_waits(project, card, None),
             // Gone again, already: don't go round in circles.
-            Ok(Started::Remaking { .. }) => {
+            Ok(Started::Remaking { .. } | Started::Making) => {
                 self.after_remake.remove(&format!("{project}/{card}"));
             }
             Err(e) => {

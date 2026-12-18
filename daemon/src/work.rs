@@ -44,7 +44,8 @@ pub enum WorkEvent {
     },
     DevReady { client: ClientId, project: ProjectId, card: CardId, result: Result<DevPlan, String> },
     /// The branch TaskTrail made by itself when the Planner finished (PLAN.md, 23.1).
-    AutoStarted { project: ProjectId, card: CardId, prefix: String, source: String, result: Result<(Workspace, Vec<String>), String> },
+    /// `stay`: made for planning, the card stays on Planning (see `auto_workspace`).
+    AutoStarted { project: ProjectId, card: CardId, prefix: String, source: String, stay: bool, result: Result<(Workspace, Vec<String>), String> },
     Notice { client: ClientId, text: String },
 }
 
@@ -144,6 +145,7 @@ impl Daemon {
             ClientMsg::ListBranches { project } => self.list_branches(client, project),
             ClientMsg::StartWork { project, card, choice } => self.start_work(client, project, card, choice, false),
             ClientMsg::CloneCard { project, card, choice } => self.clone_card(client, project, card, choice),
+            ClientMsg::PrepareWork { project, card, choice, cols, rows } => self.prepare_work(client, project, card, choice, cols, rows),
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
             ClientMsg::GetDevUrl { project, card } => {
@@ -277,9 +279,32 @@ impl Daemon {
         self.start_work(client, project, id, choice, true)
     }
 
+    /// The worktree of a card on Planning, chosen in the branch dialog: it stays on
+    /// Planning, and its Planner starts there once the worktree is made.
+    fn prepare_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice, cols: u16, rows: u16) -> Result<()> {
+        let c = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).with_context(|| format!("no card {card}"))?;
+        if c.stage != CardStage::Planning {
+            bail!("{card} is past Planning: its branch is made when it moves to Work in Progress");
+        }
+        if c.workspace.is_some() {
+            bail!("{card} has its worktree already: c starts its Planner");
+        }
+        let after = crate::agents::AfterRemake { role: AgentRole::Planner, cols, rows, client: Some(client) };
+        self.after_remake.insert(key(&project, &card), after);
+        let shared = matches!(choice, WorkChoice::Share { .. });
+        let result = self.start_work(client, project.clone(), card.clone(), choice, true);
+        if result.is_err() {
+            self.after_remake.remove(&key(&project, &card));
+        } else if shared {
+            // Nothing to make: the Planner starts at once.
+            self.started_after_remake(&project, &card, Ok(()));
+        }
+        result
+    }
+
     fn start_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice, stay: bool) -> Result<()> {
         if let WorkChoice::Share { card: with } = &choice {
-            return self.share_workspace(client, project, card, with);
+            return self.share_workspace(client, project, card, with, stay);
         }
         if !self.busy.insert(key(&project, &card)) {
             bail!("{card}'s workspace is already being made");
@@ -320,7 +345,7 @@ impl Daemon {
 
     /// The card works in another card's worktree, on its branch (PLAN.md, 23.6): nothing
     /// is made, the workspace is the same. One agent at a time works there.
-    fn share_workspace(&mut self, client: ClientId, project: ProjectId, card: CardId, with: &str) -> Result<()> {
+    fn share_workspace(&mut self, client: ClientId, project: ProjectId, card: CardId, with: &str, stay: bool) -> Result<()> {
         if with == card {
             bail!("{card} can't share its own worktree");
         }
@@ -342,7 +367,7 @@ impl Daemon {
             bail!("{code}'s worktree folder {} is gone: w on {code} makes it again first", ws.worktree);
         }
         let notes = vec![format!("sharing {code}'s worktree: one agent works there at a time")];
-        self.adopt_workspace(&project, &card, ws, None, None, None, false)?;
+        self.adopt_workspace(&project, &card, ws, None, None, None, stay)?;
         timeline(&self.store, &project, &card, now(), "workspace", &format!("shares {code}'s worktree"));
         timeline(&self.store, &project, with, now(), "workspace", &format!("{card} shares this worktree"));
         self.send(client, &DaemonMsg::WorkDone { project, card, notes });
@@ -585,7 +610,7 @@ impl Daemon {
                     }
                 }
             }
-            WorkEvent::AutoStarted { project, card, prefix, source, result } => self.on_auto_workspace(project, card, prefix, source, result),
+            WorkEvent::AutoStarted { project, card, prefix, source, stay, result } => self.on_auto_workspace(project, card, prefix, source, stay, result),
             WorkEvent::DevReady { client, project, card, result } => {
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|plan| self.start_dev(client, &project, &card, plan));
                 if let Err(e) = outcome {

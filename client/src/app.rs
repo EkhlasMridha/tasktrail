@@ -384,6 +384,7 @@ impl App {
             }
             row.busy = self.busy_text(&row.id);
             row.queued = self.queue_position(&row.id);
+            row.committing = self.commit_session(&row.id).map(|s| s.status.clone());
         }
         // Imported cards load onto To do (Planning, in a project made before it).
         let entry = cols.iter().position(|c| c.kind == ColumnKind::Todo).or_else(|| cols.iter().position(|c| c.kind == ColumnKind::Planning));
@@ -391,6 +392,16 @@ impl App {
             todo.pending = self.fetching.clone();
         }
         cols
+    }
+
+    /// The card has no worktree yet.
+    pub fn has_no_worktree(&self, card: &str) -> bool {
+        self.model().and_then(|m| m.cards.get(card)).is_some_and(|c| c.workspace.is_none())
+    }
+
+    /// The card's running Commit & log session.
+    pub fn commit_session(&self, card: &str) -> Option<&SessionInfo> {
+        self.sessions.iter().find(|s| s.card.as_deref() == Some(card) && s.status.is_running() && tasktrail_proto::is_commit_session(s))
     }
 
     /// The card's running dev server session.
@@ -950,9 +961,17 @@ impl App {
                     self.message = Some(format!("The Planner can't start: {} is {why}. {card} was moved only.", self.default_provider().name()));
                     return move_only;
                 }
+                // No worktree and no default source: the card goes onto Planning, and the
+                // branch dialog makes its worktree; the Planner starts there.
+                if self.planner_needs_branch(&card) {
+                    let mut out = move_only;
+                    out.extend(self.open_plan_work(card));
+                    return out;
+                }
                 // The daemon brings the card onto the Planner's board, then starts it.
                 let (cols, rows) = self.term_area;
-                self.set_busy(&card, "starting the Planner…", busy::Until::Session);
+                let what = if self.has_no_worktree(&card) { "making the worktree, then the Planner…" } else { "starting the Planner…" };
+                self.set_busy(&card, what, busy::Until::Session);
                 vec![Effect::Send(ClientMsg::StartAgent { project, card, role: tasktrail_proto::AgentRole::Planner, cols, rows })]
             }
             _ => vec![],
@@ -1661,9 +1680,13 @@ impl App {
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
                 return match f.tab {
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.clone => "type to filter · ↑↓ pick the start · Enter clone onto Planning with this branch · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.plan => "type to filter · ↑↓ pick the start · Enter create the worktree, then the Planner · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter create the branch and start · Tab existing branch · Esc cancel",
+                    crate::work::WorkTab::New if f.field == crate::work::NewField::Feature => "type the clone's feature · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
                     crate::work::WorkTab::New if f.clone => "←→ env · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
+                    crate::work::WorkTab::New if f.plan => "←→ env · Enter create the worktree, then the Planner starts there · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::New => "←→ env · Enter create the worktree (c then starts the Worker) · ↑↓ field · Esc cancel",
                     crate::work::WorkTab::Existing if !f.shares.is_empty() => "Tab share a worktree · type to filter · ↑↓ select · Enter use it · Esc cancel",
                     crate::work::WorkTab::Existing if f.clone => "Tab new branch · type to filter · ↑↓ select · Enter clone onto Planning on it · Esc cancel",
@@ -1862,7 +1885,8 @@ pub(crate) mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            settings: Default::default(),
+            // The Planner's worktree is made by itself from here (else the dialog asks).
+            settings: tasktrail_core::settings::ProjectSettings { default_source: Some("main".into()), ..Default::default() },
             last_prefix: None,
             last_source: None,
             last_env: None,
@@ -2000,7 +2024,8 @@ pub(crate) mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            settings: Default::default(),
+            // The Planner's worktree is made by itself from here (else the dialog asks).
+            settings: tasktrail_core::settings::ProjectSettings { default_source: Some("main".into()), ..Default::default() },
             last_prefix: None,
             last_source: None,
             last_env: None,

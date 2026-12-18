@@ -329,7 +329,7 @@ impl App {
                 _ => Field::Story,
             },
             Some(Dialog::Work(f)) => {
-                f.field = [NewField::Source, NewField::Prefix, NewField::Env][i.min(2)];
+                f.field = f.fields()[i.min(f.fields().len() - 1)];
             }
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
             Some(Dialog::MoveEvent(f)) => f.field = i.min(f.fields() - 1),

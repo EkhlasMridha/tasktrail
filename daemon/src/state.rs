@@ -173,8 +173,9 @@ pub struct Daemon {
     pub(crate) followups: HashMap<(tasktrail_proto::CardId, tasktrail_core::model::AgentRole), String>,
     /// Text to type into a session once it is idle (a resumed agent takes no prompt).
     pub(crate) pending_input: HashMap<SessionId, crate::review::PendingInput>,
-    /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends.
-    pub(crate) review_after_commit: HashSet<String>,
+    /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends, with
+    /// when it began waiting: it never waits longer than `review::commit_wait()`.
+    pub(crate) review_after_commit: HashMap<String, std::time::Instant>,
     /// Agents (per `project/card`) that start once the card's missing worktree folder is
     /// made again from its branch.
     pub(crate) after_remake: HashMap<String, crate::agents::AfterRemake>,
@@ -215,7 +216,7 @@ impl Daemon {
             commit_runs: HashMap::new(),
             followups: HashMap::new(),
             pending_input: HashMap::new(),
-            review_after_commit: HashSet::new(),
+            review_after_commit: HashMap::new(),
             after_remake: HashMap::new(),
             queue: Vec::new(),
             queue_seq: 0,

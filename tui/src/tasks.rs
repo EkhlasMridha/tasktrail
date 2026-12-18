@@ -133,14 +133,32 @@ pub enum TaskCmd {
         yes: bool,
     },
     /// Start the Planner on a task: it writes the plan, and the task waits for approval.
+    ///
+    /// The Planner plans from the code, so a task with no worktree gets its branch and
+    /// worktree first, on Planning: from --from, else the project's default source branch,
+    /// else the one used last time, else the checkout's branch.
     Plan {
         /// The task: its id (TT-3) or number (3).
         card: String,
+        /// The branch to start from.
+        #[arg(long, value_name = "BRANCH")]
+        from: Option<String>,
+        /// Name the new branch yourself.
+        #[arg(long, value_name = "NAME", conflicts_with = "existing")]
+        branch: Option<String>,
+        /// The branch prefix instead of last time's (for example fix).
+        #[arg(long, conflicts_with = "existing")]
+        prefix: Option<String>,
+        /// Work on a branch that exists already instead of making one.
+        #[arg(long, value_name = "BRANCH")]
+        existing: Option<String>,
     },
-    /// Approve the plan: make the task's branch and worktree, and the Worker starts there.
+    /// Approve the plan: the task goes to Work in Progress and the Worker starts in its
+    /// worktree (made now, for a task planned without one).
     ///
-    /// The branch starts from --from, else the project's default source branch, else the
-    /// one used last time, and is named as the app names it (the project's pattern).
+    /// A branch made here starts from --from, else the project's default source branch,
+    /// else the one used last time, and is named as the app names it (the project's
+    /// pattern).
     Approve {
         /// The task: its id (TT-3) or number (3).
         card: String,
@@ -388,10 +406,7 @@ impl Session {
                 self.report(&id, &format!("{id} updated.")).await
             }
             TaskCmd::Move { card, board, index, merge, with, yes } => self.move_card(&card, &board, index, merge, &with, yes).await,
-            TaskCmd::Plan { card } => {
-                let id = self.card_id(&card)?;
-                self.start_agent(&id, AgentRole::Planner).await
-            }
+            TaskCmd::Plan { card, from, branch, prefix, existing } => self.plan(&card, from, branch, prefix, existing).await,
             TaskCmd::Approve { card, from, branch, prefix, existing } => self.approve(&card, from, branch, prefix, existing).await,
             TaskCmd::Agent { card, role } => {
                 let id = self.card_id(&card)?;
@@ -824,6 +839,7 @@ impl Session {
             Running,
             Queued(u32),
             Remaking,
+            Making,
         }
         let (wanted, code) = (id.to_string(), id.to_string());
         let got = self
@@ -831,6 +847,7 @@ impl Session {
                 DaemonMsg::SessionStarted { info } if info.card.as_deref() == Some(wanted.as_str()) && info.role == Some(role) => Some(Got::Running),
                 DaemonMsg::AgentQueued { card, position, .. } if card == wanted => Some(Got::Queued(position)),
                 DaemonMsg::Notice { text } if text.contains(&code) && text.contains("making it again") => Some(Got::Remaking),
+                DaemonMsg::Notice { text } if text.contains(&code) && text.contains("making its worktree first") => Some(Got::Making),
                 _ => None,
             })
             .await?;
@@ -839,7 +856,41 @@ impl Session {
             Got::Running => format!("The {who} started on {id}. It keeps working without a window: `tasktrail task wait {id}` waits for it."),
             Got::Queued(n) => format!("The {who} for {id} waits for a free slot (place {n})."),
             Got::Remaking => format!("{id}'s worktree folder was gone: made again, then the {who} starts."),
+            // The worktree comes first: the Planner starts once it is made.
+            Got::Making => return self.wait_planner(id).await,
         };
+        self.report(id, &said).await
+    }
+
+    /// `task plan`: the Planner on the task, in its worktree; one is made first, from the
+    /// options given (else the daemon's defaults).
+    async fn plan(&mut self, card: &str, from: Option<String>, branch: Option<String>, prefix: Option<String>, existing: Option<String>) -> Result<()> {
+        let id = self.card_id(card)?;
+        let d = self.fetch(&id).await?;
+        let given = from.is_some() || branch.is_some() || prefix.is_some() || existing.is_some();
+        if d.card.workspace.is_some() || !given || d.card.stage != CardStage::Planning {
+            if given && d.card.workspace.is_some() {
+                bail!("{} has its worktree already ({}): `tasktrail task plan {}` plans there", d.card.code(), d.card.workspace.as_ref().map(|w| w.branch.as_str()).unwrap_or_default(), d.card.code());
+            }
+            return self.start_agent(&id, AgentRole::Planner).await;
+        }
+        let code = d.card.code().to_string();
+        let choice = self.branch_choice(&id, &code, from, branch, prefix, existing).await?;
+        self.send(ClientMsg::PrepareWork { project: self.project.clone(), card: id.clone(), choice, cols: 120, rows: 30 });
+        self.wait_planner(&id).await
+    }
+
+    /// The task's worktree is being made: waits for it, then for its Planner.
+    async fn wait_planner(&mut self, id: &str) -> Result<()> {
+        let wanted = id.to_string();
+        self.wait(SLOW, "the worktree, then the Planner", move |m| match m {
+            DaemonMsg::SessionStarted { info } if info.card.as_deref() == Some(wanted.as_str()) && info.role == Some(AgentRole::Planner) => Some(()),
+            _ => None,
+        })
+        .await?;
+        let d = self.fetch(id).await?;
+        let branch = d.card.workspace.as_ref().map(|w| w.branch.clone()).unwrap_or_default();
+        let said = format!("{id}'s worktree is on {branch}, and the Planner started there. It keeps working without a window: `tasktrail task wait {id}` waits for it.");
         self.report(id, &said).await
     }
 
@@ -848,13 +899,40 @@ impl Session {
         let d = self.fetch(&id).await?;
         let c = d.card;
         let code = c.code().to_string();
-        if c.workspace.is_some() {
-            // Its branch is made: approving is starting the Worker.
-            if c.stage == CardStage::Planning && !plan_ready(&c) {
-                bail!("{code} has its branch already, but no plan is waiting for approval: `tasktrail task agent {code} worker` starts the Worker anyway");
+        if let Some(ws) = &c.workspace {
+            // Its worktree is made (on Planning, before the plan): approving is starting the
+            // Worker there, which takes the card to Work in Progress.
+            if from.is_some() || branch.is_some() || prefix.is_some() || existing.is_some() {
+                bail!("{code} works on {} already (made before its plan): approve it without --from, --branch, --prefix or --existing", ws.branch);
             }
             return self.start_agent(&id, AgentRole::Worker).await;
         }
+        let choice = self.branch_choice(&id, &code, from, branch, prefix, existing).await?;
+        self.send(ClientMsg::StartWork { project: self.project.clone(), card: id.clone(), choice });
+        let wanted = id.clone();
+        let notes = self
+            .wait(SLOW, "the workspace", move |m| match m {
+                DaemonMsg::WorkDone { card, notes, .. } if card == wanted => Some(notes),
+                _ => None,
+            })
+            .await?;
+        let d = self.fetch(&id).await?;
+        let ws = d.card.workspace.as_ref();
+        let mut said = format!(
+            "{code} approved: it works on {}{}, and its Worker is starting.",
+            ws.map(|w| w.branch.as_str()).unwrap_or("its new branch"),
+            ws.and_then(|w| w.port).map(|p| format!(" (port {p})")).unwrap_or_default()
+        );
+        for n in notes {
+            said.push_str(&format!("\n  {n}"));
+        }
+        self.report(&id, &said).await
+    }
+
+    /// The branch a task's worktree is made on, from the command's options: an existing
+    /// branch, or a new one from --from (else the default source, else last time's).
+    async fn branch_choice(&mut self, id: &str, code: &str, from: Option<String>, branch: Option<String>, prefix: Option<String>, existing: Option<String>) -> Result<WorkChoice> {
+        let id = id.to_string();
         let choice = match existing {
             Some(branch) => WorkChoice::Existing { branch, use_primary: false },
             None => {
@@ -891,25 +969,7 @@ impl Session {
                 WorkChoice::New { source, branch: name, prefix }
             }
         };
-        self.send(ClientMsg::StartWork { project: self.project.clone(), card: id.clone(), choice });
-        let wanted = id.clone();
-        let notes = self
-            .wait(SLOW, "the workspace", move |m| match m {
-                DaemonMsg::WorkDone { card, notes, .. } if card == wanted => Some(notes),
-                _ => None,
-            })
-            .await?;
-        let d = self.fetch(&id).await?;
-        let ws = d.card.workspace.as_ref();
-        let mut said = format!(
-            "{code} approved: it works on {}{}, and its Worker is starting.",
-            ws.map(|w| w.branch.as_str()).unwrap_or("its new branch"),
-            ws.and_then(|w| w.port).map(|p| format!(" (port {p})")).unwrap_or_default()
-        );
-        for n in notes {
-            said.push_str(&format!("\n  {n}"));
-        }
-        self.report(&id, &said).await
+        Ok(choice)
     }
 
     async fn checks(&mut self, card: &str) -> Result<()> {

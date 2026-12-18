@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use tasktrail_client::conn::{self, Connected};
-use tasktrail_proto::{AgentRole, ClientKind, ClientMsg, DaemonMsg, ProjectView, WorkChoice};
+use tasktrail_proto::{AgentRole, ClientKind, ClientMsg, DaemonMsg, ProjectView};
 
 struct Daemon {
     child: Child,
@@ -150,6 +150,10 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
         c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
         let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
         assert_eq!(card.home_board, "planning", "the Planner works on Planning");
+        // In a worktree of its own, made first from the default source: it plans from the code.
+        let ws = card.workspace.clone().expect("the worktree is made before the Planner starts");
+        assert!(std::path::Path::new(&ws.worktree).join("README.md").exists(), "{ws:?}");
+        assert_eq!(ws.branch, format!("feature/{}", id.to_lowercase()), "named as quick start names it");
 
         // The plan is written and the Planner says it is done.
         std::fs::write(card_dir.join("plan.md"), "1. Add the export\n2. Test it\n").unwrap();
@@ -158,7 +162,7 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
         assert!(ok && text.contains("approv"), "the Planner is told the plan waits for approval: {text}");
         hook(&info.id, r#"{"hook_event_name":"Stop"}"#);
 
-        // The card waits as "plan ready" on Planning, with no branch and no Worker.
+        // The card waits as "plan ready" on Planning, in its worktree, with no Worker.
         let mine = id.clone();
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "plan ready", move |m| {
             matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.waits.as_deref().is_some_and(|w| w.starts_with("plan ready")))
@@ -167,20 +171,24 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
         else {
             unreachable!()
         };
-        assert_eq!((card.home_board.as_str(), card.workspace.is_none()), ("planning", true));
+        assert_eq!((card.home_board.as_str(), card.workspace.is_some()), ("planning", true));
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!c_has_worker(&mut c), "the Worker has not started");
 
-        // Approving: the branch is made, the card goes to Work in Progress, and the Worker
-        // starts by itself.
-        let choice = WorkChoice::New { source: "main".into(), branch: "feature/export-invoices".into(), prefix: "feature".into() };
-        c.link.send(ClientMsg::StartWork { project: p.clone(), card: id.clone(), choice });
-        // Nobody asked for it, so the daemon announces it to every window.
-        let DaemonMsg::SessionChanged { info: worker } =
-            next(&mut c, "the Worker starts", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.role == Some(AgentRole::Worker) && info.status.is_running())).await
-        else {
-            unreachable!()
+        // Approving (W, with the worktree there already): the card goes to Work in Progress
+        // and the Worker starts in the same worktree.
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 100, rows: 30 });
+        let worker = match next(&mut c, "the Worker starts", |m| {
+            matches!(m, DaemonMsg::SessionStarted { info } | DaemonMsg::SessionChanged { info } if info.role == Some(AgentRole::Worker) && info.status.is_running())
+        })
+        .await
+        {
+            DaemonMsg::SessionStarted { info } | DaemonMsg::SessionChanged { info } => info,
+            _ => unreachable!(),
         };
+        c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
+        let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
+        assert_eq!((card.home_board.as_str(), card.workspace.map(|w| w.worktree)), ("wip", Some(ws.worktree.clone())));
 
         // Planning again, with the Worker running: refused, and the card stays put.
         c.link.send(ClientMsg::Replan { project: p.clone(), card: id.clone(), cols: 100, rows: 30 });

@@ -245,7 +245,7 @@ impl Daemon {
                     self.notify(&w.project, &[DaemonMsg::Notice { text: format!("{}'s {} started: a slot came free", w.card, w.role.name()) }]);
                     self.toast(crate::watch::Toast::Finished, &id, "Started: it was waiting for a free slot");
                 }
-                Ok(Started::Queued(_) | Started::Remaking { .. }) => {}
+                Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making) => {}
                 Err(e) => {
                     let who = w.role.name();
                     warn!(card = w.card, "the queued {who} didn't start: {e:#}");

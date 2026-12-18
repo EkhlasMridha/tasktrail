@@ -104,6 +104,7 @@ impl Daemon {
             | ClientMsg::ListBranches { .. }
             | ClientMsg::StartWork { .. }
             | ClientMsg::CloneCard { .. }
+            | ClientMsg::PrepareWork { .. }
             | ClientMsg::RunDev { .. }
             | ClientMsg::StopDev { .. }
             | ClientMsg::GetDevUrl { .. }

@@ -377,14 +377,14 @@ impl Daemon {
                     workdir: Some(std::path::PathBuf::from(&ws.worktree)),
                 }),
             };
-            let id = self.start_session(None, Some(ws.worktree.clone()), format!("{code} Commit & log · {}", meta.title), cols, rows, extra)?;
+            let id = self.start_session(None, Some(ws.worktree.clone()), format!("{code}{} · {}", tasktrail_proto::COMMIT_TITLE, meta.title), cols, rows, extra)?;
             let on = if model.is_empty() { "Claude's default model".to_string() } else { model };
             timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {prompt} on {on}"));
             id
         } else {
             let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action.clone()];
             let extra = SessionExtra { env: [vec![("TASKTRAIL_CARD".into(), code.clone()), ("TASKTRAIL_LOG_TIME".into(), time.env())], urls].concat(), project: Some(project.to_string()), card: Some(card.to_string()), role: None, agent: None };
-            let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{code} Commit & log"), cols, rows, extra)?;
+            let id = self.start_session(Some(argv), Some(ws.worktree.clone()), format!("{code}{}", tasktrail_proto::COMMIT_TITLE), cols, rows, extra)?;
             timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {action}"));
             id
         };

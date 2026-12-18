@@ -130,6 +130,8 @@ fn worker_status_checks_time_and_missing_worktrees() {
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");
     std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");
+    // The Reviewer waits this long for a Commit & log run that doesn't end.
+    std::env::set_var("TASKTRAIL_COMMIT_WAIT_SECS", "2");
 
     let _daemon = start_daemon();
     let out = Command::new(exe("tasktrail")).current_dir(&repo).arg("init").output().unwrap();
@@ -238,6 +240,24 @@ fn worker_status_checks_time_and_missing_worktrees() {
         };
         assert!(commit_call.contains(&format!("/commit-log {id}")) && commit_call.contains("--model sonnet"), "{commit_call}");
         assert!(timeline().contains("Commit & log (after the Worker)"), "{}", timeline());
+        // The card says the Reviewer waits for it; the run never ends (the fake waits), so
+        // the Reviewer starts anyway after the wait, and the note goes.
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !timeline().contains("the Reviewer starts anyway") {
+            assert!(Instant::now() < deadline, "the Reviewer kept waiting: {}", timeline());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
+            let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
+            let reviewer = card.agent(AgentRole::Reviewer).map(|a| a.status.clone());
+            if reviewer.is_some() && card.waits.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no Reviewer or the note stays: {reviewer:?} {:?}", card.waits);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
 
         // The worktree folder goes away: the card says so, and w makes it again.
         // On Ready to merge no agent works (PLAN.md 27), so none starts and remakes the
@@ -245,13 +265,21 @@ fn worker_status_checks_time_and_missing_worktrees() {
         c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "ready".into(), index: None });
         let mine = id.clone();
         next(&mut c, "card on Ready to merge", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.home_board == "ready")).await;
-        // Every session in the worktree stops first (Windows keeps a folder in use).
-        c.link.send(ClientMsg::ListSessions);
-        let DaemonMsg::Sessions { list } = next(&mut c, "Sessions", |m| matches!(m, DaemonMsg::Sessions { .. })).await else { unreachable!() };
-        for s in list.iter().filter(|s| s.card.as_deref() == Some(id.as_str()) && s.status.is_running()) {
-            c.link.send(ClientMsg::KillSession { session: s.id.clone() });
-            let sid = s.id.clone();
-            next(&mut c, "session gone", move |m| matches!(m, DaemonMsg::SessionChanged { info } if info.id == sid && !info.status.is_running())).await;
+        // Every session in the worktree stops first (Windows keeps a folder in use). Some
+        // are stopping already (the Reviewer, as the card left Review): ask until none runs.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            c.link.send(ClientMsg::ListSessions);
+            let DaemonMsg::Sessions { list } = next(&mut c, "Sessions", |m| matches!(m, DaemonMsg::Sessions { .. })).await else { unreachable!() };
+            let running: Vec<_> = list.iter().filter(|s| s.card.as_deref() == Some(id.as_str()) && s.status.is_running()).map(|s| s.id.clone()).collect();
+            if running.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "sessions still run: {running:?}");
+            for sid in running {
+                c.link.send(ClientMsg::KillSession { session: sid });
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
         }
         let deadline = Instant::now() + Duration::from_secs(20);
         while tree.exists() {
@@ -259,15 +287,14 @@ fn worker_status_checks_time_and_missing_worktrees() {
             assert!(Instant::now() < deadline, "the worktree folder stays locked");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-        // The folder watcher flags it on its own time; then the checks refuse to run.
-        let mine = id.clone();
-        next(&mut c, "missing flagged", move |m| {
-            matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.workspace.as_ref().is_some_and(|w| w.missing))
-        })
-        .await;
+        // The checks refuse to run, and the card says the folder is gone (the folder watcher
+        // would too, on its own time: it looks once a minute).
         c.link.send(ClientMsg::RunChecks { project: p.clone(), card: id.clone() });
         let DaemonMsg::Error { message } = next(&mut c, "error: folder gone", |m| matches!(m, DaemonMsg::Error { .. })).await else { unreachable!() };
         assert!(message.contains("is gone") && message.contains("w makes it again"), "{message}");
+        c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
+        let DaemonMsg::CardDetail { card: flagged, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
+        assert!(flagged.workspace.as_ref().is_some_and(|w| w.missing), "missing not flagged");
         // Starting the Worker makes it again from the branch by itself, then the Worker runs.
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Worker, cols: 80, rows: 24 });
         let DaemonMsg::Notice { text } = next(&mut c, "remaking notice", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("making it again"))).await else { unreachable!() };

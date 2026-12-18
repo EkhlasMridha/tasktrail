@@ -93,10 +93,10 @@ impl Daemon {
     /// At start: the agents that were running when the daemon last stopped start again,
     /// unless the user turned it off. Their projects are opened for it, and stay open
     /// while their agents run. An agent whose card has moved off its board stays stopped.
+    /// A Reviewer that was waiting for Commit & log starts in any case: that is the
+    /// workflow, not a resume.
     pub(crate) fn resume_after_restart(&mut self) {
-        if !self.store.global_settings().agents.resume_after_restart {
-            return;
-        }
+        let resume = self.store.global_settings().agents.resume_after_restart;
         for entry in self.store.projects() {
             if self.projects.contains_key(&entry.id) {
                 continue;
@@ -110,17 +110,25 @@ impl Daemon {
             };
             // What was running, read before opening the project marks it interrupted.
             let mut runs: Vec<(String, AgentRole, bool)> = Vec::new();
-            for c in state.cards.values() {
-                for a in c.agents.iter().filter(|a| was_running(&a.status)) {
-                    runs.push((c.id.clone(), a.role, was_working(&a.status)));
+            if resume {
+                for c in state.cards.values() {
+                    for a in c.agents.iter().filter(|a| was_running(&a.status)) {
+                        runs.push((c.id.clone(), a.role, was_working(&a.status)));
+                    }
                 }
             }
-            if runs.is_empty() {
+            let reviews: Vec<String> = state.cards.values().filter(|c| c.waits.as_deref().is_some_and(crate::review::waits_for_commit)).map(|c| c.id.clone()).collect();
+            if runs.is_empty() && reviews.is_empty() {
                 continue;
             }
             let id = self.adopt(state).state.meta.id.clone();
             for (card, role, working) in runs {
                 self.restart_agent(&id, &card, role, working);
+            }
+            for card in reviews {
+                if self.agent_session(&card, AgentRole::Reviewer).is_none() {
+                    self.review_after_wait(&id, &card, Some("TaskTrail restarted while the Reviewer waited for Commit & log: the Reviewer starts"));
+                }
             }
         }
     }
@@ -148,6 +156,7 @@ impl Daemon {
                     Started::Session(_) => "started again in its own conversation",
                     Started::Queued(_) => "waits for a slot to start again",
                     Started::Remaking { .. } => "starts again once its worktree is made again",
+                    Started::Making => "starts again once its worktree is made",
                 };
                 info!(project, card, role = role.name(), how, "agent after a restart");
                 timeline(&self.store, project, card, now(), "agent", &format!("the {} was running when TaskTrail stopped: {how}", role.name()));

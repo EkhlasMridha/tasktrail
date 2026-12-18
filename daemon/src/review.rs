@@ -18,6 +18,22 @@ use crate::state::{Daemon, Event};
 
 /// How long a resumed agent gets before TaskTrail types into it, and between tries.
 const INPUT_DELAY: Duration = Duration::from_secs(4);
+/// The longest the Reviewer waits for Commit & log to commit the Worker's changes; then it
+/// starts anyway (a slow pre-commit hook, a run that hangs or waits for an answer).
+/// Tests shorten it with `TASKTRAIL_COMMIT_WAIT_SECS`.
+pub(crate) fn commit_wait() -> Duration {
+    let secs = std::env::var("TASKTRAIL_COMMIT_WAIT_SECS").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(5 * 60);
+    Duration::from_secs(secs)
+}
+/// The card's note while its Reviewer waits for Commit & log.
+pub(crate) const WAITS_FOR_COMMIT: &str = "the Reviewer starts once Commit & log has committed the Worker's changes";
+/// The same while Commit & log waits for the user.
+const COMMIT_NEEDS_YOU: &str = "Commit & log needs you (a question or a permission): the Reviewer starts once it's done";
+
+/// The card's note says its Reviewer waits for Commit & log.
+pub(crate) fn waits_for_commit(waits: &str) -> bool {
+    waits == WAITS_FOR_COMMIT || waits == COMMIT_NEEDS_YOU
+}
 /// Tries before a waiting text is dropped (the agent stayed busy).
 const INPUT_TRIES: u32 = 30;
 
@@ -153,12 +169,61 @@ impl Daemon {
     /// A Commit & log run ended: a Reviewer waiting for it starts.
     pub(crate) fn commit_run_ended(&mut self, session: &SessionId) {
         let Some(key) = self.commit_runs.iter().find(|(_, id)| *id == session).map(|(k, _)| k.clone()) else { return };
-        if !self.review_after_commit.remove(&key) {
+        if self.review_after_commit.remove(&key).is_none() {
             return;
         }
         let Some((project, card)) = key.split_once('/') else { return };
         let (project, card) = (project.to_string(), card.to_string());
-        self.start_review(&project, &card);
+        self.review_after_wait(&project, &card, None);
+    }
+
+    /// The Reviewer's wait for Commit & log is over: the card's note goes, and the Reviewer
+    /// starts if the card is still on its board. `why`: a line for the timeline.
+    pub(crate) fn review_after_wait(&mut self, project: &str, card: &str, why: Option<&str>) {
+        let waits = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.waits.clone());
+        if waits.as_deref().is_some_and(waits_for_commit) {
+            self.set_waits(project, card, None);
+        }
+        // Started by the user meanwhile: nothing more to do.
+        if self.agent_session(card, AgentRole::Reviewer).is_some() {
+            return;
+        }
+        if let Some(why) = why {
+            timeline(&self.store.clone(), project, card, now(), "agent", why);
+        }
+        self.start_review(project, card);
+    }
+
+    /// Every watchdog tick: a Reviewer waiting for Commit & log isn't left waiting. It
+    /// starts when the run is gone (its end was missed) or has taken `commit_wait()`; while
+    /// the run waits for the user, the card says so.
+    pub(crate) fn check_review_waits(&mut self) {
+        let waiting: Vec<(String, std::time::Instant)> = self.review_after_commit.iter().map(|(k, t)| (k.clone(), *t)).collect();
+        let limit = commit_wait();
+        for (key, since) in waiting {
+            let Some((project, card)) = key.split_once('/').map(|(p, c)| (p.to_string(), c.to_string())) else { continue };
+            let run = self.commit_runs.get(&key).and_then(|id| self.sessions.get(id)).filter(|s| s.pty.is_some()).map(|s| s.info.status.clone());
+            let why = match run {
+                None => Some("Commit & log ended: the Reviewer starts".to_string()),
+                Some(_) if since.elapsed() >= limit => {
+                    let took = if limit.as_secs() >= 60 { format!("{} minutes", limit.as_secs() / 60) } else { format!("{} seconds", limit.as_secs()) };
+                    Some(format!("Commit & log is still running after {took}: the Reviewer starts anyway"))
+                }
+                Some(AgentStatus::WaitingForInput) => {
+                    self.set_waits(&project, &card, Some(COMMIT_NEEDS_YOU.into()));
+                    None
+                }
+                Some(_) => {
+                    self.set_waits(&project, &card, Some(WAITS_FOR_COMMIT.into()));
+                    None
+                }
+            };
+            if let Some(why) = why {
+                self.review_after_commit.remove(&key);
+                info!(project, card, why, "the Reviewer's wait for Commit & log is over");
+                self.review_after_wait(&project, &card, Some(&why));
+            }
+        }
     }
 
     /// Tells a running agent something: typed into its session once it is idle.

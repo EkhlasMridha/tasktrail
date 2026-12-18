@@ -20,10 +20,18 @@ pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Wor
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 12;
+pub const PROTOCOL_VERSION: u32 = 13;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
+
+/// A card's Commit & log session is titled its code, then this.
+pub const COMMIT_TITLE: &str = " Commit & log";
+
+/// The session is a card's Commit & log run (not an agent, not a dev server).
+pub fn is_commit_session(s: &SessionInfo) -> bool {
+    s.role.is_none() && s.card.is_some() && s.title.contains(COMMIT_TITLE)
+}
 
 /// Longest line accepted from the other side, so a broken peer can't make us
 /// buffer without limit.
@@ -145,6 +153,9 @@ pub enum ClientMsg {
     /// client's version of the project): the clone's worktree is made now, from `choice`,
     /// and it stays on Planning. Its agents get the original's work as context.
     CloneCard { project: ProjectId, card: CardId, choice: WorkChoice },
+    /// Make the worktree of a card on Planning from `choice`: it stays on Planning, and its
+    /// Planner starts there (the Planner plans from the code as it is).
+    PrepareWork { project: ProjectId, card: CardId, choice: WorkChoice, cols: u16, rows: u16 },
     /// Start the card's dev server (or open it if its port already answers).
     RunDev { project: ProjectId, card: CardId },
     StopDev { project: ProjectId, card: CardId },

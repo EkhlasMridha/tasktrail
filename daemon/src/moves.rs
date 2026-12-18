@@ -378,7 +378,7 @@ impl Daemon {
             Some(source) => {
                 timeline(&store, &link.project, &link.card, now(), "agent", &format!("the plan is ready: making its branch from {source}"));
                 self.note_run_move(link, WIP);
-                if let Err(e) = self.auto_workspace(&link.project, &link.card, &source) {
+                if let Err(e) = self.auto_workspace(&link.project, &link.card, Some(&source), false) {
                     self.workspace_failed(&link.project, &link.card, &format!("{e:#}"));
                 }
             }
@@ -570,7 +570,7 @@ impl Daemon {
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
                 }
             }
-            Ok(Started::Queued(_) | Started::Remaking { .. }) => {}
+            Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making) => {}
             Err(e) => {
                 warn!(card, "the {} didn't start by itself: {e:#}", role.name());
                 timeline(&self.store.clone(), project, card, now(), "agent", &format!("the {} didn't start by itself: {e:#}", role.name()));
@@ -590,7 +590,10 @@ impl Daemon {
 
     /// Makes a card's branch and worktree with the defaults, as quick start (`W`) does, from
     /// `source`: last time's prefix and environment, the card's code as the feature part.
-    fn auto_workspace(&mut self, project: &str, card: &str, source: &str) -> Result<()> {
+    /// `None`: the default source branch, else last time's, else the checkout's branch.
+    /// `stay`: the card stays on Planning (its Planner plans in the worktree), else it goes
+    /// on to Work in Progress.
+    pub(crate) fn auto_workspace(&mut self, project: &str, card: &str, source: Option<&str>, stay: bool) -> Result<()> {
         let key = format!("{project}/{card}");
         if !self.busy.insert(key.clone()) {
             bail!("its workspace is already being made");
@@ -608,7 +611,12 @@ impl Daemon {
         let meta = &p.state.meta;
         let code = p.state.cards.get(card).map(|c| c.code().to_string()).unwrap_or_else(|| card.to_string());
         let (prefix, env, pattern) = (meta.last_prefix.clone().unwrap_or_else(|| "feature".into()), meta.last_env.clone(), meta.settings.branch_pattern.clone());
-        let source = source.to_string();
+        // Where it starts from, best first: the first of these that is a branch here.
+        let wanted: Vec<String> = match source {
+            Some(s) => vec![s.to_string()],
+            None => [meta.settings.default_source.clone(), meta.last_source.clone()].into_iter().flatten().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        };
+        let given = source.is_some();
         let events = self.events.clone();
         let exe = tasktrail_core::paths::sibling_exe("tasktrail");
         let worktree_card = self.worktree_card_job(project, card);
@@ -618,19 +626,29 @@ impl Daemon {
             let _shell = tasktrail_core::proc::log_to(shell);
             let result = (|| -> Result<_> {
                 let list = tasktrail_setup::branch_list(&ctx, &linked, &destinations)?;
+                let source = pick_source(&list, &wanted, given)?;
                 let branch = default_branch(&list, &source, &prefix, env.as_deref(), &code, &pattern)?;
                 let choice = Choice::New { source: source.clone(), branch };
-                crate::work::make_workspace(&ctx, &choice, &destinations, &exe, worktree_card.as_ref(), &mut |_| {})
+                let made = crate::work::make_workspace(&ctx, &choice, &destinations, &exe, worktree_card.as_ref(), &mut |_| {})?;
+                Ok((made, source))
             })()
             .map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Work(WorkEvent::AutoStarted { project, card, prefix, source, result }));
+            let (result, source) = match result {
+                Ok((made, source)) => (Ok(made), source),
+                Err(e) => (Err(e), wanted.first().cloned().unwrap_or_default()),
+            };
+            let _ = events.blocking_send(Event::Work(WorkEvent::AutoStarted { project, card, prefix, source, stay, result }));
         });
         Ok(())
     }
 
-    /// The default branch was made (or not): the card goes to Work in Progress.
-    pub(crate) fn on_auto_workspace(&mut self, project: String, card: String, prefix: String, source: String, result: Result<(tasktrail_core::model::Workspace, Vec<String>), String>) {
+    /// The default branch was made (or not): the card goes to Work in Progress, or with
+    /// `stay` it stays on Planning and its Planner starts there.
+    pub(crate) fn on_auto_workspace(&mut self, project: String, card: String, prefix: String, source: String, stay: bool, result: Result<(tasktrail_core::model::Workspace, Vec<String>), String>) {
         self.busy.remove(&format!("{project}/{card}"));
+        if stay {
+            return self.on_planning_workspace(&project, &card, prefix, source, result);
+        }
         let still_planning = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).is_some_and(|c| c.stage == CardStage::Planning && c.workspace.is_none());
         match result {
             Ok((ws, notes)) if still_planning => {
@@ -648,12 +666,59 @@ impl Daemon {
         }
     }
 
+    /// The worktree made for planning (or not): the Planner waiting for it starts there.
+    fn on_planning_workspace(&mut self, project: &str, card: &str, prefix: String, source: String, result: Result<(tasktrail_core::model::Workspace, Vec<String>), String>) {
+        let free = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.workspace.is_none());
+        let made = match result {
+            Ok((ws, notes)) if free => {
+                let branch = ws.branch.clone();
+                match self.adopt_workspace(project, card, ws, Some(prefix), Some(source.clone()), None, true) {
+                    Ok(()) => {
+                        let more = if notes.is_empty() { String::new() } else { format!(" · {}", notes.join(" · ")) };
+                        timeline(&self.store.clone(), project, card, now(), "workspace", &format!("{branch} from {source}: the Planner plans there"));
+                        self.broadcast_ui(&DaemonMsg::Notice { text: format!("{card}: worktree made on {branch} from {source}; the Planner starts there{more}") });
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("{e:#}")),
+                }
+            }
+            // The user made its branch meanwhile: theirs stands, and the Planner uses it.
+            Ok((ws, _)) => {
+                warn!(card, branch = ws.branch, "a worktree was made for planning but the card has one already; left as it is");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(why) = &made {
+            warn!(card, "the worktree for planning wasn't made: {why}");
+            self.set_waits(project, card, Some(format!("its worktree wasn't made ({why}): W picks its branch, then c starts the Planner")));
+        }
+        self.started_after_remake(project, card, made.map_err(|why| format!("its worktree wasn't made: {why}")));
+    }
+
     fn workspace_failed(&mut self, project: &str, card: &str, why: &str) {
         warn!(card, "the default branch wasn't made: {why}");
         timeline(&self.store.clone(), project, card, now(), "workspace", &format!("the branch wasn't made by itself: {why}"));
         self.set_waits(project, card, Some(format!("plan ready, but its branch wasn't made ({why}): make it with W")));
         self.broadcast_ui(&DaemonMsg::Notice { text: format!("{card}: the plan is ready, but its branch wasn't made: {why}") });
     }
+}
+
+/// Where a worktree made by itself starts: the first wanted branch that is here, else
+/// (when none was given) the checkout's branch, else the first branch to start from.
+pub(crate) fn pick_source(list: &tasktrail_core::model::BranchList, wanted: &[String], given: bool) -> Result<String> {
+    if let Some(s) = wanted.iter().find(|s| list.sources.iter().any(|x| x == *s)) {
+        return Ok(s.clone());
+    }
+    if given {
+        let s = wanted.first().cloned().unwrap_or_default();
+        bail!("the default source branch {s} isn't a branch here (Settings → Default source branch)");
+    }
+    list.primary_branch
+        .clone()
+        .filter(|p| list.sources.iter().any(|x| x == p))
+        .or_else(|| list.sources.first().cloned())
+        .context("no branch to start its worktree from")
 }
 
 /// The branch TaskTrail makes by itself, as quick start would name it.

@@ -49,11 +49,32 @@ impl App {
     /// environment as for any card; its worktree is made at once, so moving it to Work in
     /// Progress later makes nothing new.
     pub(super) fn open_clone(&mut self, card: CardId) -> Vec<Effect> {
+        let original_branch = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.as_ref()).map(|w| w.branch.clone());
         let out = self.open_work_as(card, false);
         if let Some(Dialog::Work(f)) = &mut self.dialog {
             f.clone = true;
             f.shares.clear();
+            f.original_branch = original_branch;
         }
+        out
+    }
+
+    /// The card has no worktree, and its Planner is to start: the Planner plans from the
+    /// code, so the worktree comes first. With a default source branch the daemon makes it
+    /// by itself (`false`); without one, the user picks the branch.
+    pub fn planner_needs_branch(&self, card: &str) -> bool {
+        let Some(m) = self.model() else { return false };
+        let no_default = m.meta.settings.default_source.as_deref().map(str::trim).is_none_or(str::is_empty);
+        no_default && m.cards.get(card).is_some_and(|c| c.workspace.is_none() && c.stage == tasktrail_proto::CardStage::Planning)
+    }
+
+    /// The branch dialog for a card's worktree on Planning: its Planner starts there.
+    pub(super) fn open_plan_work(&mut self, card: CardId) -> Vec<Effect> {
+        let out = self.open_work_as(card.clone(), false);
+        if let Some(Dialog::Work(f)) = &mut self.dialog {
+            f.plan = true;
+        }
+        self.message = Some(format!("{card} needs its worktree first: the Planner plans from the code. Pick the branch to start from."));
         out
     }
 
@@ -118,12 +139,18 @@ impl App {
                 vec![]
             }
             FormResult::Submit(choice) => {
-                let (card, clone) = (form.card.clone(), form.clone);
+                let (card, clone, plan) = (form.card.clone(), form.clone, form.plan);
                 self.dialog = None;
                 let Some(project) = self.project_id() else { return vec![] };
                 if clone {
                     self.message = Some(format!("Cloning {card} onto Planning…"));
                     return vec![Effect::Send(ClientMsg::CloneCard { project, card, choice })];
+                }
+                if plan {
+                    let (cols, rows) = self.term_area;
+                    self.focus = Some(card.clone());
+                    self.set_busy(&card, "making the worktree, then the Planner…", super::busy::Until::Session);
+                    return vec![Effect::Send(ClientMsg::PrepareWork { project, card, choice, cols, rows })];
                 }
                 self.setting_up = Some(card.clone());
                 vec![Effect::Send(ClientMsg::StartWork { project, card, choice })]
@@ -360,9 +387,44 @@ mod tests {
         assert!(app.dialog.is_none());
     }
 
+    /// A project with no default source branch: nothing can guess where a branch starts.
+    fn no_default_source(cards: &[&str]) -> (App, tasktrail_core::project::ProjectState) {
+        let (mut app, p) = open_app(cards);
+        let mut meta = p.meta.clone();
+        meta.settings.default_source = None;
+        app.on_daemon(tasktrail_proto::DaemonMsg::ProjectChanged { project: meta });
+        (app, p)
+    }
+
+    #[test]
+    fn the_planner_gets_its_worktree_first() {
+        // With a default source branch, c starts the Planner: the daemon makes the worktree.
+        let (mut app, _) = open_app(&["Login page"]);
+        let card = app.selected_card().unwrap();
+        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: tasktrail_proto::AgentRole::Planner, .. }]), "{effects:?}");
+        assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("making the worktree, then the Planner…"));
+
+        // Without one, c opens the branch dialog for planning; Enter makes the worktree on
+        // Planning (PrepareWork) and the Planner starts there.
+        let (mut app, _) = no_default_source(&["Login page"]);
+        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetBranches { .. }]), "{effects:?}");
+        let Some(Dialog::Work(form)) = &app.dialog else { panic!("{:?}", app.dialog) };
+        assert!(form.plan && !form.clone);
+        assert!(app.message.as_deref().unwrap().contains("the Planner plans from the code"), "{:?}", app.message);
+        assert!(app.hints().contains("then the Planner"), "{}", app.hints());
+        branches(&mut app, &card);
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let [ClientMsg::PrepareWork { card: c, choice: WorkChoice::New { source, .. }, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!((c.as_str(), source.as_str()), (card.as_str(), "develop"), "the first branch to start from");
+        assert!(app.dialog.is_none());
+        assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("making the worktree, then the Planner…"));
+    }
+
     #[test]
     fn quick_start_asks_when_it_cant_guess() {
-        let (mut app, _) = open_app(&["Login page"]);
+        let (mut app, _) = no_default_source(&["Login page"]);
         let card = app.selected_card().unwrap();
         app.on_key(Key::plain(KeyCode::Char('W')));
         assert!(sent(&branches(&mut app, &card)).is_empty());

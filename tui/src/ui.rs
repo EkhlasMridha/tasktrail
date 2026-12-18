@@ -766,6 +766,20 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Story"), Style::default().fg(DIM)), Span::raw(story)]));
     lines.push(Line::raw(""));
     lines.push(Line::styled(" Agents", heading));
+    // Commit & log runs: what it does, so a card whose agent is done isn't taken for idle.
+    if let Some(s) = app.commit_session(&card.id) {
+        let mut t = match s.status {
+            AgentStatus::WaitingForInput | AgentStatus::Stalled => "Commit & log needs you: a opens the session list".to_string(),
+            _ => format!("{} Commit & log commits the changes; the Reviewer starts after", crate::tiles::spinner()),
+        };
+        if let Some(e) = s.last_event.as_ref().filter(|_| s.status == AgentStatus::Working) {
+            t = format!("{t} · {e}");
+        }
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", "Committing"), Style::default().fg(DIM)),
+            Span::styled(t, Style::default().fg(Color::Yellow)),
+        ]));
+    }
     if let Some(why) = &card.waits {
         lines.push(Line::from(vec![
             Span::styled(format!(" {:<12}", "Waits"), Style::default().fg(DIM)),
@@ -1898,7 +1912,13 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), area.height.saturating_sub(4).clamp(12, 30));
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
-    let title = if form.clone { format!("Clone {} onto Planning: the clone's branch", form.card) } else { format!("Where {} works", form.card) };
+    let title = if form.clone {
+        format!("Clone {} onto Planning: the clone's branch", form.card)
+    } else if form.plan {
+        format!("Where {} works: its worktree comes before the plan", form.card)
+    } else {
+        format!("Where {} works", form.card)
+    };
     let block = dialog_block(&title);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -2039,11 +2059,15 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                     Paragraph::new(vec![
                         field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
                         field(NewField::Env, "Env", env, &env_hint),
-                        field(NewField::Feature, "Feature", form.feature.text(), "the task number"),
+                        if form.clone {
+                            field(NewField::Feature, "Feature", form.feature_text(), "the original's number: same task tag")
+                        } else {
+                            field(NewField::Feature, "Feature", form.feature.text(), "the task number")
+                        },
                     ]),
                     fields,
                 );
-                for i in 0..2 {
+                for i in 0..if form.clone { 3 } else { 2 } {
                     hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
                 }
             } else {
@@ -2051,7 +2075,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                     Paragraph::new(Line::from(vec![
                         Span::raw("   "),
                         Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD)),
-                        Span::styled("   ↓ to change the prefix or environment", Style::default().fg(DIM)),
+                        Span::styled(if form.clone { "   ↓ to change the prefix, environment or feature" } else { "   ↓ to change the prefix or environment" }, Style::default().fg(DIM)),
                     ])),
                     fields,
                 );
@@ -2074,7 +2098,16 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                         Span::styled(" from ", Style::default().fg(DIM)),
                         Span::styled(from, Style::default().add_modifier(Modifier::BOLD)),
                     ]),
-                    Line::styled(" in a worktree of its own (your checkout is left as it is); c then starts the Worker there.", Style::default().fg(DIM)),
+                    Line::styled(
+                        if form.clone {
+                            " in a worktree of its own; the clone goes on Planning and c runs its Planner there."
+                        } else if form.plan {
+                            " in a worktree of its own; the card stays on Planning and its Planner plans from the code there."
+                        } else {
+                            " in a worktree of its own (your checkout is left as it is); c then starts the Worker there."
+                        },
+                        Style::default().fg(DIM),
+                    ),
                 ]),
                 summary,
             );
@@ -3350,6 +3383,61 @@ mod tests {
     }
 
     #[test]
+    fn a_running_commit_and_log_shows_on_the_card() {
+        let mut p = project_without_todo(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Login page", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default() });
+        let session = |id: &str, title: String, status: AgentStatus, role: Option<AgentRole>| SessionInfo {
+            id: id.into(),
+            title,
+            status,
+            last_event: None,
+            agent_session_id: None,
+            provider: None,
+            card: Some(c.id.clone()),
+            role,
+            project: Some("p".into()),
+        };
+        // The agent is done: alone, the card says so.
+        app.on_daemon(DaemonMsg::SessionChanged { info: session("s1", "p".into(), AgentStatus::Done, Some(AgentRole::Planner)) });
+        let s = screen(&app, 180, 12);
+        assert!(s.contains("✓ Planner done") && !s.contains("commit"), "{s}");
+        // Commit & log runs: that is what the card does now, not "done".
+        let title = format!("{}{} · Login page", c.id, tasktrail_proto::COMMIT_TITLE);
+        app.on_daemon(DaemonMsg::SessionChanged { info: session("s2", title.clone(), AgentStatus::Working, None) });
+        let s = screen(&app, 180, 12);
+        assert!(s.contains(" committing") && s.contains("committing (Commit & log)…") && !s.contains("Planner done"), "{s}");
+        // It asks something: the card says it needs you.
+        app.on_daemon(DaemonMsg::SessionChanged { info: session("s2", title.clone(), AgentStatus::WaitingForInput, None) });
+        let s = screen(&app, 180, 12);
+        assert!(s.contains("◆ commit needs you") && s.contains("◆ commit needs you · a sessions"), "{s}");
+        // The card view says it too.
+        app.on_key(Key::plain(KeyCode::Enter));
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });
+        let s = screen(&app, 140, 40);
+        assert!(s.contains("Committing") && s.contains("Commit & log needs you: a opens the session list"), "{s}");
+        app.on_key(Key::plain(KeyCode::Esc));
+        // It ended: back to the agent's state.
+        app.on_daemon(DaemonMsg::SessionChanged { info: session("s2", title, AgentStatus::Exited { code: 0 }, None) });
+        let s = screen(&app, 180, 12);
+        assert!(s.contains("✓ Planner done") && !s.contains("ommit"), "{s}");
+    }
+
+    #[test]
     fn tiles_show_their_own_status_and_the_run_panel() {
         use tasktrail_client::app::agents::AgentForm;
         let mut p = project_without_todo(ProjectMeta {
@@ -3358,7 +3446,7 @@ mod tests {
             repo_path: "/r".into(),
             origin: None,
             created_at: 0,
-            settings: Default::default(),
+            settings: tasktrail_core::settings::ProjectSettings { default_source: Some("main".into()), ..Default::default() },
             last_prefix: None,
             last_source: None,
             last_env: None,
@@ -3374,7 +3462,8 @@ mod tests {
         // panel to change what it runs with, with buttons that act as their keys.
         let effects = app.on_key(Key::plain(KeyCode::Char('c')));
         assert!(effects.iter().any(|e| matches!(e, tasktrail_client::app::Effect::Send(tasktrail_proto::ClientMsg::StartAgent { .. }))), "{effects:?}");
-        assert!(screen(&app, 110, 30).contains("starting the Planner"));
+        // It has no worktree yet: the daemon makes it from the default source first.
+        assert!(screen(&app, 110, 30).contains("making the worktree"));
         app.on_key(Key::plain(KeyCode::Char('p')));
         let (s, hits) = drawn(&app, 110, 30);
         assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("[instruction] [template] [story]"), "{s}");
@@ -3408,7 +3497,7 @@ mod tests {
         // Running: the tile says so; nothing in the status bar.
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 110, 14);
-        assert!(s.contains("starting the Planner…") && s.contains("Login page with a"), "{s}");
+        assert!(s.contains("making the worktree,") && s.contains("Login page with a"), "{s}");
         app.on_daemon(DaemonMsg::SessionChanged {
             info: SessionInfo {
                 id: "s1".into(),

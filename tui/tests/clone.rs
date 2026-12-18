@@ -1,5 +1,5 @@
-//! Cloning a task (PLAN.md, section 24), end to end against a real daemon: the clone comes
-//! onto Planning with the original's story, its worktree is made at once from another
+//! Cloning a task (PLAN.md, section 24), end to end against a real daemon: a task merged
+//! into a branch column is cloned; the clone comes onto Planning with the original's story, its worktree is made at once from another
 //! source branch, its Planner is told how the original was done, and moving it to Work in
 //! Progress keeps that worktree.
 //!
@@ -96,8 +96,12 @@ fn a_clone_gets_its_worktree_on_planning_and_the_originals_work_as_context() {
 
     let _daemon = Daemon { child: Command::new(exe("tasktraild")).spawn().unwrap() };
     std::thread::sleep(Duration::from_millis(300));
-    let out = Command::new(exe("tasktrail")).current_dir(&repo).arg("init").output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let tt = |args: &[&str]| {
+        let out = Command::new(exe("tasktrail")).current_dir(&repo).args(args).output().unwrap();
+        assert!(out.status.success(), "tasktrail {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    tt(&["init"]);
+    tt(&["board", "add", "main", "--stage", "production"]);
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
@@ -112,6 +116,17 @@ fn a_clone_gets_its_worktree_on_planning_and_the_originals_work_as_context() {
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/a".into(), prefix: "feature".into() };
         c.link.send(ClientMsg::StartWork { project: p.clone(), card: original.id.clone(), choice });
         next(&mut c, "the original's worktree", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;
+        // The original is done and merged into main: it is cloned from its branch column.
+        let tree = root.join("app.feature-a");
+        std::fs::write(tree.join("invoices.csv"), "id,total\n").unwrap();
+        git(&tree, &["add", "."]);
+        git(&tree, &["commit", "-q", "-m", "export invoices"]);
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: original.id.clone(), board: "dest:main".into(), index: None });
+        let merged = original.id.clone();
+        next(&mut c, "the original merged into main", move |m| {
+            matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == merged && card.placement("main").is_some_and(|p| matches!(p.state, tasktrail_proto::PlacementState::Merged { .. })))
+        })
+        .await;
 
         // A clone can't work on the original's own branch.
         let same = WorkChoice::Existing { branch: "feature/a".into(), use_primary: false };

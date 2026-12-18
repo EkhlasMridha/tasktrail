@@ -131,6 +131,8 @@ pub struct CardRow {
     pub queued: Option<u32>,
     /// Why it waits for the user where it is (an agent asked, or may not move it on).
     pub waits: Option<String>,
+    /// Its Commit & log run, while it runs: what it is doing (filled in by the app).
+    pub committing: Option<tasktrail_proto::AgentStatus>,
     /// Sent back by the Reviewer: this round, of at most that many (PLAN-29, 29.9).
     pub round: Option<(u32, u32)>,
     /// Its worktree is open in this editor now ("VS Code", PLAN-29, 29.7 C).
@@ -226,6 +228,7 @@ impl ProjectModel {
                         priority: c.priority,
                         queued: None,
                         waits: c.waits.clone(),
+                        committing: None,
                         round: (c.review_rounds > 0).then(|| (c.review_rounds, self.meta.settings.review_rounds + c.extra_rounds)),
                         editor: c.editor.as_ref().map(|e| e.editor.clone()),
                     })

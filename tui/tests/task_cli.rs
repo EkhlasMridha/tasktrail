@@ -126,16 +126,24 @@ fn an_agent_can_run_a_task_from_the_command_line() {
     let moved = ok(&repo, &["task", "move", "1", "plan"]);
     assert!(moved.contains("moved to Planning") && moved.contains("task plan"), "{moved}");
     assert_eq!(json(&repo, &["show", "1"])["priority"], "high");
-    let planned = ok(&repo, &["task", "plan", "1"]);
-    assert!(planned.contains("Planner started"), "{planned}");
-    assert_eq!(json(&repo, &["show", "1"])["agents"][0]["role"], "planner");
-
-    // Approve: the branch and worktree are made from `dev`, and the Worker starts.
-    let (_, _, err) = tt(&repo, &["task", "approve", "1", "--from", "nope"]);
+    // Plan: the branch and worktree are made from `dev` first, on Planning, and the
+    // Planner plans from the code there.
+    let (_, _, err) = tt(&repo, &["task", "plan", "1", "--from", "nope"]);
     assert!(err.contains("not a branch to start from"), "{err}");
-    let approved = ok(&repo, &["task", "approve", "1", "--from", "dev"]);
-    assert!(approved.contains("approved") && approved.contains("worker"), "{approved}");
+    let planned = ok(&repo, &["task", "plan", "1", "--from", "dev"]);
+    assert!(planned.contains("Planner started there"), "{planned}");
     let shown = json(&repo, &["show", "1"]);
+    assert_eq!((shown["agents"][0]["role"].as_str(), shown["board"]["id"].as_str()), (Some("planner"), Some("planning")));
+    let planned_in = shown["worktree"].as_str().unwrap().to_string();
+    assert!(Path::new(&planned_in).exists(), "{shown}");
+
+    // Approve: the Worker starts in that worktree, on Work in Progress.
+    let (_, _, err) = tt(&repo, &["task", "approve", "1", "--from", "dev"]);
+    assert!(err.contains("already") && err.contains("without --from"), "{err}");
+    let approved = ok(&repo, &["task", "approve", "1"]);
+    assert!(approved.contains("Worker started"), "{approved}");
+    let shown = json(&repo, &["show", "1"]);
+    assert_eq!(shown["worktree"].as_str(), Some(planned_in.as_str()), "the same worktree");
     let branch = shown["branch"].as_str().unwrap().to_string();
     let worktree = shown["worktree"].as_str().unwrap().to_string();
     assert!(branch.contains("TT-1") || branch.to_lowercase().contains("tt-1"), "{branch}");

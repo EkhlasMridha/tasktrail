@@ -458,22 +458,43 @@ if (Test-Path (Join-Path $vscodeDir 'package.json')) {
     Write-Step 'TaskTrail for VS Code'
     if ((Get-Command node -ErrorAction SilentlyContinue) -and (Get-Command npm -ErrorAction SilentlyContinue)) {
         $vsix = Join-Path $InstallDir 'tasktrail-vscode.vsix'
+        # npm writes warnings (deprecations, peer deps) to stderr: Invoke-Tool keeps them
+        # from stopping the installer, the exit code says whether a step failed, and the
+        # output goes to a log for when it did. This step is optional: whatever goes wrong
+        # here, TaskTrail itself is installed already, so it only warns.
+        $log = Join-Path ([IO.Path]::GetTempPath()) 'tasktrail-vscode-build.log'
+        $built = $false
         Push-Location $vscodeDir
         try {
-            npm ci --no-audit --no-fund *> $null
-            if ($LASTEXITCODE -eq 0) { npm run -s compile *> $null }
-            if ($LASTEXITCODE -eq 0) { npx --no-install vsce package --no-dependencies --skip-license --allow-missing-repository -o $vsix *> $null }
-            $built = ($LASTEXITCODE -eq 0)
+            Set-Content -Path $log -Value "TaskTrail for VS Code build, $(Get-Date)" -Encoding utf8
+            $steps = @(
+                @{ Name = 'npm ci'; Run = { npm ci --no-audit --no-fund } },
+                @{ Name = 'npm run compile'; Run = { npm run -s compile } },
+                @{ Name = 'vsce package'; Run = { npx --no-install vsce package --no-dependencies --skip-license --allow-missing-repository -o $vsix } }
+            )
+            $built = $true
+            foreach ($step in $steps) {
+                Add-Content -Path $log -Value "`n> $($step.Name)" -Encoding utf8
+                Invoke-Tool { & $step.Run 2>&1 | ForEach-Object { "$_" } | Add-Content -Path $log -Encoding utf8 }
+                if ($LASTEXITCODE -ne 0) {
+                    Add-Content -Path $log -Value "$($step.Name) failed (exit $LASTEXITCODE)" -Encoding utf8
+                    $built = $false
+                    break
+                }
+            }
+        } catch {
+            Add-Content -Path $log -Value "$_" -Encoding utf8 -ErrorAction SilentlyContinue
+            $built = $false
         } finally {
             Pop-Location
         }
-        if ($built) {
+        if ($built -and (Test-Path $vsix)) {
             Write-Ok "built $vsix"
-            & $exe editor install --vsix $vsix
+            Invoke-Tool { & $exe editor install --vsix $vsix }
             if ($LASTEXITCODE -eq 0) { Write-Ok 'installed in your editor' }
             else { Write-Warn 'not installed in an editor: run "tasktrail editor install" once VS Code is set as the editor (Settings -> Editor).' }
         } else {
-            Write-Warn "VS Code extension not built: npm failed in $vscodeDir. Run 'npm ci; npx vsce package' there to see why."
+            Write-Warn "VS Code extension not built (TaskTrail itself is installed). What npm said: $log"
         }
     } else {
         Write-Warn "VS Code extension not built: Node and npm weren't found. Install Node, then run the installer again."
