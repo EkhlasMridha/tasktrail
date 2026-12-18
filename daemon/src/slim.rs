@@ -72,6 +72,11 @@ pub(crate) fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
 /// on an unknown event; the screen check still finds its limit.
 const STOP_FAILURE_SINCE: (u32, u32, u32) = (2, 1, 300);
 
+/// The vivaos server's entry for `dir`, for the direct bridge calls (PLAN-30.md, 30.1b).
+pub(crate) fn vivaos_entry(dir: &Path) -> Option<Value> {
+    slim().vivaos_entry(dir)
+}
+
 pub(crate) fn has_stop_failure(version: Option<(u32, u32, u32)>) -> bool {
     version.is_some_and(|v| v >= STOP_FAILURE_SINCE)
 }

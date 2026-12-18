@@ -1,5 +1,6 @@
-//! Fetching and creating VivaOS cards (PLAN.md, Steps 1 and 8): a headless Claude with
-//! only the VivaOS MCP tools does it and answers in a fixed JSON shape.
+//! Fetching and creating VivaOS cards (PLAN.md, Steps 1 and 8): through the vivaos bridge
+//! directly when it can be used (`mcp`, PLAN-30.md 30.1b), else a headless Claude with only
+//! the VivaOS MCP tools does it and answers in a fixed JSON shape.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -7,7 +8,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// A VivaOS card, as fetched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -140,6 +141,9 @@ pub fn fetch(claude: Command, dir: &Path, item: &ItemRef, model: &str) -> Result
         bail!("\"{code}\" is not a VivaOS code (like ST-0050)");
     }
     let item = ItemRef { code: code.clone(), ..item.clone() };
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_get(b, &item, true)) {
+        return r.and_then(|f| f.ok_or_else(|| anyhow!("{code} is not in VivaOS"))).and_then(|f| checked(&item, f));
+    }
     let prompt = format!(
         "Read the VivaOS card {} with vivaos_get_item (include its description and latest comments). \
          Change nothing in VivaOS. Answer with: id (its numeric VivaOS id), code, title, story (the description as \
@@ -148,7 +152,13 @@ pub fn fetch(claude: Command, dir: &Path, item: &ItemRef, model: &str) -> Result
         item.said()
     );
     let data = headless(claude, dir, &prompt, FETCH_SCHEMA, &["mcp__vivaos__vivaos_get_item"], model)?;
-    let mut f: Fetched = serde_json::from_value(data).context("Claude's answer was not a card")?;
+    let f: Fetched = serde_json::from_value(data).context("Claude's answer was not a card")?;
+    checked(&item, f)
+}
+
+/// The card asked for is the card returned, with a title.
+fn checked(item: &ItemRef, mut f: Fetched) -> Result<Fetched> {
+    let code = item.code.trim().to_uppercase();
     f.code = f.code.trim().to_uppercase();
     if f.code != code {
         bail!("asked for {code} but got {}", f.code);
@@ -168,6 +178,9 @@ pub fn search(claude: Command, dir: &Path, query: &str, project: Option<&str>, m
     let query = query.trim();
     if query.is_empty() {
         bail!("type a code or some words of the title to search");
+    }
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_search(b, query, project)) {
+        return r.map(|hits| clean_hits(hits, project));
     }
     let only = project.map(str::trim).filter(|p| !p.is_empty()).map(|p| format!(" Only cards of the project {p:?}.")).unwrap_or_default();
     let prompt = format!(
@@ -232,6 +245,9 @@ pub fn lookup(claude: Command, dir: &Path, codes: &[String], project: Option<&st
     if codes.is_empty() {
         bail!("no VivaOS codes to look up");
     }
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_lookup(b, codes, project)) {
+        return r;
+    }
     let list = codes.join(", ");
     let prompt = match project.map(str::trim).filter(|p| !p.is_empty()) {
         Some(p) => format!(
@@ -282,6 +298,9 @@ pub fn fetch_many(claude: Command, dir: &Path, items: &[ItemRef], model: &str) -
     if items.is_empty() {
         bail!("no VivaOS codes to fetch");
     }
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_many(b, items)) {
+        return r;
+    }
     let list = items.iter().map(ItemRef::said).collect::<Vec<_>>().join("; ");
     let prompt = format!(
         "Read each of these VivaOS cards with vivaos_get_item (include its description and latest comments): {list}. \
@@ -331,6 +350,9 @@ pub fn read_many(data: &Value, asked: &[ItemRef]) -> Result<Vec<(ItemRef, Result
 
 /// Creates the story in VivaOS: its new code.
 pub fn create(claude: Command, dir: &Path, story: &NewStory, model: &str) -> Result<String> {
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_create(b, story)) {
+        return r;
+    }
     let prompt = format!(
         "Create a story in the VivaOS project \"{project}\" with vivaos_create_story, titled {title:?}, with this \
          description (Markdown):\n\n{body}\n\nThen move it to the status \"{status}\" with vivaos_update_item. \
@@ -357,6 +379,9 @@ pub fn log_work(claude: Command, dir: &Path, code: &str, minutes: u32, note: &st
     if minutes == 0 {
         bail!("nothing to log: the time is zero");
     }
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_log(b, &code, minutes, note)) {
+        return r;
+    }
     let prompt = format!(
         "Log {minutes} minutes of work for today on the VivaOS card {code} with vivaos_log_work, described as {note:?}. \
          Log it once and change nothing else. Answer with logged set to true when it was logged."
@@ -375,6 +400,9 @@ pub fn set_status(claude: Command, dir: &Path, code: &str, project: &str, status
     let code = code.trim().to_uppercase();
     if !crate::is_code(&code) {
         bail!("\"{code}\" is not a VivaOS code (like ST-0050)");
+    }
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_status(b, &code, project, status, fallback)) {
+        return r;
     }
     let data = headless(claude, dir, &status_prompt(&code, project, status, fallback), STATUS_SCHEMA, &["mcp__vivaos__vivaos_update_item"], model)?;
     let set = data.get("status").and_then(Value::as_str).map(str::trim).unwrap_or_default();
@@ -396,6 +424,247 @@ fn status_prompt(code: &str, project: &str, status: &str, fallback: Option<&str>
          description or any other field, and post no comment. Answer with moved set to true and status set to the \
          status that was set."
     )
+}
+
+// --- through the bridge (PLAN-30.md, 30.1b) ----------------------------------------------
+
+use crate::mcp::{item_of, kind_of, list_of, story_of, text_of, Bridge, Direct, Schema};
+
+const CODE_ARGS: &[&str] = &["code", "item_code", "key", "item", "item_key"];
+const ID_ARGS: &[&str] = &["id", "item_id"];
+const PROJECT_ARGS: &[&str] = &["project", "project_name", "project_key"];
+
+/// A card from an item the bridge returned.
+fn fetched_of(v: &Value) -> Fetched {
+    let it = item_of(v);
+    Fetched {
+        code: text_of(it, &["code", "key", "itemCode", "item_code"]).to_uppercase(),
+        title: text_of(it, &["title", "name", "summary"]),
+        story: story_of(it),
+        kind: kind_of(it),
+        project: text_of(it, &["project", "projectName", "project_name"]),
+        status: text_of(it, &["status", "statusName", "status_name", "state"]),
+        id: text_of(it, &["id", "itemId", "item_id"]),
+    }
+}
+
+fn hit_of(v: &Value) -> Hit {
+    let f = fetched_of(v);
+    Hit { code: f.code, title: f.title, project: f.project, status: f.status, missing: false, id: f.id }
+}
+
+/// `include`: the description and the comments, or nothing beyond the header.
+fn include(s: &Schema, full: bool, args: &mut serde_json::Map<String, Value>) {
+    let Some(arg) = s.name(&["include", "includes", "fields"]) else { return };
+    let choices = s.choices(&arg);
+    let wanted: Vec<String> = if full {
+        let picked: Vec<String> = choices.iter().filter(|c| { let c = c.to_lowercase(); c.contains("desc") || c.contains("comment") }).cloned().collect();
+        if picked.is_empty() && choices.is_empty() { vec!["description".into(), "comments".into()] } else { picked }
+    } else if choices.is_empty() || choices.iter().any(|c| c == "none") {
+        vec!["none".into()]
+    } else {
+        return;
+    };
+    if wanted.is_empty() {
+        return;
+    }
+    args.insert(arg.clone(), if s.is_list(&arg) || choices.is_empty() { json!(wanted) } else { json!(wanted[0]) });
+}
+
+/// `vivaos_get_item` for one card: `None` when VivaOS doesn't know it.
+fn direct_get(b: &mut Bridge, item: &ItemRef, full: bool) -> Direct<Option<Fetched>> {
+    let got = b.call("vivaos_get_item", |s| {
+        let mut args = serde_json::Map::new();
+        if let Some(c) = s.name(CODE_ARGS) {
+            args.insert(c, json!(item.code));
+        }
+        // VivaOS's own id, when known: the same code can be in two projects.
+        if let (Some(id), false) = (s.name(ID_ARGS), item.id.trim().is_empty()) {
+            args.insert(id, json!(item.id.trim()));
+        }
+        if args.is_empty() {
+            s.need(CODE_ARGS)?;
+        }
+        if let (Some(p), false) = (s.name(PROJECT_ARGS), item.project.trim().is_empty()) {
+            args.insert(p, json!(item.project.trim()));
+        }
+        include(s, full, &mut args);
+        Ok(Value::Object(args))
+    });
+    match got {
+        Direct::Done(Value::Null) => Direct::Done(None),
+        Direct::Done(v) => {
+            let f = fetched_of(&v);
+            if f.code.is_empty() || f.title.is_empty() {
+                Direct::Unavailable("vivaos_get_item's answer had no code or title".into())
+            } else {
+                Direct::Done(Some(f))
+            }
+        }
+        Direct::VivaOs(e) => Direct::VivaOs(e),
+        Direct::Unavailable(e) => Direct::Unavailable(e),
+    }
+}
+
+/// `vivaos_list_items` with `search`, in `project` (else all).
+fn direct_list(b: &mut Bridge, search: &str, project: Option<&str>) -> Direct<Vec<Hit>> {
+    let got = b.call("vivaos_list_items", |s| {
+        let mut args = serde_json::Map::new();
+        args.insert(s.need(&["search", "query", "q", "text"])?, json!(search));
+        if let Some(p) = s.name(PROJECT_ARGS) {
+            args.insert(p, json!(project.map(str::trim).filter(|p| !p.is_empty()).unwrap_or("all")));
+        }
+        if let Some(st) = s.name(&["statuses", "status"]) {
+            args.insert(st.clone(), if s.is_list(&st) { json!(["all"]) } else { json!("all") });
+        }
+        if let Some(k) = s.name(&["kind", "type", "item_type"]) {
+            args.insert(k, json!("all"));
+        }
+        if let Some(l) = s.name(&["limit", "max", "max_results"]) {
+            args.insert(l, json!(SEARCH_LIMIT));
+        }
+        Ok(Value::Object(args))
+    });
+    match got {
+        Direct::Done(v) => Direct::Done(list_of(&v).iter().map(hit_of).collect()),
+        Direct::VivaOs(e) => Direct::VivaOs(e),
+        Direct::Unavailable(e) => Direct::Unavailable(e),
+    }
+}
+
+fn direct_search(b: &mut Bridge, query: &str, project: Option<&str>) -> Direct<Vec<Hit>> {
+    let hits = match direct_list(b, query, project) {
+        Direct::Done(h) => h,
+        other => return other,
+    };
+    let code = query.trim().to_uppercase();
+    if !hits.is_empty() || !crate::is_code(&code) {
+        return Direct::Done(hits);
+    }
+    let item = ItemRef { code, project: project.unwrap_or_default().trim().to_string(), id: String::new() };
+    match direct_get(b, &item, false) {
+        Direct::Done(f) => Direct::Done(f.map(|f| Hit { code: f.code, title: f.title, project: f.project, status: f.status, missing: false, id: f.id }).into_iter().collect()),
+        Direct::VivaOs(e) => Direct::VivaOs(e),
+        Direct::Unavailable(e) => Direct::Unavailable(e),
+    }
+}
+
+fn direct_lookup(b: &mut Bridge, codes: &[String], project: Option<&str>) -> Direct<Vec<Hit>> {
+    let mut out = Vec::new();
+    for code in codes {
+        let found = match direct_search(b, code, project) {
+            Direct::Done(h) => clean_hits(h.into_iter().filter(|h| h.code.eq_ignore_ascii_case(code)).collect(), project),
+            Direct::VivaOs(e) => return Direct::VivaOs(e),
+            Direct::Unavailable(e) => return Direct::Unavailable(e),
+        };
+        if found.is_empty() {
+            out.push(Hit { code: code.clone(), missing: true, ..Default::default() });
+        } else {
+            out.extend(found);
+        }
+    }
+    Direct::Done(out)
+}
+
+fn direct_many(b: &mut Bridge, items: &[ItemRef]) -> Direct<Vec<(ItemRef, Result<Fetched>)>> {
+    let mut out = Vec::new();
+    for item in items {
+        let r = match direct_get(b, item, true) {
+            Direct::Done(Some(f)) => checked(item, f),
+            Direct::Done(None) => Err(anyhow!("{} is not in VivaOS", item.code)),
+            Direct::VivaOs(e) => return Direct::VivaOs(e),
+            Direct::Unavailable(e) => return Direct::Unavailable(e),
+        };
+        out.push((item.clone(), r));
+    }
+    Direct::Done(out)
+}
+
+/// A VivaOS code in an answer: its `code`, else the first word that is one.
+fn code_in(v: &Value) -> Option<String> {
+    let c = text_of(item_of(v), &["code", "key", "itemCode", "item_code"]).to_uppercase();
+    if crate::is_code(&c) {
+        return Some(c);
+    }
+    v.to_string().split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-')).map(str::to_uppercase).find(|w| crate::is_code(w))
+}
+
+fn update(b: &mut Bridge, code: &str, project: &str, status: &str) -> Direct<Value> {
+    b.call("vivaos_update_item", |s| {
+        let mut args = serde_json::Map::new();
+        args.insert(s.need(CODE_ARGS)?, json!(code));
+        args.insert(s.need(&["status", "status_name", "new_status"])?, json!(status));
+        if let (Some(p), false) = (s.name(PROJECT_ARGS), project.trim().is_empty()) {
+            args.insert(p, json!(project.trim()));
+        }
+        Ok(Value::Object(args))
+    })
+}
+
+fn direct_create(b: &mut Bridge, story: &NewStory) -> Direct<String> {
+    let got = b.call("vivaos_create_story", |s| {
+        let mut args = serde_json::Map::new();
+        args.insert(s.need(PROJECT_ARGS)?, json!(story.project));
+        args.insert(s.need(&["title", "name", "summary"])?, json!(story.title));
+        if let Some(d) = s.name(&["description", "body", "content", "story"]) {
+            args.insert(d, json!(story.story));
+        }
+        Ok(Value::Object(args))
+    });
+    let code = match got {
+        Direct::Done(v) => match code_in(&v) {
+            Some(c) => c,
+            None => return Direct::Unavailable("vivaos_create_story's answer had no code".into()),
+        },
+        Direct::VivaOs(e) => return Direct::VivaOs(e),
+        Direct::Unavailable(e) => return Direct::Unavailable(e),
+    };
+    // The story exists now: a failed status move is told, never a second story made.
+    match update(b, &code, &story.project, &story.status) {
+        Direct::Done(_) => Direct::Done(code),
+        Direct::VivaOs(e) | Direct::Unavailable(e) => Direct::VivaOs(format!("{code} was made, but its status wasn't set to \"{}\": {e}", story.status)),
+    }
+}
+
+fn direct_log(b: &mut Bridge, code: &str, minutes: u32, note: &str) -> Direct<()> {
+    let got = b.call("vivaos_log_work", |s| {
+        let mut args = serde_json::Map::new();
+        args.insert(s.need(CODE_ARGS)?, json!(code));
+        match s.name(&["minutes", "duration_minutes", "time_minutes", "duration"]) {
+            Some(m) => {
+                args.insert(m, json!(minutes));
+            }
+            None => {
+                args.insert(s.need(&["hours", "time_hours"])?, json!(f64::from(minutes) / 60.0));
+            }
+        }
+        if let Some(d) = s.name(&["description", "note", "comment", "summary", "message"]) {
+            args.insert(d, json!(note));
+        }
+        Ok(Value::Object(args))
+    });
+    match got {
+        Direct::Done(Value::Null) => Direct::VivaOs(format!("{code} is not in VivaOS")),
+        Direct::Done(_) => Direct::Done(()),
+        Direct::VivaOs(e) => Direct::VivaOs(e),
+        Direct::Unavailable(e) => Direct::Unavailable(e),
+    }
+}
+
+/// The status, else the fallback, in code (PLAN-30.md, 30.1b).
+fn direct_status(b: &mut Bridge, code: &str, project: &str, status: &str, fallback: Option<&str>) -> Direct<String> {
+    match update(b, code, project, status) {
+        Direct::Done(Value::Null) => Direct::VivaOs(format!("{code} is not in VivaOS")),
+        Direct::Done(_) => Direct::Done(status.trim().to_string()),
+        Direct::VivaOs(e) => Direct::VivaOs(e),
+        Direct::Unavailable(why) => match fallback.map(str::trim).filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case(status.trim())) {
+            Some(f) => match update(b, code, project, f) {
+                Direct::Done(_) => Direct::Done(f.to_string()),
+                other => other.map_into(),
+            },
+            None => Direct::Unavailable(why),
+        },
+    }
 }
 
 /// Added to every prompt, so a failing VivaOS tool reaches the user instead of an empty or prose answer.
@@ -556,6 +825,144 @@ mod tests {
         assert!(create(fake(&dir, failed), &dir, &story, "").unwrap_err().to_string().contains("signed out"));
         let off = r#"{"is_error":false,"result":"","structured_output":{"items":[],"error":"The VivaOS extension is not connected."}}"#;
         assert!(search(fake(&dir, off), &dir, "TK-0084", None, "").unwrap_err().to_string().starts_with("VivaOS: The VivaOS extension is not connected"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- through the bridge -------------------------------------------------------------
+
+    use crate::mcp::tests::{fake as bridge, text};
+
+    fn tools() -> Value {
+        let tool = |name: &str, props: Value| json!({ "name": name, "inputSchema": { "type": "object", "properties": props } });
+        json!([
+            tool("vivaos_get_item", json!({ "code": {}, "id": {}, "project": {}, "include": { "type": "array", "items": { "enum": ["description", "comments", "attachments", "none"] } } })),
+            tool("vivaos_list_items", json!({ "project": {}, "statuses": { "type": "array" }, "kind": {}, "search": {}, "limit": {} })),
+            tool("vivaos_create_story", json!({ "project": {}, "title": {}, "description": {} })),
+            tool("vivaos_update_item", json!({ "code": {}, "status": {} })),
+            tool("vivaos_log_work", json!({ "code": {}, "minutes": {}, "description": {} })),
+        ])
+    }
+
+    fn card() -> Value {
+        json!({ "id": 4711, "code": "tk-0084", "title": "Fix GRN filter", "type": "Story", "projectName": "Financfy", "statusName": "In Progress",
+                "description": "Filter by date.", "comments": [{ "author": "Dana", "body": "Keep the old API." }] })
+    }
+
+    fn not_found() -> Value {
+        json!({ "isError": true, "content": [{ "type": "text", "text": "Item TK-0999 not found" }] })
+    }
+
+    #[test]
+    fn a_card_read_through_the_bridge_is_the_card_claude_would_have_returned() {
+        let (mut b, calls) = bridge(tools(), |_, args| if args["code"] == "TK-0084" { text(json!({ "item": card() })) } else { not_found() });
+        let item = ItemRef { code: "TK-0084".into(), project: "Financfy".into(), id: "4711".into() };
+        let Direct::Done(Some(f)) = direct_get(&mut b, &item, true) else { panic!() };
+        let f = checked(&item, f).unwrap();
+        assert_eq!((f.code.as_str(), f.title.as_str(), f.kind.as_str(), f.project.as_str(), f.status.as_str(), f.id.as_str()), ("TK-0084", "Fix GRN filter", "task", "Financfy", "In Progress", "4711"));
+        assert_eq!(f.story, "Filter by date.\n\n## Comments\n\n**Dana:** Keep the old API.");
+        assert_eq!(calls.lock().unwrap()[0].1, json!({ "code": "TK-0084", "id": "4711", "project": "Financfy", "include": ["description", "comments"] }));
+        assert!(matches!(direct_get(&mut b, &ItemRef::code("TK-0999"), true), Direct::Done(None)), "an unknown code is no card, not a failure");
+
+        let many = direct_many(&mut b, &[ItemRef::code("TK-0084"), ItemRef::code("TK-0999")]);
+        let Direct::Done(many) = many else { panic!() };
+        assert!(many[0].1.is_ok());
+        assert!(many[1].1.as_ref().unwrap_err().to_string().contains("not in VivaOS"));
+    }
+
+    #[test]
+    fn a_search_through_the_bridge_falls_back_to_the_code() {
+        let (mut b, calls) = bridge(tools(), |name, args| match name {
+            "vivaos_list_items" if args["search"] == "grn" => text(json!({ "items": [card(), { "code": "TK-0091", "title": "GRN totals", "project": "Financfy", "status": "To Do" }] })),
+            "vivaos_list_items" => text(json!({ "items": [] })),
+            _ if args["code"] == "TK-0084" => text(card()),
+            _ => not_found(),
+        });
+        let Direct::Done(hits) = direct_search(&mut b, "grn", None) else { panic!() };
+        assert_eq!(hits.iter().map(|h| h.code.as_str()).collect::<Vec<_>>(), ["TK-0084", "TK-0091"]);
+        assert_eq!(calls.lock().unwrap()[0].1, json!({ "search": "grn", "project": "all", "statuses": ["all"], "kind": "all", "limit": SEARCH_LIMIT }));
+        let Direct::Done(hits) = direct_search(&mut b, "tk-0084", Some("Financfy")) else { panic!() };
+        assert_eq!((hits.len(), hits[0].title.as_str()), (1, "Fix GRN filter"), "a code that no search finds is read");
+
+        let codes: Vec<String> = ["TK-0084", "TK-0999"].map(String::from).into();
+        let Direct::Done(rows) = direct_lookup(&mut b, &codes, None) else { panic!() };
+        assert_eq!(rows.iter().map(|h| (h.code.as_str(), h.missing)).collect::<Vec<_>>(), [("TK-0084", false), ("TK-0999", true)]);
+    }
+
+    #[test]
+    fn a_story_made_through_the_bridge_gets_its_status_and_work_is_logged() {
+        let (mut b, calls) = bridge(tools(), |name, args| match name {
+            "vivaos_create_story" => text(json!({ "message": "Created story TK-0120 in Financfy" })),
+            "vivaos_update_item" if args["status"] == "Doing" => json!({ "isError": true, "content": [{ "type": "text", "text": "Unknown status Doing" }] }),
+            "vivaos_update_item" => text(json!({ "ok": true })),
+            _ => text(json!({ "logged": args["minutes"] })),
+        });
+        let story = NewStory { project: "Financfy".into(), status: "To Do".into(), title: "Totals".into(), story: "Show them.".into() };
+        assert!(matches!(direct_create(&mut b, &story), Direct::Done(c) if c == "TK-0120"));
+        assert!(matches!(direct_log(&mut b, "TK-0120", 45, "Wired the totals"), Direct::Done(())));
+        assert!(matches!(direct_status(&mut b, "TK-0120", "Financfy", "Doing", Some("In Progress")), Direct::Done(s) if s == "In Progress"), "the fallback when the status is refused");
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls[0].1, json!({ "project": "Financfy", "title": "Totals", "description": "Show them." }));
+        assert_eq!(calls[1].1, json!({ "code": "TK-0120", "status": "To Do" }));
+        assert_eq!(calls[2].1, json!({ "code": "TK-0120", "minutes": 45, "description": "Wired the totals" }));
+    }
+
+    #[test]
+    fn vivaos_out_of_reach_through_the_bridge_is_told_not_sent_through_claude() {
+        let (mut b, _) = bridge(tools(), |_, _| json!({ "isError": true, "content": [{ "type": "text", "text": "The VivaOS extension is not connected" }] }));
+        assert!(matches!(direct_get(&mut b, &ItemRef::code("TK-0084"), true), Direct::VivaOs(_)));
+        assert!(matches!(direct_status(&mut b, "TK-0084", "", "Done", Some("Closed")), Direct::VivaOs(_)), "no fallback tried");
+        let story = NewStory { project: "Financfy".into(), status: "To Do".into(), title: "T".into(), story: String::new() };
+        assert!(matches!(direct_create(&mut b, &story), Direct::VivaOs(_)));
+    }
+
+    /// The vivaos entry for a test folder: its `bridge-entry.json`, else none.
+    fn test_entry(dir: &Path) -> Option<Value> {
+        serde_json::from_str(&std::fs::read_to_string(dir.join("bridge-entry.json")).ok()?).ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_bridge_program_is_started_and_used_and_claude_stays_the_way_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tt-bridge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("bridge.sh");
+        std::fs::write(&script, r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  [ -z "$id" ] && continue
+  case "$line" in
+    *'"initialize"'*) r='{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake"}}';;
+    *'"tools/list"'*) r='{"tools":[{"name":"vivaos_get_item","inputSchema":{"type":"object","properties":{"code":{}}}}]}';;
+    *TK-0084*) r='{"content":[{"type":"text","text":"{\"code\":\"TK-0084\",\"title\":\"Fix GRN filter\",\"project\":\"Financfy\",\"status\":\"To Do\",\"id\":\"7\",\"description\":\"By date.\"}"}]}';;
+    *) r='{"isError":true,"content":[{"type":"text","text":"Item not found"}]}';;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done
+"#).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("bridge-entry.json"), json!({ "type": "stdio", "command": script.display().to_string() }).to_string()).unwrap();
+        crate::mcp::set_finder(test_entry);
+        let no_claude = || Command::new(dir.join("no-claude-here"));
+
+        let f = fetch(no_claude(), &dir, &ItemRef::code("tk-0084"), "m").unwrap();
+        assert_eq!((f.code.as_str(), f.title.as_str(), f.story.as_str(), f.id.as_str()), ("TK-0084", "Fix GRN filter", "By date.", "7"));
+        assert!(fetch(no_claude(), &dir, &ItemRef::code("TK-0999"), "m").unwrap_err().to_string().contains("not in VivaOS"));
+        // A tool the bridge lacks goes through Claude (here, none to run).
+        let err = log_work(no_claude(), &dir, "TK-0084", 30, "x", "m").unwrap_err().to_string();
+        assert!(err.contains("Claude"), "{err}");
+
+        // Off: always Claude.
+        crate::mcp::set_enabled(false);
+        let err = fetch(no_claude(), &dir, &ItemRef::code("TK-0084"), "m").unwrap_err().to_string();
+        crate::mcp::set_enabled(true);
+        assert!(err.contains("Claude"), "{err}");
+
+        // A bridge that can't start: Claude again.
+        std::fs::write(dir.join("bridge-entry.json"), json!({ "command": dir.join("missing-bridge").display().to_string() }).to_string()).unwrap();
+        let err = fetch(no_claude(), &dir, &ItemRef::code("TK-0084"), "m").unwrap_err().to_string();
+        assert!(err.contains("Claude"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

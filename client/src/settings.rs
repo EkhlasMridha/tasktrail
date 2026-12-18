@@ -116,6 +116,7 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     adv("Ports per group", "/ports/span", Kind::Number, "how many ports a group spans"),
     adv("vivasync integration", "/integrations/vivasync", Kind::Bool, "VivaOS adapter: NV- ids in the work log, status rules and repos in vivasync's config"),
     adv("vivasync config", "/integrations/vivasync_config", Kind::OptText, "empty: %USERPROFILE%\\.claude\\vivaos\\config.json"),
+    adv("VivaOS through its bridge", "/integrations/vivaos_bridge", Kind::Bool, "VivaOS reads and writes talk to the vivaos bridge directly, without a Claude run; off: always through Claude"),
 ];
 
 /// How a field shows in the list.

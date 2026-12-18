@@ -608,13 +608,22 @@ impl Default for PortDefaults {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Integrations {
     /// vivasync, part of the VivaOS adapter (mirroring comes with the adapter).
     pub vivasync: bool,
     /// vivasync's `config.json`; empty means `%USERPROFILE%\.claude\vivaos\config.json`.
     pub vivasync_config: Option<String>,
+    /// VivaOS calls go to the vivaos bridge directly, without a Claude run (PLAN-30.md,
+    /// 30.1b); a call the bridge can't do still goes through Claude. Off: always Claude.
+    pub vivaos_bridge: bool,
+}
+
+impl Default for Integrations {
+    fn default() -> Self {
+        Integrations { vivasync: false, vivasync_config: None, vivaos_bridge: true }
+    }
 }
 
 impl Default for GlobalSettings {

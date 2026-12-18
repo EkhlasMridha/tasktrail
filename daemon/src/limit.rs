@@ -43,8 +43,6 @@ pub(crate) struct Limit {
     pub(crate) resets: Option<String>,
     /// The agents waiting on it.
     pub(crate) agents: Vec<(ProjectId, CardId, AgentRole)>,
-    /// When it was hit.
-    pub(crate) since: u64,
 }
 
 /// A Commit & log that waits for Claude's limit (decision 21).
@@ -254,7 +252,7 @@ impl Daemon {
         self.broadcast_ui(&DaemonMsg::SessionChanged { info });
         self.on_agent_status(session);
         let first = !self.limits.contains_key(&provider);
-        let limit = self.limits.entry(provider).or_insert_with(|| Limit { since: now(), ..Limit::default() });
+        let limit = self.limits.entry(provider).or_default();
         if limit.resets_at.is_none() && resets_at.is_some() {
             limit.resets_at = resets_at;
             if let Some(at) = resets_at {

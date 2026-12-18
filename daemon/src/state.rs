@@ -269,6 +269,9 @@ impl Daemon {
     /// Runs until the daemon should exit.
     pub async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
         self.schedule_idle_check();
+        // VivaOS calls go to the vivaos bridge directly when they can (PLAN-30.md, 30.1b).
+        tasktrail_vivaos::mcp::set_finder(crate::slim::vivaos_entry);
+        tasktrail_vivaos::mcp::set_enabled(self.store.global_settings().integrations.vivaos_bridge);
         self.start_watchdog();
         self.start_git_timer();
         // The agents' instruction files have their folder (and its README).

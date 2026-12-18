@@ -47,6 +47,7 @@ impl Daemon {
                 let folder = settings.data_folder.take();
                 self.choose_data_folder(client, folder)
                     .and_then(|()| self.store.save_global_settings(&settings))
+                    .map(|()| tasktrail_vivaos::mcp::set_enabled(settings.integrations.vivaos_bridge))
                     .and_then(|()| self.send_config(None))
                     // A higher Worker limit starts waiting Workers at once.
                     .map(|()| self.pump_queue())

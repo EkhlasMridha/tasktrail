@@ -5,6 +5,7 @@
 //! - [`rules`]: the shared `config.json` (repos, status rules per destination branch);
 //! - [`tracker`]: a headless Claude with only the VivaOS MCP tools fetches and creates cards.
 
+pub mod mcp;
 pub mod rules;
 pub mod tracker;
 pub mod vivasync;
