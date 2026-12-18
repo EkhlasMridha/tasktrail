@@ -122,6 +122,11 @@ impl Session {
     pub(crate) fn cols(&self) -> u16 {
         self.parser.screen().size().1
     }
+
+    /// The terminal's height.
+    pub(crate) fn rows(&self) -> u16 {
+        self.parser.screen().size().0
+    }
 }
 
 pub struct Daemon {
@@ -179,6 +184,12 @@ pub struct Daemon {
     pub(crate) followups: HashMap<(tasktrail_proto::CardId, tasktrail_core::model::AgentRole), String>,
     /// Each running agent's context file, as it is read on (PLAN-30.md, 30.15a).
     pub(crate) contexts: HashMap<SessionId, std::sync::Arc<std::sync::Mutex<crate::context::RunContext>>>,
+    /// Agents the user starts on a finished card, until they start (PLAN-30.md, 30.15b).
+    pub(crate) finished_starts: HashSet<(tasktrail_proto::ProjectId, tasktrail_proto::CardId, tasktrail_core::model::AgentRole)>,
+    /// Switches that wait for the agent's turn to end (PLAN-30.md, 30.17a).
+    pub(crate) pending_switches: HashMap<SessionId, crate::switch::PendingSwitch>,
+    /// Agents stopped for a switch: they start again on the new CLI once they have ended.
+    pub(crate) switch_restarts: HashMap<SessionId, (u16, u16)>,
     /// Text to type into a session once it is idle (a resumed agent takes no prompt).
     pub(crate) pending_input: HashMap<SessionId, crate::review::PendingInput>,
     /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends, with
@@ -225,6 +236,9 @@ impl Daemon {
             commit_runs: HashMap::new(),
             followups: HashMap::new(),
             contexts: HashMap::new(),
+            finished_starts: Default::default(),
+            pending_switches: HashMap::new(),
+            switch_restarts: HashMap::new(),
             pending_input: HashMap::new(),
             review_after_commit: HashMap::new(),
             after_remake: HashMap::new(),
@@ -324,6 +338,8 @@ impl Daemon {
                     self.end_run(&session);
                     self.refresh_commits_of(&session);
                     self.commit_run_ended(&session);
+                    // Stopped for a switch: it starts again on its new CLI (PLAN-30.md, 30.17a).
+                    self.after_switch_exit(&session);
                     if code != 0 && self.agent_links.contains_key(&session) && !self.stopped_agents.contains(&session) {
                         self.toast(crate::watch::Toast::Problem, &session, &format!("The agent stopped with an error (exit code {code})"));
                     }
@@ -669,9 +685,14 @@ impl Daemon {
             }
             "PreToolUse" => {
                 s.info.status = AgentStatus::Working;
-                s.info.last_event = Some(match &blocked {
+                let what = match &blocked {
                     Some(what) => format!("Stopped: {what}"),
                     None => hooks::describe_tool(payload),
+                };
+                // A switch waits for this turn's end: the card keeps saying so.
+                s.info.last_event = Some(match self.pending_switches.get(session) {
+                    Some(p) => format!("{what} · switches to {} after this turn", p.provider.name()),
+                    None => what,
                 });
             }
             // Codex asks before a tool runs (it has no Notification event).
@@ -722,6 +743,7 @@ impl Daemon {
                 self.write_context(session);
                 self.on_worker_turn(session, crate::agents::Turn::Finished);
                 self.refresh_commits_of(session);
+                self.switch_at_turn_end(session);
             }
             "UserPromptSubmit" => self.on_worker_turn(session, crate::agents::Turn::Started),
             _ => {}

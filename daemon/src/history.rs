@@ -391,7 +391,7 @@ impl Daemon {
         if r.session_id.is_empty() {
             bail!("session {n} can't be resumed: its CLI never told its session id");
         }
-        if !crate::providers::can_resume(r.provider, &r.session_id) {
+        if !crate::agents::resumable(c, r.provider, &r.session_id) {
             bail!("session {n} can't be resumed: it never got its prompt, so its CLI saved no conversation");
         }
         let current = c.agent(r.role).cloned();

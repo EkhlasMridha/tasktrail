@@ -28,6 +28,7 @@ mod projects;
 mod mouse;
 mod text_select;
 pub mod model_pick;
+pub mod switch;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
 use crate::columns::{ColumnChoice, ColumnResult};
@@ -180,6 +181,8 @@ pub enum Dialog {
     Help { scroll: u16 },
     /// `c` on a card whose Worker waits for a slot: take it out of the queue?
     LeaveQueue { card: CardId, position: u32 },
+    /// Switching one of the card's agents to another CLI (`O`, PLAN-30.md 30.17a).
+    Switch(Box<switch::SwitchForm>),
     /// The card's agents (`c`): the running ones first; empty says none ran yet.
     CardAgents { card: CardId, index: usize },
     /// Stop the card's running agent (`Q`, ■ on its tile, `x` in its agents)?
@@ -624,6 +627,7 @@ impl App {
             }
             DaemonMsg::Queue { list } => self.queue = list,
             DaemonMsg::Providers { list } => self.providers = Some(list),
+            msg @ DaemonMsg::Switched { .. } => self.on_switched(&msg),
             msg @ (DaemonMsg::ResolverOpened { .. } | DaemonMsg::ResolverFixes { .. }) => effects.extend(self.on_resolver_daemon(msg)),
             msg @ (DaemonMsg::StatusRules { .. } | DaemonMsg::SearchResults { .. } | DaemonMsg::LookupResults { .. }) => self.on_tracker_daemon(msg),
             DaemonMsg::FetchFailed { .. } => {}
@@ -1062,12 +1066,13 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpwWrxovVREXCADTU!QYt".contains(c) {
+        if !"cpwWrxovVREXCADTU!QYtO".contains(c) {
             return None;
         }
         let card = self.current_card()?;
         Some(match c {
             'c' => self.open_card_agents(card),
+            'O' => self.open_switch(card),
             'Q' => self.stop_key(card),
             'Y' => self.open_clone(card),
             't' => self.open_target(card),
@@ -1236,6 +1241,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::CardAgents { .. })) {
             return self.on_key_card_agents(key);
         }
+        if matches!(self.dialog, Some(Dialog::Switch(_))) {
+            return self.on_key_switch(key);
+        }
         if matches!(self.dialog, Some(Dialog::StopAgent { .. })) {
             return self.on_key_stop_agent(key);
         }
@@ -1259,7 +1267,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -1650,6 +1658,7 @@ impl App {
             }
             Some(Dialog::Help { .. }) => return "↑↓ PgUp PgDn scroll · Tab next section · Esc close",
             Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
+            Some(Dialog::Switch(_)) => return "↑↓ choose · Enter switch · any other key cancels",
             Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · p plan again · x stop it · H every session · Esc close",
             Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. }) => return "y yes · any other key no",
             Some(Dialog::ConfirmMoveEventRemove { .. }) => return "y remove · any other key keeps it",
@@ -1779,6 +1788,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("$", "everything TaskTrail ran for the task (git commands and their output), for when something goes wrong"),
         ("p", "write what the agent is told: your own words, a template and the story. Ctrl+S saves it (the task shows ● ready); Ctrl+T / Ctrl+E write templates"),
         ("c  (again)", "once a task has had an agent, c lists them: Enter opens one (a stopped one carries on), n opens the run panel to change provider or model, p plans again once the work has started (stop the Worker first), x stops one, H lists earlier runs"),
+        ("O", "switch the card's agent to another CLI (Claude, opencode, Codex) and carry its work over: between turns at once, else when the turn ends (O again: now); the first choice goes back to the CLI it came from"),
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
         ("!", "the task's priority: normal → high (▲) → low (▼); a high one is first in the queue"),
         ("V", "run the project's checks now (they also run when the Worker is done)"),

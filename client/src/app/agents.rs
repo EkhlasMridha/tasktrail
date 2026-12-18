@@ -537,6 +537,10 @@ impl App {
         }
         let f = f.clone();
         let mut out = Vec::new();
+        // A running agent's CLI changed: switch it now? (PLAN-30.md, 30.17a)
+        let running = self.agent_sessions(&f.card).iter().any(|s| s.role == Some(f.role));
+        let switching = running && f.provider != f.provider0;
+        let mut later = Vec::new();
         // The provider first: changing it clears the card's model, which comes next.
         if f.provider != f.provider0 {
             // The default provider stays "the default", so the card follows the settings.
@@ -545,7 +549,14 @@ impl App {
         }
         let model = f.model_name();
         if f.provider != f.provider0 && model.is_some() || f.provider == f.provider0 && model.as_deref().unwrap_or("") != f.model0.trim() {
-            out.push(Effect::Send(ClientMsg::SetCardModel { project: project.clone(), card: f.card.clone(), role: f.role, model }));
+            out.push(Effect::Send(ClientMsg::SetCardModel { project: project.clone(), card: f.card.clone(), role: f.role, model: model.clone() }));
+        }
+        if switching {
+            // The provider and model wait for the answer: now, or from its next start.
+            later = out.drain(..).filter_map(|e| match e {
+                Effect::Send(m) => Some(m),
+                _ => None,
+            }).collect();
         }
         // The prompt: saving it (or running) confirms the template, which makes it ready.
         let instruction = f.instruction.text().trim().to_string();
@@ -560,6 +571,10 @@ impl App {
             }));
         }
         self.dialog = None;
+        if switching {
+            self.ask_switch_now(f.card.clone(), f.role, f.provider, model, later);
+            return out;
+        }
         // The Planner plans from the code: a card with no worktree gets one first.
         if run && f.role == tasktrail_proto::AgentRole::Planner && self.planner_needs_branch(&f.card) {
             out.extend(self.open_plan_work(f.card.clone()));
@@ -834,6 +849,42 @@ mod tests {
         assert!(matches!(msgs[0], ClientMsg::SetCardProvider { provider: Some(Provider::Opencode), .. }), "{msgs:?}");
         assert!(matches!(msgs[1], ClientMsg::SetCardModel { model: Some(m), .. } if m == "openai/gpt-6"), "{msgs:?}");
         assert!(matches!(msgs[2], ClientMsg::StartAgent { .. }), "{msgs:?}");
+    }
+
+    #[test]
+    fn changing_a_running_agents_cli_asks_to_switch_it_now() {
+        let (mut app, _) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        app.on_daemon(tasktrail_proto::DaemonMsg::SessionChanged {
+            info: SessionInfo {
+                id: "s1".into(),
+                title: "a".into(),
+                status: tasktrail_proto::AgentStatus::Idle,
+                last_event: None,
+                agent_session_id: None,
+                provider: None,
+                card: Some(card.clone()),
+                role: Some(AgentRole::Planner),
+                project: Some("p".into()),
+            },
+        });
+        open_panel(&mut app);
+        providers(&mut app, false);
+        app.on_key(Key::plain(KeyCode::Right)); // opencode
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(sent(&effects).is_empty(), "nothing yet: {effects:?}");
+        let Some(Dialog::Switch(f)) = &app.dialog else { panic!("{:?}", app.dialog) };
+        assert!(f.options[0].label.starts_with("Switch now to opencode") && f.options[1].label.starts_with("Only from its next start"), "{:?}", f.options);
+        // Now: one switch, which carries the work over.
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::SwitchAgent { provider: Provider::Opencode, role: Some(AgentRole::Planner), .. }]), "{effects:?}");
+        // Or only from its next start, as before.
+        open_panel(&mut app);
+        app.on_key(Key::plain(KeyCode::Right));
+        app.on_key(Key::plain(KeyCode::Enter));
+        app.on_key(Key::plain(KeyCode::Down));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::SetCardProvider { provider: Some(Provider::Opencode), .. }, ..]), "{effects:?}");
     }
 
     #[test]

@@ -66,6 +66,8 @@ impl Daemon {
             ClientMsg::StartAgent { project, card, role, cols, rows } => {
                 // At a send-back brake, `c` on the Worker is one more round (PLAN-29, 29.9).
                 self.one_more_round(&project, &card, role);
+                // A finished card, before the move takes it off its board (PLAN-30.md, 30.15b).
+                self.note_finished(&project, &card, role);
                 // The user asked for this agent: the card goes to its board first (PLAN.md 27).
                 let started = self.bring_to_board(&project, &card, role).and_then(|()| self.start_agent(&project, &card, role, cols, rows, false));
                 started.map(|started| match started {
@@ -101,6 +103,7 @@ impl Daemon {
                 })
             }
             ClientMsg::Replan { project, card, cols, rows } => {
+                self.note_finished(&project, &card, AgentRole::Planner);
                 let started = self.begin_replan(&project, &card).and_then(|()| self.start_agent(&project, &card, AgentRole::Planner, cols, rows, false));
                 if started.is_err() {
                     self.replans.remove(&(project.clone(), card.clone()));
@@ -126,6 +129,11 @@ impl Daemon {
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
             ClientMsg::SetCardPrompt { project, card, instruction, template } => self.set_card_prompt(&project, &card, instruction, template),
             ClientMsg::SetCardProvider { project, card, role, provider } => self.set_card_provider(&project, &card, role, provider),
+            ClientMsg::SwitchAgent { project, card, role, all, provider, model, now } => {
+                self.switch_agent(&project, &card, role, all, provider, model, now, tasktrail_core::model::SwitchReason::User).map(|text| {
+                    self.send(client, &DaemonMsg::Switched { project, card, text });
+                })
+            }
             ClientMsg::ListProviders { refresh } => {
                 self.list_providers(client, refresh);
                 Ok(())
@@ -135,6 +143,16 @@ impl Daemon {
         };
         if let Err(e) = result {
             self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
+        }
+    }
+
+    /// The user starts an agent on a finished card (decision 14 of PLAN-30.md): a new
+    /// conversation there gets the card's earlier work.
+    pub(crate) fn note_finished(&mut self, project: &str, card: &str, role: AgentRole) {
+        let Some(p) = self.projects.get(project) else { return };
+        let Some(c) = p.state.cards.get(card) else { return };
+        if crate::context::is_finished(&p.state, c) {
+            self.finished_starts.insert((project.to_string(), card.to_string(), role));
         }
     }
 
@@ -238,7 +256,7 @@ impl Daemon {
         // The Worker's first start carries on the Planner's conversation on the Worker's
         // model (same CLI only): it knows the plan as the Planner worked it out, and gets
         // its own prompt as the next message.
-        let planner = meta.agent(AgentRole::Planner).filter(|p| p.provider == provider && providers::can_resume(provider, &p.session_id)).cloned();
+        let planner = meta.agent(AgentRole::Planner).filter(|p| p.provider == provider && resumable(&meta, provider, &p.session_id)).cloned();
         let continues = role == AgentRole::Worker && previous.is_none() && global.agents.worker_continues_planner && planner.is_some();
         // The user's own instructions for this agent replace its job (agents\<agent>.md).
         let own_raw = tasktrail_core::agent_files::read(store.data_dir(), role).map(|(_, text)| text);
@@ -328,6 +346,17 @@ impl Daemon {
             }
             None => prompt,
         };
+        // Resume only the same CLI on the same model, and only a conversation the CLI saved:
+        // an agent that never got its prompt left none, so it starts afresh.
+        // A conversation another agent of the card has open now (the Worker carrying on the
+        // Planner's, while the Planner plans again) isn't opened twice: this one starts afresh
+        // (on a finished card too, decision 16 of PLAN-30.md).
+        let in_use = |id: &str| {
+            self.agent_links.iter().any(|(sid, l)| {
+                l.card == card && l.role != role && self.sessions.get(sid).is_some_and(|s| s.pty.is_some() && s.info.agent_session_id.as_deref() == Some(id))
+            })
+        };
+        let resume = continues || previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && resumable(&meta, provider, &a.session_id) && !in_use(&a.session_id));
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
         let (mut rules, mut guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
@@ -348,6 +377,39 @@ impl Daemon {
         };
         // Who sizes the task, for the buffer of its logged time (PLAN-29, 29.8).
         let size = tasktrail_core::tasktime::size_prompt(&exe, &role, meta.size.as_ref()).map(|l| format!("\n{l}")).unwrap_or_default();
+        // A new conversation where this role (or the card) worked before (PLAN-30.md, 30.15a,
+        // 30.15b, 30.17a), after the role's own prompt and before the rules: after a switch,
+        // the hand-over; on a finished card, its earlier work; else one line naming the
+        // earlier sessions. A resumed conversation has them already.
+        let switch = meta.switches.get(&role).filter(|s| s.pending).cloned();
+        let finished = self.finished_starts.contains(&(project.to_string(), card.to_string(), role));
+        let sessions_dir = store.sessions_dir(project, card);
+        let context_part = match (context_kind(switch.is_some(), resume, finished), &switch) {
+            (ContextKind::Handover, Some(sw)) => {
+                let work = meta.workspace.as_ref().map(|w| crate::context::WorkState::read(&w.worktree)).unwrap_or_default();
+                Some(crate::context::handover(&meta, role, sw, &dir, &sessions_dir, &work, &exe))
+            }
+            (ContextKind::EarlierWork, _) => crate::context::earlier_work(&meta, &sessions_dir, &exe),
+            (ContextKind::Pointer, _) => earlier_part(&meta, role, false, &exe),
+            _ => None,
+        };
+        let prompt = match context_part {
+            Some(part) => format!("{prompt}\n\n{part}"),
+            None => prompt,
+        };
+        // Switched back to a conversation its first CLI still has: what happened meanwhile
+        // is typed in after it resumes.
+        if let (Some(sw), true) = (&switch, resume) {
+            let text = crate::context::catch_up(&meta, role, sw, &dir, &sessions_dir, &exe);
+            let key = (card.to_string(), role);
+            let text = match self.followups.remove(&key) {
+                // Asked again while it waited for a slot: once is enough.
+                Some(other) if other.starts_with(&text) => other,
+                Some(other) => format!("{text}\n\n{other}"),
+                None => text,
+            };
+            self.followups.insert(key, text);
+        }
         let prompt = format!("{prompt}\n\n{}\n{team}{size}{address}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
         // [instruction][template][story and the role's job] (PLAN.md, section 20).
         let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
@@ -357,23 +419,6 @@ impl Daemon {
         // The user's own file is who the agent is: it opens the prompt (PLAN-30, 30.18).
         let prompt = match &own {
             Some(own) => who_you_are(own, prompt),
-            None => prompt,
-        };
-        // Resume only the same CLI on the same model, and only a conversation the CLI saved:
-        // an agent that never got its prompt left none, so it starts afresh.
-        // A conversation another agent of the card has open now (the Worker carrying on the
-        // Planner's, while the Planner plans again) isn't opened twice: this one starts afresh.
-        let in_use = |id: &str| {
-            self.agent_links.iter().any(|(sid, l)| {
-                l.card == card && l.role != role && self.sessions.get(sid).is_some_and(|s| s.pty.is_some() && s.info.agent_session_id.as_deref() == Some(id))
-            })
-        };
-        let resume = continues
-            || previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && providers::can_resume(provider, &a.session_id) && !in_use(&a.session_id));
-        // A new conversation where this role ran before: where its earlier sessions are
-        // (decision 10 of PLAN-30.md).
-        let prompt = match earlier_part(&meta, role, resume, &exe) {
-            Some(line) => format!("{prompt}\n\n{line}"),
             None => prompt,
         };
         let session_id = match (&previous, &planner, resume) {
@@ -471,6 +516,17 @@ impl Daemon {
         // Every run is kept on the card, with its output (PLAN.md, 23.5).
         let run = self.begin_run(project, card, &id, &record, resume);
         self.context_started(&id, &dir, sent.as_deref());
+        // The hand-over (or catch-up) and the finished card's part were given.
+        self.finished_starts.remove(&(project.to_string(), card.to_string(), role));
+        if switch.is_some() {
+            self.edit_card(project, card, |c| match c.switches.get_mut(&role) {
+                Some(sw) if sw.pending => {
+                    sw.pending = false;
+                    true
+                }
+                _ => false,
+            });
+        }
         self.replans.remove(&(project.to_string(), card.to_string()));
         self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run, pending: None, replan });
         let what = if continues {
@@ -1019,6 +1075,39 @@ fn clone_part(
     text
 }
 
+/// What a start adds from the card's earlier work (PLAN-30.md, 30.15a, 30.15b, 30.17a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContextKind {
+    /// A resumed conversation has its own context (switched back, it gets the catch-up).
+    Nothing,
+    /// After a switch: "Carrying on from <CLI>".
+    Handover,
+    /// A new conversation on a finished card: "Earlier work on this card".
+    EarlierWork,
+    /// Any other new conversation: one line naming the earlier sessions, if there were any.
+    Pointer,
+}
+
+pub(crate) fn context_kind(switched: bool, resume: bool, finished: bool) -> ContextKind {
+    match (resume, switched, finished) {
+        (true, _, _) => ContextKind::Nothing,
+        (false, true, _) => ContextKind::Handover,
+        (false, false, true) => ContextKind::EarlierWork,
+        (false, false, false) => ContextKind::Pointer,
+    }
+}
+
+/// The CLI still has the conversation: Claude's transcript, Codex's rollout (or the
+/// transcript its hook named), opencode at its word (PLAN-30.md, 30.15b).
+pub(crate) fn resumable(meta: &CardMeta, provider: Provider, session_id: &str) -> bool {
+    if providers::can_resume(provider, session_id) {
+        return true;
+    }
+    provider == Provider::Codex
+        && !session_id.is_empty()
+        && meta.sessions.iter().any(|s| s.session_id == session_id && s.transcript.as_ref().is_some_and(|t| std::path::Path::new(t).is_file()))
+}
+
 /// For a new conversation (not a resumed one) of a role that ran on the card before: the
 /// line naming its earlier sessions' context (PLAN-30.md, 30.15a, decision 10).
 fn earlier_part(meta: &CardMeta, role: AgentRole, resume: bool, exe: &str) -> Option<String> {
@@ -1429,6 +1518,22 @@ mod tests {
         assert!(story_part(&"x".repeat(STORY_INLINE + 1), "T", dir).contains("read it in"));
         let none = story_part("", "Add CSV export", dir);
         assert!(none.contains("only a title") && none.contains("> Add CSV export") && none.contains("**Assumptions**") && none.contains("ask the user"), "{none}");
+    }
+
+    #[test]
+    fn what_a_start_adds_from_the_cards_earlier_work() {
+        use super::{context_kind, ContextKind};
+        // A finished card whose Worker still has its conversation: nothing added.
+        assert_eq!(context_kind(false, true, true), ContextKind::Nothing);
+        // Its transcript gone (or open in another agent, decision 16), or a Reviewer that
+        // never ran there: the earlier work.
+        assert_eq!(context_kind(false, false, true), ContextKind::EarlierWork);
+        // A card that isn't finished: only the line (decision 10).
+        assert_eq!(context_kind(false, false, false), ContextKind::Pointer);
+        // A switch: the hand-over, also on a finished card; switched back and resumed: the
+        // catch-up is typed in instead.
+        assert_eq!(context_kind(true, false, true), ContextKind::Handover);
+        assert_eq!(context_kind(true, true, false), ContextKind::Nothing);
     }
 
     #[test]

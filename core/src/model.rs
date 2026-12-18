@@ -297,6 +297,11 @@ pub struct CardMeta {
     /// to look at the commits after it (PLAN-30.md, 30.5). Cleared with the rounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_head: Option<String>,
+    /// The last switch of each agent to another CLI (PLAN-30.md, 30.17a): where it came
+    /// from, so switching back resumes that conversation, and whether its next start still
+    /// gets the hand-over.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub switches: BTreeMap<AgentRole, CliSwitch>,
     /// When the task started: the Planner's first run, else its first agent's (PLAN-29,
     /// 29.8). Set once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +351,52 @@ impl EditorOpen {
 
 fn is_zero_u32(n: &u32) -> bool {
     *n == 0
+}
+
+/// Why an agent moved to another CLI (PLAN-30.md, 30.17a).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchReason {
+    /// The user switched it.
+    #[default]
+    User,
+    /// Its CLI hit a usage limit (30.17b).
+    UsageLimit,
+}
+
+impl SwitchReason {
+    /// "you", "Claude's usage limit".
+    pub fn text(self, from: Provider) -> String {
+        match self {
+            SwitchReason::User => "you".to_string(),
+            SwitchReason::UsageLimit => format!("{}'s usage limit", from.name()),
+        }
+    }
+}
+
+/// One agent's switch to another CLI (PLAN-30.md, 30.17a).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliSwitch {
+    pub from: Provider,
+    #[serde(default)]
+    pub from_model: String,
+    /// The conversation it had on `from`: switching back resumes it while its CLI still
+    /// has it.
+    #[serde(default)]
+    pub from_session: String,
+    pub to: Provider,
+    #[serde(default)]
+    pub reason: SwitchReason,
+    pub at: u64,
+    /// The agent's last session before the switch: its context goes into the hand-over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_session: Option<u32>,
+    /// The switch cut a turn off in the middle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_off: bool,
+    /// The agent's next start still gets the hand-over (or, switching back, the catch-up).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending: bool,
 }
 
 /// One run of an agent CLI on a card: started (or resumed) until its process ended.

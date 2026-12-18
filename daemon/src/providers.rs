@@ -65,8 +65,48 @@ pub(crate) fn can_resume(provider: Provider, session_id: &str) -> bool {
     }
     match provider {
         Provider::Claude => claude_transcript_exists(&claude_home(), session_id),
-        Provider::Opencode | Provider::Codex => true,
+        Provider::Codex => codex_rollout(session_id).is_some(),
+        // To be checked with `opencode session list` on the user's machine (PLAN-30.md,
+        // 30.15b): taken at its word until then.
+        Provider::Opencode => true,
     }
+}
+
+/// A Codex session's rollout, `rollout-…-<id>.jsonl` under `CODEX_HOME`'s (else
+/// `~/.codex`'s) `sessions` folder, kept by year, month and day.
+pub(crate) fn codex_rollout(session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty() {
+        return None;
+    }
+    find_rollout(&codex_home().join("sessions"), session_id, 4)
+}
+
+/// Codex's folder: `CODEX_HOME`, else `~/.codex`.
+fn codex_home() -> PathBuf {
+    match std::env::var_os("CODEX_HOME") {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => {
+            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
+            PathBuf::from(home).join(".codex")
+        }
+    }
+}
+
+fn find_rollout(dir: &Path, id: &str, depth: u32) -> Option<PathBuf> {
+    let suffix = format!("{id}.jsonl");
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if depth > 0 {
+                if let Some(found) = find_rollout(&path, id, depth - 1) {
+                    return Some(found);
+                }
+            }
+        } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix)) {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Claude Code's folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
@@ -456,8 +496,20 @@ mod tests {
         assert!(!claude_transcript_exists(&claude, "never-prompted"), "no transcript: nothing to resume");
         assert!(!claude_transcript_exists(&claude.join("nowhere"), "saved"));
         assert!(!can_resume(Provider::Claude, ""));
-        assert!(can_resume(Provider::Codex, "id"));
+        assert!(can_resume(Provider::Opencode, "id"), "opencode is taken at its word");
         let _ = std::fs::remove_dir_all(&claude);
+    }
+
+    #[test]
+    fn codex_resumes_only_a_rollout_it_still_has() {
+        let sessions = std::env::temp_dir().join(format!("tasktrail-codex-home-{}", std::process::id())).join("sessions");
+        let day = sessions.join("2026").join("12").join("18");
+        std::fs::create_dir_all(&day).unwrap();
+        std::fs::write(day.join("rollout-2026-12-18T10-02-03-0199abcd-1234.jsonl"), "{}").unwrap();
+        assert!(find_rollout(&sessions, "0199abcd-1234", 4).is_some());
+        assert!(find_rollout(&sessions, "gone-5678", 4).is_none(), "its rollout is gone: a new conversation instead of a failing resume");
+        assert!(!can_resume(Provider::Codex, ""));
+        let _ = std::fs::remove_dir_all(sessions.parent().unwrap());
     }
 
     #[test]

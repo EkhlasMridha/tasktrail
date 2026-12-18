@@ -265,6 +265,7 @@ impl App {
         }
         match &mut self.dialog {
             Some(Dialog::AlsoOpen { index, .. }) => *index = i,
+            Some(Dialog::Switch(f)) => f.index = i.min(f.options.len().saturating_sub(1)),
             Some(Dialog::ConfirmDelete { worktree: true, index, .. }) => *index = i.min(2),
             Some(Dialog::MergeChoice { index, needs, .. }) => *index = i.min(if needs.is_empty() { 1 } else { 2 }),
             Some(Dialog::AddColumn(f)) => f.selected = i,

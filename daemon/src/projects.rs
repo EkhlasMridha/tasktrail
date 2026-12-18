@@ -91,6 +91,7 @@ impl Daemon {
             | ClientMsg::GetSessionLog { .. }
             | ClientMsg::SetCardModel { .. }
             | ClientMsg::SetCardProvider { .. }
+            | ClientMsg::SwitchAgent { .. }
             | ClientMsg::ListProviders { .. }
             | ClientMsg::OpenAgentFile { .. }
             | ClientMsg::SetCardPrompt { .. }

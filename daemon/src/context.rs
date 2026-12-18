@@ -187,38 +187,9 @@ fn transcript_path(record: &SessionRecord) -> Option<PathBuf> {
             let file = format!("{}.jsonl", record.session_id);
             std::fs::read_dir(crate::providers::claude_home().join("projects")).ok()?.flatten().map(|d| d.path().join(&file)).find(|p| p.is_file())
         }
-        Provider::Codex => find_rollout(&codex_home().join("sessions"), &record.session_id, 4),
+        Provider::Codex => crate::providers::codex_rollout(&record.session_id),
         Provider::Opencode => None,
     }
-}
-
-/// Codex's folder: `CODEX_HOME`, else `~/.codex`.
-fn codex_home() -> PathBuf {
-    match std::env::var_os("CODEX_HOME") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => {
-            let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default();
-            PathBuf::from(home).join(".codex")
-        }
-    }
-}
-
-/// `rollout-…-<id>.jsonl` under Codex's sessions folder (by year, month and day).
-fn find_rollout(dir: &Path, id: &str, depth: u32) -> Option<PathBuf> {
-    let suffix = format!("{id}.jsonl");
-    for entry in std::fs::read_dir(dir).ok()?.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if depth > 0 {
-                if let Some(found) = find_rollout(&path, id, depth - 1) {
-                    return Some(found);
-                }
-            }
-        } else if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("rollout-") && n.ends_with(&suffix)) {
-            return Some(path);
-        }
-    }
-    None
 }
 
 /// The session's conversation from `opencode export <session>`, where the installed
@@ -416,6 +387,241 @@ fn relative(path: &str, worktree: Option<&str>) -> String {
 
 fn slash(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
+}
+
+// --- the parts made from the context files (PLAN-30.md, 30.15b and 30.17a) -------------
+
+/// A part made from the context files stays within about 6k tokens (decision 15), at about
+/// four characters a token.
+pub(crate) const PART_LIMIT: usize = 24_000;
+
+/// A context file's parts: the header (with its title line), Asked, Conversation, Result.
+struct Parts<'a> {
+    header: &'a str,
+    asked: &'a str,
+    conversation: &'a str,
+    result: &'a str,
+}
+
+fn parts(text: &str) -> Parts<'_> {
+    let find = |name: &str| text.find(&format!("\n## {name}\n"));
+    let (a, c, r) = (find("Asked"), find("Conversation"), find("Result"));
+    let end = text.len();
+    let slice = |from: Option<usize>, to: &[Option<usize>]| -> &str {
+        let Some(from) = from else { return "" };
+        let to = to.iter().flatten().copied().filter(|t| *t > from).min().unwrap_or(end);
+        text[from + 1..to].trim_end()
+    };
+    let header_end = [a, c, r].into_iter().flatten().min().unwrap_or(end);
+    Parts { header: text[..header_end].trim_end(), asked: slice(a, &[c, r]), conversation: slice(c, &[r]), result: slice(r, &[]) }
+}
+
+/// One session in a part: as much as `room` lets in. `whole` keeps its conversation's
+/// newest messages when the whole file doesn't fit (the newest session comes through).
+fn session_text(meta: &CardMeta, s: &SessionRecord, sessions_dir: &Path, exe: &str, room: usize, whole: bool) -> Option<String> {
+    let line = || one_session_line(s);
+    let Ok(text) = std::fs::read_to_string(tasktrail_core::context::file(sessions_dir, s.n)) else {
+        let l = tasktrail_core::context::record_line(meta, s, sessions_dir);
+        return (l.len() <= room || whole).then_some(l);
+    };
+    let text = text.trim_end();
+    if text.len() <= room {
+        return Some(text.to_string());
+    }
+    let p = parts(text);
+    let more = format!("(its whole conversation: `{exe} context {} --session {}`)", meta.id, s.n);
+    if whole {
+        // Its newest messages, as many as fit.
+        let fixed = p.header.len() + p.asked.len() + p.result.len() + more.len() + 40;
+        let budget = room.saturating_sub(fixed);
+        let messages: Vec<&str> = p.conversation.strip_prefix("## Conversation").unwrap_or(p.conversation).split("\n\n").map(str::trim).filter(|m| !m.is_empty()).collect();
+        let mut kept: Vec<&str> = Vec::new();
+        let mut used = 0;
+        for m in messages.iter().rev() {
+            if used + m.len() + 2 > budget {
+                break;
+            }
+            used += m.len() + 2;
+            kept.push(m);
+        }
+        kept.reverse();
+        let skipped = messages.len() - kept.len();
+        let conv = if skipped > 0 { format!("## Conversation\n… {skipped} earlier message(s) {more}\n\n{}", kept.join("\n\n")) } else { p.conversation.to_string() };
+        return Some(format!("{}\n\n{}\n\n{conv}\n\n{}", p.header, p.asked, p.result));
+    }
+    let short = format!("{}\n\n{}\n{more}", p.header, p.result);
+    if short.len() <= room {
+        return Some(short);
+    }
+    let l = line();
+    (l.len() <= room).then_some(l)
+}
+
+/// "Session 3 · Worker · Claude opus · done · moved to Review".
+fn one_session_line(s: &SessionRecord) -> String {
+    let model = if s.model.is_empty() { String::new() } else { format!(" {}", s.model) };
+    let moves = if s.moves.is_empty() { String::new() } else { format!(" · moved to {}", s.moves.join(", ")) };
+    format!("Session {} · {} · {}{model} · {}{moves}", s.n, s.role.name(), s.provider.name(), s.outcome_text())
+}
+
+/// The sessions `runs` (in the order given, the most important first), within `limit`:
+/// whole while they fit, then their header and Result, then one line each, and a pointer
+/// to the rest at the end.
+pub(crate) fn sessions_part(meta: &CardMeta, runs: &[&SessionRecord], sessions_dir: &Path, exe: &str, limit: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0;
+    let mut lines_only = false;
+    for (i, s) in runs.iter().enumerate() {
+        let room = limit.saturating_sub(used);
+        let text = if lines_only { None } else { session_text(meta, s, sessions_dir, exe, room, i == 0) };
+        let text = match text {
+            Some(t) => t,
+            None => {
+                lines_only = true;
+                one_session_line(s)
+            }
+        };
+        used += text.len() + 2;
+        out.push(text);
+    }
+    out.push(format!("The rest: `{exe} context {}`", meta.id));
+    out.join("\n\n")
+}
+
+/// Decision 14: a card is finished on Ready to merge or a destination branch's column,
+/// or once it is merged into any branch (a column you named counts only then).
+pub(crate) fn is_finished(state: &tasktrail_core::project::ProjectState, card: &CardMeta) -> bool {
+    use tasktrail_core::model::{BoardKind, CardStage};
+    if card.stage == CardStage::Merged || card.placements.iter().any(|p| matches!(p.state, tasktrail_core::model::PlacementState::Merged { .. } | tasktrail_core::model::PlacementState::Pushed { .. } | tasktrail_core::model::PlacementState::Found)) {
+        return true;
+    }
+    matches!(state.board(&card.home_board).map(|b| &b.kind), Some(BoardKind::ReadyToMerge | BoardKind::Destination { .. }))
+}
+
+/// The part "Earlier work on this card", for a new conversation on a finished card
+/// (PLAN-30.md, 30.15b): its sessions' context, newest first.
+pub(crate) fn earlier_work(meta: &CardMeta, sessions_dir: &Path, exe: &str) -> Option<String> {
+    let mut runs: Vec<&SessionRecord> = meta.sessions.iter().collect();
+    if runs.is_empty() {
+        return None;
+    }
+    runs.reverse();
+    Some(format!(
+        "## Earlier work on this card\n\nThis task was finished, and this is a new conversation: here is what its agents did, \
+         from TaskTrail's notes of each session (newest first, without their tool calls). The story, plan and branch above \
+         are as they were left.\n\n{}",
+        sessions_part(meta, &runs, sessions_dir, exe, PART_LIMIT)
+    ))
+}
+
+/// What the daemon reads for a hand-over: the worktree's state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WorkState {
+    pub(crate) status: String,
+    pub(crate) diff_stat: String,
+}
+
+impl WorkState {
+    pub(crate) fn read(worktree: &str) -> WorkState {
+        let dir = Path::new(worktree);
+        WorkState {
+            status: tasktrail_core::proc::git(dir, &["status", "--short"]).unwrap_or_default(),
+            diff_stat: tasktrail_core::proc::git(dir, &["diff", "--stat"]).unwrap_or_default(),
+        }
+    }
+}
+
+/// The part "Carrying on from <CLI>" a switched agent starts with (PLAN-30.md, 30.17a).
+pub(crate) fn handover(meta: &CardMeta, role: AgentRole, sw: &tasktrail_core::model::CliSwitch, card_dir: &Path, sessions_dir: &Path, work: &WorkState, exe: &str) -> String {
+    let who = role.name();
+    let why = match sw.reason {
+        tasktrail_core::model::SwitchReason::User => format!("the user switched it from {} to {}", sw.from.name(), sw.to.name()),
+        tasktrail_core::model::SwitchReason::UsageLimit => format!("{} hit its usage limit, so it moved to {}", sw.from.name(), sw.to.name()),
+    };
+    let mut out = format!("## Carrying on from {}\n\nYou carry on the {who}'s work on this card, which stopped because {why}. The work isn't done.", sw.from.name());
+    let last = sw.last_session.and_then(|n| meta.session(n));
+    if sw.cut_off {
+        let files = last.and_then(|s| std::fs::read_to_string(tasktrail_core::context::file(sessions_dir, s.n)).ok()).and_then(|t| {
+            t.lines().find_map(|l| l.strip_prefix("Files changed: ").map(str::to_string))
+        });
+        out.push_str(" Its last turn was cut off in the middle: what it had written is left in the worktree as it was");
+        match files.filter(|f| f != "none") {
+            Some(f) => out.push_str(&format!(" (it had changed {f}); check those files before you go on.")),
+            None => out.push_str("; check the uncommitted changes below before you go on."),
+        }
+    }
+    out.push('\n');
+    let notes: Vec<String> = [
+        crate::restart::read_state(card_dir, role).map(|n| format!("- The {who}'s own note (`agent state`): {}", one_line(&n, 600))),
+        crate::restart::read_auto_state(card_dir, role).map(|n| format!("- TaskTrail's note of its last steps:\n{}", n.trim())),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !notes.is_empty() {
+        out.push_str(&format!("\nThe last progress notes:\n{}\n", notes.join("\n")));
+    }
+    let status = work.status.trim();
+    if status.is_empty() {
+        out.push_str("\nThe worktree has nothing uncommitted.\n");
+    } else {
+        out.push_str(&format!("\nWhat is uncommitted in the worktree (`git status --short`, then `git diff --stat`):\n```\n{status}\n```\n"));
+        if !work.diff_stat.trim().is_empty() {
+            out.push_str(&format!("```\n{}\n```\n", work.diff_stat.trim()));
+        }
+    }
+    let commits: Vec<String> = meta.live_commits().map(|c| format!("{} {}", c.hash.chars().take(7).collect::<String>(), c.subject)).collect();
+    if !commits.is_empty() {
+        let branch = meta.workspace.as_ref().map(|w| format!(" on {}", w.branch)).unwrap_or_default();
+        out.push_str(&format!("\nThe commits so far{branch}: {}\n", commits.join("; ")));
+    }
+    let findings = card_dir.join("findings.md");
+    if meta.review_rounds > 0 && role == AgentRole::Worker && findings.is_file() {
+        out.push_str(&format!("\nThe Reviewer's open findings are in {}.\n", slash(&findings)));
+    }
+    // Its last session first, then the card's others, newest first.
+    let mut runs: Vec<&SessionRecord> = last.into_iter().collect();
+    runs.extend(meta.sessions.iter().rev().filter(|s| Some(s.n) != sw.last_session));
+    if !runs.is_empty() {
+        out.push_str(&format!(
+            "\nWhat it was doing, from TaskTrail's notes of the sessions (its last one first, without their tool calls):\n\n{}\n",
+            sessions_part(meta, &runs, sessions_dir, exe, PART_LIMIT)
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+/// What an agent switched back to its first CLI is told happened meanwhile (PLAN-30.md,
+/// 30.17a): typed into the conversation it resumes.
+pub(crate) fn catch_up(meta: &CardMeta, role: AgentRole, sw: &tasktrail_core::model::CliSwitch, card_dir: &Path, sessions_dir: &Path, exe: &str) -> String {
+    let who = role.name();
+    let mut out = format!(
+        "TaskTrail switched you to {} for a while ({}), and now you are back on {}. Here is what happened meanwhile.",
+        sw.from.name(),
+        utc_time(sw.at),
+        sw.to.name()
+    );
+    if sw.cut_off {
+        out.push_str(&format!(
+            " Its last turn on {} was cut off in the middle: what it had written is left in the worktree as it was, so check the uncommitted changes before you go on.",
+            sw.from.name()
+        ));
+    }
+    let since: Vec<&SessionRecord> = meta.sessions.iter().rev().filter(|s| s.started_at >= sw.at).collect();
+    let commits: Vec<String> = meta.live_commits().filter(|c| c.at >= sw.at).map(|c| format!("{} {}", c.hash.chars().take(7).collect::<String>(), c.subject)).collect();
+    if !commits.is_empty() {
+        out.push_str(&format!("\n\nNew commits: {}", commits.join("; ")));
+    }
+    if let Some(n) = crate::restart::read_state(card_dir, role) {
+        out.push_str(&format!("\n\nThe {who}'s last progress note: {}", one_line(&n, 600)));
+    }
+    if since.is_empty() {
+        out.push_str("\n\nNo agent session ran on the card meanwhile.");
+    } else {
+        out.push_str(&format!("\n\nThe sessions meanwhile, from TaskTrail's notes (newest first):\n\n{}", sessions_part(meta, &since, sessions_dir, exe, PART_LIMIT)));
+    }
+    out.push_str("\n\nLook at the worktree as it is now before you go on.");
+    out
 }
 
 impl Daemon {
@@ -643,4 +849,147 @@ mod tests {
         let p = "Read `C:/data/cards/TK-1/brief.md`, then write C:\\data\\cards\\TK-1\\plan.md. The folder C:/data/cards/TK-1 and C:/other/x.md stay.";
         assert_eq!(asked_files(p, Path::new("C:/data/cards/TK-1")), ["C:/data/cards/TK-1/brief.md", "C:/data/cards/TK-1/plan.md"]);
     }
+
+    fn card_with(n: u32) -> CardMeta {
+        let mut card = CardMeta { id: "TK-84".into(), title: "Totals".into(), home_board: "ready".into(), ..Default::default() };
+        for i in 1..=n {
+            let role = if i == 1 { AgentRole::Planner } else { AgentRole::Worker };
+            let mut r = record(i, role, "2026-12-18T10:00:00Z", Path::new("/nowhere.jsonl"));
+            r.started_at += u64::from(i) * 60;
+            card.sessions.push(r);
+        }
+        card
+    }
+
+    /// A context file of about `size` bytes, its conversation many messages.
+    fn context_text(n: u32, size: usize) -> String {
+        let mut conv = Vec::new();
+        let mut i = 0;
+        while conv.iter().map(|m: &String| m.len() + 2).sum::<usize>() < size {
+            conv.push(format!("**Worker, 10:{:02}:** message {i} of session {n} {}", i % 60, "x".repeat(80)));
+            i += 1;
+        }
+        format!(
+            "# TK-84 · Worker · session {n}\nTask: TK-84 \"Totals\" · project shop\nAgent: Claude opus · done\nFull record: /r/{n}.jsonl\n\n## Asked\nTaskTrail's Worker prompt.\n\n## Conversation\n{}\n\n## Result\nFiles changed: src/{n}.rs\n",
+            conv.join("\n\n")
+        )
+    }
+
+    #[test]
+    fn twelve_sessions_stay_within_the_limit_newest_whole_and_the_rest_named() {
+        let root = root("twelve");
+        let dir = root.join("sessions");
+        let card = card_with(12);
+        for n in 2..=12 {
+            std::fs::write(tasktrail_core::context::file(&dir, n), context_text(n, 4000)).unwrap();
+        }
+        // Session 1 ran before context files were kept: one line naming its log.
+        std::fs::write(dir.join("1.log"), "output").unwrap();
+        let part = earlier_work(&card, &dir, "tt").unwrap();
+        assert!(part.len() <= PART_LIMIT + 2000, "within the limit: {}", part.len());
+        assert!(part.starts_with("## Earlier work on this card"), "{part}");
+        assert!(part.contains(&context_text(12, 4000).trim_end().to_string()), "the newest session comes whole");
+        let (s12, s11) = (part.find("session 12").unwrap(), part.find("session 11").unwrap());
+        assert!(s12 < s11, "newest first");
+        assert!(!part.contains("message 0 of session 2 "), "older sessions keep their header and Result only: {part}");
+        assert!(part.contains("Files changed: src/2.rs") && part.contains("(its whole conversation: `tt context TK-84 --session 2`)"), "{part}");
+        // Past the limit, one line each.
+        let runs: Vec<&SessionRecord> = card.sessions.iter().rev().collect();
+        let tight = sessions_part(&card, &runs, &dir, "tt", 5000);
+        assert!(tight.contains("Session 2 · Worker · Claude opus · done · moved to Review"), "{tight}");
+        assert!(tight.contains("message 0 of session 12"), "the newest still whole as it fits: {tight}");
+        assert!(part.trim_end().ends_with("The rest: `tt context TK-84`"), "{part}");
+        // With room, session 1 shows as its record's line.
+        let small = card_with(2);
+        let part = earlier_work(&small, &dir, "tt").unwrap();
+        assert!(part.contains("no context file: its output is in") && part.contains("1.log"), "{part}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_newest_session_too_big_keeps_its_last_messages() {
+        let root = root("big");
+        let dir = root.join("sessions");
+        let card = card_with(2);
+        std::fs::write(tasktrail_core::context::file(&dir, 2), context_text(2, PART_LIMIT * 2)).unwrap();
+        let part = earlier_work(&card, &dir, "tt").unwrap();
+        assert!(part.len() <= PART_LIMIT + 1000, "{}", part.len());
+        assert!(part.contains("earlier message(s) (its whole conversation: `tt context TK-84 --session 2`)"), "{part}");
+        assert!(part.contains("## Result\nFiles changed: src/2.rs"), "its result stays");
+        let last = context_text(2, PART_LIMIT * 2);
+        let last_msg = last.split("\n\n").filter(|m| m.starts_with("**Worker")).last().unwrap();
+        assert!(part.contains(last_msg), "its newest message comes through");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finished_cards_are_ready_to_merge_destinations_or_merged() {
+        use tasktrail_core::model::CardStage;
+        let mut state = tasktrail_core::project::ProjectState::new(tasktrail_core::model::ProjectMeta {
+            id: "p".into(),
+            name: "p".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut c = state.create_card_with_id("TK-1", "t", 1, None).unwrap();
+        c.home_board = "wip".into();
+        c.stage = CardStage::WorkInProgress;
+        assert!(!is_finished(&state, &c), "Work in Progress");
+        c.home_board = "ready".into();
+        assert!(is_finished(&state, &c), "Ready to merge");
+        c.home_board = "wip".into();
+        c.stage = CardStage::Merged;
+        assert!(is_finished(&state, &c), "merged, brought back");
+        c.stage = CardStage::WorkInProgress;
+        c.home_board = "review".into();
+        assert!(!is_finished(&state, &c), "Review");
+        state.boards.push(tasktrail_core::model::Board { id: "mine".into(), name: "Mine".into(), kind: tasktrail_core::model::BoardKind::Regular, card_ids: vec![], minimized: false });
+        c.home_board = "mine".into();
+        assert!(!is_finished(&state, &c), "a column of yours counts only once merged");
+    }
+
+    #[test]
+    fn the_hand_over_carries_the_notes_the_last_turn_and_the_worktree() {
+        use tasktrail_core::model::{CliSwitch, SwitchReason};
+        let root = root("handover");
+        let (card_dir, dir) = (root.join("card"), root.join("sessions"));
+        let mut card = card_with(3);
+        card.review_rounds = 1;
+        card.commits = vec![CommitRecord { hash: "abcdef1234".into(), subject: "#TK-84: half".into(), at: 1, gone: false }];
+        std::fs::write(tasktrail_core::context::file(&dir, 3), context_text(3, 500)).unwrap();
+        std::fs::write(card_dir.join("worker.state.md"), "export written, tests next").unwrap();
+        std::fs::write(card_dir.join("worker.auto-state.md"), "TaskTrail's note of your last steps\n- ran cargo test").unwrap();
+        std::fs::write(card_dir.join("findings.md"), "fix the rounding").unwrap();
+        let sw = CliSwitch { from: Provider::Claude, from_model: "opus".into(), from_session: "abc".into(), to: Provider::Opencode, reason: SwitchReason::User, at: 5, last_session: Some(3), cut_off: true, pending: true };
+        let work = WorkState { status: " M src/a.rs\n?? new.txt".into(), diff_stat: " src/a.rs | 2 +-".into() };
+        let h = handover(&card, AgentRole::Worker, &sw, &card_dir, &dir, &work, "tt");
+        for want in [
+            "## Carrying on from Claude",
+            "the user switched it from Claude to opencode. The work isn't done.",
+            "cut off in the middle",
+            "(it had changed src/3.rs)",
+            "export written, tests next",
+            "- ran cargo test",
+            "?? new.txt",
+            "src/a.rs | 2 +-",
+            "abcdef1 #TK-84: half",
+            "findings.md",
+            "# TK-84 · Worker · session 3",
+        ] {
+            assert!(h.contains(want), "{want}: {h}");
+        }
+        assert!(h.find("session 3").unwrap() < h.find("Session 1 ·").or(h.find("session 1")).unwrap_or(usize::MAX), "its last session first");
+        let limit = CliSwitch { reason: SwitchReason::UsageLimit, cut_off: false, ..sw.clone() };
+        let h = handover(&card, AgentRole::Worker, &limit, &card_dir, &dir, &WorkState::default(), "tt");
+        assert!(h.contains("Claude hit its usage limit") && h.contains("nothing uncommitted") && !h.contains("cut off"), "{h}");
+        let back = catch_up(&card, AgentRole::Worker, &CliSwitch { from: Provider::Opencode, to: Provider::Claude, at: 0, ..sw }, &card_dir, &dir, "tt");
+        assert!(back.contains("now you are back on Claude") && back.contains("abcdef1 #TK-84: half") && back.contains("export written"), "{back}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

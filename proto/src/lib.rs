@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CheckState, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::tasktime::{self, SizeSet, TaskSize, TaskTime};
@@ -20,7 +20,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 13;
+pub const PROTOCOL_VERSION: u32 = 14;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -186,6 +186,11 @@ pub enum ClientMsg {
     /// The card's provider for a role (`None`: the default one). A change clears the card's
     /// model for the role; send SetCardModel after it.
     SetCardProvider { project: ProjectId, card: CardId, role: AgentRole, provider: Option<Provider> },
+    /// Switch a card's agent to another CLI and model, and carry its work over (PLAN-30.md,
+    /// 30.17a): `role` (`None`: the running one, else the card's next one), or every agent
+    /// of the card with `all`. A running agent switches between turns, or at its turn's end;
+    /// `now` cuts the turn off. Answered with Switched.
+    SwitchAgent { project: ProjectId, card: CardId, role: Option<AgentRole>, all: bool, provider: Provider, model: Option<String>, now: bool },
     /// Which agent CLIs are installed, and their models (answered with Providers; checked
     /// once, then cached; `refresh` checks again).
     ListProviders { refresh: bool },
@@ -352,6 +357,8 @@ pub enum DaemonMsg {
     Notice { text: String },
     /// The agent CLIs, on ListProviders.
     Providers { list: Vec<ProviderInfo> },
+    /// What a SwitchAgent did, one line per agent switched (PLAN-30.md, 30.17a).
+    Switched { project: ProjectId, card: CardId, text: String },
     /// StartAgent couldn't start the Worker now: every slot is taken by a Worker that
     /// isn't idle, so it waits in the queue at `position` (1: next). `waits`: it waits for
     /// its shared worktree instead (PLAN.md, 23.6), and why.

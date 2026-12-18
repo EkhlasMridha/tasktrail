@@ -185,6 +185,28 @@ pub enum TaskCmd {
         card: String,
         role: Role,
     },
+    /// Switch one of the task's agents to another CLI and carry its work over (PLAN-30,
+    /// 30.17a; the same as `O` on the board). A running agent switches between turns, or
+    /// when its turn ends; --now cuts the turn off. Prints what it did.
+    Switch {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        /// The CLI: claude, opencode or codex.
+        cli: Cli,
+        /// The agent: planner, worker, reviewer or one of yours (default: the running one,
+        /// else the task's next one).
+        #[arg(long)]
+        role: Option<String>,
+        /// The model (default: the CLI's model for that agent in the settings).
+        #[arg(long)]
+        model: Option<String>,
+        /// Every agent of the task.
+        #[arg(long, conflicts_with = "role")]
+        all: bool,
+        /// Switch at once, also in the middle of a turn (what it wrote stays).
+        #[arg(long)]
+        now: bool,
+    },
     /// Run the project's checks (tests, lint) in the task's worktree and wait for them.
     Checks {
         /// The task: its id (TT-3) or number (3).
@@ -241,6 +263,13 @@ pub enum TaskCmd {
         #[arg(long)]
         branch: bool,
     },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Cli {
+    Claude,
+    Opencode,
+    Codex,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -420,6 +449,27 @@ impl Session {
                     Role::Reviewer => AgentRole::Reviewer,
                 };
                 self.start_agent(&id, role).await
+            }
+            TaskCmd::Switch { card, cli, role, model, all, now } => {
+                let id = self.card_id(&card)?;
+                let provider = match cli {
+                    Cli::Claude => tasktrail_proto::Provider::Claude,
+                    Cli::Opencode => tasktrail_proto::Provider::Opencode,
+                    Cli::Codex => tasktrail_proto::Provider::Codex,
+                };
+                let role = role.map(|r| AgentRole::custom(&r));
+                self.send(ClientMsg::SwitchAgent { project: self.project.clone(), card: id.clone(), role, all, provider, model, now });
+                let wanted = id.clone();
+                let text = self.wait(QUICK, "the switch", move |m| match m {
+                    DaemonMsg::Switched { card, text, .. } if card == wanted => Some(text),
+                    _ => None,
+                }).await?;
+                if self.json {
+                    println!("{}", serde_json::to_string_pretty(&json!({ "ok": true, "done": text }))?);
+                } else {
+                    println!("{text}");
+                }
+                Ok(())
             }
             TaskCmd::Checks { card } => self.checks(&card).await,
             TaskCmd::Dev { card, what } => self.dev(&card, what).await,

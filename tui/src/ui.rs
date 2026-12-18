@@ -1132,6 +1132,21 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(body.block(dialog_block(title)), rect);
         }
         Dialog::CardAgents { card, index } => draw_card_agents(frame, app, card, *index, area, hits),
+        Dialog::Switch(f) => {
+            let mut lines = vec![Line::raw(format!(" Switch {}'s {} to another CLI; its work carries over:", f.card, f.role.name())), Line::raw("")];
+            for (i, o) in f.options.iter().enumerate() {
+                let style = if i == f.index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                lines.push(Line::styled(format!(" {}", clip(&o.label, 80)), style));
+            }
+            let rect = centered(area, 86, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            for i in 0..f.options.len() {
+                hits.line(inner, 2 + i, Target::Row(i));
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Switch CLI")), rect);
+        }
         Dialog::StopAgent { card, role, .. } => {
             confirm(frame, area, "Stop agent", &format!("Stop the {} on {card}? Its session is kept: c then Enter resumes it.", role.name()), hits)
         }
