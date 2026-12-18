@@ -462,6 +462,9 @@ impl Daemon {
         }
         if from != home {
             self.on_moved(project, card, &from, &home);
+            if to_wip {
+                self.sync_tracker_status(project, card, crate::tracker::StatusMove::Working);
+            }
         }
         Ok(())
     }

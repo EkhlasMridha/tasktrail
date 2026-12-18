@@ -447,6 +447,10 @@ Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos
 - **`i`** searches VivaOS by code or title, then loads the chosen card onto To do.
 - **`T`** turns a local task into a VivaOS story.
 - **`S`** on a destination column sets the status cards move to when work lands on that branch.
+- **The card's status follows the task**, whatever its status in VivaOS was before (even a later one):
+  - When the card goes to **Work in Progress** (approved, moved by hand, sent back by the Reviewer or reopened), its VivaOS task goes to **In progress**, spelled as in the project's workflow.
+  - When the task's merge into its **source branch** (the branch its own branch was made from) is **pushed**, or TaskTrail finds its commits on that branch on origin, it goes to **ready for test**: the status the `S` rule of that branch gives (for example *Test ready-Dev*, with its fallback), or else the status after *In progress* in the project's workflow. A merge that is only local moves nothing yet.
+  - Only cards loaded from or made in VivaOS move; local tasks don't. The card's history says what was set, or why it wasn't, and the board shows a notice.
 - **`U`** logs time on the card's VivaOS task. TaskTrail adds up the time the card's agents spent working and suggests what isn't logged yet, rounded up to 5 minutes. Change the time or the note, then **Enter** logs it. The card view shows the agent time and how much is logged.
 
 ## Keyboard reference

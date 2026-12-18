@@ -60,6 +60,7 @@ pub const LOOKUP_LIMIT: usize = 20;
 /// Full stories fetched per Claude run, so one slow answer doesn't hold the whole batch.
 pub const FETCH_RUN: usize = 5;
 const LOG_SCHEMA: &str = r#"{"type":"object","properties":{"logged":{"type":"boolean"},"error":{"type":"string"}},"required":["logged"]}"#;
+const STATUS_SCHEMA: &str = r#"{"type":"object","properties":{"moved":{"type":"boolean"},"status":{"type":"string"},"error":{"type":"string"}},"required":["moved"]}"#;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"error":{"type":"string"}},"required":["code"]}"#;
 
 /// Reads a card from VivaOS.
@@ -240,6 +241,36 @@ pub fn log_work(claude: Command, dir: &Path, code: &str, minutes: u32, note: &st
         bail!("VivaOS didn't confirm the worklog on {code}");
     }
     Ok(())
+}
+
+/// Sets a card's status, whatever it is now (not only forward, unlike vivasync's merge
+/// hook). `fallback` is set instead when the card's workflow has no `status`. The status
+/// actually set.
+pub fn set_status(claude: Command, dir: &Path, code: &str, project: &str, status: &str, fallback: Option<&str>, model: &str) -> Result<String> {
+    let code = code.trim().to_uppercase();
+    if !crate::is_code(&code) {
+        bail!("\"{code}\" is not a VivaOS code (like ST-0050)");
+    }
+    let data = headless(claude, dir, &status_prompt(&code, project, status, fallback), STATUS_SCHEMA, &["mcp__vivaos__vivaos_update_item"], model)?;
+    let set = data.get("status").and_then(Value::as_str).map(str::trim).unwrap_or_default();
+    if data.get("moved").and_then(Value::as_bool) != Some(true) || set.is_empty() {
+        bail!("VivaOS didn't confirm the status of {code}");
+    }
+    Ok(set.to_string())
+}
+
+fn status_prompt(code: &str, project: &str, status: &str, fallback: Option<&str>) -> String {
+    let on = if project.trim().is_empty() { String::new() } else { format!(" (project \"{project}\")") };
+    let fallback = fallback
+        .filter(|f| !f.trim().is_empty() && !f.trim().eq_ignore_ascii_case(status.trim()))
+        .map(|f| format!(" If that fails because the card's workflow has no \"{status}\" status, set \"{f}\" instead."))
+        .unwrap_or_default();
+    format!(
+        "Set the status of the VivaOS card {code}{on} to \"{status}\" with vivaos_update_item, whatever its current \
+         status is, even when it is already later in the workflow.{fallback} Change only the status: never touch the \
+         description or any other field, and post no comment. Answer with moved set to true and status set to the \
+         status that was set."
+    )
 }
 
 /// Added to every prompt, so a failing VivaOS tool reaches the user instead of an empty or prose answer.

@@ -187,9 +187,69 @@ pub fn set_rule(c: &mut Map<String, Value>, repo_key: &str, branch: &str, rule: 
     Ok(())
 }
 
+/// Statuses compared as vivasync does: case, spaces and punctuation ignored.
+fn same_status(a: &str, b: &str) -> bool {
+    let key = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    key(a) == key(b)
+}
+
+const IN_PROGRESS: &str = "In progress";
+
+impl Rules {
+    /// The project's status order for a task or an issue (empty when unknown).
+    fn order(&self, project: &str, issue: bool) -> &[String] {
+        let w = self.workflow.get(project).or_else(|| self.workflow.iter().find(|(k, _)| k.trim().eq_ignore_ascii_case(project.trim())).map(|(_, w)| w));
+        w.map(|w| if issue { &w.issue } else { &w.task }).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// A card's status while its work is in progress: the project's own spelling of
+    /// "In progress".
+    pub fn working_status(&self, project: &str, issue: bool) -> String {
+        self.order(project, issue).iter().find(|s| same_status(s, IN_PROGRESS)).cloned().unwrap_or_else(|| IN_PROGRESS.into())
+    }
+
+    /// A card's status once its work is merged and pushed to `branch`, the task's source
+    /// branch: that branch's rule ("Test ready-Dev"), with its fallback; else, or when the
+    /// rule is for another project or only comments, the status after "In progress" in
+    /// the project's workflow. None when neither is known.
+    pub fn tested_status(&self, branch: &str, project: &str, issue: bool) -> Option<(String, Option<String>)> {
+        if let Some(rule) = self.rules.get(branch).filter(|r| project.trim().is_empty() || r.project.trim().eq_ignore_ascii_case(project.trim())) {
+            let target = if issue { &rule.issue } else { &rule.task };
+            if let Some(t) = target.as_deref().map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("comment")) {
+                let fallback = if issue { None } else { rule.fallback.clone() };
+                return Some((t.to_string(), fallback));
+            }
+        }
+        let order = self.order(project, issue);
+        let at = order.iter().position(|s| same_status(s, IN_PROGRESS))?;
+        order.get(at + 1).map(|s| (s.clone(), None))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_the_working_and_tested_statuses() {
+        let wf = |task: &[&str], issue: &[&str]| Workflow { task: task.iter().map(|s| s.to_string()).collect(), issue: issue.iter().map(|s| s.to_string()).collect() };
+        let mut r = Rules::default();
+        r.workflow.insert("Financfy".into(), wf(&["Assigned", "In progress", "Test ready-Dev", "Done"], &["Open", "In progress", "Deployed on dev"]));
+        r.workflow.insert("Garments".into(), wf(&["To Do", "In Progress", "Backend ready", "Ready for test(Dev)"], &[]));
+        r.rules.insert("enterprise".into(), StatusRule { project: "Garments".into(), task: Some("Ready for test(Dev)".into()), issue: Some("Deployed on dev".into()), fallback: Some("Ready For Test".into()), ..Default::default() });
+        r.rules.insert("stylent-prod".into(), StatusRule { project: "Garments".into(), task: Some("comment".into()), ..Default::default() });
+        assert_eq!(r.working_status("Garments", false), "In Progress");
+        assert_eq!(r.working_status("financfy", true), "In progress");
+        assert_eq!(r.working_status("Unknown", false), "In progress");
+        assert_eq!(r.tested_status("enterprise", "Garments", false), Some(("Ready for test(Dev)".into(), Some("Ready For Test".into()))));
+        assert_eq!(r.tested_status("enterprise", "Garments", true), Some(("Deployed on dev".into(), None)));
+        // No rule for the branch: the status after In progress.
+        assert_eq!(r.tested_status("financfy-dev", "Financfy", false), Some(("Test ready-Dev".into(), None)));
+        // A rule for another project, or one that only comments, goes by the workflow too.
+        assert_eq!(r.tested_status("enterprise", "Financfy", true), Some(("Deployed on dev".into(), None)));
+        assert_eq!(r.tested_status("stylent-prod", "Garments", false), Some(("Backend ready".into(), None)));
+        assert_eq!(r.tested_status("main", "Unknown", false), None);
+    }
 
     #[test]
     fn edits_a_rule_and_keeps_what_it_does_not_know() {

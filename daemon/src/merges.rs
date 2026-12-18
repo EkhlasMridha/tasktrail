@@ -639,8 +639,11 @@ impl Daemon {
         let at = now();
         let p = self.project_mut(project)?;
         let mut changed = Vec::new();
+        // Work now on origin in the task's source branch: its VivaOS card is ready for test.
+        let mut on_source = Vec::new();
         for check in checks {
             let Some(c) = p.state.cards.get_mut(&check.card) else { continue };
+            let source = c.workspace.as_ref().and_then(source_branch);
             let before = c.placements.clone();
             for (branch, count) in &check.conflicts {
                 // The check ran off the event loop: the merge may have finished meanwhile.
@@ -653,6 +656,9 @@ impl Daemon {
                     if let PlacementState::Merged { commit } = &pl.state {
                         pl.state = PlacementState::Pushed { commit: commit.clone() };
                         timeline(&store, project, &c.id, at, "pushed", &format!("the merge into {branch} is on origin"));
+                        if source.as_deref() == Some(branch.as_str()) {
+                            on_source.push((c.id.clone(), branch.clone()));
+                        }
                     }
                 }
             }
@@ -667,6 +673,10 @@ impl Daemon {
                     Some(pl) => pl.newer_commits = !inside,
                     None if inside => {
                         timeline(&store, project, &c.id, at, "found", &format!("the task's commits are in {branch}"));
+                        // Merged outside TaskTrail (a merge request, say) and on origin.
+                        if presence.origin && source.as_deref() == Some(branch.as_str()) {
+                            on_source.push((c.id.clone(), branch.clone()));
+                        }
                         c.placements.push(Placement {
                             branch: branch.clone(),
                             state: PlacementState::Found,
@@ -690,6 +700,20 @@ impl Daemon {
         if !msgs.is_empty() {
             self.notify(project, &msgs);
         }
+        for (card, branch) in on_source {
+            self.sync_tracker_status(project, &card, crate::tracker::StatusMove::Pushed { branch });
+        }
         Ok(())
     }
+}
+
+/// The branch the task's work started from: the one its new branch was made from, else
+/// the one its fork point is on.
+fn source_branch(ws: &tasktrail_core::model::Workspace) -> Option<String> {
+    match &ws.origin {
+        tasktrail_core::model::WorkspaceOrigin::NewFromSource { source } => Some(source.clone()),
+        tasktrail_core::model::WorkspaceOrigin::Existing => ws.fork_point.as_ref().map(|f| f.branch.clone()),
+    }
+    .map(|b| b.strip_prefix("origin/").map(str::to_string).unwrap_or(b))
+    .filter(|b| !b.trim().is_empty())
 }

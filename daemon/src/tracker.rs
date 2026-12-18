@@ -32,6 +32,16 @@ pub enum TrackerEvent {
     Logged { client: ClientId, project: ProjectId, card: CardId, minutes: u32, result: Result<(), String> },
     /// Something done in the background has a note for the user.
     Notes { client: Option<ClientId>, notes: Vec<String> },
+    /// The card's VivaOS status was set (to this status), or not.
+    StatusSet { project: ProjectId, card: CardId, code: String, why: String, result: Result<String, String> },
+}
+
+/// Where a card's work went, for its VivaOS status.
+pub enum StatusMove {
+    /// It went to Work in Progress.
+    Working,
+    /// Its merge into its source branch reached origin.
+    Pushed { branch: String },
 }
 
 /// The VivaOS codes of a batch: uppercased, duplicates and non-codes dropped, at most
@@ -414,6 +424,44 @@ impl Daemon {
         Ok(())
     }
 
+    /// Moves the card's VivaOS task to the status of where its work now is, whatever its
+    /// status in VivaOS: "In progress" when it goes to Work in Progress, the source
+    /// branch's "ready for test" once its merge there is pushed. Local tasks and projects
+    /// without the adapter are left alone; the outcome goes on the card's history.
+    pub(crate) fn sync_tracker_status(&mut self, project: &str, card: &str, to: StatusMove) {
+        if !self.uses_vivaos(project) {
+            return;
+        }
+        let Ok(p) = self.project_mut(project) else { return };
+        let Some(meta) = p.state.cards.get(card) else { return };
+        let Some(t) = meta.tracker.clone().filter(|t| t.adapter == ADAPTER) else { return };
+        let repo = PathBuf::from(&p.state.meta.repo_path);
+        let issue = t.kind == TaskKind::Issue;
+        let found = self.rules_path().and_then(|path| rules::read(&path, &repo)).unwrap_or_else(|e| {
+            warn!(project, card, "status rules not read: {e:#}");
+            Default::default()
+        });
+        let (status, fallback, why) = match &to {
+            StatusMove::Working => (found.working_status(&t.project, issue), None, "it is in Work in Progress".to_string()),
+            StatusMove::Pushed { branch } => match found.tested_status(branch, &t.project, issue) {
+                Some((s, f)) => (s, f, format!("its merge into {branch} is pushed")),
+                None => {
+                    let text = format!("its merge into {branch} is pushed, but no ready-for-test status is known for {} (add a status rule for {branch})", t.project);
+                    timeline(&self.store, project, card, now(), "tracker", &format!("VivaOS status not changed: {text}"));
+                    return;
+                }
+            },
+        };
+        let model = self.store.global_settings().models.fetcher;
+        let events = self.events.clone();
+        let (project, card) = (project.to_string(), card.to_string());
+        info!(project, card, code = t.code, status, "VivaOS status move");
+        tokio::task::spawn_blocking(move || {
+            let result = tracker::set_status(crate::resolve::claude_process(), &repo, &t.code, &t.project, &status, fallback.as_deref(), &model).map_err(|e| format!("{e:#}"));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::StatusSet { project, card, code: t.code, why, result }));
+        });
+    }
+
     /// A new project with the adapter goes into vivasync's repo list, so vivasync tags,
     /// logs and tracks its commits too (PLAN.md, Step 8).
     pub(crate) fn mirror_repo(&mut self, client: Option<ClientId>, repo: PathBuf) {
@@ -500,6 +548,19 @@ impl Daemon {
                 (Some(client), r)
             }
             TrackerEvent::Notes { client, notes } => (client, Ok(notes)),
+            TrackerEvent::StatusSet { project, card, code, why, result } => {
+                let (detail, text) = match &result {
+                    Ok(status) => (format!("VivaOS status → {status}: {why}"), format!("{code} is now {status} in VivaOS")),
+                    Err(e) => (format!("VivaOS status not changed ({why}): {e}"), format!("{code}: VivaOS status not changed: {e}")),
+                };
+                match &result {
+                    Ok(_) => info!(project, card, "{detail}"),
+                    Err(_) => warn!(project, card, "{detail}"),
+                }
+                timeline(&self.store, &project, &card, now(), "tracker", &detail);
+                self.notify(&project, &[DaemonMsg::Notice { text }]);
+                return;
+            }
             TrackerEvent::Logged { client, project, card, minutes, result } => {
                 let r = result.map_err(anyhow::Error::msg).and_then(|()| self.add_logged(&project, &card, minutes));
                 (Some(client), r)
