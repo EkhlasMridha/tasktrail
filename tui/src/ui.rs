@@ -1216,6 +1216,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), line);
             set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
         }
+        Dialog::ModelPick(pick) => draw_model_pick(frame, app, pick, area, hits),
         Dialog::Work(form) => draw_work(frame, form, area, hits),
         Dialog::AlsoOpen { card, group, options, index } => {
             let mut lines = vec![Line::raw(format!(" Open {card}'s branch in other projects of {group} (same port block):")), Line::raw("")];
@@ -1835,6 +1836,64 @@ fn status_style(status: &AgentStatus) -> Style {
     }
 }
 
+/// A model setting's picker: the search line, what the provider said, then its models.
+fn draw_model_pick(frame: &mut Frame, app: &App, pick: &tasktrail_client::app::model_pick::ModelPick, area: Rect, hits: &mut Hits) {
+    let rows = app.model_pick_rows(pick);
+    let name = pick.provider.name();
+    let status = match app.provider_info(pick.provider) {
+        None => format!(" Asking {name} for its models…"),
+        Some(i) if !i.installed() => format!(" ⚠ {name} is {}", i.problem.clone().unwrap_or_default()),
+        Some(i) if i.models.is_empty() => format!(" {name} gave no model list: type a model's name (Ctrl+R asks again)"),
+        Some(i) if pick.query.text().trim().is_empty() => format!(" {} models, as {name} lists them", i.models.len()),
+        Some(_) => format!(" {} match", rows.iter().filter(|r| !r.typed).count()),
+    };
+    let width = area.width.saturating_sub(6).clamp(40, 110);
+    let height = (rows.len() as u16 + 5).clamp(7, area.height.saturating_sub(2));
+    let rect = centered(area, width, height);
+    hits.add(rect, Target::Dialog);
+    frame.render_widget(Clear, rect);
+    let block = dialog_block(&pick.label);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [search, said, _, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+
+    let prompt = " Search ";
+    let w = (search.width as usize).saturating_sub(prompt.len() + 2);
+    let skip = pick.query.cursor().saturating_sub(w);
+    let shown: String = pick.query.text().chars().skip(skip).collect();
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(prompt, Style::default().fg(DIM)), Span::styled(format!("{shown} "), Style::default().bg(SELECTED_BG))])),
+        search,
+    );
+    set_cursor(frame, search, (prompt.len() + pick.query.cursor() - skip) as u16, 0);
+    frame.render_widget(Paragraph::new(Line::styled(clip(&status, said.width as usize), Style::default().fg(DIM))), said);
+
+    // The rows around the highlighted one.
+    let room = list.height as usize;
+    let first = pick.cursor.saturating_sub(room.saturating_sub(1));
+    let name_w = rows.iter().map(|r| r.value.as_deref().map_or(9, |v| v.chars().count())).max().unwrap_or(0).min(40);
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(room)
+        .map(|(i, r)| {
+            let on = i == pick.cursor;
+            let shown = r.value.clone().unwrap_or_else(|| "(default)".into());
+            let style = if on { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+            let mark = if r.current { "✓ " } else { "  " };
+            let note_w = (list.width as usize).saturating_sub(name_w + 6);
+            Line::from(vec![
+                Span::styled(if on { "▌" } else { " " }, Style::default().fg(ACCENT)),
+                Span::styled(mark, Style::default().fg(Color::Green)),
+                Span::styled(format!("{:<name_w$}", clip(&shown, name_w)), style),
+                Span::styled(format!("  {}", clip(&r.note, note_w)), Style::default().fg(DIM)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), list);
+}
+
 fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     let rect = centered(area, area.width.saturating_sub(6).clamp(40, 100), area.height.saturating_sub(4).clamp(12, 30));
     hits.add(rect, Target::Dialog);
@@ -2247,6 +2306,14 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 RulesRow::Place { after, own } => {
                     let text = if after == "wip" { "after Work in Progress" } else { "after Review" };
                     Line::from(vec![mark(*own), label("Runs"), choice(text.into())])
+                }
+                RulesRow::OwnFile { path, yours } => {
+                    let shown = if *yours { format!("yours: {path}") } else { format!("none yet: i writes {path}") };
+                    Line::from(vec![
+                        mark(*yours),
+                        label("Instructions file"),
+                        Span::styled(clip(&shown, value_w + 4), if *yours { Style::default() } else { Style::default().fg(DIM) }),
+                    ])
                 }
                 RulesRow::Job(job) => {
                     let empty = job.trim().is_empty();
@@ -3323,6 +3390,7 @@ mod tests {
             version: None,
             problem: (!ok).then(|| "not installed: the `codex` command was not found".into()),
             models: vec![],
+            labels: Default::default(),
         };
         use tasktrail_proto::Provider;
         app.on_daemon(DaemonMsg::Providers { list: vec![found(Provider::Claude, true), found(Provider::Opencode, true), found(Provider::Codex, false)] });
@@ -3725,6 +3793,25 @@ mod tests {
         });
         app.on_key(Key::plain(KeyCode::Right));
         assert!(screen(&app, 100, 30).contains("Worker model"));
+
+        // A model setting is picked from what the provider lists, with its description.
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert("opus".to_string(), "Opus 5.5 · claude-opus-5-5 · For complex work".to_string());
+        let claude = tasktrail_proto::ProviderInfo {
+            provider: tasktrail_proto::Provider::Claude,
+            version: Some("2".into()),
+            problem: None,
+            models: vec!["default".into(), "opus".into(), "claude-opus-4-8".into()],
+            labels,
+        };
+        app.on_daemon(DaemonMsg::Providers { list: vec![claude] });
+        app.settings.row = app.settings_fields(Tab::Global).iter().position(|f| f.path == "/models/planner").unwrap();
+        app.on_key(Key::plain(KeyCode::Enter));
+        let s = screen(&app, 100, 30);
+        for text in ["Planner model · Claude", "3 models, as Claude lists them", "✓ opus", "Opus 5.5 · claude-opus-5-5 · For complex work", "claude-opus-4-8", "ask the provider again"] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        app.on_key(Key::plain(KeyCode::Esc));
         app.on_key(Key::plain(KeyCode::Right));
         let s = screen(&app, 100, 30);
         assert!(s.contains("ports 20000–29999 in 1000 blocks of 10") && s.contains("◀ this repo"), "{s}");

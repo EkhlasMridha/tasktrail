@@ -20,7 +20,6 @@ mod filters;
 pub mod linked;
 mod resolver;
 pub mod tracker;
-pub use agents::MODELS;
 pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
@@ -28,6 +27,7 @@ mod history;
 mod projects;
 mod mouse;
 mod text_select;
+pub mod model_pick;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
 use crate::columns::{ColumnChoice, ColumnResult};
@@ -174,6 +174,8 @@ pub enum Dialog {
     LogWork(Box<crate::worklog::LogForm>),
     /// Switching to another project (`P`); `None` until the daemon sends the list.
     Projects { list: Option<Vec<tasktrail_proto::ProjectEntry>>, index: usize },
+    /// Picking a model setting from the models its provider lists.
+    ModelPick(model_pick::ModelPick),
     /// The keys, grouped; `scroll` is the first line shown.
     Help { scroll: u16 },
     /// `c` on a card whose Worker waits for a slot: take it out of the queue?
@@ -1189,6 +1191,9 @@ impl App {
         ) {
             return self.on_key_settings_dialog(key);
         }
+        if matches!(self.dialog, Some(Dialog::ModelPick(_))) {
+            return self.on_key_model_pick(key);
+        }
         if matches!(self.dialog, Some(Dialog::Work(_))) {
             return self.on_key_work_dialog(key);
         }
@@ -1233,7 +1238,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -1635,6 +1640,7 @@ impl App {
             Some(Dialog::Input { purpose: InputPurpose::Target(_), .. }) => return "type a branch (empty clears) · Enter set it · Esc cancel",
             Some(Dialog::Input { purpose: InputPurpose::Buffer(_), .. }) => return "type minutes (empty uses the size's table) · Enter set it · Esc cancel",
             Some(Dialog::Input { .. }) => return "type · Ctrl+U clear · Enter save · Esc cancel",
+            Some(Dialog::ModelPick(_)) => return "↑↓ choose · type to search · Enter use it · Ctrl+R ask the provider again · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
             Some(Dialog::MergeChoice { .. }) => return "↑↓ or 1/2 choose · Enter merge · Esc cancel",

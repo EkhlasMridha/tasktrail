@@ -7,7 +7,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::Frame;
-use tasktrail_client::app::{gutter_w, is_current, layout, pending_text, App, Area, ResPopup, ResolverView, MODELS};
+use tasktrail_client::app::{gutter_w, is_current, layout, pending_text, App, Area, ResPopup, ResolverView};
 use tasktrail_resolver::conflict::{Choice, From as ResFrom, RRow, ResLine};
 use tasktrail_resolver::highlight::Segs;
 use tasktrail_resolver::{Pane, Resolver};
@@ -231,7 +231,7 @@ pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) 
 
     if let Some(p) = &v.popup {
         hits.add(area, Target::Outside);
-        draw_popup(frame, v, p, area, hits);
+        draw_popup(frame, app, v, p, area, hits);
     }
 }
 
@@ -364,7 +364,7 @@ fn popup_block(title: &str, color: Color) -> Block<'static> {
     panel().border_style(Style::new().fg(color)).title(Span::styled(format!(" {title} "), Style::new().bold()))
 }
 
-fn draw_popup(frame: &mut Frame, v: &ResolverView, p: &ResPopup, area: Rect, hits: &mut Hits) {
+fn draw_popup(frame: &mut Frame, app: &App, v: &ResolverView, p: &ResPopup, area: Rect, hits: &mut Hits) {
     let r = &v.r;
     match p {
         ResPopup::Edit { area: text, .. } | ResPopup::Ask(text) => {
@@ -394,7 +394,7 @@ fn draw_popup(frame: &mut Frame, v: &ResolverView, p: &ResPopup, area: Rect, hit
         }
         ResPopup::Model { index } => {
             let mut options = vec!["Default (Claude Code's own)".to_string()];
-            options.extend(MODELS.iter().map(|m| m.to_string()));
+            options.extend(app.model_choices(tasktrail_proto::Provider::Claude));
             let rect = centered(area, 44, options.len() as u16 + 2);
             hits.add(rect, Target::Dialog);
             frame.render_widget(Clear, rect);

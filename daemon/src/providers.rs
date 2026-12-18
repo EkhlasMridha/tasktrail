@@ -14,6 +14,9 @@ use portable_pty::CommandBuilder;
 use serde_json::json;
 use tasktrail_core::model::Provider;
 use tasktrail_proto::ProviderInfo;
+use tracing::warn;
+
+mod models;
 
 use crate::hooks;
 pub(crate) use tasktrail_core::agent_cli::{argv, codex_hooks};
@@ -30,8 +33,10 @@ pub(crate) struct AgentLaunch {
     pub model: Option<String>,
     /// A folder the agent may use besides its working folder (the card's folder).
     pub add_dir: Option<PathBuf>,
-    /// The first prompt; only for a new session.
+    /// The first prompt; only for a new session, unless `prompt_on_resume`.
     pub prompt: Option<String>,
+    /// A resumed conversation gets the prompt too (the Worker carrying on the Planner's).
+    pub prompt_on_resume: bool,
     /// The user's rules this agent works under (PLAN.md, 23.3): every tool call is checked.
     pub guard: Option<tasktrail_core::rules::GuardSession>,
     /// The folder the agent runs in (the card's worktree): trusted for the CLI up front, so
@@ -211,7 +216,7 @@ fn prompt_file(session: &str, prompt: &str) -> Result<String> {
 /// The arguments after the program.
 fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
     let mut a: Vec<OsString> = Vec::new();
-    let prompt = launch.prompt.as_ref().filter(|_| !launch.resume);
+    let prompt = launch.prompt.as_ref().filter(|_| !launch.resume || launch.prompt_on_resume);
     match launch.provider {
         Provider::Claude => {
             a.push("--settings".into());
@@ -257,7 +262,7 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
             if let Some(d) = &launch.add_dir {
                 a.extend(["--add-dir".into(), d.into()]);
             }
-            if !resume {
+            if !resume || launch.prompt_on_resume {
                 if let Some(p) = launch.prompt.as_ref() {
                     a.push(p.into());
                 }
@@ -312,15 +317,16 @@ fn write_opencode_plugin() -> Result<PathBuf> {
 }
 
 /// Claude's model aliases, offered in the model chooser.
-pub(crate) const CLAUDE_MODELS: [&str; 3] = ["opus", "sonnet", "haiku"];
-
 /// Which CLIs run here, and their models. Blocking: run it off the event loop.
 pub(crate) fn detect() -> Vec<ProviderInfo> {
     Provider::ALL.iter().map(|p| detect_one(*p)).collect()
 }
 
+/// Each provider's models as the provider itself lists them, never a list kept here:
+/// Claude Code's own model picker (its `initialize` answer), `opencode models`, and Codex's
+/// `model/list`. A list that can't be read stays empty: the user types a name then.
 fn detect_one(provider: Provider) -> ProviderInfo {
-    let mut info = ProviderInfo { provider, version: None, problem: None, models: vec![] };
+    let mut info = ProviderInfo { provider, version: None, problem: None, models: vec![], labels: Default::default() };
     match run(provider, &["--version"], Duration::from_secs(15)) {
         Ok(out) => info.version = out.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(60).collect()),
         Err(e) => {
@@ -328,14 +334,25 @@ fn detect_one(provider: Provider) -> ProviderInfo {
             return info;
         }
     }
-    info.models = match provider {
-        Provider::Claude => CLAUDE_MODELS.iter().map(|m| m.to_string()).collect(),
-        Provider::Opencode => run(provider, &["models"], Duration::from_secs(45))
-            .map(|out| out.lines().map(str::trim).filter(|l| l.contains('/') && !l.contains(' ')).map(str::to_string).collect())
-            .unwrap_or_default(),
-        // Codex has no model list: the user types one, or keeps its default.
-        Provider::Codex => vec![],
+    let listed = match provider {
+        Provider::Claude => models::claude(),
+        Provider::Opencode => run(provider, &["models"], Duration::from_secs(45)).map(|out| models::opencode(&out)),
+        Provider::Codex => models::codex(),
     };
+    match listed {
+        Ok(list) => {
+            for m in list {
+                if info.models.contains(&m.name) {
+                    continue;
+                }
+                if !m.label.is_empty() {
+                    info.labels.insert(m.name.clone(), m.label);
+                }
+                info.models.push(m.name);
+            }
+        }
+        Err(e) => warn!(provider = provider.key(), "no model list: {e:#}"),
+    }
     info
 }
 
@@ -391,6 +408,7 @@ mod tests {
             model: Some("m".into()),
             add_dir: Some(PathBuf::from("C:/cards/TT-1")),
             prompt: Some("do it & more".into()),
+            prompt_on_resume: false,
             guard: None,
             workdir: Some(PathBuf::from("C:/work/TT-1")),
         }
@@ -415,6 +433,17 @@ mod tests {
         assert_eq!(&a[a.len() - 4..], ["--add-dir", "C:/cards/TT-1", "--", "do it & more"]);
         let a = strings(args(&launch(Provider::Claude, true), "s1").unwrap());
         assert!(!a.contains(&"--".to_string()), "resuming sends no prompt");
+    }
+
+    #[test]
+    fn a_carried_on_conversation_gets_the_prompt() {
+        let on = |provider| AgentLaunch { prompt_on_resume: true, ..launch(provider, true) };
+        let a = strings(args(&on(Provider::Claude), "s1").unwrap());
+        assert!(a.contains(&"--resume".to_string()) && a.ends_with(&["--".into(), "do it & more".into()]), "{a:?}");
+        let a = strings(args(&on(Provider::Opencode), "s1").unwrap());
+        assert_eq!(a, ["--standalone", "--session", "ID", "--prompt", "do it & more"]);
+        let a = strings(args(&on(Provider::Codex), "s1").unwrap());
+        assert_eq!((&a[..2], a.last().map(String::as_str)), (&["resume".to_string(), "ID".to_string()][..], Some("do it & more")));
     }
 
     #[test]

@@ -121,6 +121,9 @@ impl App {
             return vec![];
         }
         let Some(def) = self.settings_fields(tab).get(self.settings.row).copied() else { return vec![] };
+        if let Kind::Model { provider, optional } = def.kind {
+            return self.open_model_pick(tab, self.settings.row, def.label, provider, optional);
+        }
         let Some(mut value) = self.settings_value(tab) else { return vec![] };
         if settings::step(&mut value, &def) {
             return self.save_settings(tab, value);
@@ -335,7 +338,7 @@ impl App {
         vec![]
     }
 
-    fn finish_input(&mut self, purpose: InputPurpose, text: &str) -> Vec<Effect> {
+    pub(super) fn finish_input(&mut self, purpose: InputPurpose, text: &str) -> Vec<Effect> {
         match purpose {
             InputPurpose::Field(tab, index) => {
                 let Some(def) = self.settings_fields(tab).get(index).copied() else { return vec![] };
@@ -343,7 +346,7 @@ impl App {
                 if let Err(e) = settings::set_text(&mut value, &def, text) {
                     return self.problem(e);
                 }
-                if def.kind == Kind::Text && text.trim().is_empty() {
+                if matches!(def.kind, Kind::Text | Kind::Model { optional: false, .. }) && text.trim().is_empty() {
                     return self.problem(format!("{} can't be empty", def.label));
                 }
                 self.save_settings(tab, value)

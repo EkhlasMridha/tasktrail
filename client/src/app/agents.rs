@@ -12,9 +12,6 @@ use super::{App, Dialog, Effect};
 use crate::keys::{Key, KeyCode, Mods};
 use crate::text::{TextArea, TextInput};
 
-/// Claude's model aliases, offered until the daemon says what is installed.
-pub const MODELS: [&str; 3] = ["opus", "sonnet", "haiku"];
-
 /// The Run agent panel's fields, top to bottom.
 pub const PANEL_PROVIDER: usize = 0;
 pub const PANEL_MODEL: usize = 1;
@@ -196,13 +193,15 @@ impl App {
         self.providers.as_ref()?.iter().find(|p| p.provider == provider)
     }
 
-    /// Models to offer for a provider (Claude's aliases until the daemon answers).
+    /// Models to offer for a provider, as the provider lists them (none until the
+    /// daemon has asked it).
     pub fn model_choices(&self, provider: Provider) -> Vec<String> {
-        match self.provider_info(provider) {
-            Some(info) => info.models.clone(),
-            None if provider == Provider::Claude => MODELS.iter().map(|m| m.to_string()).collect(),
-            None => vec![],
-        }
+        self.provider_info(provider).map(|info| info.models.clone()).unwrap_or_default()
+    }
+
+    /// How the provider describes one of its models.
+    pub fn model_label(&self, provider: Provider, model: &str) -> Option<&str> {
+        self.provider_info(provider)?.labels.get(model).map(String::as_str)
     }
 
     /// Why a provider can't run (not installed); `None` while unknown or when it runs.
@@ -212,7 +211,7 @@ impl App {
 
     /// Asks the daemon which CLIs are installed: once, and again (in the background)
     /// while one is missing, so a CLI installed meanwhile shows up without a restart.
-    fn want_providers(&self) -> Vec<Effect> {
+    pub(super) fn want_providers(&self) -> Vec<Effect> {
         match &self.providers {
             None => vec![Effect::Send(ClientMsg::ListProviders { refresh: false })],
             Some(list) if list.iter().any(|p| !p.installed()) => vec![Effect::Send(ClientMsg::ListProviders { refresh: true })],
@@ -765,7 +764,9 @@ mod tests {
         config(&mut app, &[], None);
         app.on_key(Key::plain(KeyCode::Char('p')));
         app.on_paste("Keep the API.".into());
+        providers(&mut app, false);
         app.on_key(Key::plain(KeyCode::BackTab)); // model
+        app.on_key(Key::plain(KeyCode::Right)); // default, as Claude lists it
         app.on_key(Key::plain(KeyCode::Right)); // opus
         let effects = app.on_key(AgentForm::RUN);
         let msgs = sent(&effects);
@@ -792,9 +793,10 @@ mod tests {
             version: Some("1.0".into()),
             problem: problem.map(str::to_string),
             models: models.iter().map(|m| m.to_string()).collect(),
+            labels: Default::default(),
         };
         let list = vec![
-            info(Provider::Claude, &MODELS, None),
+            info(Provider::Claude, &["default", "opus", "sonnet", "haiku"], None),
             info(Provider::Opencode, &["anthropic/claude-sonnet-5-5", "openai/gpt-6", "opencode-go/glm-5.4"], None),
             info(Provider::Codex, &[], codex_missing.then_some("not installed: the `codex` command was not found")),
         ];

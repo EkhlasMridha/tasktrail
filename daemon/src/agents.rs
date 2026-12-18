@@ -119,6 +119,7 @@ impl Daemon {
                 self.list_providers(client, refresh);
                 Ok(())
             }
+            ClientMsg::OpenAgentFile { role } => self.open_agent_file(client, role),
             _ => Ok(()),
         };
         if let Err(e) = result {
@@ -208,6 +209,8 @@ impl Daemon {
         let repo = p.state.meta.repo_path.clone();
         let dir = store.card_dir(project, card);
         let checkout = repo.clone();
+        // The user's own instructions for this agent replace its job (agents\<agent>.md).
+        let own_raw = tasktrail_core::agent_files::read(store.data_dir(), role).map(|(_, text)| text);
         let (cwd, prompt) = match role {
             AgentRole::Planner => {
                 if meta.stage != CardStage::Planning && !replan {
@@ -216,7 +219,8 @@ impl Daemon {
                 let story = store.read_story(project, card);
                 // Always in the card's worktree when it has one; before the branch, the checkout.
                 let cwd = meta.workspace.as_ref().filter(|w| std::path::Path::new(&w.worktree).exists()).map(|w| w.worktree.clone()).unwrap_or(repo);
-                let job = if replan { replan_prompt(&meta, &dir) } else { planner_prompt(&meta, &dir) };
+                let own = own_job(own_raw.as_deref(), &meta, &cwd, &checkout, &dir);
+                let job = if replan { replan_prompt(&meta, &dir, own.as_deref()) } else { planner_prompt(&meta, &dir, own.as_deref()) };
                 (cwd, format!("{}\n\n---\n\n{}", story_part(&story, &meta.title, &dir), job))
             }
             AgentRole::Worker => {
@@ -234,7 +238,8 @@ impl Daemon {
                 }
                 let commit = self.projects.get(project).map(|p| p.state.meta.settings.commit.clone()).unwrap_or_default();
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
-                let prompt = worker_prompt(&meta, &ws, &brief, &commit, &shared);
+                let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
+                let prompt = worker_prompt(&meta, &ws, &brief, &commit, &shared, own.as_deref());
                 (ws.worktree.clone(), prompt)
             }
             AgentRole::Reviewer => {
@@ -246,7 +251,8 @@ impl Daemon {
                 }
                 let base = crate::checks::base_of(&ws);
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
-                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta), &shared);
+                let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
+                let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta), &shared, own.as_deref());
                 (ws.worktree.clone(), prompt)
             }
             AgentRole::Custom(name) => {
@@ -262,7 +268,10 @@ impl Daemon {
                 let base = crate::checks::base_of(&ws);
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
                 let board = self.board_name(project, role.board());
-                let prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta), &shared);
+                let mut prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta), &shared);
+                if let Some(own) = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir) {
+                    prompt = format!("{prompt}\n\n{}", job_heading(&own));
+                }
                 (ws.worktree.clone(), prompt)
             }
         };
@@ -277,7 +286,11 @@ impl Daemon {
         };
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
-        let (rules, mut guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
+        let (mut rules, mut guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
+        // The user's file is the whole job: the rules' job text gives way (their rules stay).
+        if own_raw.is_some() {
+            rules.job.clear();
+        }
         // The agent directory is there when it asks (PLAN.md, 23.5): one line, nothing more.
         let team = tasktrail_core::team::prompt_line(&guard.places.tasktrail.replace('\\', "/"), role);
         // Where the task's app runs, for every agent; the Planner only once it has a
@@ -304,11 +317,25 @@ impl Daemon {
             anyhow::bail!("the {}'s model: {why}; pick another in the Run agent panel (p)", role.name());
         }
         let previous = meta.agent(role).cloned();
+        // The Worker's first start carries on the Planner's conversation on the Worker's
+        // model (same CLI only): it knows the plan as the Planner worked it out, and gets
+        // its own prompt as the next message.
+        let planner = meta.agent(AgentRole::Planner).filter(|p| p.provider == provider && providers::can_resume(provider, &p.session_id)).cloned();
+        let continues = role == AgentRole::Worker && previous.is_none() && global.agents.worker_continues_planner && planner.is_some();
         // Resume only the same CLI on the same model, and only a conversation the CLI saved:
         // an agent that never got its prompt left none, so it starts afresh.
-        let resume = previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && providers::can_resume(provider, &a.session_id));
-        let session_id = match (&previous, resume) {
-            (Some(a), true) => a.session_id.clone(),
+        // A conversation another agent of the card has open now (the Worker carrying on the
+        // Planner's, while the Planner plans again) isn't opened twice: this one starts afresh.
+        let in_use = |id: &str| {
+            self.agent_links.iter().any(|(sid, l)| {
+                l.card == card && l.role != role && self.sessions.get(sid).is_some_and(|s| s.pty.is_some() && s.info.agent_session_id.as_deref() == Some(id))
+            })
+        };
+        let resume = continues
+            || previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && providers::can_resume(provider, &a.session_id) && !in_use(&a.session_id));
+        let session_id = match (&previous, &planner, resume) {
+            (_, Some(p), true) if continues => p.session_id.clone(),
+            (Some(a), _, true) => a.session_id.clone(),
             _ => providers::new_session_id(provider),
         };
         // Over the Worker limit, others already waiting, or another card's agent in its
@@ -348,7 +375,9 @@ impl Daemon {
         // round): in the first prompt of a new session, typed in once a resumed one is idle.
         let followup = self.followups.remove(&(card.to_string(), role));
         let mut prompt = prompt;
-        if let (Some(text), false) = (&followup, resume) {
+        // A new session, or the Planner's carried on: the prompt goes in at the start.
+        let sends_prompt = !resume || continues;
+        if let (Some(text), true) = (&followup, sends_prompt) {
             prompt = format!("{prompt}\n\n{text}");
         }
         let title = format!("{card} {} · {}", role.name(), meta.title);
@@ -368,6 +397,7 @@ impl Daemon {
                 model: Some(model.clone()).filter(|m| !m.is_empty()),
                 add_dir: Some(dir.clone()),
                 prompt: Some(prompt),
+                prompt_on_resume: continues,
                 guard: Some(guard),
                 workdir: Some(std::path::PathBuf::from(&cwd)),
             }),
@@ -381,7 +411,7 @@ impl Daemon {
                 return Err(e);
             }
         };
-        if let (Some(text), true) = (followup, resume) {
+        if let (Some(text), false) = (followup, sends_prompt) {
             self.queue_input(&id, text);
         }
         self.clear_worktree_wait(project, card);
@@ -398,7 +428,13 @@ impl Daemon {
         let run = self.begin_run(project, card, &id, &record, resume);
         self.replans.remove(&(project.to_string(), card.to_string()));
         self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run, pending: None, replan });
-        let what = if resume { "resumed" } else { "started" };
+        let what = if continues {
+            "carries on the Planner's conversation"
+        } else if resume {
+            "resumed"
+        } else {
+            "started"
+        };
         timeline(&store, project, card, record.started_at, "agent", &format!("{} {what} ({})", role.name(), describe(provider, &record.model)));
         self.save_agent(project, card, record)?;
         Ok(Started::Session(id))
@@ -1011,10 +1047,45 @@ fn agent_rules(
     Ok((merged, guard))
 }
 
-fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
+/// The user's own instructions for an agent (`agents\\<agent>.md`), with the task's values
+/// in its placeholders.
+fn own_job(raw: Option<&str>, meta: &CardMeta, cwd: &str, repo: &str, dir: &std::path::Path) -> Option<String> {
+    let raw = raw?;
+    let slash = |p: std::path::PathBuf| p.display().to_string().replace('\\', "/");
+    let values = [
+        ("code", meta.code().to_string()),
+        ("title", meta.title.clone()),
+        ("story", slash(dir.join("story.md"))),
+        ("plan", slash(dir.join("plan.md"))),
+        ("brief", slash(dir.join("brief.md"))),
+        ("review", slash(dir.join("review.md"))),
+        ("branch", meta.workspace.as_ref().map(|w| w.branch.clone()).unwrap_or_default()),
+    ];
+    let text = tasktrail_core::agent_files::fill(raw, &values);
+    let places = tasktrail_core::rules::Places { worktree: cwd.to_string(), repo: repo.to_string(), card: dir.display().to_string(), ..Default::default() }.with_machine();
+    Some(places.fill(&text))
+}
+
+/// The user's instructions under their heading in a prompt.
+pub(crate) fn job_heading(own: &str) -> String {
+    format!("## Your job (the user's instructions)\n\n{}", own.trim())
+}
+
+fn planner_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> String {
     let story = dir.join("story.md");
     let plan = dir.join("plan.md");
     let tracker = tracker_part(card);
+    if let Some(own) = own {
+        return format!(
+            "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
+             Write the plan as Markdown to {plan}, replacing the whole file each time.{tracker}\n\n{job}",
+            id = card.id,
+            title = card.title.replace('"', "'"),
+            story = story.display(),
+            plan = plan.display(),
+            job = job_heading(own),
+        );
+    }
     format!(
         "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
          Rewrite it into a clear plan of what will actually be done: scope, steps, files likely touched, open questions. \
@@ -1030,7 +1101,7 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
 }
 
 /// The Planner's job when the work has begun: the plan changes, the code doesn't.
-fn replan_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
+fn replan_prompt(card: &CardMeta, dir: &std::path::Path, own: Option<&str>) -> String {
     let plan = dir.join("plan.md");
     let story = dir.join("story.md");
     let work = card
@@ -1038,6 +1109,20 @@ fn replan_prompt(card: &CardMeta, dir: &std::path::Path) -> String {
         .as_ref()
         .map(|w| format!(" The work is on branch {} in {}; read what was done so far with `git log` and `git diff` from where it started.", w.branch, w.worktree))
         .unwrap_or_default();
+    if let Some(own) = own {
+        return format!(
+            "You are the Planner for task {id} \"{title}\", planning again: the work has already begun.{work} \
+             The current plan is in {plan} (the story is in {story}; leave that file unchanged). Don't change any code. \
+             Replace the whole of {plan} with the updated plan. When the plan is right, run `tasktrail agent done`: the \
+             Worker is then told to read it.{tracker}\n\n{job}",
+            id = card.id,
+            title = card.title.replace('"', "'"),
+            plan = plan.display(),
+            story = story.display(),
+            tracker = tracker_part(card),
+            job = job_heading(own),
+        );
+    }
     format!(
         "You are the Planner for task {id} \"{title}\", planning again: the work has already begun.{work} \
          The current plan is in {plan} (the story is in {story}; leave that file unchanged). \
@@ -1075,7 +1160,7 @@ impl Daemon {
     }
 }
 
-fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path, commit: &tasktrail_core::settings::CommitSettings, shared: &[String]) -> String {
+fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: &std::path::Path, commit: &tasktrail_core::settings::CommitSettings, shared: &[String], own: Option<&str>) -> String {
     let mut run = String::new();
     if !shared.is_empty() {
         // PLAN.md, 23.6: one agent at a time works here, and commits are told apart by card.
@@ -1091,6 +1176,18 @@ fn worker_prompt(card: &CardMeta, ws: &tasktrail_core::model::Workspace, brief: 
     } else {
         "Commit your work on this branch with clear messages as you go (TaskTrail tags them with the task id).".to_string()
     };
+    if let Some(own) = own {
+        return format!(
+            "You are the Worker for task {id} \"{title}\". Your brief is in {brief}; you work in this worktree, on branch \
+             {branch}.{run} {commits}{tracker}\n\n{job}",
+            id = card.id,
+            title = card.title.replace('"', "'"),
+            brief = brief.display(),
+            branch = ws.branch,
+            tracker = tracker_part(card),
+            job = job_heading(own),
+        );
+    }
     format!(
         "You are the Worker for task {id} \"{title}\". Your brief is in {brief}: do that work in this worktree, \
          on branch {branch}.{run} {commits} When you are done, say what you changed and what is left.{tracker}",

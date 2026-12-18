@@ -34,6 +34,7 @@ mod board_events;
 mod editor;
 mod find;
 mod tasktime;
+mod restart;
 
 use std::time::Duration;
 

@@ -116,6 +116,10 @@ impl Daemon {
         if let AgentAction::Size { size, why } = &action {
             return self.agent_set_size(&link.project, &link.card, role, size, why);
         }
+        // Its progress, wherever the card is.
+        if let AgentAction::State { text } = &action {
+            return self.agent_set_state(&link.project, &link.card, role, text);
+        }
         let own_board = role.board();
         if meta.home_board != own_board && !link.replan {
             bail!(
@@ -133,6 +137,7 @@ impl Daemon {
         let review_path = review_file.display().to_string().replace('\\', "/");
         let answer = match &action {
             AgentAction::Size { .. } => unreachable!("sized above"),
+            AgentAction::State { .. } => unreachable!("noted above"),
             AgentAction::Done if role == AgentRole::Reviewer => {
                 bail!(
                     "The Reviewer gives a verdict instead: `tasktrail agent approve` if the work is right, or \
@@ -316,7 +321,7 @@ impl Daemon {
         }
         match action {
             AgentAction::Stay { .. } => true,
-            AgentAction::Size { .. } => false,
+            AgentAction::Size { .. } | AgentAction::State { .. } => false,
             AgentAction::Approve => {
                 self.approved(&link);
                 true

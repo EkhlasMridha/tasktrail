@@ -376,7 +376,7 @@ impl App {
 
 /// Dialogs a click outside closes; ones with typed text stay, so nothing typed is lost.
 fn closes_on_outside_click(d: &Dialog) -> bool {
-    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_))
+    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_))
 }
 
 #[cfg(test)]

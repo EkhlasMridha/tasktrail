@@ -84,15 +84,18 @@ async fn wait_log(log: &Path, has: &str) -> String {
     }
 }
 
-/// A fake CLI: `--version` and `models` answer at once; anything else is logged and waits.
+/// A fake CLI: `--version`, `models` (opencode) and `app-server` (Codex's `model/list`)
+/// answer at once; anything else is logged and waits.
 fn fake(path: &Path, name: &str) {
     let script = format!(
-        "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"models\" goto models\r\n\
+        "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"models\" goto models\r\nif \"%1\"==\"app-server\" goto server\r\n\
          echo {name} %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\n\
          if defined OPENCODE_CONFIG_CONTENT echo CONFIG %OPENCODE_CONFIG_CONTENT%>>\"%TASKTRAIL_FAKE_LOG%\"\r\n\
          ping -n 30 127.0.0.1 >nul\r\nexit /b 0\r\n\
          :version\r\necho {name} 9.9\r\nexit /b 0\r\n\
-         :models\r\necho openai/gpt-6\r\necho anthropic/claude-sonnet-5-5\r\nexit /b 0\r\n"
+         :models\r\necho openai/gpt-6\r\necho anthropic/claude-sonnet-5-5\r\nexit /b 0\r\n\
+         :server\r\necho {{\"id\":1,\"result\":{{}}}}\r\n\
+         echo {{\"id\":2,\"result\":{{\"data\":[{{\"model\":\"gpt-5.3-codex\",\"displayName\":\"GPT-5.3 Codex\",\"isDefault\":true}},{{\"model\":\"gpt-5.3\"}}]}}}}\r\nexit /b 0\r\n"
     );
     std::fs::write(path, script).unwrap();
 }
@@ -150,7 +153,9 @@ fn cards_run_their_agents_on_opencode_and_codex() {
         let info = |p: Provider| list.iter().find(|i| i.provider == p).unwrap().clone();
         assert_eq!(info(Provider::Opencode).version.as_deref(), Some("OPENCODE 9.9"));
         assert_eq!(info(Provider::Opencode).models, ["openai/gpt-6", "anthropic/claude-sonnet-5-5"]);
-        assert!(info(Provider::Codex).installed() && info(Provider::Codex).models.is_empty());
+        assert!(info(Provider::Codex).installed());
+        assert_eq!(info(Provider::Codex).models, ["gpt-5.3-codex", "gpt-5.3"], "as Codex's model/list gives them");
+        assert_eq!(info(Provider::Codex).labels["gpt-5.3-codex"], "GPT-5.3 Codex · Codex's default");
         assert!(!info(Provider::Claude).installed(), "{:?}", info(Provider::Claude));
 
         let card = |title: &str| ClientMsg::CreateCard { project: p.clone(), title: title.into(), story: "Do X.".into(), request: None, id: None };

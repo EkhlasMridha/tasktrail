@@ -33,6 +33,8 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
     format!(
         "{finished} \
          If you need the user instead (a question, or something blocks you), run `{exe} agent stay --reason \"<why>\"`, then end your turn.\n\
+         Record where you are as you go: after each step, run `{exe} agent state \"<what is done, what you are doing now, what comes next>\"`. \
+         If TaskTrail has to start you again (after a crash or a restart), it gives you this back so you can carry on.\n\
          To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`."
     )
 }

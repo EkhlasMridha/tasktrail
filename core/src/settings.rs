@@ -462,11 +462,17 @@ pub struct AgentLimits {
     /// Workers open at once, across all projects; 0: no limit. More wait in a queue on
     /// their cards, by the card's priority, then first come, first served.
     pub max_workers: u32,
+    /// Agents that were running when the daemon stopped (a crash, a restart, the machine
+    /// going down) start again when it starts, in their own conversation.
+    pub resume_after_restart: bool,
+    /// The Worker's first start carries on the Planner's conversation (same provider), on
+    /// the Worker's model, instead of a new one.
+    pub worker_continues_planner: bool,
 }
 
 impl Default for AgentLimits {
     fn default() -> Self {
-        AgentLimits { max_workers: 3 }
+        AgentLimits { max_workers: 3, resume_after_restart: true, worker_continues_planner: true }
     }
 }
 

@@ -92,6 +92,7 @@ impl Daemon {
             | ClientMsg::SetCardModel { .. }
             | ClientMsg::SetCardProvider { .. }
             | ClientMsg::ListProviders { .. }
+            | ClientMsg::OpenAgentFile { .. }
             | ClientMsg::SetCardPrompt { .. }
             | ClientMsg::SetCardPriority { .. }
             | ClientMsg::Replan { .. }

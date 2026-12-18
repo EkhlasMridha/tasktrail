@@ -372,6 +372,7 @@ impl Daemon {
                     model: Some(model.clone()).filter(|m| !m.is_empty()),
                     add_dir: None,
                     prompt: Some(prompt.clone()),
+                    prompt_on_resume: false,
                     guard: None,
                     workdir: Some(std::path::PathBuf::from(&ws.worktree)),
                 }),

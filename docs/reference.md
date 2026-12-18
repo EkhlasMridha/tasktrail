@@ -20,6 +20,7 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
   - [Preparing a card's prompt](#preparing-a-cards-prompt)
   - [Running agents](#running-agents)
   - [Agent rules](#agent-rules)
+  - [Your instructions for each agent](#your-instructions-for-each-agent)
   - [Agent moves](#agent-moves)
   - [The Reviewer](#the-reviewer)
   - [Your own agent boards](#your-own-agent-boards)
@@ -298,10 +299,12 @@ A card is **● ready** once its prompt has been saved with a template and the c
 - **`P`** switches this window to another project. The list shows each project's running and waiting sessions; **Enter** (or its number) opens it here. Agents in every project keep running, and their notifications still appear.
 - The **Model** row of the Run agent panel (**`p`**, or **`c`** then **`n`**) changes the model of the card's agent. The choice also becomes that provider's default for the role.
 - Starting an agent that has run before **resumes its earlier conversation**, as long as the provider and model are the same.
+- **The Worker carries on the Planner's conversation.** The Worker's first start resumes the Planner's conversation on the Worker's own model, with the Worker's prompt as the next message, so it knows how the plan was worked out. This needs the same provider for both. The card's timeline says *carries on the Planner's conversation*. Turn it off with **Settings → All projects → Worker carries on the Planner** (`agents.worker_continues_planner`); the Worker then starts a conversation of its own.
+- **Progress and restarts.** Each agent records where it is after each step with `tasktrail agent state "<done, doing, next>"`. TaskTrail keeps the latest note in the card's folder (`worker.state.md`) and on its timeline. When the daemon starts, it starts again every agent that was running when it stopped (a crash, `tasktrail daemon stop`, the PC shutting down), in its own conversation, opening their projects if needed. An agent that was in the middle of its work is told it was restarted, with its last note, and carries on. One that was waiting for you just waits again. An agent whose card has moved off its board since then stays stopped, and the timeline says why. Turn it off with **Settings → All projects → Resume agents after a restart** (`agents.resume_after_restart`).
 - When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
 - **Honest statuses.** An agent shows **◌ starting** until its first hook event, not *working*. If it shows nothing within 90 seconds (for example, it never got its prompt), or a working agent shows nothing for 15 minutes, the card shows **⚠ no activity** and a notification appears. **`c`** opens the agent to see why.
 - **The Worker's brief** is the plan with the original story below it. For a VivaOS card, the Worker and the Planner are also told to read the card's screenshots, attachments and latest comments with their VivaOS tools.
-- **Workers at once.** At most 3 Workers and Reviewers together run at the same time, across all projects (**Settings → All projects → Workers at once**, `agents.max_workers`; `0` means no limit). Planners, Commit & log and the resolver don't count. Starting another Worker puts it in a queue on its card (**… Worker queued (2nd)**), and it starts by itself when a slot frees up. To make room, a Worker that has been idle for a minute, isn't open in a window and has no checks or Commit & log running is closed; its card says so, and **`c`** resumes it later. **`c`** on a queued card offers to take it out of the queue. The queue is kept in memory: if the daemon restarts, queued Workers show as stopped and **`c`** starts them again.
+- **Workers at once.** At most 3 Workers and Reviewers together run at the same time, across all projects (**Settings → All projects → Workers at once**, `agents.max_workers`; `0` means no limit). Planners, Commit & log and the resolver don't count. Starting another Worker puts it in a queue on its card (**… Worker queued (2nd)**), and it starts by itself when a slot frees up. To make room, a Worker that has been idle for a minute, isn't open in a window and has no checks or Commit & log running is closed; its card says so, and **`c`** resumes it later. **`c`** on a queued card offers to take it out of the queue. When the daemon restarts, queued Workers queue again (unless **Resume agents after a restart** is off; then **`c`** starts them).
 - **Priority.** **`!`** cycles the card's priority: normal → high (**▲**) → low (**▼**). Waiting Workers start highest priority first, then in the order they were started. The card view shows the priority.
 - **Notifications** come in three kinds, each of which can be turned off under **Settings → All projects**: *needs you*, *finished* (with the checks' result) and *problems* (an agent didn't start, went quiet or failed, or the checks failed). None appears for the session you're looking at.
 
@@ -331,11 +334,20 @@ Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules
 - **Defaults.** The Planner may write only its plan, and may run only commands that read (`ls`, `rg`, `git log`, …). The Worker may write only inside its worktree (and the temp folder), and may not push, merge, rebase, reset `--hard`, clean or switch branches. The Reviewer may write only its `review.md` (and the temp folder), may run only commands that read or run tests and checks (`cargo test`, `npm test`, `pytest`, `go test`, …), and may use only read-only git.
 - **Kinds of rule.** `write` and `read` (file paths, `**` for any folders), `shell` (commands, `*` for any text), `git` (the git command after git's own options, so `git -C x push -f` is `push -f`) and `tool` (tool names such as `WebFetch` or `mcp__*`). A rule has `deny` patterns, which are always stopped, and/or `only` patterns, outside which everything is stopped. Command lines are split at `&&`, `||`, `;` and `|`, and each part is checked. `> file` counts as a write.
 - **For all projects, or one.** **`g`** switches between the rules for all projects and this project's own. A project's rules add to the others. A project rule with the same name replaces the global rule, and `off = yes` turns it off.
-- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`t`** test a call, for example `git push` or `write src/main.rs` · **`a`** add an agent with a board of its own · **`x`** remove that agent.
+- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`i`** open the agent's instructions file · **`t`** test a call, for example `git push` or `write src/main.rs` · **`a`** add an agent with a board of its own · **`x`** remove that agent.
 - **Live.** Changed rules apply at a running agent's next step.
 - **Safe when broken.** If the rules files don't read, agents don't start, and a running agent's calls are stopped until they are fixed. An agent whose calls run without the check (for example, Codex before you trust its hooks) is stopped.
 - **No pushing.** TaskTrail also adds a `pre-push` git hook that refuses any push made from an agent's session. Your own pushes are not affected.
 - The rules are kept in `data\rules.toml` (all projects) and `data\projects\<id>\rules.toml`. You can also edit them by hand; the file explains the format. `tasktrail rules show` checks them.
+
+### Your instructions for each agent
+
+You can write each agent's steps yourself, in a Markdown file in the **`agents`** folder inside the data folder (for example `D:\tasktraildata\agents\`): `planner.md`, `worker.md`, `reviewer.md`, and `<name>.md` for an agent you added. The daemon makes the folder, with a `README.md` that explains it.
+
+- **Open it.** **`s`** → **Agent rules**, choose the agent with **`r`**, then **`i`** (or **Enter** on the **Instructions file** row) opens its file in your editor; it is made empty if it isn't there. `tasktrail agents` prints the folder and which files are in use.
+- **What it replaces.** A file with text in it is the agent's whole job: TaskTrail's own job text and the **Extra instructions** from Agent rules are left out. TaskTrail still tells the agent what it must know to work in TaskTrail: the task, where the story, plan, brief and review are, the commit rule, the VivaOS card, and the commands it moves the card with. An empty file, or none, keeps TaskTrail's own job.
+- **Placeholders** are filled in for the task: `{code}`, `{title}`, `{story}`, `{plan}`, `{brief}`, `{review}`, `{branch}`, `{worktree}`, `{repo}`, `{card}` (the card's folder), `{temp}`, `{home}`.
+- **When.** A change applies at the agent's next start. A running agent keeps the instructions it started with.
 
 ### Agent moves
 
@@ -387,11 +399,12 @@ TaskTrail runs agents through the CLI of your choice:
 
 | Provider | Install | Model setting |
 |---|---|---|
-| **Claude Code** | `npm i -g @anthropic-ai/claude-code` | `opus`, `sonnet`, `haiku` or a full model id |
-| **opencode** | [opencode.ai](https://opencode.ai) | `provider/model`, for example `openai/gpt-5`; empty uses opencode's own default |
-| **Codex** | `npm i -g @openai/codex` | a model name; empty uses Codex's own default |
+| **Claude Code** | `npm i -g @anthropic-ai/claude-code` | one of the models your Claude Code offers (as in its `/model` picker): aliases such as `opus` and full names |
+| **opencode** | [opencode.ai](https://opencode.ai) | one of the models `opencode models` lists (`provider/model`); empty uses opencode's own default |
+| **Codex** | `npm i -g @openai/codex` | one of the models Codex lists; empty uses Codex's own default |
 
 - **The default provider** is set in **Settings → All projects → Agent provider** (`s`), along with each provider's Planner, Worker and Reviewer models.
+- **Models are picked from the provider's own list.** **Enter** on a model setting (also the Fetcher, Resolver and Commit & log models) lists the models that provider offers you right now, each with the provider's description; TaskTrail keeps no list of its own. Type to narrow it, **Enter** uses the highlighted one, **Ctrl+R** asks the provider again. opencode and Codex settings also offer the provider's own default. A name the provider doesn't list can still be typed and used as it is. The same list fills the Model row of the Run agent panel and the resolver's model choice (**`M`**).
 - **A card's provider** is set in the Run agent panel's **Provider** row (**← →**). Each card and role can use a different provider, so one task can run on Claude while another runs on opencode. Changing a card's provider starts a new session; the earlier one stays in the card's timeline.
 - **Installation status** is shown in the panel as ✓ or ✗ for each CLI. A provider that isn't installed can't be started, and the panel says how to install it.
 - **Codex** asks you once to trust the hooks TaskTrail adds. Run `tasktrail codex-hooks`, type `/hooks` and trust them. TaskTrail doesn't skip that step. Without them, a Codex agent's rules can't be checked, so TaskTrail stops it.
@@ -588,6 +601,8 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
 | `tasktrail agent send-back --to <board> [--findings <file>]` | In an agent's session: send the card back to a board the rules allow, with findings. |
 | `tasktrail agent size <s\|m\|l\|xl> [why]` | In an agent's session: rate the task's size, for the buffer of its logged time. |
+| `tasktrail agent state <text>` | In an agent's session: record where it is (done, doing, next). TaskTrail gives it back to the agent if it starts it again after a restart. |
+| `tasktrail agents` | Show the folder of your agents' instruction files and which ones are in use. |
 | `tasktrail dev url` / `tasktrail dev start` | In an agent's session: where the task's app runs and whether its dev server is running; start it (not for the Planner). |
 | `tasktrail -f <tasks> [-p <project>] [--json]` | Find tasks across every project (see [Command line for scripts and AI agents](#command-line-for-scripts-and-ai-agents)). |
 | `tasktrail editor install [--vsix <file>]` | Install TaskTrail for VS Code into the editor from Settings → Editor (VS Code, Cursor or VSCodium). |
@@ -647,6 +662,8 @@ tasktrail config show
 | `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
 | `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. |
 | `agents.max_workers` | `3` | Workers and Reviewers that run at once, across all projects. More wait in a queue by card priority, then first come. `0` means no limit. |
+| `agents.resume_after_restart` | `true` | Start the agents that were running when the daemon stopped again when it starts. |
+| `agents.worker_continues_planner` | `true` | The Worker's first start carries on the Planner's conversation, on the Worker's model (same provider only). |
 
 Examples:
 
@@ -670,8 +687,9 @@ The folder holds:
 |---|---|
 | `config.json` | Global settings, prompt templates and the list of projects. |
 | `rules.toml` | The agents' jobs and rules for all projects (each project can have its own in `projects\<id>\`). |
+| `agents\` | Your instructions for each agent: `planner.md`, `worker.md`, `reviewer.md`, `<name>.md`. |
 | `projects\<id>\` | Each project's columns, settings and cards. |
-| `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md` and timeline. `sessions\` holds each agent session's output (`<n>.log`, read from the raw `<n>.raw`). |
+| `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md`, each agent's last progress note (`worker.state.md`) and timeline. `sessions\` holds each agent session's output (`<n>.log`, read from the raw `<n>.raw`). |
 | `daemon\` | The daemon's process id, session files and logs. |
 
 Updating TaskTrail keeps this folder. Uninstalling asks before deleting it. In your repositories, TaskTrail creates only the branches and worktrees for tasks, plus a `prepare-commit-msg` git hook that adds the task id to commit messages (see `commit.tag`) and a `pre-push` hook that stops agents from pushing. It doesn't add tracked files.

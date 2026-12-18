@@ -13,7 +13,7 @@ use tasktrail_resolver::conflict::{Choice, RRow, ResLine};
 use tasktrail_resolver::highlight::Highlighter;
 use tasktrail_resolver::{Pane, Resolver};
 
-use super::{App, Effect, Screen, MODELS};
+use super::{App, Effect, Screen};
 use crate::keys::{Key, KeyCode};
 use crate::text::TextArea;
 
@@ -30,7 +30,7 @@ pub enum ResPopup {
     Edit { ci: usize, area: TextArea },
     /// An instruction for Claude (empty: resolve everything).
     Ask(TextArea),
-    /// The model for Claude: 0 is the default, then [`MODELS`].
+    /// The model for Claude: 0 is the default, then the models Claude Code lists.
     Model { index: usize },
     ConfirmCommit,
     /// Close: keep the choices for later, or discard them.
@@ -245,6 +245,7 @@ impl App {
     }
 
     fn on_key_resolver_popup(&mut self, key: Key) -> Vec<Effect> {
+        let models = self.model_choices(tasktrail_proto::Provider::Claude);
         let Some(v) = self.resolver.as_mut() else { return vec![] };
         let Some(popup) = v.popup.as_mut() else { return vec![] };
         let save = key.mods.ctrl && matches!(key.code, KeyCode::Char('s'));
@@ -287,9 +288,9 @@ impl App {
             ResPopup::Model { index } => match key.code {
                 KeyCode::Esc => v.popup = None,
                 KeyCode::Up => *index = index.saturating_sub(1),
-                KeyCode::Down => *index = (*index + 1).min(MODELS.len()),
+                KeyCode::Down => *index = (*index + 1).min(models.len()),
                 KeyCode::Enter => {
-                    let model = index.checked_sub(1).map(|i| MODELS[i].to_string());
+                    let model = index.checked_sub(1).and_then(|i| models.get(i).cloned());
                     v.popup = None;
                     v.r.claude.model = model.clone();
                     let what = model.clone().unwrap_or_else(|| "the default model".into());
@@ -325,6 +326,8 @@ impl App {
     }
 
     fn on_key_resolver_main(&mut self, key: Key) -> Vec<Effect> {
+        let models = self.model_choices(tasktrail_proto::Provider::Claude);
+        let ask = self.want_providers();
         let hl = Some(highlighter());
         let Some(v) = self.resolver.as_mut() else { return vec![] };
         let r = &mut v.r;
@@ -429,8 +432,9 @@ impl App {
             }
             KeyCode::Char('c') => v.popup = Some(ResPopup::Ask(TextArea::new(""))),
             KeyCode::Char('M') => {
-                let index = r.claude.model.as_ref().and_then(|m| MODELS.iter().position(|x| x == m)).map(|i| i + 1).unwrap_or(0);
+                let index = r.claude.model.as_ref().and_then(|m| models.iter().position(|x| x == m)).map(|i| i + 1).unwrap_or(0);
                 v.popup = Some(ResPopup::Model { index });
+                return ask;
             }
             KeyCode::Char('K') if r.claude.running.is_some() => {
                 self.message = Some("Stopping Claude…".into());

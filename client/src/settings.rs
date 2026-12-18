@@ -19,6 +19,21 @@ pub enum Kind {
     Bool,
     Choice(&'static [&'static str]),
     Number,
+    /// A model, picked from the ones the provider lists (Enter opens the list). `optional`:
+    /// it may be empty, for the provider's own default.
+    Model { provider: Provider, optional: bool },
+}
+
+const fn claude_model() -> Kind {
+    Kind::Model { provider: Provider::Claude, optional: false }
+}
+
+const fn opencode_model() -> Kind {
+    Kind::Model { provider: Provider::Opencode, optional: true }
+}
+
+const fn codex_model() -> Kind {
+    Kind::Model { provider: Provider::Codex, optional: true }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,7 +81,7 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Commit tag", "/commit/tag", Kind::Text, "put in front of commit messages; {id} is the task id"),
     f("Commit & log action", "/commit/log_action", Kind::OptText, "what saves the Worker's changes as a commit: a command or a Claude skill (/name). Runs by itself when the Worker is done; L runs it by hand"),
     adv("Commit & log after the Worker", "/commit/auto", Kind::Bool, "when the Worker is done and the checks pass, run the action on its changes; the Worker then doesn't commit itself"),
-    adv("Commit & log model", "/commit/model", Kind::Text, "the Claude model a skill action runs on, in its own session: sonnet, opus, haiku or a full name"),
+    adv("Commit & log model", "/commit/model", claude_model(), "the Claude model a skill action runs on, in its own session; Enter picks one of the models Claude Code offers"),
     f("Check command", "/checks/command", Kind::OptText, "what must pass before review, e.g. npm run lint && npx tsc --noEmit. Runs when the Worker says it is done"),
     adv("Check retries", "/checks/retries", Kind::Number, "a failure goes back to the Worker this many times in a row (0: never)"),
     f("Review rounds", "/review_rounds", Kind::Number, "how many times the Reviewer may send a task back for fixes before it waits for you (0: never)"),
@@ -75,18 +90,20 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
 
 pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Agent provider", "/provider", Kind::Choice(&Provider::KEYS), "which AI tool runs the agents: claude, opencode or codex. A task can pick its own (c)"),
-    f("Planner model · Claude", "/models/planner", Kind::Text, "writes the plan: opus, sonnet, haiku or a full model name"),
-    f("Worker model · Claude", "/models/worker", Kind::Text, "does the work"),
-    f("Reviewer model · Claude", "/models/reviewer", Kind::Text, "reviews the work and runs the tests"),
-    adv("Planner model · opencode", "/opencode/planner", Kind::Text, "provider/model, as `opencode models` lists them; empty: opencode's own default"),
-    adv("Worker model · opencode", "/opencode/worker", Kind::Text, "empty: opencode's own default"),
-    adv("Reviewer model · opencode", "/opencode/reviewer", Kind::Text, "empty: opencode's own default"),
-    adv("Planner model · Codex", "/codex/planner", Kind::Text, "for example gpt-5; empty: Codex's own default"),
-    adv("Worker model · Codex", "/codex/worker", Kind::Text, "empty: Codex's own default"),
-    adv("Reviewer model · Codex", "/codex/reviewer", Kind::Text, "empty: Codex's own default"),
+    f("Planner model · Claude", "/models/planner", claude_model(), "writes the plan. Enter picks one of the models your Claude Code offers"),
+    f("Worker model · Claude", "/models/worker", claude_model(), "does the work"),
+    f("Reviewer model · Claude", "/models/reviewer", claude_model(), "reviews the work and runs the tests"),
+    adv("Planner model · opencode", "/opencode/planner", opencode_model(), "Enter picks one of the models `opencode models` lists; empty: opencode's own default"),
+    adv("Worker model · opencode", "/opencode/worker", opencode_model(), "empty: opencode's own default"),
+    adv("Reviewer model · opencode", "/opencode/reviewer", opencode_model(), "empty: opencode's own default"),
+    adv("Planner model · Codex", "/codex/planner", codex_model(), "Enter picks one of the models Codex lists; empty: Codex's own default"),
+    adv("Worker model · Codex", "/codex/worker", codex_model(), "empty: Codex's own default"),
+    adv("Reviewer model · Codex", "/codex/reviewer", codex_model(), "empty: Codex's own default"),
     f("Workers at once", "/agents/max_workers", Kind::Number, "how many Workers and Reviewers run together, across all projects; the rest wait their turn (0: no limit)"),
-    adv("Fetcher model · Claude", "/models/fetcher", Kind::Text, "reads a tracker card (always Claude)"),
-    adv("Resolver model · Claude", "/models/resolver", Kind::Text, "helps with merge conflicts (always Claude)"),
+    f("Resume agents after a restart", "/agents/resume_after_restart", Kind::Bool, "agents that were running when TaskTrail stopped (a crash, a restart, the PC going down) start again in their own conversation when it starts, and carry on from the progress they recorded"),
+    f("Worker carries on the Planner", "/agents/worker_continues_planner", Kind::Bool, "the Worker's first start continues the Planner's conversation on the Worker's model (same provider), so it knows how the plan was worked out"),
+    adv("Fetcher model · Claude", "/models/fetcher", claude_model(), "reads a tracker card (always Claude)"),
+    adv("Resolver model · Claude", "/models/resolver", claude_model(), "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced. `tasktrail editor install` adds TaskTrail for VS Code"),
     f("Data folder", "/data_folder", Kind::OptText, "where TaskTrail keeps projects, tasks, plans and agent sessions: any full path, on any drive, e.g. D:\\tasktrail-data. The data is copied there when TaskTrail restarts (close every window, or run `tasktrail daemon stop`); the old folder is left as it was"),
     f("Copy on select", "/copy_on_select", Kind::Bool, "in the task view, a mouse selection is copied when you let go (off: right-click, y, Enter or Ctrl+C copies it)"),
@@ -130,8 +147,8 @@ pub fn edit_text(value: &Value, def: &FieldDef) -> String {
 pub fn set_text(value: &mut Value, def: &FieldDef, text: &str) -> Result<(), String> {
     let text = text.trim();
     let new = match def.kind {
-        Kind::Text => Value::String(text.into()),
-        Kind::OptText => {
+        Kind::Text | Kind::Model { optional: false, .. } => Value::String(text.into()),
+        Kind::OptText | Kind::Model { optional: true, .. } => {
             if text.is_empty() {
                 Value::Null
             } else {

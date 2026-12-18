@@ -114,6 +114,8 @@ pub enum RulesRow {
     Column { column: String, own: bool },
     /// One of the user's agents: after Work in Progress (`wip`) or after Review (`review`).
     Place { after: String, own: bool },
+    /// The agent's own instructions file (`agents\<agent>.md`); `yours`: it has steps in it.
+    OwnFile { path: String, yours: bool },
     Job(String),
     /// A permission: the value in effect, as shown; `on` for a checkbox; `own`: set in the
     /// shown file.
@@ -151,6 +153,8 @@ impl RulesRow {
             RulesRow::Board(_) => "TaskTrail's own agents always work on their own board. Agents you add (a) get a column.".into(),
             RulesRow::Column { .. } => "A column of its own, or one of yours: its cards come along. Enter renames its own.".into(),
             RulesRow::Place { .. } => "Where its column sits: after Work in Progress or after Review. K J: before or after your other agents there.".into(),
+            RulesRow::OwnFile { yours: true, .. } => "Your steps for this agent: they replace TaskTrail's job and the extra instructions below. Enter (or i) opens the file.".into(),
+            RulesRow::OwnFile { yours: false, .. } => "Write this agent's steps in a Markdown file of your own: they replace TaskTrail's job. Enter (or i) opens it in your editor.".into(),
             RulesRow::Job(_) => "Added to the agent's first message, in your words. Enter types them.".into(),
             RulesRow::Perm { perm, .. } => perm.help().into(),
             RulesRow::Move { opt: MoveOpt::Next, .. } => "Off: the card stays and waits for you to move it.".into(),
@@ -283,6 +287,12 @@ impl App {
         }
 
         rows.push(RulesRow::Heading("Extra instructions"));
+        // The agent's own file, in the data folder the daemon uses.
+        if let Some(data) = self.config.as_ref().and_then(|c| c.settings.data_folder.clone()) {
+            let data = std::path::Path::new(&data);
+            let path = tasktrail_core::agent_files::path(data, who).display().to_string();
+            rows.push(RulesRow::OwnFile { path, yours: tasktrail_core::agent_files::read(data, who).is_some() });
+        }
         rows.push(RulesRow::Job(file.role(who).job.clone()));
 
         rows.push(RulesRow::Heading("Permissions"));
@@ -385,6 +395,11 @@ impl App {
                     self.clamp_settings_row();
                 }
             }
+            // The agent's own instructions file, whatever row is selected.
+            KeyCode::Char('i') => return vec![Effect::Send(ClientMsg::OpenAgentFile { role: self.settings.rules_role })],
+            KeyCode::Enter if matches!(row, Some(RulesRow::OwnFile { .. })) => {
+                return vec![Effect::Send(ClientMsg::OpenAgentFile { role: self.settings.rules_role })];
+            }
             KeyCode::Char('t') => {
                 self.dialog = Some(Dialog::Input {
                     purpose: InputPurpose::RuleTest,
@@ -445,6 +460,7 @@ impl App {
             (Some(r), true) if r.steps() => "←→ choose · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · Tab tab · Esc back",
             (Some(r), false) if r.steps() => "←→ choose · ↑↓ select · r agent · g this project · t test a call · a add agent · Tab tab · Esc back",
             (Some(RulesRow::Rule { .. }), _) => "Enter edit · d remove · n new rule · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
+            (Some(RulesRow::OwnFile { .. }), _) => "Enter (or i) open the agent's instructions file · ↑↓ select · r agent · t test a call · ←→ tab · Esc back",
             _ => "Enter change · ↑↓ select · r agent · g this project/all · t test a call · a add agent · x remove it · ←→ tab · Esc back",
         }
     }
@@ -922,6 +938,31 @@ mod tests {
         let row = app.rules_rows().iter().position(|r| matches!(r, RulesRow::Move { opt: MoveOpt::SendBack, on: true, .. }));
         assert!(row.is_some(), "the Worker's send-back row, on by default");
         assert!(matches!(&app.rules_rows()[row.unwrap()], RulesRow::Move { label, .. } if label.ends_with("up to 3 rounds")));
+    }
+
+    #[test]
+    fn the_agents_own_file_shows_and_opens() {
+        let (mut app, _) = open_app(&[]);
+        let data = std::env::temp_dir().join(format!("tt-rules-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(data.join("agents")).unwrap();
+        std::fs::write(data.join("agents").join("worker.md"), "1. Do it well.\n").unwrap();
+        let settings = tasktrail_proto::GlobalSettings { data_folder: Some(data.display().to_string()), ..Default::default() };
+        app.on_daemon(DaemonMsg::Config { settings, groups: Default::default() });
+        rules_tab(&mut app);
+        let own = |app: &App| app.rules_rows().into_iter().find_map(|r| if let RulesRow::OwnFile { yours, .. } = r { Some(yours) } else { None });
+        assert_eq!(own(&app), Some(false), "no planner.md: TaskTrail's own job");
+        press(&mut app, KeyCode::Char('r'));
+        assert_eq!(own(&app), Some(true), "worker.md has steps");
+        select(&mut app, |r| matches!(r, RulesRow::OwnFile { .. }));
+        assert!(app.rules_hints().starts_with("Enter (or i) open"));
+        let effects = press(&mut app, KeyCode::Enter);
+        assert!(matches!(sent(&effects)[..], [ClientMsg::OpenAgentFile { role: RulesRole::Worker }]), "{effects:?}");
+        let effects = press(&mut app, KeyCode::Up);
+        assert!(sent(&effects).is_empty());
+        let effects = press(&mut app, KeyCode::Char('i'));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::OpenAgentFile { role: RulesRole::Worker }]), "i works from any row");
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// The settings screen on the Rules tab, with the default rules and this project's

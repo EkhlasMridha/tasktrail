@@ -28,7 +28,7 @@ fn slashes(p: &Path) -> String {
 /// What the Reviewer is told at the start of its session.
 /// `shared`: the other cards on the same branch (PLAN.md, 23.6), whose commits aren't
 /// this review's.
-pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String]) -> String {
+pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], own: Option<&str>) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
     let changes = if shared.is_empty() {
         let own = if commits.is_empty() { String::new() } else { format!(" Its own commits: {}.", commits.join(", ")) };
@@ -47,6 +47,20 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
         Some(c) if c.state == CheckState::None => " No check command is set for this project, so nothing has been run yet.".to_string(),
         _ => String::new(),
     };
+    if let Some(own) = own {
+        return format!(
+            "You are the Reviewer for task {id} \"{title}\". The Worker's work is in this worktree (branch {branch}); the plan \
+             is in {plan} and the story in {story}.{tracker}{changes}{checks} Write your review as Markdown to {review}, \
+             replacing the whole file: first a line `Verdict: approve` or `Verdict: changes needed`, then the rest.\n\n{job}",
+            id = card.code(),
+            title = card.title.replace('"', "'"),
+            branch = ws.branch,
+            plan = slashes(&dir.join("plan.md")),
+            story = slashes(&dir.join("story.md")),
+            review = slashes(&dir.join("review.md")),
+            job = crate::agents::job_heading(own),
+        );
+    }
     format!(
         "You are the Reviewer for task {id} \"{title}\". Review the Worker's work in this worktree (branch {branch}) against \
          the plan in {plan} and the story in {story}.{tracker}{changes}{checks} Run the project's tests and checks, and follow the review steps in your job, \

@@ -227,6 +227,12 @@ impl Daemon {
         self.schedule_idle_check();
         self.start_watchdog();
         self.start_git_timer();
+        // The agents' instruction files have their folder (and its README).
+        if let Err(e) = tasktrail_core::agent_files::ensure(self.store.data_dir()) {
+            warn!("the agents folder wasn't made: {e:#}");
+        }
+        // The agents that were running when it last stopped carry on.
+        self.resume_after_restart();
         while let Some(event) = rx.recv().await {
             if self.handle(event).is_break() {
                 break;
@@ -457,7 +463,7 @@ impl Daemon {
         // A card agent given a prompt is "starting" until its first hook event; resumed
         // without one, it waits for the user. Plain sessions show as working.
         let status = match &agent {
-            Some(launch) if launch.prompt.is_some() && !launch.resume => AgentStatus::Starting,
+            Some(launch) if launch.prompt.is_some() && (!launch.resume || launch.prompt_on_resume) => AgentStatus::Starting,
             Some(_) => AgentStatus::Idle,
             None => AgentStatus::Working,
         };
@@ -483,6 +489,7 @@ impl Daemon {
                     model: None,
                     add_dir: None,
                     prompt: None,
+                    prompt_on_resume: false,
                     guard: None,
                     workdir: None,
                 };

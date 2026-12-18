@@ -137,6 +137,21 @@ fn rules_files() -> Result<(std::path::PathBuf, Option<(String, std::path::PathB
 }
 
 /// `tasktrail team`: the agent directory for a card (PLAN.md, 23.5).
+/// `tasktrail agents`: the folder of the agents' instruction files, and what is in it.
+pub fn agents() -> Result<()> {
+    use tasktrail_core::agent_files;
+    use tasktrail_core::model::AgentRole;
+    let data = tasktrail_core::paths::data_dir();
+    let dir = agent_files::ensure(&data)?;
+    println!("{}", dir.display());
+    for role in [AgentRole::Planner, AgentRole::Worker, AgentRole::Reviewer] {
+        let state = if agent_files::read(&data, role).is_some() { "yours" } else { "TaskTrail's own (no file, or empty)" };
+        println!("  {:<14}{}", agent_files::file_name(role), state);
+    }
+    println!("Your own agents: <name>.md. README.md there explains the placeholders.");
+    Ok(())
+}
+
 pub fn team(card: Option<String>, project: Option<String>) -> Result<()> {
     let store = tasktrail_core::store::Store::open_default();
     let (project, card) = agent_card(&store, card, project, "team")?;

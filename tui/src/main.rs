@@ -128,6 +128,9 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long)]
         project: Option<String>,
     },
+    /// Where your agents' instruction files are (planner.md, worker.md, ...) and which
+    /// ones are in use. Settings → Agent rules → i opens one in your editor.
+    Agents,
     /// The task's dev server: where its app runs, and starting it. Agents run these.
     Dev {
         #[command(subcommand)]
@@ -210,6 +213,13 @@ enum AgentCmd {
         /// Why, in a few words.
         #[arg(default_value = "")]
         why: String,
+    },
+    /// Record where you are in your work: what is done, what you are doing, what comes
+    /// next. TaskTrail keeps it on the card and gives it back to you if it has to start
+    /// you again (after a crash or a restart).
+    State {
+        /// In a few sentences.
+        text: Vec<String>,
     },
     /// Send the card back to an earlier board (only where the user's rules allow it).
     SendBack {
@@ -362,6 +372,7 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
+        Some(Command::Agents) => tools::agents(),
         Some(Command::Editor { action: EditorCmd::Attach { path, editor } }) => editor::attach(path, editor),
         Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),
         Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
@@ -372,6 +383,7 @@ fn main() {
                 AgentCmd::Approve => tasktrail_proto::AgentAction::Approve,
                 AgentCmd::Stay { reason } => tasktrail_proto::AgentAction::Stay { reason },
                 AgentCmd::Size { size, why } => tasktrail_proto::AgentAction::Size { size, why },
+                AgentCmd::State { text } => tasktrail_proto::AgentAction::State { text: text.join(" ") },
                 AgentCmd::SendBack { to, findings } => {
                     let findings = match findings {
                         Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?),

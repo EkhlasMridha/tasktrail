@@ -178,6 +178,9 @@ pub enum ClientMsg {
     /// Which agent CLIs are installed, and their models (answered with Providers; checked
     /// once, then cached; `refresh` checks again).
     ListProviders { refresh: bool },
+    /// Open an agent's own instructions file (`agents\<agent>.md` in the data folder) in
+    /// the editor, made empty first when it isn't there.
+    OpenAgentFile { role: AgentRole },
     /// The card's priority in the Worker queue (PLAN.md, section 22).
     SetCardPriority { project: ProjectId, card: CardId, priority: Priority },
     /// Take the card's waiting Worker out of the queue.
@@ -279,6 +282,9 @@ pub enum AgentAction {
     SendBack { to: String, findings: Option<String> },
     /// The task's size, for the buffer of its logged time (PLAN-29, 29.8).
     Size { size: String, why: String },
+    /// Where the agent is in its work, in its own words: kept on the card, and given back
+    /// to it if TaskTrail has to start it again.
+    State { text: String },
 }
 
 /// Daemon → client.
@@ -526,8 +532,12 @@ pub struct ProviderInfo {
     pub version: Option<String>,
     /// Why it can't be used ("not installed: ..."); `None` when it runs.
     pub problem: Option<String>,
-    /// Models to offer (opencode lists its own; Claude's aliases; empty: type one).
+    /// Models to offer, as the provider itself lists them (Claude Code's model picker,
+    /// `opencode models`, Codex's `model/list`); empty: type one.
     pub models: Vec<String>,
+    /// How the provider describes a model ("Opus 5.5 · claude-opus-5-5 · ..."), by name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
 }
 
 impl ProviderInfo {
