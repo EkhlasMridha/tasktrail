@@ -128,6 +128,21 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long)]
         project: Option<String>,
     },
+    /// The card's session context files, in order: what each agent session was asked,
+    /// said and changed, without its tool calls. Agents run it to read earlier sessions.
+    Context {
+        /// The card (default: the agent's own card, from TASKTRAIL_CARD).
+        card: Option<String>,
+        /// Only this agent's sessions: planner, worker, reviewer or one of yours.
+        #[arg(long)]
+        role: Option<String>,
+        /// Only this session (its number on the card).
+        #[arg(long)]
+        session: Option<u32>,
+        /// The project id (default: the agent's, else the current folder's).
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Where your agents' instruction files are (planner.md, worker.md, ...) and which
     /// ones are in use. Settings → Agent rules → i opens one in your editor.
     Agents,
@@ -372,6 +387,7 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
+        Some(Command::Context { card, role, session, project }) => tools::context(card, role, session, project),
         Some(Command::Agents) => tools::agents(),
         Some(Command::Editor { action: EditorCmd::Attach { path, editor } }) => editor::attach(path, editor),
         Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),

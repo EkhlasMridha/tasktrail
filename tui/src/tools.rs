@@ -159,6 +159,15 @@ pub fn team(card: Option<String>, project: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// `tasktrail context`: the card's session context files (PLAN-30.md, 30.15a).
+pub fn context(card: Option<String>, role: Option<String>, session: Option<u32>, project: Option<String>) -> Result<()> {
+    let store = tasktrail_core::store::Store::open_default();
+    let (project, card) = agent_card(&store, card, project, "context")?;
+    let role = role.map(|r| tasktrail_core::model::AgentRole::custom(&r));
+    print!("{}", tasktrail_core::context::print(&store, &project, &card, role, session)?);
+    Ok(())
+}
+
 /// The project and card a command run by an agent is about: given, else the agent's own
 /// (`TASKTRAIL_PROJECT`, `TASKTRAIL_CARD`), else the current folder's project.
 fn agent_card(store: &tasktrail_core::store::Store, card: Option<String>, project: Option<String>, cmd: &str) -> Result<(String, String)> {

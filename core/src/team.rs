@@ -140,7 +140,7 @@ fn next_board_of(state: &ProjectState, role: RulesRole) -> Option<&str> {
     state.board(&next).map(|b| b.name.as_str())
 }
 
-/// "#3 2026-12-14 12:30–12:52 · Claude opus · done · 2 steps stopped · log …".
+/// "#3 2026-12-14 12:30–12:52 · Claude opus · done · 2 steps stopped · context …".
 pub fn session_line(s: &SessionRecord, card_dir: &Path) -> String {
     let end = match s.ended_at {
         Some(e) => format!("–{}", &utc_time(e)[11..]),
@@ -160,8 +160,13 @@ pub fn session_line(s: &SessionRecord, card_dir: &Path) -> String {
     if let Some(u) = s.usage.filter(|u| !u.is_empty()) {
         parts.push(u.text());
     }
-    let log = card_dir.join("sessions").join(s.log_name());
-    if log.is_file() {
+    // Its context file (PLAN-30.md, 30.15a), else its terminal output.
+    let sessions = card_dir.join("sessions");
+    let context = crate::context::file(&sessions, s.n);
+    let log = sessions.join(s.log_name());
+    if context.is_file() {
+        parts.push(format!("context {}", context.display()));
+    } else if log.is_file() {
         parts.push(format!("log {}", log.display()));
     }
     parts.join(" · ")
@@ -229,7 +234,13 @@ mod tests {
         card.commits.push(CommitRecord { hash: "0123456789abcdef".into(), subject: "#TT-1: first".into(), at: now(), gone: false });
         card.commits.push(CommitRecord { hash: "fedcba9876543210".into(), subject: "#TT-1: amended away".into(), at: now(), gone: true });
         state.cards.insert(card.id.clone(), card.clone());
+        // The session's context file is named in place of its log (PLAN-30.md, 30.15a).
+        let sessions = store.sessions_dir("p", &card.id);
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("1.log"), "output").unwrap();
+        std::fs::write(sessions.join("1.context.md"), "# context").unwrap();
         let text = render(&store, &state, &card, &RulesFile::defaults(), None);
+        assert!(text.contains("· context ") && text.contains("1.context.md") && !text.contains("1.log"), "{text}");
         assert!(text.contains("Planner · board Planning"), "{text}");
         assert!(text.contains("Worker · board Work in Progress"), "{text}");
         assert!(text.contains("Reviewer · board"), "{text}");

@@ -361,6 +361,7 @@ impl Daemon {
             match (&worker, command.as_deref()) {
                 (Some(id), Some(cmd)) if tries < max && idle => {
                     let prompt = retry_prompt(cmd, &log, tries + 1, max);
+                    self.note_typed(id, &prompt);
                     if let Some(pty) = self.sessions.get(id).and_then(|s| s.pty.as_ref()) {
                         let _ = pty.input.send(prompt.into_bytes());
                         let _ = pty.input.send(b"\r".to_vec());

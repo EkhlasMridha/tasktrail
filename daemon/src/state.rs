@@ -177,6 +177,8 @@ pub struct Daemon {
     /// What to tell an agent when it next starts: the Reviewer's findings for the Worker,
     /// a new round for the Reviewer (PLAN.md, 23.1). Per card and role.
     pub(crate) followups: HashMap<(tasktrail_proto::CardId, tasktrail_core::model::AgentRole), String>,
+    /// Each running agent's context file, as it is read on (PLAN-30.md, 30.15a).
+    pub(crate) contexts: HashMap<SessionId, std::sync::Arc<std::sync::Mutex<crate::context::RunContext>>>,
     /// Text to type into a session once it is idle (a resumed agent takes no prompt).
     pub(crate) pending_input: HashMap<SessionId, crate::review::PendingInput>,
     /// Cards (`project/card`) whose Reviewer starts when their Commit & log run ends, with
@@ -222,6 +224,7 @@ impl Daemon {
             check_retries: HashMap::new(),
             commit_runs: HashMap::new(),
             followups: HashMap::new(),
+            contexts: HashMap::new(),
             pending_input: HashMap::new(),
             review_after_commit: HashMap::new(),
             after_remake: HashMap::new(),
@@ -716,6 +719,7 @@ impl Daemon {
         self.on_agent_status(session);
         match event {
             "Stop" => {
+                self.write_context(session);
                 self.on_worker_turn(session, crate::agents::Turn::Finished);
                 self.refresh_commits_of(session);
             }

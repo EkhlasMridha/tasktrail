@@ -424,6 +424,7 @@ impl Daemon {
             return;
         }
         self.pending_input.remove(session);
+        self.note_typed(session, &p.text);
         if let Some(pty) = self.sessions.get(session).and_then(|s| s.pty.as_ref()) {
             let _ = pty.input.send(p.text.into_bytes());
             let _ = pty.input.send(b"\r".to_vec());

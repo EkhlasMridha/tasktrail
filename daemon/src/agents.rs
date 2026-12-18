@@ -370,6 +370,12 @@ impl Daemon {
         };
         let resume = continues
             || previous.as_ref().is_some_and(|a| a.provider == provider && a.model == model && providers::can_resume(provider, &a.session_id) && !in_use(&a.session_id));
+        // A new conversation where this role ran before: where its earlier sessions are
+        // (decision 10 of PLAN-30.md).
+        let prompt = match earlier_part(&meta, role, resume, &exe) {
+            Some(line) => format!("{prompt}\n\n{line}"),
+            None => prompt,
+        };
         let session_id = match (&previous, &planner, resume) {
             (_, Some(p), true) if continues => p.session_id.clone(),
             (Some(a), _, true) => a.session_id.clone(),
@@ -418,6 +424,7 @@ impl Daemon {
             prompt = format!("{prompt}\n\n{text}");
         }
         let title = format!("{card} {} · {}", role.name(), meta.title);
+        let sent = sends_prompt.then(|| prompt.clone());
         let extra = SessionExtra {
             env: {
                 let mut env = vec![("TASKTRAIL_CARD".into(), card.to_string()), ("TASKTRAIL_PROJECT".into(), project.to_string()), crate::devurl::role_env(role)];
@@ -463,6 +470,7 @@ impl Daemon {
         let record = AgentRecord { role, provider, model, session_id, status, started_at: now() };
         // Every run is kept on the card, with its output (PLAN.md, 23.5).
         let run = self.begin_run(project, card, &id, &record, resume);
+        self.context_started(&id, &dir, sent.as_deref());
         self.replans.remove(&(project.to_string(), card.to_string()));
         self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run, pending: None, replan });
         let what = if continues {
@@ -987,12 +995,14 @@ fn clone_part(
     if plan.exists() {
         text.push_str(&format!("\n- Its plan: {} (this card's plan started as a copy of it).", slash(&plan)));
     }
-    // Every run of its agents, in order: the CLI's own transcript when known, else its output.
+    // Every run of its agents, in order: its context file (PLAN-30.md, 30.15a), else the
+    // CLI's own transcript when known, else its output.
     let runs: Vec<String> = o
         .sessions
         .iter()
         .filter_map(|s| {
-            let file = s.transcript.clone().filter(|t| std::path::Path::new(t).exists()).or_else(|| {
+            let context = tasktrail_core::context::file(sessions, s.n);
+            let file = context.exists().then(|| slash(&context)).or_else(|| s.transcript.clone().filter(|t| std::path::Path::new(t).exists())).or_else(|| {
                 let log = sessions.join(format!("{}.log", s.n));
                 log.exists().then(|| slash(&log))
             })?;
@@ -1000,10 +1010,19 @@ fn clone_part(
         })
         .collect();
     if !runs.is_empty() {
-        text.push_str("\n- What its agents did, session by session (read them for the decisions made, what failed and what the user asked for):\n");
+        text.push_str(
+            "\n- What its agents did, session by session (read them for the decisions made, what failed and what the user asked for; \
+             a `.context.md` file is that session's conversation without its tool calls, with its full record named at the top):\n",
+        );
         text.push_str(&runs.join("\n"));
     }
     text
+}
+
+/// For a new conversation (not a resumed one) of a role that ran on the card before: the
+/// line naming its earlier sessions' context (PLAN-30.md, 30.15a, decision 10).
+fn earlier_part(meta: &CardMeta, role: AgentRole, resume: bool, exe: &str) -> Option<String> {
+    (!resume && meta.sessions.iter().any(|s| s.role == role)).then(|| tasktrail_core::context::earlier_line(exe, meta, role))
 }
 
 /// The prompt in the user's order: [instruction][template][the rest], each part
@@ -1413,6 +1432,44 @@ mod tests {
     }
 
     #[test]
+    fn a_new_conversation_of_a_role_that_ran_before_is_told_where_its_sessions_are() {
+        use tasktrail_core::model::{AgentRole, SessionRecord};
+        let mut p = tasktrail_core::project::ProjectState::new(tasktrail_core::model::ProjectMeta {
+            id: "p".into(),
+            name: "p".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let mut c = p.create_card("Invoice export", 1).unwrap();
+        assert_eq!(super::earlier_part(&c, AgentRole::Worker, false, "tt"), None, "nothing ran before");
+        c.sessions.push(SessionRecord {
+            n: 1,
+            role: AgentRole::Worker,
+            provider: Default::default(),
+            model: String::new(),
+            session_id: "abc".into(),
+            started_at: 0,
+            ended_at: Some(1),
+            outcome: None,
+            last: None,
+            resumed: false,
+            blocked: 0,
+            moves: vec![],
+            transcript: None,
+            usage: None,
+        });
+        let line = super::earlier_part(&c, AgentRole::Worker, false, "C:/tt/tasktrail.exe").unwrap();
+        assert_eq!(line, format!("Your earlier sessions on this card are in `C:/tt/tasktrail.exe context {} --role worker`.", c.id));
+        assert_eq!(super::earlier_part(&c, AgentRole::Worker, true, "tt"), None, "a resumed conversation has them");
+        assert_eq!(super::earlier_part(&c, AgentRole::Reviewer, false, "tt"), None, "another role never ran");
+    }
+
+    #[test]
     fn a_clone_is_told_how_the_original_was_done() {
         use tasktrail_core::model::{AgentRole, ForkPoint, SessionRecord, Workspace, WorkspaceOrigin};
         let tmp = std::env::temp_dir().join(format!("tt-clone-part-{}", std::process::id()));
@@ -1465,13 +1522,21 @@ mod tests {
             transcript: None,
             usage: None,
         };
-        // Session 1 left no output: only session 2 is listed.
-        o.sessions = vec![run(1, AgentRole::Planner), run(2, AgentRole::Worker)];
+        // Session 1 left no output: only session 2 is listed, by its log; session 3 by its
+        // context file, not its transcript (PLAN-30.md, 30.15a).
+        std::fs::write(sessions.join("3.context.md"), "# TT-1 · Worker · session 3").unwrap();
+        std::fs::write(sessions.join("3.log"), "worker output").unwrap();
+        let transcript = tmp.join("abc.jsonl");
+        std::fs::write(&transcript, "{}").unwrap();
+        let mut third = run(3, AgentRole::Worker);
+        third.transcript = Some(transcript.display().to_string());
+        o.sessions = vec![run(1, AgentRole::Planner), run(2, AgentRole::Worker), third];
         let here = ws("feature/client-b@tt-2", "client-b", None);
         let t = super::clone_part(&o.id, Some(&o), Some(&here), &tmp, &sessions, &[]);
         assert!(t.contains("on branch feature/client-a@tt-1 (made from client-a)") && t.contains("on branch feature/client-b@tt-2 (made from client-b)"), "{t}");
         assert!(t.contains("don't cherry-pick") && t.contains("git diff abc123...feature/client-a@tt-1"), "{t}");
         assert!(t.contains("plan.md (this card's plan started as a copy") && t.contains("Worker session 2:") && !t.contains("Planner session 1"), "{t}");
+        assert!(t.contains("2.log") && t.contains("Worker session 3: ") && t.contains("sessions/3.context.md") && !t.contains("abc.jsonl"), "{t}");
         let gone = super::clone_part("TT-9", None, None, &tmp, &sessions, &[]);
         let locked = super::clone_part(&o.id, Some(&o), Some(&here), &tmp, &sessions, &["Cargo.lock".to_string()]);
         assert!(locked.contains("':(exclude)Cargo.lock'") && locked.contains("Lock files changed too (Cargo.lock)"), "{locked}");

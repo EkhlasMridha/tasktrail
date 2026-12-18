@@ -872,9 +872,9 @@ pub fn opencode_permissions(rules: &[Rule], places: &Places) -> Vec<Value> {
             RuleKind::Read | RuleKind::Write => {}
         }
     }
-    // TaskTrail's agent directory and card events always run (the last match wins in
+    // TaskTrail's agent directory, the session context and card events always run (the last match wins in
     // opencode).
-    for sub in ["team", "agent"] {
+    for sub in ["team", "context", "agent"] {
         out.push(rule("shell", format!("tasktrail {sub}*"), "allow"));
         if !places.tasktrail.is_empty() {
             out.push(rule("shell", format!("{} {sub}*", slashes(&places.tasktrail)), "allow"));
@@ -1159,11 +1159,11 @@ pub fn git_subcommand(words: &[String]) -> Option<String> {
     Some(rest.join(" "))
 }
 
-/// `tasktrail team …` or `tasktrail agent …`, by name or by TaskTrail's own path (with no
+/// `tasktrail team …`, `context …`, `agent …` or `dev …`, by name or by TaskTrail's own path (with no
 /// redirection: that is checked as a write on its own).
 fn is_own_command(words: &[String], own_exe: &str) -> bool {
     let [program, sub, ..] = words else { return false };
-    if sub != "team" && sub != "agent" && sub != "dev" {
+    if !matches!(sub.as_str(), "team" | "context" | "agent" | "dev") {
         return false;
     }
     let p = slashes(program);
@@ -1546,6 +1546,7 @@ mod tests {
         let mut own = p.clone();
         own.tasktrail = "C:\\Tools\\TaskTrail\\tasktrail.exe".into();
         assert!(check(&r, &own, "", &bash("tasktrail team")).is_none());
+        assert!(check(&r, &own, "", &bash("tasktrail context TT-1 --role worker")).is_none(), "the session context is read too");
         assert!(check(&r, &own, "", &bash("\"C:/Tools/TaskTrail/tasktrail.exe\" team TT-1")).is_none());
         assert!(check(&r, &own, "", &bash("tasktrail team && cargo build")).is_some(), "only the directory part is let through");
         assert!(check(&r, &own, "", &bash("tasktrail hook")).is_some());

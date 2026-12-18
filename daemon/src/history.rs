@@ -214,6 +214,9 @@ impl Daemon {
                 }
             });
         }
+        // The context file, once more with how the run ended (PLAN-30.md, 30.15a).
+        self.write_context(session);
+        self.contexts.remove(session);
     }
 
     /// The tokens a session spent, once its transcript was read: kept on its record and

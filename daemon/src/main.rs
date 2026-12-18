@@ -36,6 +36,7 @@ mod find;
 mod tasktime;
 mod restart;
 mod ops;
+mod context;
 mod slim;
 
 use std::time::Duration;

@@ -70,7 +70,7 @@ pub(crate) fn can_resume(provider: Provider, session_id: &str) -> bool {
 }
 
 /// Claude Code's folder: `CLAUDE_CONFIG_DIR`, else `~/.claude`.
-fn claude_home() -> PathBuf {
+pub(crate) fn claude_home() -> PathBuf {
     match std::env::var_os("CLAUDE_CONFIG_DIR") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => {

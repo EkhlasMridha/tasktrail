@@ -2,6 +2,7 @@
 
 pub mod agent_cli;
 pub mod agent_files;
+pub mod context;
 pub mod groups;
 pub mod model;
 pub mod naming;
