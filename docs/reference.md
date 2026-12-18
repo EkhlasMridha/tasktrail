@@ -167,7 +167,7 @@ This removes the programs, the `PATH` entry and the `tasktrail://` registration.
 | `task list [--board B]` | The tasks, board by board. |
 | `task show <task>` | Board, story, plan, branch, agents, checks, merges and history. |
 | `task add <title> [--story S \| --story-file F] [--plan]` | A new task on To do; `--plan` also starts its Planner. |
-| `task import <codes>` | Bring VivaOS cards onto To do by their codes (`TK-0084,TK-0091`). Each says imported, already on the board, or not found; exit 3 when some were not found. |
+| `task import <codes> [--vivaos-project NAME]` | Bring VivaOS cards onto To do by their codes (`TK-0084,TK-0091`), from that VivaOS project (left out: VivaOS's first match for each code). Each says imported, already on the board, or not found; exit 3 when some were not found. |
 | `task find <tasks>` | Where tasks are across every project: project, board, branch and the branches they were merged into. `--project` keeps it to those projects. Exit 3 when some were not found. The same as `tasktrail -f`. |
 | `task time <task>` | The task's time: start, end, span (waits taken out), size, buffer, total, logged and what is left to log. |
 | `task logged <task> <minutes>` | Count time the tracker took as logged, so it isn't logged again. The Commit & log skill runs it. |
@@ -470,7 +470,8 @@ Some projects keep a version of the code per client or per release, so a change 
 
 Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos` in the project settings. Fetching and creating cards uses a Claude session with the VivaOS MCP tools, so Claude Code must be set up with access to VivaOS.
 
-- **`i`** searches VivaOS by code or title, then loads the chosen card onto To do.
+- **`i`** searches VivaOS by code or title, then loads the chosen card onto To do. The **Project** row at the top (**↑** from the search text, then **←→**, or click its arrows) chooses the VivaOS project to search in: **All projects**, or one of the projects vivasync lists. The dialog remembers the choice while the board is open, and changing it runs the search again there. A code can exist in more than one project, so each result shows its project.
+- **Every task has an id of its own.** A card keeps its VivaOS task's id (VivaOS's numeric id, unique across projects), and that id decides whether the card is already on the board, not the code alone. Its TaskTrail id is its code (`ST-0050`), or, when another project's card with the same code is already there, the code with a number added (`ST-0050-2`). The code it shows, names its branch with and tags commits with stays the VivaOS code. Local tasks get their own `TT-` numbers, never given out twice.
 - **`T`** turns a local task into a VivaOS story.
 - **`S`** on a destination column sets the status cards move to when work lands on that branch.
 - **The card's status follows the task**, whatever its status in VivaOS was before (even a later one):

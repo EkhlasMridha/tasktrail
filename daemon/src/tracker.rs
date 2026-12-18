@@ -23,7 +23,7 @@ pub enum TrackerEvent {
     Found { client: ClientId, project: ProjectId, query: String, result: Result<Vec<Hit>, String> },
     /// Headers of a list of codes, one per code (PLAN-29, 29.2).
     LookedUp { client: ClientId, project: ProjectId, codes: Vec<String>, result: Result<Vec<Hit>, String> },
-    Fetched { client: ClientId, project: ProjectId, code: String, result: Result<(Fetched, Vec<String>), String> },
+    Fetched { client: ClientId, project: ProjectId, code: String, id: String, result: Result<(Fetched, Vec<String>), String> },
     /// A local task is now a VivaOS story with this code.
     Made { client: ClientId, project: ProjectId, card: CardId, tracker_project: String, result: Result<(String, Vec<String>), String> },
     /// The status rules were saved (notes), or refused.
@@ -46,6 +46,21 @@ pub enum StatusMove {
 
 /// The VivaOS codes of a batch: uppercased, duplicates and non-codes dropped, at most
 /// `LOOKUP_LIMIT` (PLAN-29, 29.2).
+/// The cards of a batch fetch: VivaOS codes, each card once (by its id, else its code in
+/// its project), at most `LOOKUP_LIMIT`.
+fn batch_items(items: &[tasktrail_vivaos::ItemRef]) -> Vec<tasktrail_vivaos::ItemRef> {
+    let mut out: Vec<tasktrail_vivaos::ItemRef> = Vec::new();
+    for i in items {
+        let i = tasktrail_vivaos::ItemRef { code: i.code.trim().to_uppercase(), project: i.project.trim().to_string(), id: i.id.trim().to_string() };
+        let same = |o: &tasktrail_vivaos::ItemRef| if !o.id.is_empty() && !i.id.is_empty() { o.id == i.id } else { o.code == i.code && o.project.eq_ignore_ascii_case(&i.project) };
+        if tasktrail_vivaos::is_code(&i.code) && !out.iter().any(same) {
+            out.push(i);
+        }
+    }
+    out.truncate(tasktrail_vivaos::tracker::LOOKUP_LIMIT);
+    out
+}
+
 fn batch_codes(codes: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in codes.iter().map(|c| c.trim().to_uppercase()) {
@@ -66,24 +81,24 @@ fn local_task_id() -> String {
 impl Daemon {
     pub(crate) fn on_tracker_message(&mut self, client: ClientId, msg: ClientMsg) {
         // A fetch that can't start still ends its tile on the board.
-        if let ClientMsg::FetchCard { project, code } = &msg {
-            if let Err(e) = self.fetch_card(client, project, code) {
-                let code = code.trim().to_uppercase();
+        if let ClientMsg::FetchCard { project, item } = &msg {
+            if let Err(e) = self.fetch_card(client, project, item) {
+                let code = item.code.trim().to_uppercase();
                 self.send(client, &DaemonMsg::FetchFailed { project: project.clone(), code, message: format!("{e:#}") });
             }
             return;
         }
-        if let ClientMsg::FetchCards { project, codes } = &msg {
-            if let Err(e) = self.fetch_cards(client, project, codes) {
-                for code in batch_codes(codes) {
-                    self.send(client, &DaemonMsg::FetchFailed { project: project.clone(), code, message: format!("{e:#}") });
+        if let ClientMsg::FetchCards { project, items } = &msg {
+            if let Err(e) = self.fetch_cards(client, project, items) {
+                for i in batch_items(items) {
+                    self.send(client, &DaemonMsg::FetchFailed { project: project.clone(), code: i.code, message: format!("{e:#}") });
                 }
             }
             return;
         }
         let result = match msg {
-            ClientMsg::SearchCards { project, query } => self.search_cards(client, &project, query),
-            ClientMsg::LookupCards { project, codes } => self.lookup_cards(client, &project, codes),
+            ClientMsg::SearchCards { project, query, tracker_project } => self.search_cards(client, &project, query, tracker_project),
+            ClientMsg::LookupCards { project, codes, tracker_project } => self.lookup_cards(client, &project, codes, tracker_project),
             ClientMsg::MakeTrackerTask { project, card, tracker_project, status } => self.make_tracker_task(client, &project, &card, tracker_project, status),
             ClientMsg::CommitAndLog { project, card, cols, rows } => self.commit_and_log(client, &project, &card, cols, rows),
             ClientMsg::LogWork { project, card, minutes, note } => self.log_work(client, &project, &card, minutes, note),
@@ -142,21 +157,21 @@ impl Daemon {
     }
 
     /// Only the cards' headers: the user picks one, and only that one is fetched in full.
-    fn search_cards(&mut self, client: ClientId, project: &str, query: String) -> Result<()> {
+    fn search_cards(&mut self, client: ClientId, project: &str, query: String, tracker_project: Option<String>) -> Result<()> {
         self.need_vivaos(project)?;
         let repo = self.repo_of(project)?;
         let model = self.store.global_settings().models.fetcher;
         let events = self.events.clone();
         let project = project.to_string();
         tokio::task::spawn_blocking(move || {
-            let result = tracker::search(crate::resolve::claude_process(), &repo, &query, &model).map_err(|e| format!("{e:#}"));
+            let result = tracker::search(crate::resolve::claude_process(), &repo, &query, tracker_project.as_deref(), &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::Found { client, project, query, result }));
         });
         Ok(())
     }
 
     /// The headers of the codes typed as a list, in one run (PLAN-29, 29.2).
-    fn lookup_cards(&mut self, client: ClientId, project: &str, codes: Vec<String>) -> Result<()> {
+    fn lookup_cards(&mut self, client: ClientId, project: &str, codes: Vec<String>, tracker_project: Option<String>) -> Result<()> {
         self.need_vivaos(project)?;
         let codes = batch_codes(&codes);
         if codes.is_empty() {
@@ -167,7 +182,7 @@ impl Daemon {
         let events = self.events.clone();
         let project = project.to_string();
         tokio::task::spawn_blocking(move || {
-            let result = tracker::lookup(crate::resolve::claude_process(), &repo, &codes, &model).map_err(|e| format!("{e:#}"));
+            let result = tracker::lookup(crate::resolve::claude_process(), &repo, &codes, tracker_project.as_deref(), &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::LookedUp { client, project, codes, result }));
         });
         Ok(())
@@ -175,21 +190,18 @@ impl Daemon {
 
     /// Several cards at once (PLAN-29, 29.2): fetched in runs of `FETCH_RUN`, side by side,
     /// each card landing or failing by itself, in the list's order within its run.
-    fn fetch_cards(&mut self, client: ClientId, project: &str, codes: &[String]) -> Result<()> {
+    fn fetch_cards(&mut self, client: ClientId, project: &str, items: &[tasktrail_vivaos::ItemRef]) -> Result<()> {
         self.need_vivaos(project)?;
-        let codes = batch_codes(codes);
-        if codes.is_empty() {
+        let items = batch_items(items);
+        if items.is_empty() {
             bail!("no VivaOS codes (like ST-0050) to fetch");
         }
         // The ones already on the board fail at once; the others are fetched.
         let mut wanted = Vec::new();
-        for code in codes {
-            match self.project_mut(project)?.state.cards.values().find(|c| c.tags().contains(&code)) {
-                Some(c) => {
-                    let message = format!("{code} is already on the board ({})", c.title);
-                    self.send(client, &DaemonMsg::FetchFailed { project: project.into(), code, message });
-                }
-                None => wanted.push(code),
+        for item in items {
+            match self.on_board(project, &item)? {
+                Some(message) => self.send(client, &DaemonMsg::FetchFailed { project: project.into(), code: item.code, message }),
+                None => wanted.push(item),
             }
         }
         let repo = self.repo_of(project)?;
@@ -200,10 +212,11 @@ impl Daemon {
             let (repo, model, viva, events, project) = (repo.clone(), model.clone(), viva.clone(), self.events.clone(), project.to_string());
             tokio::task::spawn_blocking(move || {
                 let results = match tracker::fetch_many(crate::resolve::claude_process(), &repo, &run, &model) {
-                    Ok(r) => r.into_iter().map(|(code, r)| (code, r.map_err(|e| format!("{e:#}")))).collect(),
+                    Ok(r) => r.into_iter().map(|(item, r)| (item, r.map_err(|e| format!("{e:#}")))).collect(),
                     Err(e) => run.iter().map(|c| (c.clone(), Err(format!("{e:#}")))).collect::<Vec<_>>(),
                 };
-                for (code, result) in results {
+                for (item, result) in results {
+                    let (code, id) = (item.code, item.id);
                     let result = result.map(|f| {
                         let mut notes = Vec::new();
                         if let Some(v) = &viva {
@@ -213,29 +226,42 @@ impl Daemon {
                         }
                         (f, notes)
                     });
-                    let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project: project.clone(), code, result }));
+                    let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project: project.clone(), code, id, result }));
                 }
             });
         }
         Ok(())
     }
 
-    fn fetch_card(&mut self, client: ClientId, project: &str, code: &str) -> Result<()> {
+    /// Why the VivaOS card `item` names can't come onto the board: it is there already
+    /// (the same VivaOS id, else the same code in the same VivaOS project).
+    fn on_board(&mut self, project: &str, item: &tasktrail_vivaos::ItemRef) -> Result<Option<String>> {
+        let id = Some(item.id.as_str()).filter(|i| !i.trim().is_empty());
+        let p = self.project_mut(project)?;
+        Ok(p.state.cards.values().find(|c| c.is_tracker_item(&item.code, &item.project, id)).map(|c| {
+            let wherein = c.tracker.as_ref().map(|t| format!(" in {}", t.project)).filter(|w| w.len() > 4).unwrap_or_default();
+            format!("{}{wherein} is already on the board ({}: {})", item.code, c.id, c.title)
+        }))
+    }
+
+    fn fetch_card(&mut self, client: ClientId, project: &str, item: &tasktrail_vivaos::ItemRef) -> Result<()> {
         self.need_vivaos(project)?;
-        let code = code.trim().to_uppercase();
+        let code = item.code.trim().to_uppercase();
         if !tasktrail_vivaos::is_code(&code) {
             bail!("\"{code}\" is not a VivaOS code (like ST-0050)");
         }
-        if let Some(c) = self.project_mut(project)?.state.cards.values().find(|c| c.tags().contains(&code)) {
-            bail!("{code} is already on the board ({})", c.title);
+        let item = tasktrail_vivaos::ItemRef { code: code.clone(), ..item.clone() };
+        if let Some(why) = self.on_board(project, &item)? {
+            bail!("{why}");
         }
+        let id = item.id.clone();
         let repo = self.repo_of(project)?;
         let model = self.store.global_settings().models.fetcher;
         let viva = self.vivasync();
         let events = self.events.clone();
         let project = project.to_string();
         tokio::task::spawn_blocking(move || {
-            let result = tracker::fetch(crate::resolve::claude_process(), &repo, &code, None, &model)
+            let result = tracker::fetch(crate::resolve::claude_process(), &repo, &item, &model)
                 .map(|f| {
                     let mut notes = Vec::new();
                     if let Some(v) = &viva {
@@ -246,7 +272,7 @@ impl Daemon {
                     (f, notes)
                 })
                 .map_err(|e| format!("{e:#}"));
-            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project, code, result }));
+            let _ = events.blocking_send(Event::Tracker(TrackerEvent::Fetched { client, project, code, id, result }));
         });
         Ok(())
     }
@@ -516,11 +542,14 @@ impl Daemon {
                 }
                 (Some(client), r)
             }
-            TrackerEvent::Fetched { client, project, code, result } => {
+            TrackerEvent::Fetched { client, project, code, id, result } => {
                 let r = result.map_err(anyhow::Error::msg).and_then(|(f, notes)| {
                     let kind = if f.kind.eq_ignore_ascii_case("issue") { TaskKind::Issue } else { TaskKind::Task };
-                    let t = Tracker { adapter: ADAPTER.into(), code: f.code.clone(), project: f.project.clone(), kind };
-                    let what = format!("from VivaOS: {} {} in {} ({})", kind.label(), f.code, f.project, f.status);
+                    // VivaOS's id, as it answered (else as it was asked for): the card's own.
+                    let vid = Some(f.id.trim().to_string()).filter(|i| !i.is_empty()).or_else(|| Some(id.trim().to_string()).filter(|i| !i.is_empty()));
+                    let t = Tracker { adapter: ADAPTER.into(), code: f.code.clone(), project: f.project.clone(), kind, id: vid.clone() };
+                    let vid = vid.map(|i| format!(", VivaOS id {i}")).unwrap_or_default();
+                    let what = format!("from VivaOS: {} {} in {} ({}{vid})", kind.label(), f.code, f.project, f.status);
                     self.add_card(&project, &f.code, &f.title, &f.story, Some(t), &what)?;
                     Ok(notes)
                 });
@@ -534,7 +563,7 @@ impl Daemon {
             }
             TrackerEvent::Made { client, project, card, tracker_project, result } => {
                 let r = result.map_err(anyhow::Error::msg).and_then(|(code, notes)| {
-                    self.set_tracker(&project, &card, Tracker { adapter: ADAPTER.into(), code, project: tracker_project, kind: TaskKind::Task })?;
+                    self.set_tracker(&project, &card, Tracker { adapter: ADAPTER.into(), code, project: tracker_project, kind: TaskKind::Task, id: None })?;
                     Ok(notes)
                 });
                 (Some(client), r)
@@ -597,7 +626,11 @@ impl Daemon {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
-        let card = p.state.create_card_with_id(id, title, at, tracker)?;
+        // A tracker card's id is its own even when its code repeats (another project's).
+        let card = match tracker {
+            Some(t) => p.state.import_card(title, at, t)?,
+            None => p.state.create_card_with_id(id, title, at, None)?,
+        };
         let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
         store.save_card(project, &card)?;
         store.write_story(project, &card.id, story)?;

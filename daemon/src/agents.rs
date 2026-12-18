@@ -1260,7 +1260,7 @@ mod tests {
     fn vivaos_cards_point_the_agent_at_their_screenshots() {
         let mut card: tasktrail_core::model::CardMeta = serde_json::from_str(r#"{"id":"TK-0084","title":"x","stage":"planning","home_board":"planning","created_at":1,"updated_at":1}"#).unwrap();
         assert_eq!(tracker_part(&card), "", "a local card has no tracker");
-        card.tracker = Some(tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Garments".into(), kind: Default::default() });
+        card.tracker = Some(tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Garments".into(), kind: Default::default(), id: None });
         let t = tracker_part(&card);
         assert!(t.contains("VivaOS card TK-0084") && t.contains("[\"images\"]") && t.contains("Change nothing"), "{t}");
     }

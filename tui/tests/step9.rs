@@ -161,14 +161,14 @@ fn vivaos_adapter() {
         assert!(calls("viva-calls.txt").contains("task \"Login form\""), "{}", calls("viva-calls.txt"));
 
         // A card fetched from VivaOS.
-        c.link.send(ClientMsg::FetchCard { project: p.clone(), code: "st-0050".into() });
+        c.link.send(ClientMsg::FetchCard { project: p.clone(), item: tasktrail_proto::TrackerRef::code("st-0050") });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "fetched", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == "ST-0050")).await else { unreachable!() };
         let t = card.tracker.as_ref().unwrap();
         assert_eq!((t.code.as_str(), t.project.as_str(), t.kind.label()), ("ST-0050", "Financfy", "issue"));
         assert_eq!(card.title, "GRN filter");
         assert!(calls("viva-calls.txt").contains("classify ST-0050 Financfy"), "{}", calls("viva-calls.txt"));
         assert!(calls("claude-calls.txt").contains("mcp__vivaos__vivaos_get_item"));
-        c.link.send(ClientMsg::FetchCard { project: p.clone(), code: "ST-0050".into() });
+        c.link.send(ClientMsg::FetchCard { project: p.clone(), item: tasktrail_proto::TrackerRef::code("ST-0050") });
         // Said for that code, so its loading tile can go.
         next(&mut c, "already there", |m| matches!(m, DaemonMsg::FetchFailed { code, message, .. } if code == "ST-0050" && message.contains("already on the board"))).await;
 

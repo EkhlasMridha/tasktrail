@@ -85,6 +85,26 @@ impl ProjectState {
         Ok(card)
     }
 
+    /// A tracker item as a card: refused when it is on the board already (the same item,
+    /// by its tracker id, else its code in the same project). Its id is its code, unless a
+    /// card has that already (the same code in another tracker project): then the code
+    /// with `-2`, `-3`, …, so every card's id is its own. The code it shows, names its
+    /// branch and tags commits with stays the tracker's.
+    pub fn import_card(&mut self, title: &str, at: u64, tracker: crate::model::Tracker) -> Result<CardMeta> {
+        if let Some(c) = self.cards.values().find(|c| c.is_tracker_item(&tracker.code, &tracker.project, tracker.id.as_deref())) {
+            anyhow::bail!("{} ({}) is already on the board as {} ({})", tracker.code, tracker.project, c.id, c.title);
+        }
+        let code = tracker.code.trim().to_uppercase();
+        let taken = |s: &Self, id: &str| s.cards.contains_key(id) || s.cards.values().any(|c| c.id == id || c.aliases.iter().any(|a| a == id));
+        let mut id = code.clone();
+        let mut n = 2;
+        while taken(self, &id) {
+            id = format!("{code}-{n}");
+            n += 1;
+        }
+        self.create_card_with_id(&id, title, at, Some(tracker))
+    }
+
     /// A card with a given id: an `NV-` id from vivasync, or a tracker card's code.
     pub fn create_card_with_id(&mut self, id: &str, title: &str, at: u64, tracker: Option<crate::model::Tracker>) -> Result<CardMeta> {
         let title = clean_title(title)?;
@@ -92,7 +112,13 @@ impl ProjectState {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             anyhow::bail!("\"{id}\" can't be a card id");
         }
-        if self.cards.contains_key(&id) || self.cards.values().any(|c| c.tags().contains(&id)) {
+        // A tracker card's code may repeat (another project's): only ids are unique.
+        let clash = if tracker.is_some() {
+            self.cards.contains_key(&id) || self.cards.values().any(|c| c.id == id || c.aliases.contains(&id))
+        } else {
+            self.cards.contains_key(&id) || self.cards.values().any(|c| c.tags().contains(&id))
+        };
+        if clash {
             anyhow::bail!("{id} is already on the board");
         }
         // To do, or Planning in a project that has no To do column.
@@ -545,6 +571,27 @@ mod tests {
     }
 
     #[test]
+    fn each_tracker_card_has_an_id_of_its_own() {
+        use crate::model::Tracker;
+        let mut p = project();
+        let t = |project: &str, id: Option<&str>| Tracker { adapter: "vivaos".into(), code: "ST-0050".into(), project: project.into(), kind: Default::default(), id: id.map(str::to_string) };
+        let a = p.import_card("Stock", 0, t("Financfy", Some("11"))).unwrap();
+        // The same code in another project: another card, with an id of its own.
+        let b = p.import_card("Stock export", 0, t("Garments", Some("22"))).unwrap();
+        assert_eq!((a.id.as_str(), b.id.as_str()), ("ST-0050", "ST-0050-2"));
+        assert_eq!((a.code(), b.code()), ("ST-0050", "ST-0050"), "the code shown, on branches and commits, stays VivaOS's");
+        // The same card again: refused, by its VivaOS id, else its code in its project.
+        assert!(p.import_card("again", 0, t("Financfy", Some("11"))).unwrap_err().to_string().contains("already on the board as ST-0050"));
+        assert!(p.import_card("again", 0, t("garments", None)).unwrap_err().to_string().contains("as ST-0050-2"));
+        // The VivaOS id decides over the project's name (a project renamed in VivaOS).
+        assert!(p.cards["ST-0050"].is_tracker_item("ST-0050", "Financfy Renamed", Some("11")));
+        assert!(!p.cards["ST-0050"].is_tracker_item("ST-0050", "Financfy", Some("22")));
+        // A local task's number is never a tracker card's: TT ids stay their own.
+        let local = p.create_card("Local", 0).unwrap();
+        assert!(local.id.starts_with("TT-") && local.tracker.is_none());
+    }
+
+    #[test]
     fn cards_move_anywhere_and_keep_order() {
         let mut p = project();
         let a = p.create_card("  first   task ", 1).unwrap();
@@ -577,7 +624,7 @@ mod tests {
         o.prompt_ready = true;
         o.models.insert(crate::model::AgentRole::Worker, "opus".into());
         o.review_rounds = 2;
-        o.tracker = Some(crate::model::Tracker { adapter: "vivaos".into(), code: "ST-1".into(), project: "p".into(), kind: Default::default() });
+        o.tracker = Some(crate::model::Tracker { adapter: "vivaos".into(), code: "ST-1".into(), project: "p".into(), kind: Default::default(), id: None });
         let c = p.clone_card(&a.id, 5).unwrap();
         assert_ne!(c.id, a.id);
         assert_eq!((c.title.as_str(), c.cloned_from.as_deref(), c.stage), ("Invoice export", Some(a.id.as_str()), crate::model::CardStage::Planning));

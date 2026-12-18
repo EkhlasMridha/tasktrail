@@ -141,7 +141,7 @@ fn the_vivaos_status_follows_the_task() {
         c.link.send(ClientMsg::SetProjectSettings { project: p.clone(), settings: Box::new(settings) });
         next(&mut c, "on the adapter", |m| matches!(m, DaemonMsg::ProjectChanged { project } if project.settings.adapter == Adapter::Vivaos)).await;
 
-        c.link.send(ClientMsg::FetchCard { project: p.clone(), code: "ST-0050".into() });
+        c.link.send(ClientMsg::FetchCard { project: p.clone(), item: tasktrail_proto::TrackerRef::code("ST-0050") });
         next(&mut c, "fetched", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == "ST-0050")).await;
         assert!(!prompts().contains("vivaos_update_item"), "fetching changes no status");
 

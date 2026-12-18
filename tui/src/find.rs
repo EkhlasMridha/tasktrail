@@ -338,7 +338,7 @@ async fn import(code: &str) -> Result<String> {
     if view.meta.settings.adapter != tasktrail_proto::Adapter::Vivaos {
         bail!("{} doesn't use the VivaOS adapter, so {code} can't be imported here.", view.meta.name);
     }
-    c.link.send(ClientMsg::FetchCard { project: view.meta.id.clone(), code: code.to_string() });
+    c.link.send(ClientMsg::FetchCard { project: view.meta.id.clone(), item: tasktrail_proto::TrackerRef::code(code) });
     let name = view.meta.name.clone();
     tokio::time::timeout(Duration::from_secs(IMPORT_SECS), async {
         while let Some(m) = c.inbox.recv().await {

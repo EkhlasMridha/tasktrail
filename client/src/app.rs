@@ -294,6 +294,8 @@ pub struct App {
     pub rules: Option<tasktrail_proto::RulesView>,
     /// The VivaOS status rules, once asked for.
     pub status_rules: Option<tasktrail_proto::StatusRules>,
+    /// The VivaOS project the import dialog searched in last (`None`: every project).
+    pub fetch_project: Option<String>,
     /// Workers waiting for a free slot, in every project, in the order they start.
     pub queue: Vec<tasktrail_proto::QueuedAgent>,
 
@@ -811,7 +813,7 @@ impl App {
             }
             KeyCode::Char('/') => self.filtering = true,
             KeyCode::Char('f') => self.waiting_filter(),
-            KeyCode::Char('i') => self.open_fetch(),
+            KeyCode::Char('i') => return self.open_fetch(),
             KeyCode::Char('F') => return self.refresh(),
             KeyCode::Esc if !self.filter.is_empty() => {
                 self.filter = TextInput::default();
@@ -1666,8 +1668,9 @@ impl App {
             Some(Dialog::AlsoOpen { .. }) => return "↑↓ choose · Space tick · Enter open the branch there too · Esc cancel",
             Some(Dialog::Cleanup { blocked, .. }) if blocked.is_empty() => return "y clean up · any other key cancels",
             Some(Dialog::Cleanup { .. }) => return "fix what stops it first · any key closes",
+            Some(Dialog::Fetch(f)) if f.on_project => return "←→ the VivaOS project to search in (a code can be in more than one) · ↓ the search · Esc cancel",
             Some(Dialog::Fetch(f)) if f.in_list => return "↑↓ choose · Space tick · a tick all · Enter import the ticked (or the chosen) card · Esc cancel",
-            Some(Dialog::Fetch(_)) => return "type codes (TK-0084, ST-0050) or title words · Enter search · ↓ the results · Esc cancel",
+            Some(Dialog::Fetch(_)) => return "type codes (TK-0084, ST-0050) or title words · Enter search · ↑ project · ↓ the results · Esc cancel",
             Some(Dialog::StatusRule(_)) => return "↑↓ field · ←→ change · Space toggle · Enter save · d remove the rule · Esc cancel",
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
             Some(Dialog::LogWork(_)) => return "Tab time · note · Enter log it in VivaOS · Esc cancel",

@@ -15,7 +15,7 @@ pub use tasktrail_core::rules::{Rule, RuleKind, RulesFile, RulesRole};
 pub use tasktrail_core::settings::{Adapter, AgentLimits, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
 pub use tasktrail_resolver::claude::FixOutcome;
 pub use tasktrail_resolver::{MergeProgress, Session as ConflictSession};
-pub use tasktrail_vivaos::{Hit as CardHit, Rules as StatusRules, StatusRule, Workflow};
+pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as StatusRules, StatusRule, Workflow};
 /// A VivaOS code's shape, and a typed list of them, for the front ends (PLAN-29, 29.2, 29.3b).
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
@@ -210,16 +210,28 @@ pub enum ClientMsg {
     OpenAlso { project: ProjectId, card: CardId, repos: Vec<String> },
     /// Clean up a finished card: without `confirm` the daemon answers with a CleanupPlan.
     CleanUpCard { project: ProjectId, card: CardId, confirm: bool },
-    /// Search VivaOS by code or title: headers only (answered with SearchResults).
-    SearchCards { project: ProjectId, query: String },
-    /// VivaOS adapter (build step 9): a card from VivaOS on the Planning board.
-    FetchCard { project: ProjectId, code: String },
+    /// Search VivaOS by code or title: headers only (answered with SearchResults). In
+    /// `tracker_project` (a VivaOS project's name), else every project.
+    SearchCards {
+        project: ProjectId,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tracker_project: Option<String>,
+    },
+    /// VivaOS adapter (build step 9): a card from VivaOS onto To do: the one `item` names
+    /// (by its VivaOS id when known: a code can repeat across VivaOS projects).
+    FetchCard { project: ProjectId, item: TrackerRef },
     /// The headers of several VivaOS codes in one run (answered with LookupResults;
-    /// PLAN-29, 29.2).
-    LookupCards { project: ProjectId, codes: Vec<String> },
+    /// PLAN-29, 29.2), in `tracker_project`, else every project.
+    LookupCards {
+        project: ProjectId,
+        codes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tracker_project: Option<String>,
+    },
     /// Several VivaOS cards onto To do at once: each lands (CardChanged) or fails
     /// (FetchFailed) by itself (PLAN-29, 29.2).
-    FetchCards { project: ProjectId, codes: Vec<String> },
+    FetchCards { project: ProjectId, items: Vec<TrackerRef> },
     /// Where tasks are, across projects (`tasktrail -f`; PLAN-29, 29.3a). `projects` are
     /// project ids to search; empty: every project the daemon knows. Answered with Found.
     FindCards { ids: Vec<String>, projects: Vec<ProjectId> },

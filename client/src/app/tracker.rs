@@ -29,14 +29,39 @@ pub struct FetchForm {
     pub ticked: Vec<bool>,
     /// The codes being looked up, when the text was a list of codes.
     pub looking_up: Option<Vec<String>>,
+    /// The VivaOS projects to search in (vivasync's list); the choice is `project`, where
+    /// 0 is every project and `i` is `projects[i - 1]`. A code can repeat across projects.
+    pub projects: Vec<String>,
+    pub project: usize,
+    /// The keys go to the project row.
+    pub on_project: bool,
 }
 
 impl FetchForm {
     /// The key the Search button presses (Enter searches too while typing).
     pub const SEARCH: Key = Key { code: KeyCode::Enter, mods: Mods { ctrl: true, alt: false, shift: false } };
+    /// What the project row says for every project.
+    pub const ALL_PROJECTS: &'static str = "All projects";
 
     pub fn is_ticked(&self, i: usize) -> bool {
         self.ticked.get(i).copied().unwrap_or(false)
+    }
+
+    /// The VivaOS project searched in; `None`: every project.
+    pub fn tracker_project(&self) -> Option<String> {
+        self.project.checked_sub(1).and_then(|i| self.projects.get(i)).cloned()
+    }
+
+    /// The project row's text.
+    pub fn project_label(&self) -> String {
+        self.tracker_project().unwrap_or_else(|| Self::ALL_PROJECTS.to_string())
+    }
+
+    /// The projects arrived (or changed): the choice stays on the same name.
+    pub fn set_projects(&mut self, projects: Vec<String>, wanted: Option<&str>) {
+        let wanted = wanted.map(str::to_string).or_else(|| self.tracker_project());
+        self.projects = projects;
+        self.project = wanted.and_then(|w| self.projects.iter().position(|p| p.eq_ignore_ascii_case(&w))).map_or(0, |i| i + 1);
     }
 }
 
@@ -97,11 +122,36 @@ impl App {
         out
     }
 
-    /// `i` on the board: a card from VivaOS.
-    pub(super) fn open_fetch(&mut self) {
-        if self.vivaos_project() {
-            self.dialog = Some(Dialog::Fetch(Box::default()));
+    /// `i` on the board: a card from VivaOS, in the project chosen last time (else every
+    /// project). The VivaOS projects come with the status rules.
+    pub(super) fn open_fetch(&mut self) -> Vec<Effect> {
+        if !self.vivaos_project() {
+            return vec![];
         }
+        let mut f = FetchForm::default();
+        let projects = self.status_rules.as_ref().map(|r| r.projects.clone()).unwrap_or_default();
+        f.set_projects(projects, self.fetch_project.clone().as_deref());
+        self.dialog = Some(Dialog::Fetch(Box::new(f)));
+        self.ask_rules()
+    }
+
+    /// Searches (or looks up) the form's text in its project.
+    fn start_search(f: &mut FetchForm, project: String) -> Vec<Effect> {
+        let query = f.query.text().trim().to_string();
+        if query.is_empty() || f.searching.is_some() {
+            return vec![];
+        }
+        f.searching = Some(query.clone());
+        f.error = None;
+        f.in_list = false;
+        f.on_project = false;
+        let tracker_project = f.tracker_project();
+        // A list of codes is looked up, not searched (PLAN-29, 29.2).
+        if let Some(codes) = tasktrail_proto::tracker_codes(&query) {
+            f.looking_up = Some(codes.clone());
+            return vec![Effect::Send(ClientMsg::LookupCards { project, codes, tracker_project })];
+        }
+        vec![Effect::Send(ClientMsg::SearchCards { project, query, tracker_project })]
     }
 
     /// `v` on a destination board: its status rule.
@@ -156,6 +206,9 @@ impl App {
         let open = self.project_id();
         match msg {
             DaemonMsg::StatusRules { project, rules } if open.as_deref() == Some(project.as_str()) => {
+                if let Some(Dialog::Fetch(f)) = &mut self.dialog {
+                    f.set_projects(rules.projects.clone(), None);
+                }
                 self.status_rules = Some(rules);
                 self.fill_forms();
             }
@@ -184,7 +237,7 @@ impl App {
     /// The answer to a search or a lookup, in the open dialog.
     fn show_hits(&mut self, query: String, result: Result<Vec<CardHit>, String>, tick: bool) {
         let on_board: Vec<bool> = match &result {
-            Ok(hits) => hits.iter().map(|h| self.on_board(&h.code)).collect(),
+            Ok(hits) => hits.iter().map(|h| self.on_board(h)).collect(),
             Err(_) => vec![],
         };
         let Some(Dialog::Fetch(f)) = &mut self.dialog else { return };
@@ -208,17 +261,47 @@ impl App {
         }
     }
 
-    fn on_board(&self, code: &str) -> bool {
-        self.model().is_some_and(|m| m.cards.values().any(|c| c.tags().iter().any(|t| t == code)))
+    /// The card is on the board already: the same VivaOS card (its id, else its code in
+    /// its project), not another project's card with the same code.
+    pub fn on_board(&self, hit: &CardHit) -> bool {
+        self.board_card(hit).is_some()
+    }
+
+    fn board_card(&self, hit: &CardHit) -> Option<&tasktrail_proto::CardMeta> {
+        let id = Some(hit.id.as_str()).filter(|i| !i.is_empty());
+        self.model()?.cards.values().find(|c| c.is_tracker_item(&hit.code, &hit.project, id))
     }
 
     fn on_key_fetch(&mut self, key: Key, project: String) -> Vec<Effect> {
         let Some(Dialog::Fetch(f)) = self.dialog.as_ref() else { return vec![] };
         let found = f.hits.as_ref().map_or(0, |h| h.len());
-        let blocked: Vec<Option<&'static str>> = f.hits.iter().flatten().map(|h| row_blocked(h, self.on_board(&h.code))).collect();
+        let blocked: Vec<Option<&'static str>> = f.hits.iter().flatten().map(|h| row_blocked(h, self.on_board(h))).collect();
         let Some(Dialog::Fetch(f)) = self.dialog.as_mut() else { return vec![] };
+        // The project row: ←→ choose where to search; a search made runs again there.
+        if f.on_project {
+            let n = f.projects.len() + 1;
+            match key.code {
+                KeyCode::Left | KeyCode::Right => {
+                    f.project = if key.code == KeyCode::Left { (f.project + n - 1) % n } else { (f.project + 1) % n };
+                    self.fetch_project = f.tracker_project();
+                    f.hits = None;
+                    f.ticked.clear();
+                    f.error = None;
+                    if !f.searched.is_empty() && f.searched == f.query.text().trim() {
+                        let out = Self::start_search(f, project);
+                        f.on_project = true;
+                        return out;
+                    }
+                }
+                KeyCode::Down | KeyCode::Tab | KeyCode::Enter => f.on_project = false,
+                KeyCode::Esc => self.dialog = None,
+                _ => {}
+            }
+            return vec![];
+        }
         match key.code {
             KeyCode::Esc => self.dialog = None,
+            KeyCode::Up | KeyCode::BackTab if !f.in_list => f.on_project = true,
             // Space ticks a row, a ticks every row that can be imported (or none, when all are).
             KeyCode::Char(' ') if f.in_list => {
                 let i = f.selected;
@@ -244,7 +327,7 @@ impl App {
                 if picked.is_empty() {
                     let Some(hit) = hits.get(f.selected).cloned() else { return vec![] };
                     if let Some(why) = blocked.get(f.selected).copied().flatten() {
-                        let title = self.model().and_then(|m| m.cards.values().find(|c| c.tags().contains(&hit.code))).map(|c| format!(" ({})", c.title)).unwrap_or_default();
+                        let title = self.board_card(&hit).map(|c| format!(" ({}: {})", c.id, c.title)).unwrap_or_default();
                         self.message = Some(format!("{} is {why}{title}", hit.code));
                         return vec![];
                     }
@@ -255,27 +338,14 @@ impl App {
                 for h in &picked {
                     self.add_fetching(h.code.clone(), h.title.clone());
                 }
+                // Each by its VivaOS id and project: a code can repeat across projects.
                 if let [one] = &picked[..] {
-                    return vec![Effect::Send(ClientMsg::FetchCard { project, code: one.code.clone() })];
+                    return vec![Effect::Send(ClientMsg::FetchCard { project, item: one.item() })];
                 }
-                let codes = picked.into_iter().map(|h| h.code).collect();
-                return vec![Effect::Send(ClientMsg::FetchCards { project, codes })];
+                let items = picked.iter().map(CardHit::item).collect();
+                return vec![Effect::Send(ClientMsg::FetchCards { project, items })];
             }
-            KeyCode::Enter => {
-                let query = f.query.text().trim().to_string();
-                if query.is_empty() || f.searching.is_some() {
-                    return vec![];
-                }
-                f.searching = Some(query.clone());
-                f.error = None;
-                f.in_list = false;
-                // A list of codes is looked up, not searched (PLAN-29, 29.2).
-                if let Some(codes) = tasktrail_proto::tracker_codes(&query) {
-                    f.looking_up = Some(codes.clone());
-                    return vec![Effect::Send(ClientMsg::LookupCards { project, codes })];
-                }
-                return vec![Effect::Send(ClientMsg::SearchCards { project, query })];
-            }
+            KeyCode::Enter => return Self::start_search(f, project),
             KeyCode::Down | KeyCode::Tab if found > 0 => {
                 if f.in_list {
                     f.selected = (f.selected + 1).min(found - 1);
@@ -431,11 +501,53 @@ mod tests {
     }
 
     #[test]
+    fn the_import_searches_in_the_chosen_project() {
+        let (mut app, _) = vivaos_app();
+        let effects = app.on_key(Key::plain(KeyCode::Char('i')));
+        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::GetStatusRules { .. })]), "the projects come with the rules: {effects:?}");
+        let rules = StatusRules { projects: vec!["Financfy".into(), "Financfy Enterprise For Garments".into()], ..Default::default() };
+        app.on_daemon(DaemonMsg::StatusRules { project: "p".into(), rules });
+        let Some(Dialog::Fetch(f)) = &app.dialog else { panic!() };
+        assert_eq!(f.project_label(), FetchForm::ALL_PROJECTS);
+        // Up reaches the project row; Right picks the next project.
+        app.on_key(Key::plain(KeyCode::Up));
+        assert!(app.hints().contains("VivaOS project"), "{}", app.hints());
+        app.on_key(Key::plain(KeyCode::Right));
+        app.on_key(Key::plain(KeyCode::Right));
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_paste("stock".into());
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(
+            matches!(&effects[..], [Effect::Send(ClientMsg::SearchCards { query, tracker_project: Some(t), .. })] if query == "stock" && t == "Financfy Enterprise For Garments"),
+            "{effects:?}"
+        );
+        app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "stock".into(), result: Ok(vec![]) });
+        // Another project: the same search runs there at once.
+        app.on_key(Key::plain(KeyCode::Up));
+        let effects = app.on_key(Key::plain(KeyCode::Right));
+        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::SearchCards { tracker_project: None, .. })]), "back to every project: {effects:?}");
+        app.on_key(Key::plain(KeyCode::Left));
+        assert_eq!(app.fetch_project.as_deref(), Some("Financfy Enterprise For Garments"));
+        // Opened again, the dialog starts on the project chosen last.
+        app.on_key(Key::plain(KeyCode::Esc));
+        app.on_key(Key::plain(KeyCode::Esc));
+        app.on_key(Key::plain(KeyCode::Char('i')));
+        let Some(Dialog::Fetch(f)) = &app.dialog else { panic!("{:?}", app.dialog) };
+        assert_eq!(f.tracker_project().as_deref(), Some("Financfy Enterprise For Garments"));
+    }
+
+    #[test]
     fn a_list_of_codes_imports_several_cards() {
         // PLAN-29, 29.2.
         let (mut app, mut p) = vivaos_app();
-        let on = p.create_card_with_id("ST-0050", "Stock", 0, None).unwrap();
-        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: on });
+        // ST-0050 of Financfy is on the board; the same code in another project is not it.
+        let vivaos = |project: &str| tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "ST-0050".into(), project: project.into(), kind: Default::default(), id: None };
+        let on = p.import_card("Stock", 0, vivaos("Financfy")).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: on.clone() });
+        assert!(app.on_board(&CardHit { code: "ST-0050".into(), project: "Financfy".into(), ..Default::default() }));
+        assert!(!app.on_board(&CardHit { code: "ST-0050".into(), project: "Garments".into(), ..Default::default() }), "another project's ST-0050");
+        let other = p.import_card("Stock (garments)", 0, vivaos("Garments")).unwrap();
+        assert_eq!((on.id.as_str(), other.id.as_str(), other.code()), ("ST-0050", "ST-0050-2", "ST-0050"), "an id of its own, the code kept");
         app.on_key(Key::plain(KeyCode::Char('i')));
         app.on_paste("TK-0084, tk-0091,ST-0050 TK-0084 TK-0099".into());
         let effects = app.on_key(Key::plain(KeyCode::Enter));
@@ -444,7 +556,7 @@ mod tests {
         // A search answer doesn't take a lookup's place.
         app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "TK-0084, tk-0091,ST-0050 TK-0084 TK-0099".into(), result: Ok(vec![]) });
         assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.looking_up.is_some()));
-        let hit = |code: &str, title: &str, missing: bool| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing };
+        let hit = |code: &str, title: &str, missing: bool| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing, id: String::new() };
         let hits = vec![hit("TK-0084", "Fix GRN filter", false), hit("TK-0091", "Export", false), hit("ST-0050", "Stock", false), hit("TK-0099", "", true)];
         app.on_daemon(DaemonMsg::LookupResults { project: "p".into(), codes, result: Ok(hits) });
         let Some(Dialog::Fetch(f)) = &app.dialog else { panic!() };
@@ -466,7 +578,7 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Char('a')));
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(
-            matches!(&effects[..], [Effect::Send(ClientMsg::FetchCards { codes, .. })] if *codes == ["TK-0084", "TK-0091"]),
+            matches!(&effects[..], [Effect::Send(ClientMsg::FetchCards { items, .. })] if items.iter().map(|i| (i.code.as_str(), i.project.as_str())).collect::<Vec<_>>() == [("TK-0084", "Financfy"), ("TK-0091", "Financfy")]),
             "the ticked rows, in the list's order: {effects:?}"
         );
         assert!(app.dialog.is_none());
@@ -514,14 +626,14 @@ mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(&effects[..], [Effect::Send(ClientMsg::SearchCards { query, .. })] if query == "grn"), "{effects:?}");
         assert!(app.on_key(Key::plain(KeyCode::Enter)).is_empty(), "one search at a time");
-        let hit = |code: &str, title: &str| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing: false };
+        let hit = |code: &str, title: &str| CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing: false, id: String::new() };
         let hits = vec![hit("ST-0050", "GRN filter"), hit("ST-0051", "GRN export")];
         app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "old".into(), result: Ok(vec![]) });
         assert!(matches!(&app.dialog, Some(Dialog::Fetch(f)) if f.searching.is_some()), "an older search is ignored");
         app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "grn".into(), result: Ok(hits) });
         app.on_key(Key::plain(KeyCode::Down));
         let effects = app.on_key(Key::plain(KeyCode::Enter));
-        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::FetchCard { code, .. })] if code == "ST-0051"), "only the picked card loads in full: {effects:?}");
+        assert!(matches!(&effects[..], [Effect::Send(ClientMsg::FetchCard { item, .. })] if item.code == "ST-0051" && item.project == "Financfy"), "only the picked card loads in full: {effects:?}");
         assert!(app.dialog.is_none());
         // It shows as a loading tile on Planning until it arrives or fails.
         assert_eq!(app.columns()[0].pending.iter().map(|t| t.code.as_str()).collect::<Vec<_>>(), ["ST-0051"]);

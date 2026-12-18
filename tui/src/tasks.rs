@@ -74,6 +74,10 @@ pub enum TaskCmd {
         /// The VivaOS codes, comma separated (or several arguments).
         #[arg(required = true, value_delimiter = ',', num_args = 1..)]
         codes: Vec<String>,
+        /// The VivaOS project they are in: a code can be in more than one project (left
+        /// out, VivaOS's first match).
+        #[arg(long, value_name = "NAME")]
+        vivaos_project: Option<String>,
     },
     /// Where tasks are, across every project (the same as `tasktrail -f`, always as text):
     /// project, board, branch and merges. --project keeps the search to those projects
@@ -380,7 +384,7 @@ impl Session {
                 self.show(&d)
             }
             TaskCmd::Add { title, story, story_file, plan, id } => self.add(title, read_story(story, story_file)?, plan, id).await,
-            TaskCmd::Import { codes } => self.import(&codes).await,
+            TaskCmd::Import { codes, vivaos_project } => self.import(&codes, vivaos_project.as_deref()).await,
             TaskCmd::Find { .. } => unreachable!("find runs before a project is opened"),
             TaskCmd::Time { card } => {
                 let id = self.card_id(&card)?;
@@ -624,7 +628,8 @@ impl Session {
     }
 
     /// `task import`: the cards land (or fail) one by one; all are said at the end.
-    async fn import(&mut self, codes: &[String]) -> Result<()> {
+    async fn import(&mut self, codes: &[String], in_project: Option<&str>) -> Result<()> {
+        let in_project = in_project.map(str::trim).filter(|p| !p.is_empty()).unwrap_or_default().to_string();
         if self.view.meta.settings.adapter != tasktrail_proto::Adapter::Vivaos {
             bail!("this project doesn't use the VivaOS adapter (tasktrail config, or s → Settings → adapter)");
         }
@@ -636,20 +641,21 @@ impl Session {
         let mut done: Vec<(String, &'static str, String)> = Vec::new();
         let mut wanted = Vec::new();
         for code in codes {
-            match self.view.cards.iter().find(|c| c.tags().contains(&code)) {
+            match self.view.cards.iter().find(|c| c.is_tracker_item(&code, &in_project, None)) {
                 Some(c) => done.push((code, "already on the board", c.title.clone())),
                 None => wanted.push(code),
             }
         }
         if !wanted.is_empty() {
-            self.send(ClientMsg::FetchCards { project: self.project.clone(), codes: wanted.clone() });
+            let items = wanted.iter().map(|c| tasktrail_proto::TrackerRef { code: c.clone(), project: in_project.clone(), id: String::new() }).collect();
+            self.send(ClientMsg::FetchCards { project: self.project.clone(), items });
             let mut left = wanted.clone();
             let (mut landed, mut gone) = (Vec::new(), Vec::new());
             let secs = SLOW.max(120 * wanted.len().div_ceil(FETCH_RUN) as u64);
             self.wait(secs, "the import", |m| {
                 match m {
                     DaemonMsg::CardChanged { card, .. } => {
-                        if let Some(i) = left.iter().position(|c| card.tags().contains(c)) {
+                        if let Some(i) = left.iter().position(|c| card.is_tracker_item(c, &in_project, None)) {
                             landed.push((left.remove(i), card.title.clone()));
                         }
                     }
@@ -1274,7 +1280,7 @@ mod tests {
         // PLAN-29, 29.2 and 29.3b.
         let w = Wrap::try_parse_from(["task", "import", "TK-0084,TK-0091", "ST-0050", "--json"]).unwrap();
         match w.task.action {
-            TaskCmd::Import { codes } => assert_eq!(codes, ["TK-0084", "TK-0091", "ST-0050"]),
+            TaskCmd::Import { codes, .. } => assert_eq!(codes, ["TK-0084", "TK-0091", "ST-0050"]),
             _ => panic!("not import"),
         }
         assert!(w.task.json);

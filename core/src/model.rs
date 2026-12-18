@@ -608,6 +608,22 @@ pub struct Tracker {
     pub project: String,
     #[serde(default)]
     pub kind: TaskKind,
+    /// The tracker's own id for the item (VivaOS's numeric id): unique across its
+    /// projects, where the code is not (two projects can both have an ST-0050).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl Tracker {
+    /// The same tracker item: by the tracker's id when both have one, else by the code in
+    /// the same project (a project left out matches any).
+    pub fn is_item(&self, code: &str, project: &str, id: Option<&str>) -> bool {
+        if let (Some(mine), Some(theirs)) = (self.id.as_deref().filter(|s| !s.is_empty()), id.filter(|s| !s.trim().is_empty())) {
+            return mine == theirs.trim();
+        }
+        let same_project = self.project.trim().is_empty() || project.trim().is_empty() || self.project.trim().eq_ignore_ascii_case(project.trim());
+        self.code.eq_ignore_ascii_case(code.trim()) && same_project
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -628,6 +644,11 @@ impl TaskKind {
 }
 
 impl CardMeta {
+    /// The card is this tracker item (see `Tracker::is_item`).
+    pub fn is_tracker_item(&self, code: &str, project: &str, id: Option<&str>) -> bool {
+        self.tracker.as_ref().is_some_and(|t| t.is_item(code, project, id))
+    }
+
     /// The code to show and to tag new commits with: the tracker's, else the local id.
     pub fn code(&self) -> &str {
         self.tracker.as_ref().map(|t| t.code.as_str()).unwrap_or(&self.id)

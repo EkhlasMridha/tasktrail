@@ -335,7 +335,11 @@ impl App {
             Some(Dialog::MoveEvent(f)) => f.field = i.min(f.fields() - 1),
             Some(Dialog::MakeTask(f)) => f.field = i.min(1),
             Some(Dialog::LogWork(f)) => f.field = i.min(1),
-            Some(Dialog::Fetch(f)) => f.in_list = false,
+            Some(Dialog::Fetch(f)) => {
+                // 0 is the search text, 1 the project row.
+                f.in_list = false;
+                f.on_project = i == 1;
+            }
             Some(Dialog::Agent(f)) => match f.editor.as_mut() {
                 Some(e) => e.field = i.min(super::agents::EDIT_TEXT),
                 None => f.field = i.min(super::agents::PANEL_TEMPLATE),

@@ -1666,13 +1666,36 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
     const SHOWN: usize = 10;
     let found = f.hits.as_deref().unwrap_or_default();
     let list_h = if found.is_empty() { 1 } else { found.len().min(SHOWN) as u16 };
-    let rect = centered(area, area.width.saturating_sub(8).clamp(40, 90), 5 + list_h + 2);
+    let rect = centered(area, area.width.saturating_sub(8).clamp(40, 90), 7 + list_h + 2);
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let block = dialog_block("Find a VivaOS card");
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let [label, line, _, list, _] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(list_h), Constraint::Min(0)]).areas(inner);
+    let [project, _, label, line, _, list, _] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(list_h),
+        Constraint::Min(0),
+    ])
+    .areas(inner);
+
+    // Where to search: a code can be in more than one VivaOS project.
+    let choice = format!("‹ {} ›", f.project_label());
+    let at = " Project  ".chars().count() as u16;
+    let style = if f.on_project { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+    let note = if f.projects.is_empty() { "   (vivasync lists no projects)" } else { "" };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![Span::styled(" Project  ", Style::default().fg(DIM)), Span::styled(choice.clone(), style), Span::styled(note, Style::default().fg(DIM))])),
+        project,
+    );
+    let w = choice.chars().count() as u16;
+    hits.add(project, Target::Field { index: 1, step: 0 });
+    hits.add(Rect { x: project.x + at, width: 2, ..project }.intersection(project), Target::Field { index: 1, step: -1 });
+    hits.add(Rect { x: project.x + at + w.saturating_sub(2), width: 2, ..project }.intersection(project), Target::Field { index: 1, step: 1 });
     frame.render_widget(Paragraph::new(" Codes (like TK-0084, ST-0050) or words of the title").fg(DIM), label);
 
     // The text, and the Search button at its end.
@@ -1683,12 +1706,12 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
     let w = text.width.saturating_sub(2) as usize;
     let skip = f.query.cursor().saturating_sub(w);
     let shown: String = f.query.text().chars().skip(skip).collect();
-    let text_bg = if f.in_list { Color::Reset } else { SELECTED_BG };
+    let text_bg = if f.in_list || f.on_project { Color::Reset } else { SELECTED_BG };
     frame.render_widget(Paragraph::new(format!(" {shown}")).bg(text_bg), text);
     let btn_style = if f.searching.is_some() { Style::default().fg(DIM).bg(KEY_BG) } else { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) };
     frame.render_widget(Paragraph::new(button).style(btn_style), btn);
     hits.add(btn, Target::Key(FetchForm::SEARCH));
-    if !f.in_list {
+    if !f.in_list && !f.on_project {
         set_cursor(frame, text, 1 + (f.query.cursor() - skip) as u16, 0);
     }
 
@@ -1704,7 +1727,7 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
         frame.render_widget(Paragraph::new(format!(" Nothing matches \"{}\".", f.searched)).fg(DIM), list);
     } else {
         let first = f.selected.saturating_sub(SHOWN - 1).min(found.len().saturating_sub(SHOWN));
-        let on_board = |code: &str| app.model().is_some_and(|m| m.cards.values().any(|c| c.tags().iter().any(|t| t == code)));
+
         let width = list.width as usize;
         // `[x] TK-0084  Fix GRN filter    Financfy · To Do` (PLAN-29, 29.2).
         let lines: Vec<Line> = found
@@ -1715,7 +1738,7 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
             .map(|(i, h)| {
                 let picked = f.in_list && i == f.selected;
                 let base = if picked { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
-                let blocked = tasktrail_client::app::tracker::row_blocked(h, on_board(&h.code));
+                let blocked = tasktrail_client::app::tracker::row_blocked(h, app.on_board(h));
                 let tail = match blocked {
                     Some(why) => [h.project.as_str(), why].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
                     None => [h.project.as_str(), h.status.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · "),
@@ -3683,7 +3706,7 @@ mod tests {
         });
         p.meta.settings.adapter = Adapter::Vivaos;
         p.add_destination("dev", Stage::Dev).unwrap();
-        let t = Tracker { adapter: "vivaos".into(), code: "ST-0099".into(), project: "Financfy".into(), kind: TaskKind::Task };
+        let t = Tracker { adapter: "vivaos".into(), code: "ST-0099".into(), project: "Financfy".into(), kind: TaskKind::Task, id: None };
         p.create_card_with_id("NV-0A1B2C", "Login page", 0, Some(t)).unwrap();
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
@@ -3712,7 +3735,7 @@ mod tests {
         assert_eq!(hits.at(x + 2, y).map(|(_, t)| t), Some(Target::Key(tasktrail_client::app::tracker::FetchForm::SEARCH)), "{s}");
         app.on_key(Key::plain(KeyCode::Enter));
         assert!(screen(&app, 120, 30).contains("Searching…"));
-        let hit = |code: &str, title: &str| tasktrail_proto::CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing: false };
+        let hit = |code: &str, title: &str| tasktrail_proto::CardHit { code: code.into(), title: title.into(), project: "Financfy".into(), status: "To Do".into(), missing: false, id: String::new() };
         app.on_daemon(DaemonMsg::SearchResults { project: "p".into(), query: "login".into(), result: Ok(vec![hit("ST-0099", "Login page"), hit("ST-0100", "Login form")]) });
         let (s, hits) = drawn(&app, 120, 30);
         assert!(s.contains("on the board") && s.contains("Financfy · To Do"), "{s}");
