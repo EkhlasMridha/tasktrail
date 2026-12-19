@@ -526,3 +526,119 @@ mod tests {
         );
     }
 }
+
+/// Opens a folder in Explorer, Finder or the file manager (PLAN-32: `o` on a job).
+pub fn open_folder(path: &str) -> Result<()> {
+    if std::env::var_os("TASKTRAIL_NO_OPEN").is_some() {
+        return Ok(());
+    }
+    if !std::path::Path::new(path).exists() {
+        anyhow::bail!("it isn't there any more");
+    }
+    let program = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    // explorer.exe exits with 1 even when it worked.
+    tasktrail_core::proc::command(program).arg(path).spawn().with_context(|| format!("starting {program}"))?;
+    Ok(())
+}
+
+/// Runs `tasktrail <args>` in a new terminal window (PLAN-32: `w` on the Background jobs
+/// screen): Windows Terminal, else a new console; on Linux `$TERMINAL`, else the usual
+/// terminals; on macOS Terminal.
+pub fn new_window(args: &[String]) -> Result<()> {
+    let exe = tasktrail_core::paths::sibling_exe("tasktrail");
+    if cfg!(windows) {
+        let wt = std::process::Command::new("wt.exe").args(["-w", "new", "--"]).arg(&exe).args(args).spawn();
+        if wt.is_ok() {
+            return Ok(());
+        }
+        std::process::Command::new("cmd.exe").args(["/c", "start", "TaskTrail"]).arg(&exe).args(args).spawn().context("starting a console")?;
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        // Terminal runs a command line given as a script.
+        let line = std::iter::once(exe.display().to_string()).chain(args.iter().cloned()).map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ");
+        std::process::Command::new("osascript").args(["-e", &format!("tell application \"Terminal\" to do script \"{}\"", line.replace('"', "\\\""))]).spawn().context("starting Terminal")?;
+        return Ok(());
+    }
+    let mut tried = Vec::new();
+    let mut terminals: Vec<String> = std::env::var("TERMINAL").ok().filter(|t| !t.trim().is_empty()).into_iter().collect();
+    terminals.extend(["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"].map(String::from));
+    for t in terminals {
+        let mut c = std::process::Command::new(&t);
+        if t.ends_with("gnome-terminal") {
+            c.arg("--");
+        } else {
+            c.arg("-e");
+        }
+        c.arg(&exe).args(args);
+        match c.spawn() {
+            Ok(_) => return Ok(()),
+            Err(e) => tried.push(format!("{t}: {e}")),
+        }
+    }
+    anyhow::bail!("no terminal found ({})", tried.join("; "))
+}
+
+/// Asks the daemon for its background jobs.
+fn jobs_from_daemon(c: &mut Connected) -> impl std::future::Future<Output = Result<Vec<tasktrail_proto::Job>>> + '_ {
+    async move {
+        c.link.send(ClientMsg::GetJobs);
+        while let Some(msg) = c.inbox.recv().await {
+            match msg {
+                DaemonMsg::Jobs { jobs } => return Ok(jobs),
+                DaemonMsg::Error { message } => anyhow::bail!(message),
+                _ => {}
+            }
+        }
+        anyhow::bail!("the daemon closed the connection")
+    }
+}
+
+/// `tasktrail jobs --json`: the list once.
+pub fn jobs_json() -> Result<()> {
+    let jobs = crate::runtime()?.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut c = conn::connect(ClientKind::Tool, "jobs", true).await?;
+            jobs_from_daemon(&mut c).await
+        })
+        .await
+        .context("TaskTrail did not answer")?
+    })?;
+    println!("{}", serde_json::to_string_pretty(&jobs)?);
+    Ok(())
+}
+
+/// `tasktrail jobs retry|dismiss <id>` (an id's first characters are enough).
+pub fn job_action(id: &str, action: tasktrail_proto::JobAction) -> Result<()> {
+    crate::runtime()?.block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut c = conn::connect(ClientKind::Tool, "jobs", true).await?;
+            let jobs = jobs_from_daemon(&mut c).await?;
+            let found: Vec<_> = jobs.iter().filter(|j| j.id.starts_with(id)).collect();
+            let job = match found.as_slice() {
+                [j] => (*j).clone(),
+                [] => anyhow::bail!("no background job {id} (`tasktrail jobs --json` lists them)"),
+                _ => anyhow::bail!("{id} names more than one job: give more of its id"),
+            };
+            c.link.send(ClientMsg::JobAction { job: job.id.clone(), action });
+            // The new list confirms it.
+            while let Some(msg) = c.inbox.recv().await {
+                match msg {
+                    DaemonMsg::Jobs { .. } | DaemonMsg::Notice { .. } => break,
+                    DaemonMsg::Error { message } => anyhow::bail!(message),
+                    _ => {}
+                }
+            }
+            println!("{}: {}", job.what, if action == tasktrail_proto::JobAction::Retry { "retrying" } else { "dismissed" });
+            Ok(())
+        })
+        .await
+        .context("TaskTrail did not answer")?
+    })
+}

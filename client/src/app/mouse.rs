@@ -133,7 +133,8 @@ impl App {
                 if matches!(&self.dialog, Some(Dialog::Fetch(f)) if f.in_list) {
                     return self.press(if double { KeyCode::Enter } else { KeyCode::Char(' ') });
                 }
-                if double {
+                // A second click on a delete box only ticks it again; deleting is the button's.
+                if double && !matches!(self.dialog, Some(Dialog::Delete(_))) {
                     let activate = if matches!(self.dialog, Some(Dialog::AlsoOpen { .. })) { KeyCode::Char(' ') } else { KeyCode::Enter };
                     return self.press(activate);
                 }
@@ -290,6 +291,7 @@ impl App {
                     self.clamp_settings_row();
                 }
                 Screen::Sessions => self.selected = i.min(self.project_sessions().len().saturating_sub(1)),
+                Screen::Jobs => self.jobs_screen.selected = i.min(self.visible_jobs().len().saturating_sub(1)),
                 _ => {}
             },
         }

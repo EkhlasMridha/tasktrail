@@ -30,6 +30,15 @@ pub fn run(open: Option<SessionId>) -> Result<()> {
     run_app(App::new(cwd, open))
 }
 
+/// The Background jobs screen on its own (`tasktrail jobs`, PLAN-32 32.3.9), so it can sit
+/// in a terminal window of its own.
+pub fn run_jobs() -> Result<()> {
+    let mut app = App::default();
+    app.screen = tasktrail_client::app::Screen::Jobs;
+    app.jobs_screen.standalone = true;
+    run_app(app)
+}
+
 /// The board of the project at `path`, opened on a card (PLAN-29, 29.3a).
 pub fn run_on_card(path: String, card: String) -> Result<()> {
     run_app(App::on_card(path, card))
@@ -189,6 +198,15 @@ fn apply(link: &Link, app: &mut App, effects: Vec<Effect>) -> bool {
                 }
             }
             Effect::Quit => return true,
+            Effect::OpenFolder(path) => {
+                if let Err(e) = crate::tools::open_folder(&path) {
+                    app.message = Some(format!("Couldn't open {path}: {e}"));
+                }
+            }
+            Effect::NewWindow(args) => match crate::tools::new_window(&args) {
+                Ok(()) => app.message = Some(format!("Opened `tasktrail {}` in a new window.", args.join(" "))),
+                Err(e) => app.message = Some(format!("No terminal window could be opened ({e}): run `tasktrail {}` yourself.", args.join(" "))),
+            },
         }
     }
     false

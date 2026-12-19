@@ -24,6 +24,7 @@ pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
 pub mod delete_dialog;
+pub mod jobs_screen;
 mod history;
 mod projects;
 mod mouse;
@@ -46,6 +47,10 @@ pub enum Effect {
     /// Put this text on the clipboard (29.4): the front end writes OSC 52 and the
     /// system clipboard.
     Copy(String),
+    /// Open a folder in Explorer, Finder or the file manager (PLAN-32 32.3.9).
+    OpenFolder(String),
+    /// Run `tasktrail <args>` in a new terminal window (`w` on the Background jobs screen).
+    NewWindow(Vec<String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +65,8 @@ pub enum Screen {
     Settings,
     /// The built-in conflict resolver for a card's open merge.
     Resolver,
+    /// Background jobs (PLAN-32 32.3.9): `t`, or `tasktrail jobs` on its own.
+    Jobs,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -284,6 +291,8 @@ pub struct App {
     pub limits: Vec<tasktrail_proto::UsageLimit>,
     /// Every background job, as the daemon lists them (PLAN-32 32.3.8).
     pub jobs: Vec<tasktrail_proto::Job>,
+    /// The Background jobs screen's state.
+    pub jobs_screen: jobs_screen::JobsScreen,
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
     /// Quick start (`W`) waiting for the branches, with no dialog shown.
@@ -652,7 +661,8 @@ impl App {
                     }
                 }
             }
-            DaemonMsg::Backups { .. } | DaemonMsg::OpenJobs => {}
+            DaemonMsg::Backups { .. } => {}
+            DaemonMsg::OpenJobs => effects.extend(self.open_jobs()),
             DaemonMsg::Limits { list } => {
                 // A limit that is over: going back is offered on the same key (decision 19).
                 let over: Vec<tasktrail_proto::Provider> = self.limits.iter().map(|l| l.provider).filter(|p| !list.iter().any(|l| l.provider == *p)).collect();
@@ -767,6 +777,7 @@ impl App {
             Screen::Settings => self.on_key_settings(key),
             Screen::Card => self.on_key_card(key),
             Screen::Resolver => self.on_key_resolver(key),
+            Screen::Jobs => self.on_key_jobs(key),
             Screen::Board => match &self.project {
                 ProjectStatus::Open(_) => self.on_key_board(key),
                 _ => self.on_key_no_project(key),
@@ -782,6 +793,7 @@ impl App {
                 vec![]
             }
             KeyCode::Char('s') => self.open_settings(),
+            KeyCode::Char('y') => self.open_jobs(),
             KeyCode::Char('i') => match (&self.project, &self.path) {
                 (ProjectStatus::Missing { repo_root: Some(_), .. }, Some(_)) => {
                     vec![Effect::Send(ClientMsg::InitProject { path: self.path.clone().unwrap_or_default() })]
@@ -814,6 +826,8 @@ impl App {
             KeyCode::Char('q') => return vec![Effect::Quit],
             KeyCode::Char('?') => self.dialog = Some(Dialog::Help { scroll: 0 }),
             KeyCode::Char('a') => self.screen = Screen::Sessions,
+            // Background jobs (PLAN-32 32.3.9): `t` was already the card's target.
+            KeyCode::Char('y') => return self.open_jobs(),
             KeyCode::Char('s') => return self.open_settings(),
 
             // Move the card with Shift+arrows (or H J K L).
@@ -1352,6 +1366,8 @@ impl App {
                         }
                     }
                     KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => self.dialog = None,
+                    // The plain yes/no (nothing but the card): any other key cancels.
+                    _ if d.only_the_card() => self.dialog = None,
                     _ => {}
                 }
             }
@@ -1701,7 +1717,7 @@ impl App {
                 }
             }
             Some(Dialog::RenameProject { .. }) => return "type the new name · Enter save · Esc cancel",
-            Some(Dialog::Delete(d)) if d.only_the_card() => return "Enter delete · Esc cancel",
+            Some(Dialog::Delete(d)) if d.only_the_card() => return "y or Enter delete · any other key cancels",
             Some(Dialog::Delete(d)) if d.rows().len() == 1 => return "Space or 1 tick · Enter delete · Esc cancel",
             Some(Dialog::Delete(d)) if d.rows().len() == 2 => return "Space or 1-2 tick · Enter delete · Esc cancel",
             Some(Dialog::Delete(_)) => return "Space or 1-3 tick · Enter delete · Esc cancel",
@@ -1773,6 +1789,8 @@ impl App {
         match self.screen {
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
+            Screen::Jobs if self.jobs_screen.filtering => "type to filter · Enter keep it · Esc clear",
+            Screen::Jobs => "↑↓ move · Enter steps · / filter · Esc back",
             Screen::Card if self.select.is_some_and(|s| s.keys) => "arrows move · Shift+arrows or v select · w b words · 0 $ line · y copy · Y Markdown · Ctrl+A story · Esc stop",
             Screen::Card if self.select.is_some() => "y Enter or right-click copy · Shift+arrows grow · Esc clear",
             Screen::Card => "c agent · p prompt · e edit · m move · s select · z size · b buffer · v editor · ? all keys · Esc back",
@@ -1816,6 +1834,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("↑ ↓ / k j", "previous / next card (g / G: first / last)"),
         ("/", "filter cards by title or id, in:<branch> / -in:<branch> by branch; Esc clears"),
         ("a", "every running agent in this project"),
+        ("y", "background jobs: deletes and cleanups, their progress and failures (tasktrail jobs opens them in a window of their own)"),
         ("P", "switch to another project (agents keep running)"),
         ("Esc", "close a dialog, or go back one screen"),
     ]),
@@ -1826,7 +1845,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Shift+↑ ↓ / K J", "move the card up / down in its column"),
         ("t", "the branch the task is heading to (shown as → branch; m starts there once it is ready to merge)"),
         ("Ctrl+P", "plan the next few tasks from To do at once (it asks how many; each gets its own Planner)"),
-        ("d", "delete the card"),
+        ("d", "delete the card, with its folder, branch and session history"),
         ("D", "clean up a finished task: worktrees, local branches, port block"),
         ("Y", "copy the task onto Planning to do it again on another branch; its agents can read how the first one was done"),
     ]),

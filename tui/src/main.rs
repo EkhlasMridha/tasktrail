@@ -161,6 +161,15 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long, global = true)]
         json: bool,
     },
+    /// Background jobs (PLAN-32): deletes and cleanups the daemon runs, their progress and
+    /// failures. Alone it opens the Background jobs screen, for a window of its own.
+    Jobs {
+        #[command(subcommand)]
+        action: Option<JobsCmd>,
+        /// Print the list once, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Where your agents' instruction files are (planner.md, worker.md, ...) and which
     /// ones are in use. Settings → Agent rules → i opens one in your editor.
     Agents,
@@ -209,6 +218,14 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long, default_value_t = 3000)]
         lines: u32,
     },
+}
+
+#[derive(Subcommand)]
+enum JobsCmd {
+    /// Run a failed job's failed step again, and the rest.
+    Retry { id: String },
+    /// Take a finished or failed job off the list.
+    Dismiss { id: String },
 }
 
 #[derive(Subcommand)]
@@ -457,6 +474,7 @@ fn main() {
         Some(Command::Open { link }) => match (tasktrail_client::app::parse_link(&link), tasktrail_client::app::parse_card_link(&link)) {
             (Some(session), _) => tui::run(Some(session)),
             (None, Some((project, card))) => find::open_card_link(project, card),
+            (None, None) if link.trim_end_matches('/') == "tasktrail://jobs" => tui::run_jobs(),
             (None, None) => Err(anyhow::anyhow!("not a TaskTrail link: {link}")),
         },
         Some(Command::Rules { action: RulesAction::Path }) => tools::rules_path(),
@@ -466,6 +484,10 @@ fn main() {
         Some(Command::Team { card, project }) => tools::team(card, project),
         Some(Command::Context { card, role, session, project, kept: false }) => tools::context(card, role, session, project),
         Some(Command::Context { card, role, session, project, kept: true }) => tools::context_kept(card, role, session, project),
+        Some(Command::Jobs { action: None, json: false }) => tui::run_jobs(),
+        Some(Command::Jobs { action: None, json: true }) => tools::jobs_json(),
+        Some(Command::Jobs { action: Some(JobsCmd::Retry { id }), .. }) => tools::job_action(&id, tasktrail_proto::JobAction::Retry),
+        Some(Command::Jobs { action: Some(JobsCmd::Dismiss { id }), .. }) => tools::job_action(&id, tasktrail_proto::JobAction::Dismiss),
         Some(Command::Deleted { action, project, json }) => match action {
             DeletedCmd::List => deleted::run(tasktrail_proto::DeletedAction::List, None, None, project, json),
             DeletedCmd::Restore { card, as_name } => deleted::run(tasktrail_proto::DeletedAction::Restore, Some(card), as_name, project, json),

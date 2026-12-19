@@ -65,6 +65,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> Hits {
             Screen::Settings => draw_settings(frame, app, main, &mut hits),
             Screen::Card => draw_card(frame, app, main, &mut hits),
             Screen::Resolver => crate::resolve_ui::draw_resolver(frame, app, main, &mut hits),
+            Screen::Jobs => draw_jobs(frame, app, main, &mut hits),
             Screen::Board => match &app.project {
                 ProjectStatus::Open(_) => draw_board(frame, app, main, &mut hits),
                 ProjectStatus::Loading => {
@@ -134,6 +135,13 @@ fn header(app: &App, area: Rect, hits: &mut Hits) -> Line<'static> {
             }
         }
     }
+    // Background jobs (PLAN-32 32.3.9): running, or failed until retried or dismissed.
+    let jobs_at = right.len();
+    let jobs = app.jobs_status().filter(|_| app.screen != Screen::Jobs);
+    if let Some((text, failed)) = &jobs {
+        let style = if *failed { Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(ACCENT) };
+        right.push(Span::styled(format!("{text}  "), style));
+    }
     if let Some(m) = app.model() {
         let n = m.cards.len();
         right.push(Span::styled(format!("{n} task{}  ", if n == 1 { "" } else { "s" }), Style::default().fg(DIM)));
@@ -148,6 +156,11 @@ fn header(app: &App, area: Rect, hits: &mut Hits) -> Line<'static> {
         let x = area.x + used(&left) as u16;
         hits.add(Rect { x, width: right[0].width() as u16, ..area }, Target::Sessions);
     }
+    if jobs.is_some() {
+        // A click on the job text opens the Background jobs screen.
+        let x = area.x + (used(&left) + used(&right[..jobs_at])) as u16;
+        hits.add(Rect { x, width: right[jobs_at].width() as u16, ..area }, Target::Key(tasktrail_client::keys::Key::plain(tasktrail_client::keys::KeyCode::Char('y'))));
+    }
     left.extend(right);
     Line::from(left)
 }
@@ -161,6 +174,16 @@ fn footer(app: &App, width: u16) -> Line<'static> {
         ]);
     }
     let mut spans = vec![Span::raw(" ")];
+    // The Background jobs screen: only the keys that work on the selected job.
+    if app.screen == Screen::Jobs && !app.jobs_screen.filtering && app.dialog.is_none() {
+        for k in app.job_keys() {
+            let (key, label) = k.chip();
+            spans.push(key_chip(key));
+            spans.push(Span::styled(format!(" {label}  "), Style::default().fg(Color::Indexed(250))));
+        }
+        spans.extend(hint_spans(app.hints().split(" · ").last().unwrap_or("Esc back")));
+        return Line::from(spans);
+    }
     if app.filtering {
         spans.push(Span::styled("Filter: ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
         spans.push(Span::raw(format!("{}▏  ", app.filter.text())));
@@ -215,6 +238,7 @@ fn title(app: &App) -> String {
     let with = |rest: String| if project.is_empty() { rest } else { format!("{project} ▸ {rest}") };
     match app.screen {
         Screen::Sessions => with("agent sessions".into()),
+        Screen::Jobs => "Background jobs".into(),
         Screen::Settings => with("settings".into()),
         Screen::Resolver => match app.resolver.as_deref() {
             Some(v) => with(format!("{} ▸ resolving the merge into {}", v.card, v.branch)),
@@ -1092,6 +1116,8 @@ pub(crate) fn dialog_block(title: &str) -> Block<'_> {
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: &mut Hits) {
     match dialog {
         Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits, &app.help_max, &app.help_groups),
+        // With nothing but the card it is a plain yes/no, as before.
+        Dialog::Delete(d) if d.only_the_card() => confirm(frame, area, "Delete task", &format!("Delete {} \"{}\"? Its story and history go too.", d.card, d.title), hits),
         Dialog::Delete(d) => draw_delete(frame, d, area, hits),
         Dialog::Sessions { card, index } => {
             let list = app.card_sessions(card);
@@ -2638,6 +2664,109 @@ pub(crate) fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
 
 // --- agent sessions --------------------------------------------------------------------
 
+/// The Background jobs screen (PLAN-32 32.3.9): failed jobs first, then running, then
+/// finished; failed and running ones show their steps, the running step a progress bar.
+fn draw_jobs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
+    use tasktrail_client::app::jobs_screen::step_mark;
+    use tasktrail_proto::{JobState, StepState};
+    let jobs = app.visible_jobs();
+    let running = app.jobs.iter().filter(|j| matches!(j.state, JobState::Running | JobState::Waiting)).count();
+    let failed = app.jobs.iter().filter(|j| j.state == JobState::Failed).count();
+    let mut head = format!(" Background jobs · {running} running");
+    if failed > 0 {
+        head.push_str(&format!(" · {failed} failed"));
+    }
+    if !app.jobs_screen.filter.is_empty() || app.jobs_screen.filtering {
+        head.push_str(&format!(" · filter: {}{}", app.jobs_screen.filter, if app.jobs_screen.filtering { "▏" } else { "" }));
+    }
+    let mut lines = vec![Line::styled(head, Style::default().add_modifier(Modifier::BOLD)), Line::styled("─".repeat(area.width as usize), Style::default().fg(FAINT))];
+    if jobs.is_empty() {
+        lines.push(Line::styled(" Nothing runs in the background now. A card you delete goes at once; what it made is removed here.", Style::default().fg(DIM)));
+    }
+    let width = area.width as usize;
+    let mut row_of = Vec::new();
+    let with_project = app.jobs.iter().map(|j| j.project_name.as_str()).collect::<std::collections::HashSet<_>>().len() > 1 || true;
+    let name_w = app.jobs.iter().map(|j| j.project_name.chars().count()).max().unwrap_or(0).min(14);
+    for (i, j) in jobs.iter().enumerate() {
+        row_of.push(lines.len());
+        let selected = i == app.jobs_screen.selected;
+        let (mark, color) = match j.state {
+            JobState::Failed => ("✗", Color::Yellow),
+            JobState::Running | JobState::Waiting => ("⟳", ACCENT),
+            JobState::Done => ("✓", Color::Green),
+        };
+        let when = |t: u64| tasktrail_core::proc::utc(t).get(11..16).unwrap_or_default().to_string();
+        let right = match j.state {
+            JobState::Failed => format!("failed {}", when(j.finished.unwrap_or(j.created))),
+            JobState::Running | JobState::Waiting => format!("{}% · {}", j.percent(), tasktrail_proto::duration_text(tasktrail_core::model::now().saturating_sub(j.created)).replace('m', "m")),
+            JobState::Done => {
+                let s = j.summary();
+                if s.is_empty() { format!("done {}", when(j.finished.unwrap_or(j.created))) } else { format!("done {} · {s}", when(j.finished.unwrap_or(j.created))) }
+            }
+        };
+        let project = if with_project { format!("{:<w$}  ", clip(&j.project_name, name_w), w = name_w) } else { String::new() };
+        let left = format!("{}{mark} {project}{}", if selected { "▌" } else { " " }, clip(&j.what, width.saturating_sub(right.chars().count() + name_w + 8).max(10)));
+        let gap = width.saturating_sub(left.chars().count() + right.chars().count() + 1);
+        let style = if selected { Style::default().bg(SELECTED_BG) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(left, style.fg(color).add_modifier(Modifier::BOLD)),
+            Span::styled(" ".repeat(gap), style),
+            Span::styled(right, style.fg(if j.state == JobState::Failed { Color::Yellow } else { DIM })),
+        ]));
+        if !app.jobs_screen.is_open(j) {
+            continue;
+        }
+        for st in j.steps.iter().filter(|s| !s.hidden || matches!(s.state, StepState::Failed { .. })) {
+            let m = step_mark(&st.state);
+            let text = match &st.state {
+                StepState::Failed { error, holder, next } => {
+                    let why = holder.clone().unwrap_or_else(|| error.clone());
+                    format!("     {m} {}: {why}. {next}.", st.label)
+                }
+                StepState::Skipped { reason } => format!("     {m} {}: {reason}", st.label),
+                StepState::Running if st.total > 0 => {
+                    let bar_w = 16usize;
+                    let filled = ((st.done as f64 / st.total.max(1) as f64) * bar_w as f64).round() as usize;
+                    format!("     {m} {:<34} {}{}  {} of {} files", st.label, "█".repeat(filled.min(bar_w)), "░".repeat(bar_w - filled.min(bar_w)), group(st.done), group(st.total))
+                }
+                _ => format!("     {m} {}", st.label),
+            };
+            let color = match st.state {
+                StepState::Failed { .. } => Color::Yellow,
+                StepState::Done => Color::Indexed(250),
+                StepState::Running => ACCENT,
+                _ => DIM,
+            };
+            lines.push(Line::styled(clip(&text, width.saturating_sub(1)), Style::default().fg(color)));
+            for n in &st.notes {
+                lines.push(Line::styled(clip(&format!("         {n}"), width.saturating_sub(1)), Style::default().fg(DIM)));
+            }
+        }
+    }
+    let height = area.height as usize;
+    let sel_line = row_of.get(app.jobs_screen.selected).copied().unwrap_or(0);
+    let scroll = sel_line.saturating_sub(height.saturating_sub(3));
+    for (i, l) in row_of.iter().enumerate() {
+        if *l >= scroll && *l - scroll < height {
+            hits.add(Rect { x: area.x, y: area.y + (*l - scroll) as u16, width: area.width, height: 1 }, Target::Row(i));
+        }
+    }
+    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), area);
+}
+
+/// 48210 → "48,210".
+fn group(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let sessions = app.project_sessions();
     let [head, area] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(area);
@@ -2866,6 +2995,63 @@ mod tests {
         let (x, y) = find(&s, " yes");
         assert_eq!(hits.at(x - 2, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('y')))), "{s}");
         assert_eq!(hits.at(1, 3).map(|(_, t)| t), Some(Target::Outside));
+    }
+
+    #[test]
+    fn the_delete_dialog_and_the_background_jobs_screen() {
+        use tasktrail_client::mouse::Mouse;
+        use tasktrail_proto::{DeletePreview, Job, JobKind, JobState, JobStep, PartPreview, StepState, Workspace, WorkspaceOrigin};
+        let mut p = project_without_todo(ProjectMeta { id: "p".into(), name: "shop".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let c = p.create_card("Fix the login redirect", 0).unwrap();
+        let ws = Workspace { branch: "feature/login".into(), worktree: "D:/work/shop.feature-login".into(), origin: WorkspaceOrigin::Existing, fork_point: None, env: None, port: None, domain: None, host: None, host_unlisted: false, provider: Default::default(), installed: false, in_primary: false, created: true, missing: false, deps: None };
+        p.set_workspace(&c.id, Some(ws), 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() } });
+        app.on_mouse(Mouse::click(Target::Card { col: 0, row: 0 }));
+        let fx = app.on_key(Key::plain(KeyCode::Char('d')));
+        assert!(fx.iter().any(|e| matches!(e, tasktrail_client::app::Effect::Send(tasktrail_proto::ClientMsg::DeletePreview { .. }))), "{fx:?}");
+        let s = screen(&app, 100, 20);
+        assert!(s.contains("checking…") && s.contains("Delete the card, its folder and its branch"), "{s}");
+        let branch = PartPreview { present: true, can: true, warning: Some("3 commits are only here (not in develop, not on origin)".into()), loses: Some("3 commits that are only here".into()), what: "feature/login".into(), needs_folder: true, ..Default::default() };
+        let worktree = PartPreview { present: true, can: true, what: "D:/work/shop.feature-login".into(), size: Some(1_288_490_189), ..Default::default() };
+        app.on_daemon(DaemonMsg::DeletePreview { project: "p".into(), card: c.id.clone(), preview: DeletePreview { worktree, branch, sessions: PartPreview::default(), lines: vec!["The Worker stop first.".into()], sized: true } });
+        let s = screen(&app, 100, 20);
+        assert!(s.contains("[x] 1 Worktree folder") && s.contains("1.2 GB") && s.contains("[ ] 2 Branch"), "{s}");
+        assert!(s.contains("3 commits are only here") && s.contains("Delete the card and its folder"), "{s}");
+        // Clicking the branch's row ticks it: the button names the loss.
+        let (s, hits) = drawn(&app, 100, 20);
+        let (x, y) = find(&s, "2 Branch");
+        let row = hits.at(x, y).map(|(_, t)| t);
+        app.on_mouse(Mouse::click(row.unwrap()));
+        let s = screen(&app, 100, 20);
+        assert!(s.contains("Delete, including 3 commits that are only here"), "{s}");
+        let fx = app.on_key(Key::plain(KeyCode::Enter));
+        let sent = fx.iter().find_map(|e| match e { tasktrail_client::app::Effect::Send(tasktrail_proto::ClientMsg::DeleteCard { parts, .. }) => Some(*parts), _ => None }).unwrap();
+        assert!(sent.worktree && sent.branch && sent.force_branch && !sent.sessions, "{sent:?}");
+
+        // The job in the background: the status bar, then the screen on y.
+        let mut job = Job { id: "j1".into(), kind: JobKind::DeleteCard, project: "p".into(), project_name: "shop".into(), card: c.id.clone(), title: c.title.clone(), what: format!("Delete {} \"{}\"", c.id, c.title), created: tasktrail_core::model::now(), finished: None, state: JobState::Running, steps: vec![JobStep::new("Stop the Worker"), JobStep::new("Remove the worktree folder")], kept: vec![], freed: 0, restorable: false };
+        job.steps[0].state = StepState::Done;
+        job.steps[1].state = StepState::Running;
+        job.steps[1].total = 48_210;
+        job.steps[1].done = 19_840;
+        app.on_daemon(DaemonMsg::Jobs { jobs: vec![job.clone()] });
+        let (s, hits) = drawn(&app, 100, 20);
+        let (x, y) = find(&s, "deleting");
+        assert_eq!(hits.at(x, y).map(|(_, t)| t), Some(Target::Key(Key::plain(KeyCode::Char('y')))), "{s}");
+        app.on_key(Key::plain(KeyCode::Char('y')));
+        let s = screen(&app, 100, 20);
+        assert!(s.contains("Background jobs · 1 running") && s.contains("19,840 of 48,210 files") && s.contains("✓ Stop the Worker"), "{s}");
+        job.state = JobState::Failed;
+        job.steps[1].state = StepState::Failed { error: "couldn't remove".into(), holder: Some("in use by Code.exe (pid 4312)".into()), next: "Close it, then retry".into() };
+        job.steps[1].folder = Some("D:/work/shop.feature-login".into());
+        app.on_daemon(DaemonMsg::Jobs { jobs: vec![job] });
+        let s = screen(&app, 100, 20);
+        assert!(s.contains("in use by Code.exe (pid 4312). Close it, then retry."), "{s}");
+        assert!(s.contains("retry") && s.contains("skip this step") && s.contains("open the folder"), "{s}");
+        app.on_key(Key::plain(KeyCode::Esc));
+        let s = screen(&app, 100, 20);
+        assert!(s.contains("delete failed · y"), "{s}");
     }
 
     #[test]

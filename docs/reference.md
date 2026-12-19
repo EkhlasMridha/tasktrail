@@ -472,6 +472,13 @@ Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script
 
 **Background jobs.** The card leaves the board at once; the slow part runs as a background job that survives a daemon restart and can be retried step by step. A worktree folder is moved aside (`<folder>.deleting-<job>`) before it is removed, so git and a new card can use the name at once, and a half-removed folder is never left where git expects a worktree. A folder something still holds (on Windows: an open file, a terminal's current folder) is retried for 30 seconds, then the job fails with the program that holds it, where it can be found (*in use by Code.exe (pid 4312)*). A **`w`** on a new card that would reuse a folder or branch name still being removed waits for the job.
 
+**The Background jobs window.** **`y`** on the board opens it (**`y`** or **Esc** goes back); `tasktrail jobs` opens the same screen on its own, so it can sit in a terminal window or tab of its own, and **`w`** there opens it in a new window. Clicking the job text in the top bar opens it too. While a job runs the top bar says so (*⟳ deleting TT-12 · y*); a failed one stays there in the warning colour until you retry or dismiss it, and raises a notification when *problems* notifications are on. A finished job leaves only a board notice (*TT-12 deleted (1.2 GB freed)*, or what was kept).
+
+- **Rows:** failed jobs first, then running, then finished, newest first in each. Failed and running jobs show their steps, one line for each box you ticked, with a progress bar on the folder being removed; a finished job is one line that ends with what was freed and anything that was kept. **Enter** opens or closes a job's steps and notes (such as the command that deletes `origin/<branch>`).
+- **Keys:** the footer shows only the keys that work on the selected job: **`r`** retry from the failed step, **`s`** skip it (what it would have removed stays), **`o`** open the folder in question, **`u`** restore the deleted branch, **`d`** dismiss the job, **`D`** dismiss every finished job, **`w`** new window. **↑↓** move, **`/`** filters. There is no cancel: a delete stopped halfway would leave a half-removed folder.
+- **Every project's jobs** show, each with its project's name.
+- `tasktrail jobs --json` prints the list once; `tasktrail jobs retry <id>` and `tasktrail jobs dismiss <id>` act from scripts.
+
 ### Shared worktrees
 
 Several cards can work on one branch in one worktree, for example a feature split into smaller tasks.
@@ -563,6 +570,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `Enter` | Open the card |
 | `/` | Filter by title or id. `in:<branch>` / `-in:<branch>` filter by branch. `Esc` clears. |
 | `a` | Agent sessions of the open project |
+| `y` | Background jobs: deletes and cleanups, their progress and failures (see [Deleting a card](#deleting-a-card)) |
 | `P` | Projects: switch this window to another project |
 | `s` | Settings: this project, all projects, linked groups, agent rules |
 | `?` | Help |
@@ -683,6 +691,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail rules test [--role planner\|worker\|reviewer] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
 | `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, its allowed moves, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
 | `tasktrail context [<card>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | The card's session context files in order: what each session was asked, said and changed, without its tool calls. In an agent's session, its own card is the default. `--kept`: a deleted card's kept session history. |
+| `tasktrail jobs [--json]` / `jobs retry <id>` / `jobs dismiss <id>` | The Background jobs screen on its own (for a window of its own); `--json` prints the list once; retry a failed job, or take one off the list. |
 | `tasktrail deleted list` / `restore <card> [--as <branch>]` / `forget <card>` | Backups of work a delete removed: a branch with commits only here and uncommitted changes, kept `delete.backup_days` days. `restore` makes the branch again (kept changes become a stash entry). |
 | `tasktrail agent done` | In an agent's session: the work is finished, move the card on when the turn ends (if the rules allow it). |
 | `tasktrail agent approve` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (needs a written `review.md`). |

@@ -444,7 +444,7 @@ impl Daemon {
         };
         let text = format!("{}'s delete failed: {why}", job.card);
         info!(job = job.id, "{text}");
-        self.notify(&job.project, &[DaemonMsg::Notice { text: format!("{text} (t: Background jobs)") }]);
+        self.notify(&job.project, &[DaemonMsg::Notice { text: format!("{text} (y: Background jobs)") }]);
         if self.store.global_settings().notifications.problems {
             let events = self.events.clone();
             crate::notify::show(&format!("{}'s delete failed", job.card), &why, move || {
