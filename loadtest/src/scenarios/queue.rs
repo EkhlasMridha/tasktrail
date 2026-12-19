@@ -322,6 +322,14 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
             stuck = true;
             break;
         }
+        // Without failures on purpose too: nothing running, nothing waiting, nothing moved
+        // for 5 minutes means the rest waits for the user. Stop and say which.
+        if queued == 0 && running == 0 && last_change.0.elapsed() > Duration::from_secs(300) {
+            stuck = true;
+            let waiting: Vec<String> = cards.iter().filter(|c| log.cards.get(*c).is_some_and(|l| l.home != tasktrail_core::model::READY)).map(|c| format!("{c} ({})", log.cards.get(c).and_then(|l| l.waits.clone()).unwrap_or_else(|| "no note".into()))).collect();
+            s.notes.push(format!("Stopped early: nothing ran or waited for 5 minutes, and these tasks wait for the user: {}", waiting.join("; ")));
+            break;
+        }
         if Instant::now() > deadline {
             timed_out = true;
             break;

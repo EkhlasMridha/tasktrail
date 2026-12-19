@@ -1,0 +1,326 @@
+{
+  "scenario": "s1",
+  "title": "The board at 10000 cards",
+  "cards": 10000,
+  "commit": "3ac0f7c",
+  "machine": {
+    "os": "linux",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cores": 4,
+    "ram_gb": 15.709999084472656,
+    "kernel": "6.18.44-fc-v3140",
+    "tasktrail_version": "1.1.0 (dev build)",
+    "commit": "3ac0f7c",
+    "build": "release",
+    "settings": {
+      "max_workers": 10,
+      "resume_after_restart": true,
+      "git_fetch_minutes": 15
+    },
+    "seed": 33,
+    "busy_before": "CPU 5% busy, 16.4 GB of 16.9 GB free",
+    "defender_scans_data": "n/a",
+    "disk": ""
+  },
+  "started": "2026-12-19T1545",
+  "secs": 1576.03866788,
+  "repeats": 1,
+  "checks": [
+    {
+      "key": "s1.board_cold_ms",
+      "what": "Start → board, daemon not running",
+      "value": 522.827675,
+      "unit": "ms",
+      "mark": "under 2000 ms",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.board_warm_ms",
+      "what": "Start → board, daemon running",
+      "value": 526.921229,
+      "unit": "ms",
+      "mark": "under 500 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.key_p95_ms",
+      "what": "Key → frame on the board, p95 (all keys)",
+      "value": 260.77124200000003,
+      "unit": "ms",
+      "mark": "under 16.0 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.key_max_ms",
+      "what": "Key → frame on the board, max",
+      "value": 371.115662,
+      "unit": "ms",
+      "mark": "under 50.0 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.move_p95_ms",
+      "what": "Moving the selection (j, k, h, l), p95",
+      "value": 238.87863000000002,
+      "unit": "ms",
+      "mark": "under 16.0 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.filter_p95_ms",
+      "what": "Typing a filter, per letter, p95",
+      "value": 146.574479,
+      "unit": "ms",
+      "mark": "under 16.0 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.tui_key_handle_p95_ms",
+      "what": "In the TUI: handling a key, p95",
+      "value": 123.106,
+      "unit": "ms",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.tui_columns_p95_ms",
+      "what": "In the TUI: building the board view once, p95",
+      "value": 59.165,
+      "unit": "ms",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.tui_draw_p95_ms",
+      "what": "In the TUI: drawing a frame, p95",
+      "value": 144.247,
+      "unit": "ms",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.columns_per_key",
+      "what": "Board views built per key press",
+      "value": 4.003846153846154,
+      "unit": "×",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.find_median_ms",
+      "what": "`tasktrail -f <id>`, median of 20",
+      "value": 4.209007,
+      "unit": "ms",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.add_p95_ms",
+      "what": "One card added through the CLI (50 adds), p95",
+      "value": 865.503921,
+      "unit": "ms",
+      "mark": "under 200 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.settle_after_adds_s",
+      "what": "After the adds: until the daemon's git checks are done",
+      "value": 1195.188012992,
+      "unit": "s",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "up to 165 processes under the daemon at once"
+    },
+    {
+      "key": "s1.daemon_idle_mb",
+      "what": "Daemon memory, project open, idle",
+      "value": 661.84375,
+      "unit": "MB",
+      "mark": "under 80.0 MB",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.tui_mb",
+      "what": "TUI memory",
+      "value": 75.57421875,
+      "unit": "MB",
+      "mark": "under 100 MB",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.daemon_idle_cpu",
+      "what": "Daemon CPU, idle 120 s (% of one core)",
+      "value": 6.058327528243892,
+      "unit": "%",
+      "mark": "under 0.50 %",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.tui_idle_cpu",
+      "what": "TUI CPU, idle (% of one core)",
+      "value": 0.0,
+      "unit": "%",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.daemon_stream_cpu",
+      "what": "Daemon CPU while one Worker streams (% of one core)",
+      "value": 5.873578366871659,
+      "unit": "%",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.tui_stream_cpu",
+      "what": "TUI CPU while one Worker streams, board open",
+      "value": 22.374740919604978,
+      "unit": "%",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.loop_p99_ms",
+      "what": "Daemon event loop: one event, p99",
+      "value": 28.573,
+      "unit": "ms",
+      "mark": "under 20.0 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.loop_max_ms",
+      "what": "Daemon event loop: one event, max",
+      "value": 1485.662,
+      "unit": "ms",
+      "mark": "under 100 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.card_write_p95_ms",
+      "what": "`card.json` write, p95",
+      "value": 2.514,
+      "unit": "ms",
+      "mark": "under 5.00 ms",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.boards_write_p95_ms",
+      "what": "`boards.json` write, p95",
+      "value": 16.852,
+      "unit": "ms",
+      "mark": "under 20.0 ms",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.project_load_ms",
+      "what": "Daemon reads the project from disk (first open)",
+      "value": 158.162,
+      "unit": "ms",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.board_json_mb",
+      "what": "Board sent on open: one JSON line",
+      "value": 5.901269912719727,
+      "unit": "MB",
+      "mark": "under 8.00 MB",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s1.data_mb",
+      "what": "Data folder on disk",
+      "value": 50.896517753601074,
+      "unit": "MB",
+      "mark": "under 200 MB",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "38506 files, 5.2 KB a card"
+    }
+  ],
+  "charts": {
+    "daemon MB": "▂▂▂▂▇███████████████████████████████████████████████████████",
+    "key ms": "▄▄▄▄▄▄▄▄▄▄▄▄▅▅▆▇▅▆▅▄▅▇▄▄▅▆▄▆▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▆▄▄▄▄▅▅▅▃▂▃▄▃▄██▇",
+    "tui MB": "████████████████████████████████████████████████████████████"
+  },
+  "notes": [
+    "Seeded 10000 cards in 3.5 s: {\"dest:dev\": 1500, \"planning\": 1500, \"ready\": 500, \"review\": 500, \"todo\": 6000}",
+    "Longest event on the daemon's loop: Merge (1485.7 ms)."
+  ],
+  "timed_out": false
+}

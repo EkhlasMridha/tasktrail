@@ -1,0 +1,19 @@
+{
+  "os": "linux",
+  "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+  "cores": 4,
+  "ram_gb": 15.709999084472656,
+  "kernel": "6.18.44-fc-v3140",
+  "tasktrail_version": "1.1.0 (dev build)",
+  "commit": "66b636e",
+  "build": "release",
+  "settings": {
+    "max_workers": 10,
+    "resume_after_restart": true,
+    "git_fetch_minutes": 15
+  },
+  "seed": 33,
+  "busy_before": "CPU 2% busy, 16.4 GB of 16.9 GB free",
+  "defender_scans_data": "n/a",
+  "disk": ""
+}
