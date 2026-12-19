@@ -142,11 +142,11 @@ pub fn run(opts: &Opts) -> Result<Vec<PathBuf>> {
         "s0" => board::s0(opts),
         "s1" => board::s1(opts),
         "s2" => queue::s2(opts),
-        "s3" => queue::s3(opts),
+        "s3" | "s3-high" => queue::s3(opts),
         "s4" => queue::s4(opts),
         "s5" => restart::s5(opts),
         "s6" => stress::s6(opts),
-        other => anyhow::bail!("no scenario {other}: s0 to s6"),
+        other => anyhow::bail!("no scenario {other}: s0 to s6 (or s3-high)"),
     }
 }
 

@@ -123,7 +123,7 @@ pub fn s5(opts: &Opts) -> Result<Vec<PathBuf>> {
         match how {
             "clean" => rig.stop_daemon(),
             _ => {
-                if let Some(pid) = world.daemon_pid() {
+                if let Some(pid) = world.daemon_pid().filter(|&p| p > 1) {
                     // Only the daemon, as End task does; its agents go with their terminals.
                     if cfg!(windows) {
                         let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).status();

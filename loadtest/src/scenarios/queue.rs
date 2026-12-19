@@ -136,9 +136,11 @@ pub fn s3(opts: &Opts) -> Result<Vec<PathBuf>> {
         high: 0,
         time_limit: opts.time_limit,
     };
-    let mut dirs = repeat(opts, &base)?;
-    if opts.high > 0 {
-        let high = QueueRun { scenario: "s3-high", title: format!("{} tasks one at a time, {} marked high halfway", opts.tasks, opts.high), high: opts.high, ..base };
+    // `s3-high` runs only the second pass.
+    let mut dirs = if opts.scenario == "s3-high" { Vec::new() } else { repeat(opts, &base)? };
+    if opts.high > 0 || opts.scenario == "s3-high" {
+        let high = opts.high.max(20);
+        let high = QueueRun { scenario: "s3-high", title: format!("{} tasks one at a time, {} marked high halfway", opts.tasks, high), high, ..base };
         dirs.extend(repeat(opts, &high)?);
     }
     Ok(dirs)
@@ -285,6 +287,7 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
     let mut milestones: HashMap<usize, (f64, Option<super::rig::Row>)> = HashMap::new();
     let mut high_set: Vec<String> = Vec::new();
     let mut high_at = None;
+    let mut queue_filled = false;
     let mut last_change = (Instant::now(), 0usize, 0usize);
     let mut timed_out = false;
     let mut stuck = false;
@@ -300,15 +303,18 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
                 milestones.insert(m, (t, row));
             }
         }
-        // S3: halfway, the last `high` cards still waiting are marked high.
-        if q.high > 0 && high_at.is_none() && done >= q.tasks / 2 {
-            let waiting: Vec<String> = log.queue_now().into_iter().filter(|(_, r)| r == "worker").map(|(c, _)| c).collect();
+        // S3: halfway through the Workers, the last `high` cards still waiting are marked
+        // high. Halfway by Workers, not by tasks ready: Reviewers queue behind every waiting
+        // Worker, so with one slot no task is ready until the last Worker has started.
+        let waiting: Vec<String> = log.queue_now().into_iter().filter(|(_, r)| r == "worker").map(|(c, _)| c).collect();
+        queue_filled |= waiting.len() > q.tasks / 2;
+        if q.high > 0 && high_at.is_none() && queue_filled && waiting.len() <= q.tasks / 2 {
             high_set = waiting.iter().rev().take(q.high).cloned().collect();
             for c in &high_set {
                 watch.set_priority(c, true);
             }
             high_at = Some(watch.at());
-            s.notes.push(format!("At {done} done, {} waiting cards were marked high: {}.", high_set.len(), high_set.join(", ")));
+            s.notes.push(format!("With {} Workers still waiting ({done} tasks ready), {} of them were marked high: {}.", waiting.len(), high_set.len(), high_set.join(", ")));
         }
         if done >= total_tasks {
             break;
@@ -438,7 +444,7 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
             after_sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
             let next: HashSet<String> = after_sorted.iter().take(high_set.len()).map(|(_, c)| c.clone()).collect();
             let want: HashSet<String> = high_set.iter().cloned().collect();
-            s.checks.push(Check::yes_no(&format!("{}.high_next", q.scenario), "Cards marked high start next", next == want, &format!("{} of {} high cards in the next {} starts", next.intersection(&want).count(), want.len(), want.len())));
+            s.checks.push(Check::yes_no(&format!("{}.high_next", q.scenario), "Cards marked high start next", !want.is_empty() && next == want, &format!("{} of {} high cards in the next {} starts", next.intersection(&want).count(), want.len(), want.len())));
         }
     }
 

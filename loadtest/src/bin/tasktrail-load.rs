@@ -168,17 +168,19 @@ fn main() -> Result<()> {
         Cmd::Run { scenario, results, worlds, cards, sizes, tasks, limit, profile, rss_mb, fail_rate, repeat, idle_secs, keys, adds, seed, deps, commit_log, time_limit, scale, high, extra, keep, no_play } => {
             bins.check()?;
             let sc = scenario.to_lowercase();
-            let default_tasks = match sc.as_str() {
+            // `s3-high` is S3's second pass alone, with S3's defaults.
+            let kind = if sc == "s3-high" { "s3" } else { sc.as_str() };
+            let default_tasks = match kind {
                 "s3" => 100,
                 "s6" => 300,
                 _ => 50,
             };
-            let default_profile = match sc.as_str() {
+            let default_profile = match kind {
                 "s3" => "quick",
                 "s6" => "burst",
                 _ => "normal",
             };
-            let default_limit = match sc.as_str() {
+            let default_limit = match kind {
                 "s2" => 90 * 60,
                 "s3" => 3 * 3600,
                 "s4" => 2 * 3600,

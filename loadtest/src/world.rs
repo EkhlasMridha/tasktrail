@@ -186,6 +186,10 @@ impl World {
 
 /// Kills a process and everything it started (agents under the daemon), as End task does.
 pub fn kill_tree(pid: u32) {
+    // Never 0 or 1: on Linux `kill -9 0` reaches the whole process group.
+    if pid <= 1 {
+        return;
+    }
     if cfg!(windows) {
         let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     } else {
