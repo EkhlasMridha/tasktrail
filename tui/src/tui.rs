@@ -45,6 +45,8 @@ pub fn run_on_card(path: String, card: String) -> Result<()> {
 }
 
 fn run_app(mut app: App) -> Result<()> {
+    // The load test's frame log (PLAN-33, 33.3.3): off unless the variable names a file.
+    tasktrail_core::metrics::init("TASKTRAIL_FRAME_LOG");
     let rt = crate::runtime()?;
     rt.block_on(async move {
         let connected = conn::connect(ClientKind::Ui, "tui", true).await?;
@@ -113,7 +115,11 @@ async fn event_loop(
     let mut pointer = Pointer::default();
     loop {
         if dirty && last_draw.elapsed() >= FRAME {
+            let timed = tasktrail_core::metrics::start();
             terminal.draw(|f| pointer.hits = ui::draw(f, app))?;
+            if let Some(t) = timed {
+                tasktrail_core::metrics::took("draw", t, format_args!(""));
+            }
             last_draw = Instant::now();
             dirty = false;
         }
@@ -165,6 +171,19 @@ struct Pointer {
 
 /// Returns true when the app should quit.
 fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, ev: Event) -> Result<bool> {
+    let timed = tasktrail_core::metrics::start().filter(|_| matches!(ev, Event::Key(_)));
+    let key = match &ev {
+        Event::Key(k) if timed.is_some() => format!("{:?}", k.code),
+        _ => String::new(),
+    };
+    let quit = handle_input_untimed(terminal, app, link, pointer, ev);
+    if let Some(t) = timed {
+        tasktrail_core::metrics::took("key", t, format_args!("code={}", key.replace(' ', "_")));
+    }
+    quit
+}
+
+fn handle_input_untimed(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, ev: Event) -> Result<bool> {
     let effects = match ev {
         Event::Mouse(m) => match pointer.clicks.mouse(m, &pointer.hits, Instant::now()) {
             Some(mouse) => app.on_mouse(mouse),

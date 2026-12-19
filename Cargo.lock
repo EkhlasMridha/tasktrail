@@ -1508,6 +1508,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "tasktrail-loadtest"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tasktrail-client",
+ "tasktrail-core",
+ "tasktrail-proto",
+ "tokio",
+ "vt100",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "tasktrail-proto"
 version = "1.1.0"
 dependencies = [
