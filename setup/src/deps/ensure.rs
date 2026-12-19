@@ -159,6 +159,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         Ok(x) => x,
         Err(r) => return own(det, r.message.clone(), Some(r), ctx, progress),
     };
+    folder::exclude_from_git(&ctx.primary, &folder_dir);
     let store = Store::new(&folder_dir, &ctx.repo_id);
     let method = match ctx.settings.deps.method {
         ShareMethod::Auto => match store.index().method {
@@ -217,7 +218,10 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         // A folder whose files are shared must never be installed into: a package manager
         // that rewrites files in place would change them in the store and other worktrees.
         if nm.exists() && (opts.fresh || Marker::read(&nm).is_some_and(|m| m.shared) || share::is_link(&nm)) {
-            store.trash(&nm);
+            // Every node_modules of the project (a workspace's packages' too).
+            for f in super::scan::module_folders(det).iter().rev() {
+                store.trash(&det.dir.join(f));
+            }
         }
         progress("Installing dependencies (first time for this lockfile)…");
         install(ctx, det)?;
@@ -233,7 +237,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None, users: 0, adopted, label: String::new(), method: None });
     }
     progress("Storing the dependencies for other worktrees…");
-    let stored = store.store(&name2, &det.dir, &["node_modules".to_string()], &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
+    let stored = store.store(&name2, &det.dir, &super::scan::module_folders(det), &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
     Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: stored && method != Method::Copy }.write(&nm)?;
     if stored {
         store.note_use(&name2, &det.dir)?;
@@ -265,6 +269,12 @@ fn materialize(ctx: &Ctx, store: &Store, name: &str, det: &Detected, method: Met
     let made_from = PathBuf::from(&record.made_from);
     let mut files = 0;
     let folders = if record.folders.is_empty() { vec!["node_modules".to_string()] } else { record.folders.clone() };
+    // A workspace package's node_modules from an older install that this copy hasn't.
+    for f in super::scan::module_folders(det) {
+        if !folders.contains(&f) {
+            store.trash(&det.dir.join(&f));
+        }
+    }
     for f in &folders {
         let target = det.dir.join(f);
         // Built in the store's `.incoming` (the same drive), out of git's sight, and
@@ -373,7 +383,9 @@ pub fn run_change(ctx: &Ctx, worktree: &Path, cwd: &Path, run: &mut dyn FnMut(&P
     }
     if nm.exists() && (Marker::read(&nm).is_some_and(|m| m.shared) || share::is_link(&nm)) {
         progress("Moving this worktree's shared node_modules aside (the stored copy stays as it is)…");
-        store.trash(&nm);
+        for f in super::scan::module_folders(&det).iter().rev() {
+            store.trash(&det.dir.join(f));
+        }
     }
     run(cwd)?;
     let env = KeyEnv::detect(&det);
@@ -387,7 +399,7 @@ pub fn run_change(ctx: &Ctx, worktree: &Path, cwd: &Path, run: &mut dyn FnMut(&P
         return Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored: false, secs }, notes: vec![], refused: None, users: 0, adopted: false, label: det.label(), method: None }));
     }
     progress("Storing the new dependencies for other worktrees…");
-    let stored = store.store(&name, &det.dir, &["node_modules".to_string()], &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
+    let stored = store.store(&name, &det.dir, &super::scan::module_folders(&det), &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
     Marker { name: name.clone(), store: store.dir.display().to_string(), shared: stored && method != Method::Copy }.write(&nm)?;
     if stored {
         store.note_use(&name, &det.dir)?;

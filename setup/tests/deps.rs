@@ -428,3 +428,108 @@ fn an_edited_shared_file_marks_the_copy_changed() {
     assert_eq!(std::fs::read_to_string(a.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
     let _ = std::fs::remove_dir_all(&f.root);
 }
+
+// --- phase 4: subfolders and workspaces -------------------------------------------------
+
+const FAKE_WORKSPACE: &str = r#"
+const fs = require('fs'), path = require('path');
+fs.appendFileSync(path.join(__dirname, '..', 'runs.txt'), 'run\n');
+fs.mkdirSync('node_modules/pkg', { recursive: true });
+fs.mkdirSync('node_modules/@app', { recursive: true });
+fs.mkdirSync('packages/ui/node_modules/only-ui', { recursive: true });
+fs.writeFileSync('node_modules/pkg/index.js', 'module.exports = 1');
+fs.writeFileSync('packages/ui/node_modules/only-ui/index.js', 'module.exports = "ui"');
+fs.symlinkSync('../../packages/ui', 'node_modules/@app/ui', 'junction');
+fs.symlinkSync(path.join(process.cwd(), 'packages', 'ui'), 'node_modules/@app/abs', 'junction');
+"#;
+
+#[test]
+fn subfolder_projects_each_get_their_own_node_modules() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("sub");
+    for sub in ["web", "server"] {
+        let d = f.primary.join(sub);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("package.json"), format!(r#"{{"name":"{sub}","dependencies":{{"pkg":"1.0.0"}}}}"#)).unwrap();
+        std::fs::write(d.join("package-lock.json"), format!(r#"{{"lockfileVersion":3,"name":"{sub}"}}"#)).unwrap();
+        std::fs::write(d.join("fake-install.js"), FAKE.replace("path.join(__dirname, '..', 'runs.txt')", "path.join(__dirname, '..', '..', 'runs.txt')")).unwrap();
+    }
+    std::fs::remove_file(f.primary.join("package.json")).unwrap();
+    std::fs::remove_file(f.primary.join("package-lock.json")).unwrap();
+    git(&f.primary, &["add", "-A"]).unwrap();
+    git(&f.primary, &["commit", "-qm", "two projects"]).unwrap();
+    let a = f.worktree("feature/a");
+    let r = deps::ensure(&f.ctx, &a, Options::default(), &mut |_| {}).unwrap();
+    assert_eq!(r.iter().map(|r| r.rel.as_str()).collect::<Vec<_>>(), ["server", "web"]);
+    let keys: Vec<String> = r.iter().map(|r| match &r.done { Done::Installed { copy, .. } => copy.clone(), d => panic!("{d:?}") }).collect();
+    assert_ne!(keys[0], keys[1], "each project has its own key");
+    assert!(a.join("web/node_modules/pkg/index.js").is_file() && a.join("server/node_modules/pkg/index.js").is_file());
+    let b = f.worktree("feature/b");
+    let r = deps::ensure(&f.ctx, &b, Options::default(), &mut |_| {}).unwrap();
+    assert!(r.iter().all(|r| matches!(r.done, Done::Shared { .. })), "{r:?}");
+    assert!(b.join("web/node_modules/pkg/index.js").is_file() && b.join("server/node_modules/pkg/index.js").is_file());
+    assert_eq!(f.runs(), 2);
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+fn workspace_case(name: &str, lockfile: &str) {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new(name);
+    std::fs::write(f.primary.join("package.json"), r#"{"name":"mono","workspaces":["packages/*"],"dependencies":{"pkg":"1.0.0"}}"#).unwrap();
+    std::fs::remove_file(f.primary.join("package-lock.json")).unwrap();
+    std::fs::write(f.primary.join(lockfile), "# lockfile\n").unwrap();
+    std::fs::create_dir_all(f.primary.join("packages/ui")).unwrap();
+    std::fs::write(f.primary.join("packages/ui/package.json"), r#"{"name":"@app/ui","dependencies":{"only-ui":"1"}}"#).unwrap();
+    std::fs::write(f.primary.join("packages/ui/index.js"), "module.exports = 'ui'").unwrap();
+    std::fs::write(f.primary.join("fake-install.js"), FAKE_WORKSPACE).unwrap();
+    git(&f.primary, &["add", "-A"]).unwrap();
+    git(&f.primary, &["commit", "-qm", "workspace"]).unwrap();
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy, stored: true, .. } = f.ensure(&a) else { panic!() };
+    let record = f.store().record(&copy).unwrap();
+    assert_eq!(record.folders, ["node_modules", "packages/ui/node_modules"]);
+    let b = f.worktree("feature/b");
+    assert!(matches!(f.ensure(&b), Done::Shared { .. }));
+    assert_eq!(f.runs(), 1);
+    assert_eq!(std::fs::read_to_string(b.join("packages/ui/node_modules/only-ui/index.js")).unwrap(), "module.exports = \"ui\"");
+    // Workspace links point into the new worktree, relative or absolute.
+    for link in ["node_modules/@app/ui", "node_modules/@app/abs"] {
+        let resolved = std::fs::canonicalize(b.join(link)).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(b.join("packages/ui")).unwrap(), "{link}");
+    }
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn an_npm_workspace_is_stored_and_shared_by_path() {
+    workspace_case("npm-ws", "package-lock.json");
+}
+
+#[test]
+fn a_yarn_workspace_is_stored_and_shared_by_path() {
+    workspace_case("yarn-ws", "yarn.lock");
+}
+
+#[test]
+fn a_store_inside_the_project_is_invisible_to_git() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let mut f = Fixture::new("inside");
+    f.ctx.settings.deps.store = Some("{primary}/.tasktrail-deps".into());
+    let a = f.worktree("feature/a");
+    assert!(matches!(f.ensure(&a), Done::Installed { stored: true, .. }));
+    assert!(f.primary.join(".tasktrail-deps/local-app").is_dir());
+    let status = git(&f.primary, &["status", "--porcelain", "--ignored=no"]).unwrap();
+    assert!(!status.contains(".tasktrail-deps"), "{status}");
+    let b = f.worktree("feature/b");
+    assert!(matches!(f.ensure(&b), Done::Shared { .. }));
+    let _ = std::fs::remove_dir_all(&f.root);
+}

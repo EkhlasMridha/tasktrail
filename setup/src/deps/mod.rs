@@ -210,6 +210,9 @@ pub fn status_view(name: &str, repo_id: &str, primary: &Path, settings: &Project
     }
     let (dir, source) = folder::choose(&p, global, data_dir, &folder::RealDisks);
     v.lines.push(format!("Store: {} ({})", dir.display(), source.label()));
+    if dir.starts_with(primary) {
+        v.lines.push("The store is inside the primary checkout (git ignores it): tools started there that scan its folders, such as Tailwind's content globs or some test runners, could pick up the stored packages".into());
+    }
     match folder::check(&p, &dir, &folder::RealDisks) {
         Ok(m) => v.lines.push(format!("Files are shared as {}", m.label())),
         Err(r) => {

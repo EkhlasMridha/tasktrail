@@ -325,6 +325,27 @@ pub fn check_global_settings(new: &GlobalDeps, old: &GlobalDeps, data_dir: &Path
     Ok(())
 }
 
+/// A store kept inside the project (`{primary}/.tasktrail-deps`, 31.3.12): git must never
+/// see it, so `/.tasktrail-deps/` goes into `<git common dir>/info/exclude` (shared by every
+/// worktree). Returns whether the store is inside the primary checkout.
+pub fn exclude_from_git(primary: &Path, dir: &Path) -> bool {
+    let Ok(rel) = dir.strip_prefix(primary) else { return false };
+    let rel = rel.to_string_lossy().replace('\\', "/");
+    if rel.is_empty() {
+        return false;
+    }
+    let Ok(common) = tasktrail_core::proc::git(primary, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return true };
+    let file = Path::new(common.trim()).join("info").join("exclude");
+    let line = format!("/{}/", rel.trim_matches('/'));
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    if !text.lines().any(|l| l.trim() == line) {
+        let _ = std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")));
+        let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+        let _ = std::fs::write(&file, format!("{text}{sep}# TaskTrail's shared dependencies store\n{line}\n"));
+    }
+    true
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
