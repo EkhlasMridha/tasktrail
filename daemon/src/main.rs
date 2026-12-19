@@ -76,6 +76,8 @@ fn main() {
     if let Err(e) = init_logging(foreground) {
         eprintln!("tasktraild: logging unavailable: {e:#}");
     }
+    // The load test's timing lines (PLAN-33, 33.3.3): off unless the variable names a file.
+    tasktrail_core::metrics::init("TASKTRAIL_METRICS");
     match moved {
         Ok(Some(note)) => info!("{note}"),
         Ok(None) => {}

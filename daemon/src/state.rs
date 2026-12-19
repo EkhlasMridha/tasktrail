@@ -72,6 +72,51 @@ pub enum Event {
     Job(crate::jobs::JobEvent),
     /// A failed job's notification was clicked: show the Background jobs screen.
     OpenJobs,
+    /// Once a second while the load test's timing lines are on (PLAN-33, 33.3.3).
+    MetricsTick,
+}
+
+impl Event {
+    /// Its name, for the load test's timing lines.
+    fn kind(&self) -> &'static str {
+        match self {
+            Event::Connected { .. } => "Connected",
+            Event::Message { .. } => "Message",
+            Event::Disconnected { .. } => "Disconnected",
+            Event::PtyOutput { .. } => "PtyOutput",
+            Event::PtyExited { .. } => "PtyExited",
+            Event::Flush { .. } => "Flush",
+            Event::NotificationClicked { .. } => "NotificationClicked",
+            Event::IdleCheck { .. } => "IdleCheck",
+            Event::Watchdog => "Watchdog",
+            Event::DeliverInput { .. } => "DeliverInput",
+            Event::Checked(_) => "Checked",
+            Event::ProjectFound { .. } => "ProjectFound",
+            Event::Work(_) => "Work",
+            Event::Merge(_) => "Merge",
+            Event::Tracker(_) => "Tracker",
+            Event::Linked(_) => "Linked",
+            Event::Providers(_) => "Providers",
+            Event::CardCommits { .. } => "CardCommits",
+            Event::SessionUsage { .. } => "SessionUsage",
+            Event::CommitTurnDone { .. } => "CommitTurnDone",
+            Event::GitRefs { .. } => "GitRefs",
+            Event::LimitReset { .. } => "LimitReset",
+            Event::LimitNudge { .. } => "LimitNudge",
+            Event::GitSettled { .. } => "GitSettled",
+            Event::GitTick => "GitTick",
+            Event::Send { .. } => "Send",
+            Event::Job(_) => "Job",
+            Event::OpenJobs => "OpenJobs",
+            Event::MetricsTick => "MetricsTick",
+        }
+    }
+}
+
+/// A client message's name (`OpenProject`), for the timing lines.
+fn msg_kind(msg: &ClientMsg) -> String {
+    let d = format!("{msg:?}");
+    d.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default().to_string()
 }
 
 pub struct Config {
@@ -299,11 +344,37 @@ impl Daemon {
         }
         // The agents that were running when it last stopped carry on.
         self.resume_after_restart();
+        if tasktrail_core::metrics::on() {
+            let events = self.events.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                loop {
+                    tick.tick().await;
+                    if events.send(Event::MetricsTick).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         while let Some(event) = rx.recv().await {
-            if self.handle(event).is_break() {
+            // The load test's timing lines (PLAN-33): how long each event held the loop,
+            // and how many waited behind it.
+            let timed = tasktrail_core::metrics::start().map(|t| {
+                let what = match &event {
+                    Event::Message { msg, .. } => msg_kind(msg),
+                    e => e.kind().to_string(),
+                };
+                (t, what)
+            });
+            let flow = self.handle(event);
+            if let Some((t, what)) = timed {
+                tasktrail_core::metrics::took("event", t, format_args!("kind={what} waiting={}", rx.len()));
+            }
+            if flow.is_break() {
                 break;
             }
         }
+        tasktrail_core::metrics::flush();
         self.kill_all();
     }
 
@@ -405,6 +476,7 @@ impl Daemon {
             Event::Send { client, msg } => self.send(client, &msg),
             Event::Job(event) => self.on_job_event(event),
             Event::OpenJobs => self.open_jobs_somewhere(),
+            Event::MetricsTick => self.metrics_tick(),
             Event::Watchdog => self.on_watchdog(),
             Event::GitRefs { project } => self.on_git_refs(project),
             Event::GitSettled { project } => self.on_git_settled(&project),
@@ -862,7 +934,24 @@ impl Daemon {
 
     pub(crate) fn send(&mut self, client: ClientId, msg: &DaemonMsg) {
         let bytes: Arc<[u8]> = proto::encode(msg).into();
+        if tasktrail_core::metrics::on() {
+            if let DaemonMsg::ProjectOpened { project } = msg {
+                tasktrail_core::metrics::line("project_opened", 0, format_args!("bytes={} cards={}", bytes.len(), project.cards.len()));
+            }
+        }
         self.deliver(client, bytes);
+    }
+
+    /// The load test's line once a second (PLAN-33, 33.3.3): the queue, the agents, what
+    /// went to the windows.
+    fn metrics_tick(&mut self) {
+        let (bytes, msgs) = tasktrail_core::metrics::take_sent();
+        let live = self.sessions.values().filter(|s| s.pty.is_some()).count();
+        tasktrail_core::metrics::line(
+            "tick",
+            0,
+            format_args!("queued={} slots_used={} sessions={live} clients={} bytes_out={bytes} msgs_out={msgs}", self.queue.len(), self.workers_running(), self.clients.len()),
+        );
     }
 
     pub(crate) fn send_to(&mut self, clients: &[ClientId], msg: &DaemonMsg) {
@@ -887,6 +976,7 @@ impl Daemon {
 
     fn deliver(&mut self, client: ClientId, bytes: Arc<[u8]>) {
         let Some(c) = self.clients.get(&client) else { return };
+        tasktrail_core::metrics::sent(bytes.len());
         if c.outbox.try_send(bytes).is_err() {
             // Too slow or gone: drop it rather than buffer without limit. It reconnects
             // and gets a full screen again.

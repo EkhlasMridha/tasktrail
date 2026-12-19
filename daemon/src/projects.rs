@@ -367,6 +367,7 @@ impl Daemon {
     }
 
     pub(crate) fn notify(&mut self, project: &str, msgs: &[DaemonMsg]) {
+        let _timed = tasktrail_core::metrics::timer("notify");
         // The cards' time follows what they are now (PLAN-29, 29.8).
         let (msgs, ended) = self.track_times(project, msgs);
         let Some(p) = self.projects.get(project) else { return };

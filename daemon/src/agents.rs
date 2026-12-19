@@ -205,6 +205,7 @@ impl Daemon {
     /// over the limit waits in the queue instead (PLAN.md, section 22); `from_queue`: the
     /// queue starts it, its slot is already free.
     pub(crate) fn start_agent(&mut self, project: &str, card: &str, role: AgentRole, cols: u16, rows: u16, from_queue: bool) -> Result<Started> {
+        let _timed = tasktrail_core::metrics::timer("start_agent");
         // A re-plan (`Replan`): the Planner runs once on a card that is past Planning.
         let replan = role == AgentRole::Planner && self.replans.contains(&(project.to_string(), card.to_string()));
         let stage = self.project_mut(project)?.state.cards.get(card).map(|c| c.stage);
@@ -689,6 +690,7 @@ impl Daemon {
     /// A card agent's session changed status (a hook event or its exit): the card keeps
     /// the status that matters after a restart. A Planner that stops may have a new plan.
     pub(crate) fn on_agent_status(&mut self, session: &SessionId) {
+        let _timed = tasktrail_core::metrics::timer("on_agent_status");
         let (Some(link), Some(s)) = (self.agent_links.get(session).cloned(), self.sessions.get(session)) else { return };
         let stopped_by_us = self.stopped_agents.contains(session);
         let status = match &s.info.status {
@@ -926,6 +928,7 @@ impl Daemon {
     /// The Worker's work is done and checked: the card leaves Work in Progress for the next
     /// board (Review, or one of the user's agents), and the Worker stops with it.
     pub(crate) fn worker_moves_on(&mut self, project: &str, card: &str) -> bool {
+        let _timed = tasktrail_core::metrics::timer("worker_moves_on");
         let home = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map(|c| c.home_board.clone());
         if home.as_deref() != Some(WIP) {
             // The user moved it meanwhile: their move stands.

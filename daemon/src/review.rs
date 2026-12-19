@@ -269,6 +269,7 @@ impl Daemon {
     /// The same for one of the user's agents whose board comes before Review: it starts on
     /// the checked work (PLAN.md, 23.7 phase 6).
     pub(crate) fn start_review(&mut self, project: &str, card: &str) {
+        let _timed = tasktrail_core::metrics::timer("start_review");
         let Some(meta) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned() else { return };
         let Some(role) = self.role_of_board(project, &meta.home_board) else { return };
         if !(role == AgentRole::Reviewer || role.is_custom()) {

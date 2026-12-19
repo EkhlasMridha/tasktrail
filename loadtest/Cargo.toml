@@ -1,0 +1,30 @@
+[package]
+name = "tasktrail-loadtest"
+description = "The load test kit (PLAN-33): a fake agent CLI, the mock board, the scenarios and their reports. Not shipped."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "tasktrail-load"
+path = "src/bin/tasktrail-load.rs"
+
+[[bin]]
+name = "tasktrail-fake-agent"
+path = "src/bin/tasktrail-fake-agent.rs"
+
+[dependencies]
+tasktrail-core.workspace = true
+tasktrail-proto.workspace = true
+tasktrail-client.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+vt100.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_ToolHelp", "Win32_System_SystemInformation"] }

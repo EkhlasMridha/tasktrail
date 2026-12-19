@@ -5,6 +5,7 @@ pub mod agent_files;
 pub mod context;
 pub mod groups;
 pub mod jobs;
+pub mod metrics;
 pub mod model;
 pub mod naming;
 pub mod paths;

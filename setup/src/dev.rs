@@ -142,7 +142,9 @@ pub fn kill_tree(pid: u32) {
     if cfg!(windows) {
         let _ = proc::command("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output();
     } else {
-        let _ = proc::command("kill").args(["-TERM", &format!("-{pid}")]).output();
+        // `--` first: procps-ng 4.0 reads `kill -TERM -1234` as a signal to group -1,
+        // which is every process the user may signal (found by the load test, PLAN-33).
+        let _ = proc::command("kill").args(["-TERM", "--", &format!("-{pid}")]).output();
     }
 }
 

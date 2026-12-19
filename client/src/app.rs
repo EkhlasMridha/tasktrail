@@ -391,6 +391,16 @@ impl App {
 
     /// The board columns as they are drawn (filter applied).
     pub fn columns(&self) -> Vec<Column> {
+        let timed = tasktrail_core::metrics::start();
+        let cols = self.columns_untimed();
+        if let Some(t) = timed {
+            let rows: usize = cols.iter().map(|c| c.cards.len()).sum();
+            tasktrail_core::metrics::took("columns", t, format_args!("rows={rows}"));
+        }
+        cols
+    }
+
+    fn columns_untimed(&self) -> Vec<Column> {
         let mut cols = self.model().map(|m| m.columns(&self.filter.text())).unwrap_or_default();
         for row in cols.iter_mut().flat_map(|c| c.cards.iter_mut()) {
             row.running = self.dev_session(&row.id).is_some();

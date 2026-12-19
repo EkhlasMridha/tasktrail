@@ -123,6 +123,7 @@ impl Store {
     }
 
     pub fn load(&self, id: &str) -> Result<ProjectState> {
+        let t = crate::metrics::start();
         let dir = self.project_dir(id);
         let meta: ProjectMeta = read_json(&dir.join("project.json"))?;
         let (boards, last_task) = match read_json::<BoardsFile>(&dir.join("boards.json")) {
@@ -147,6 +148,9 @@ impl Store {
         }
         let mut state = ProjectState { meta, boards, cards, last_task };
         state.reconcile();
+        if let Some(t) = t {
+            crate::metrics::took("project_load", t, format_args!("cards={}", state.cards.len()));
+        }
         Ok(state)
     }
 
@@ -157,16 +161,27 @@ impl Store {
     }
 
     pub fn save_boards(&self, state: &ProjectState) -> Result<()> {
+        let t = crate::metrics::start();
         let file = BoardsFile { boards: state.boards.clone(), last_task: state.last_task };
-        write_json(&self.project_dir(&state.meta.id).join("boards.json"), &file)
+        let r = write_json(&self.project_dir(&state.meta.id).join("boards.json"), &file);
+        if let Some(t) = t {
+            let cards: usize = state.boards.iter().map(|b| b.card_ids.len()).sum();
+            crate::metrics::took("boards_write", t, format_args!("cards={cards}"));
+        }
+        r
     }
 
     // --- cards ---------------------------------------------------------------------
 
     pub fn save_card(&self, project: &str, card: &CardMeta) -> Result<()> {
+        let t = crate::metrics::start();
         let dir = self.card_dir(project, &card.id);
         std::fs::create_dir_all(&dir)?;
-        write_json(&dir.join("card.json"), card)
+        let r = write_json(&dir.join("card.json"), card);
+        if let Some(t) = t {
+            crate::metrics::took("card_write", t, format_args!("card={}", card.id));
+        }
+        r
     }
 
     pub fn delete_card(&self, project: &str, card: &str) -> Result<()> {

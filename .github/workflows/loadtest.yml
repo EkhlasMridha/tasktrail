@@ -1,0 +1,77 @@
+# The load test's Linux job (PLAN-33, pick 2): on every push to main, the board at
+# 1,000 and 10,000 cards (S1) and 10 quick tasks one at a time (S3), about 10 minutes.
+# It catches the board getting slower and the queue breaking; the pass marks for
+# Shimul's PC are not judged here (a 2-core runner is not that PC).
+name: Load test (Linux)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  loadtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: loadtest-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build (release)
+        run: cargo build --release --workspace
+
+      - name: The kit's own tests
+        run: cargo test --release -p tasktrail-loadtest
+
+      - name: Git identity for the fixture repos
+        run: |
+          git config --global user.name "TaskTrail load test"
+          git config --global user.email "load@tasktrail.invalid"
+
+      - name: S1, the board at 1,000 and 10,000 cards
+        run: >
+          target/release/tasktrail-load run s1 --sizes 1000,10000 --repeat 1
+          --idle-secs 30 --keys 100 --adds 20
+          --worlds "$RUNNER_TEMP/worlds" --results "$RUNNER_TEMP/results"
+
+      - name: S3, 10 quick tasks one at a time
+        run: >
+          target/release/tasktrail-load run s3 --cards 1000 --tasks 10 --high 0
+          --scale 0.5 --repeat 1 --time-limit 600
+          --worlds "$RUNNER_TEMP/worlds" --results "$RUNNER_TEMP/results"
+
+      - name: The queue works
+        run: target/release/tasktrail-load gate "$RUNNER_TEMP"/results/*-s3-* --checks all_ready,no_double_start,first_come
+
+      - name: Compare with the kept Linux baseline
+        if: always()
+        run: |
+          for run in "$RUNNER_TEMP"/results/*/; do
+            name=$(basename "$run" | cut -d- -f4-5)
+            base=$(ls -d loadtest/results/linux/*-"$name"-* 2>/dev/null | tail -1)
+            if [ -n "$base" ]; then
+              target/release/tasktrail-load compare "$run" --against "$base" >> "$GITHUB_STEP_SUMMARY" || true
+            fi
+            cat "$run/report.md" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: loadtest-results
+          path: ${{ runner.temp }}/results

@@ -1,0 +1,341 @@
+{
+  "scenario": "s3-high",
+  "title": "100 tasks one at a time, 20 marked high halfway",
+  "cards": 1000,
+  "commit": "da7a5bf",
+  "machine": {
+    "os": "linux",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz",
+    "cores": 4,
+    "ram_gb": 15.709999084472656,
+    "kernel": "6.18.44-fc-v3140",
+    "tasktrail_version": "1.1.0 (dev build)",
+    "commit": "da7a5bf",
+    "build": "release",
+    "settings": {
+      "max_workers": 1,
+      "resume_after_restart": true,
+      "git_fetch_minutes": 15
+    },
+    "seed": 33,
+    "busy_before": "CPU 0% busy, 16.5 GB of 16.9 GB free",
+    "defender_scans_data": "n/a",
+    "disk": ""
+  },
+  "started": "2026-12-19T1929",
+  "secs": 2267.317899001,
+  "repeats": 1,
+  "checks": [
+    {
+      "key": "s3-high.all_ready",
+      "what": "All 100 tasks reach Ready to merge",
+      "value": 0.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "99 of 100, the rest stuck after failures"
+    },
+    {
+      "key": "s3-high.no_double_start",
+      "what": "No task started twice",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": ""
+    },
+    {
+      "key": "s3-high.slots_full",
+      "what": "Slots in use while tasks wait (average, of 1)",
+      "value": 0.9994882292732856,
+      "unit": "",
+      "mark": "at least 0.95 ",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "1954 seconds with tasks waiting"
+    },
+    {
+      "key": "s3-high.handover_p95_s",
+      "what": "Hand-over: a slot frees → the next agent starts, p95",
+      "value": 17.29254829200005,
+      "unit": "s",
+      "mark": "under 2.00 s",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "196 hand-overs, median 0.26 s"
+    },
+    {
+      "key": "s3-high.worktree_p95_s",
+      "what": "Approval → worktree made, p95 (includes waiting behind the burst)",
+      "value": 3.7079976009999998,
+      "unit": "s",
+      "mark": "under 5.00 s",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "median 3.43 s, 99 made"
+    },
+    {
+      "key": "s3-high.total_vs_ideal",
+      "what": "Total time ÷ the ideal (agent time and checks ÷ slots)",
+      "value": null,
+      "unit": "×",
+      "mark": "under 1.10 ×",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "1960 s against an ideal of 1888 s"
+    },
+    {
+      "key": "s3-high.total_s",
+      "what": "Total time, first approval → last task ready",
+      "value": 1960.255496872,
+      "unit": "s",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.approve_burst_s",
+      "what": "Sending the 100 approvals",
+      "value": 0.00014117199999974517,
+      "unit": "s",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.first_come",
+      "what": "Equal priority: Workers start in the order they queued",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "78 compared"
+    },
+    {
+      "key": "s3-high.high_next",
+      "what": "Cards marked high start next",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "20 of 20 high cards in the next 20 starts"
+    },
+    {
+      "key": "s3-high.handles_back",
+      "what": "Daemon handles after the queue drains, change from the start",
+      "value": 16.666666666666664,
+      "unit": "%",
+      "mark": "under 5.00 %",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "24 → 20"
+    },
+    {
+      "key": "s3-high.data_growth_kb_per_task",
+      "what": "Data folder growth per task",
+      "value": 46.43115234375,
+      "unit": "KB",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.worktrees_mb",
+      "what": "Worktrees on disk at the end",
+      "value": 15.905010223388672,
+      "unit": "MB",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.log_mb_per_agent_hour",
+      "what": "Session logs per agent hour",
+      "value": 5.167420613249133,
+      "unit": "MB",
+      "mark": "under 5.00 MB",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.hook_p95_ms",
+      "what": "Hook: `tasktrail hook` start → done, p95",
+      "value": 9.18,
+      "unit": "ms",
+      "mark": "under 100 ms",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "1216 hooks"
+    },
+    {
+      "key": "s3-high.daemon_mb",
+      "what": "Daemon memory, 1 agents running (max)",
+      "value": 148.42578125,
+      "unit": "MB",
+      "mark": "under 85.0 MB",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.daemon_cpu",
+      "what": "Daemon CPU while agents stream (average, % of one core)",
+      "value": 2.6114393705903645,
+      "unit": "%",
+      "mark": "under 25.0 %",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.daemon_cpu_max",
+      "what": "Daemon CPU, highest second (% of one core)",
+      "value": 27.049530666098004,
+      "unit": "%",
+      "mark": "under 100 %",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.tui_cpu",
+      "what": "TUI CPU, board open while agents stream (average)",
+      "value": 6.090262312611572,
+      "unit": "%",
+      "mark": "under 15.0 %",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.tui_mb",
+      "what": "TUI memory (max)",
+      "value": 15.83984375,
+      "unit": "MB",
+      "mark": "under 100 MB",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.agents_mb",
+      "what": "All agents' memory together (max)",
+      "value": 2.7578125,
+      "unit": "MB",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.free_gb",
+      "what": "Free memory, lowest",
+      "value": 16.100560896,
+      "unit": "GB",
+      "mark": "at least 2.00 GB",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": ""
+    },
+    {
+      "key": "s3-high.page_growth_mb",
+      "what": "Page file (swap) growth",
+      "value": 0.0,
+      "unit": "MB",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.loop_p99_ms",
+      "what": "Daemon event loop: one event, p99",
+      "value": 1.837,
+      "unit": "ms",
+      "mark": "under 20.0 ms",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.loop_max_ms",
+      "what": "Daemon event loop: one event, max",
+      "value": 449.965,
+      "unit": "ms",
+      "mark": "under 100 ms",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s3-high.card_write_p95_ms",
+      "what": "`card.json` write, p95",
+      "value": 2.493,
+      "unit": "ms",
+      "mark": "under 5.00 ms",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "3187 writes"
+    },
+    {
+      "key": "s3-high.boards_write_p95_ms",
+      "what": "`boards.json` write, p95",
+      "value": 7.117,
+      "unit": "ms",
+      "mark": "under 20.0 ms",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": "297 writes"
+    }
+  ],
+  "charts": {
+    "agents running": "█████████████████████████████████████████████████████▁▁▁▁▁▁▁",
+    "daemon MB": "▂▃▃▃▃▃▃▃▃▃▃▄▄▄▄▄▄▄▄▄▄▅▅▅▅▅▅▅▅▅▅▆▆▆▆▆▆▆▆▆▇▇▇▇▇▇▇▇████████████",
+    "keys ms": "",
+    "queue length": "█████████████████████████████▇▇▇▇▇▇▇▇▇▇▇▇▇▇▆▅▅▄▄▃▃▂▂▁▁▁▁▁▁▁▁"
+  },
+  "notes": [
+    "With 50 Workers still waiting (0 tasks ready), 20 of them were marked high: TT-663, TT-678, TT-691, TT-690, TT-680, TT-646, TT-671, TT-677, TT-652, TT-683, TT-687, TT-681, TT-623, TT-658, TT-625, TT-639, TT-698, TT-667, TT-635, TT-689.",
+    "Stopped early: nothing ran or waited for 5 minutes, and these tasks wait for the user: TT-674 (plan ready)",
+    "Longest event on the daemon's loop: Checked (450.0 ms).",
+    "The daemon sent 1 error(s) to the harness; the first at 6 s: git worktree list --porcelain: fatal: failed to read '.git/worktrees/repo.load-TT-636/locked': No such file or directory",
+    "Fake agent profile `quick`, ballast 0 MB, failures 0% each; checks: a 5-second script; Commit & log off."
+  ],
+  "timed_out": false
+}

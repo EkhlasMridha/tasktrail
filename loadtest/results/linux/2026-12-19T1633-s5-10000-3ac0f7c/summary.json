@@ -1,0 +1,179 @@
+{
+  "scenario": "s5",
+  "title": "A restart in the middle: 10 running, 40 waiting",
+  "cards": 10000,
+  "commit": "3ac0f7c",
+  "machine": {
+    "os": "linux",
+    "cpu": "Intel(R) Xeon(R) Processor @ 2.30GHz",
+    "cores": 4,
+    "ram_gb": 15.709999084472656,
+    "kernel": "6.18.44-fc-v3140",
+    "tasktrail_version": "1.1.0 (dev build)",
+    "commit": "3ac0f7c",
+    "build": "release",
+    "settings": {
+      "max_workers": 10,
+      "resume_after_restart": true,
+      "git_fetch_minutes": 15
+    },
+    "seed": 33,
+    "busy_before": "CPU 3% busy, 16.3 GB of 16.9 GB free",
+    "defender_scans_data": "n/a",
+    "disk": ""
+  },
+  "started": "2026-12-19T1633",
+  "secs": 83.001996787,
+  "repeats": 1,
+  "checks": [
+    {
+      "key": "s5.clean.board_back_s",
+      "what": "clean: board back on screen after the restart",
+      "value": 0.259286175,
+      "unit": "s",
+      "mark": "under 3.00 s",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s5.clean.resumed",
+      "what": "clean: the running agents resumed",
+      "value": 0.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "3 of 10 back; 15 s after the restart"
+    },
+    {
+      "key": "s5.clean.queued",
+      "what": "clean: the waiting tasks still wait",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "40 of 40"
+    },
+    {
+      "key": "s5.clean.cards",
+      "what": "clean: no card lost or doubled",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "0 lost, 0 doubled"
+    },
+    {
+      "key": "s5.clean.worktrees",
+      "what": "clean: no second worktree for any card",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "50 worktrees for 50 cards"
+    },
+    {
+      "key": "s5.clean.order",
+      "what": "clean: the queue kept its first-come order (pick 7)",
+      "value": 0.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "33 compared"
+    },
+    {
+      "key": "s5.killed.board_back_s",
+      "what": "killed: board back on screen after the restart",
+      "value": 0.242928267,
+      "unit": "s",
+      "mark": "under 3.00 s",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    },
+    {
+      "key": "s5.killed.resumed",
+      "what": "killed: the running agents resumed",
+      "value": 0.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "4 of 10 back; 15 s after the restart"
+    },
+    {
+      "key": "s5.killed.queued",
+      "what": "killed: the waiting tasks still wait",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "40 of 40"
+    },
+    {
+      "key": "s5.killed.cards",
+      "what": "killed: no card lost or doubled",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "0 lost, 0 doubled"
+    },
+    {
+      "key": "s5.killed.worktrees",
+      "what": "killed: no second worktree for any card",
+      "value": 1.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Pass",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "50 worktrees for 50 cards"
+    },
+    {
+      "key": "s5.killed.order",
+      "what": "killed: the queue kept its first-come order (pick 7)",
+      "value": 0.0,
+      "unit": "",
+      "mark": "yes",
+      "verdict": "Fail",
+      "spread": null,
+      "lower_is_better": false,
+      "note": "34 compared"
+    },
+    {
+      "key": "s5.daemon_errors",
+      "what": "Errors in the daemon's log",
+      "value": 0.0,
+      "unit": "",
+      "mark": "",
+      "verdict": "Recorded",
+      "spread": null,
+      "lower_is_better": true,
+      "note": ""
+    }
+  ],
+  "charts": {},
+  "notes": [
+    "clean: before the stop, 10 running and 40 waiting.",
+    "killed: before the stop, 10 running and 40 waiting."
+  ],
+  "timed_out": false
+}
