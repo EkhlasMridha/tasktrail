@@ -106,7 +106,15 @@ fn hex(r: &mut Rng) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    git_at(dir, args, BASE_TIME)
+}
+
+/// `git` with the commit dates fixed, so the same seed makes the same commit ids.
+fn git_at(dir: &Path, args: &[&str], at: u64) -> Result<String> {
+    let date = format!("@{at} +0000");
     let out = Command::new("git")
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=TaskTrail Load", "-c", "user.email=load@tasktrail.invalid", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
@@ -149,7 +157,8 @@ pub fn make_repo(world: &World, opts: &SeedOpts) -> Result<Vec<String>> {
         std::fs::write(repo.join("package.json"), serde_json::to_string_pretty(&json!({ "name": "load-fixture", "version": "1.0.0", "private": true, "dependencies": deps }))?)?;
     }
     git(&repo, &["add", "-A"])?;
-    git(&repo, &["commit", "-q", "-m", "First version of the fixture"])?;
+    let first = BASE_TIME - 200 * 86_400;
+    git_at(&repo, &["commit", "-q", "-m", "First version of the fixture"], first)?;
     for c in 1..opts.commits {
         for _ in 0..r.range(1, 4) {
             let i = r.below(opts.files as u64) as usize;
@@ -157,7 +166,7 @@ pub fn make_repo(world: &World, opts: &SeedOpts) -> Result<Vec<String>> {
             let mut f = std::fs::OpenOptions::new().append(true).open(&path)?;
             writeln!(f, "// change {c}")?;
         }
-        git(&repo, &["commit", "-q", "-a", "-m", &title(&mut r)])?;
+        git_at(&repo, &["commit", "-q", "-a", "-m", &title(&mut r)], first + c as u64 * 3600)?;
     }
     git(&repo, &["branch", "dev"])?;
     let list = git(&repo, &["rev-list", "--reverse", "main"])?;

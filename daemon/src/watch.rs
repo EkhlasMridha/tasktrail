@@ -120,6 +120,7 @@ impl Daemon {
 
     /// Flags cards whose worktree folder is gone (and clears the flag when it is back).
     pub(crate) fn check_worktrees(&mut self, project: &str) {
+        let _timed = tasktrail_core::metrics::timer("check_worktrees");
         let store = self.store.clone();
         let Ok(p) = self.project_mut(project) else { return };
         let mut changed = Vec::new();

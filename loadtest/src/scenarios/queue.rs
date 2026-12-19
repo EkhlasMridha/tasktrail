@@ -514,7 +514,9 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
         let freed: Vec<f64> = crashes.iter().filter_map(|t| starts.iter().filter(|s| **s >= *t).fold(None, |m: Option<f64>, s| Some(m.map_or(*s, |m| m.min(*s)))).map(|s| s - t)).collect();
         s.checks.push(Check::under(&format!("{}.crash_frees_slot_s", q.scenario), "A crashed agent frees its slot: next start, worst", max(&freed), "s", 2.0).note(format!("{} crashes", crashes.len())));
         let hung: HashSet<&str> = planned.iter().filter(|l| l.raw == "Hang").map(|l| l.session.as_str()).collect();
-        let hung_cards: Vec<&String> = fake.iter().filter(|l| hung.contains(l.session.as_str())).map(|l| &l.card).collect();
+        let mut hung_cards: Vec<&String> = fake.iter().filter(|l| hung.contains(l.session.as_str())).map(|l| &l.card).collect();
+        hung_cards.sort();
+        hung_cards.dedup();
         let stalled = hung_cards.iter().filter(|c| log.cards.get(**c).is_some_and(|cl| cl.statuses.iter().any(|(_, _, st)| st == "stalled"))).count();
         s.checks.push(Check::record(&format!("{}.hung_shown_stalled", q.scenario), "Hung agents shown as stalled", Some(stalled as f64), &format!("of {}", hung_cards.len())));
         let limited = log.limits.iter().map(|(_, n)| *n).max().unwrap_or(0);

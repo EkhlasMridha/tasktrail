@@ -171,6 +171,7 @@ impl Daemon {
     /// An agent's CLI ended: its run on the card ends with how it went, and its output is
     /// written as text.
     pub(crate) fn end_run(&mut self, session: &SessionId) {
+        let _timed = tasktrail_core::metrics::timer("end_run");
         let Some(link) = self.agent_links.get(session).cloned() else { return };
         let stopped_by_us = self.stopped_agents.contains(session);
         let Some(s) = self.sessions.get_mut(session) else { return };
@@ -479,6 +480,7 @@ impl Daemon {
 
     /// The commits of the card a session belongs to (an agent's, or Commit & log's).
     pub(crate) fn refresh_commits_of(&mut self, session: &SessionId) {
+        let _timed = tasktrail_core::metrics::timer("refresh_commits_of");
         let Some(info) = self.sessions.get(session).map(|s| s.info.clone()) else { return };
         if let (Some(project), Some(card)) = (info.project, info.card) {
             self.refresh_commits(&project, &card);

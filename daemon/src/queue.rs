@@ -207,6 +207,7 @@ impl Daemon {
     /// A card whose shared worktree is taken (PLAN.md, 23.6) keeps its place and lets the
     /// ones after it go first; one idle a minute in that worktree is closed for it.
     pub(crate) fn pump_queue(&mut self) {
+        let _timed = tasktrail_core::metrics::timer("pump_queue");
         let mut changed = false;
         let mut skipped: Vec<(ProjectId, CardId)> = Vec::new();
         loop {

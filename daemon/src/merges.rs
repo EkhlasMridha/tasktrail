@@ -585,6 +585,7 @@ impl Daemon {
     /// Checks every card's branches against git (Step 7): `fetch` first on the refresh
     /// key; without it on open and after merges.
     pub(crate) fn refresh_placements(&mut self, client: Option<ClientId>, project: &str, fetch: bool) -> Result<()> {
+        let _timed = tasktrail_core::metrics::timer("refresh_placements");
         let p = self.project_mut(project)?;
         let dir = PathBuf::from(&p.state.meta.repo_path);
         let destinations: Vec<String> = p

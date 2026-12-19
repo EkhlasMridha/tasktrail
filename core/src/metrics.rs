@@ -111,3 +111,23 @@ mod tests {
         assert_eq!(super::take_sent(), (0, 0));
     }
 }
+
+/// Times a block: a line with `kind` when it is dropped (nothing when the lines are off).
+pub struct Timer {
+    kind: &'static str,
+    started: Option<Instant>,
+}
+
+/// `let _t = metrics::timer("start_agent");` times the rest of the block.
+#[inline]
+pub fn timer(kind: &'static str) -> Timer {
+    Timer { kind, started: start() }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        if let Some(t) = self.started {
+            took(self.kind, t, format_args!(""));
+        }
+    }
+}
