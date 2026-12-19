@@ -1,0 +1,245 @@
+//! Shared dependencies (PLAN-31, 31.5 phase 1): storing after a first install, reusing the
+//! stored copy, the key's lock, and deleting worktrees safely. The package manager is a
+//! fake (a Node script that writes a `node_modules` folder), so this needs Node only.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tasktrail_core::proc::git;
+use tasktrail_core::settings::{GlobalDeps, ProjectSettings};
+use tasktrail_core::share;
+use tasktrail_setup::cleanup;
+use tasktrail_setup::deps::store::{Marker, Store};
+use tasktrail_setup::deps::{self, Ctx, Done, Options};
+
+const FAKE: &str = r#"
+const fs = require('fs'), path = require('path');
+fs.appendFileSync(path.join(__dirname, '..', 'runs.txt'), 'run\n');
+if (fs.existsSync('FAIL')) { process.exit(1); }
+if (fs.existsSync('SLOW')) { const t = Date.now(); while (Date.now() - t < 1500) {} }
+fs.mkdirSync('node_modules/pkg/lib', { recursive: true });
+fs.mkdirSync('node_modules/.cache', { recursive: true });
+fs.writeFileSync('node_modules/pkg/index.js', 'module.exports = require("./lib/a")');
+fs.writeFileSync('node_modules/pkg/lib/a.js', 'module.exports = 42');
+fs.writeFileSync('node_modules/.package-lock.json', '{"state":1}');
+fs.writeFileSync('node_modules/.cache/blob', 'cache');
+if (fs.existsSync('CHANGE_LOCK')) { fs.appendFileSync('package-lock.json', ' '); fs.unlinkSync('CHANGE_LOCK'); }
+"#;
+
+fn node_available() -> bool {
+    std::process::Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success())
+}
+
+struct Fixture {
+    root: PathBuf,
+    primary: PathBuf,
+    ctx: Ctx,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Fixture {
+        let root = std::env::temp_dir().join(format!("tt-deps-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let primary = root.join("app");
+        std::fs::create_dir_all(&primary).unwrap();
+        git(&primary, &["init", "-q", "-b", "main"]).unwrap();
+        git(&primary, &["config", "user.email", "t@example.com"]).unwrap();
+        git(&primary, &["config", "user.name", "t"]).unwrap();
+        std::fs::write(primary.join("package.json"), r#"{"name":"app","dependencies":{"pkg":"1.0.0"},"scripts":{}}"#).unwrap();
+        std::fs::write(primary.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"node_modules/pkg":{"version":"1.0.0"}}}"#).unwrap();
+        std::fs::write(primary.join("fake-install.js"), FAKE).unwrap();
+        std::fs::write(primary.join(".gitignore"), "node_modules\nFAIL\nSLOW\nCHANGE_LOCK\n").unwrap();
+        git(&primary, &["add", "."]).unwrap();
+        git(&primary, &["commit", "-qm", "first"]).unwrap();
+        let mut settings = ProjectSettings::default();
+        settings.deps.shared = true;
+        settings.deps.after_link = "none".into();
+        settings.install = Some("node fake-install.js".into());
+        let ctx = Ctx {
+            repo_id: "local-app".into(),
+            name: "app".into(),
+            primary: primary.clone(),
+            settings,
+            global: GlobalDeps::default(),
+            data_dir: root.join("data"),
+            holder: "TK-1".into(),
+            branch: None,
+        };
+        Fixture { root, primary, ctx }
+    }
+
+    fn worktree(&self, branch: &str) -> PathBuf {
+        let tree = self.root.join(format!("app.{}", branch.replace('/', "-")));
+        git(&self.primary, &["worktree", "add", "-q", "-b", branch, &tree.display().to_string()]).unwrap();
+        tree
+    }
+
+    fn runs(&self) -> usize {
+        std::fs::read_to_string(self.root.join("runs.txt")).map(|t| t.lines().count()).unwrap_or(0)
+    }
+
+    fn ensure(&self, tree: &Path) -> Done {
+        let r = deps::ensure(&self.ctx, tree, Options::default(), &mut |_| {}).unwrap();
+        assert_eq!(r.len(), 1, "{r:?}");
+        r[0].done.clone()
+    }
+
+    fn store(&self) -> Store {
+        Store::new(&self.root.join("data/deps"), "local-app")
+    }
+}
+
+#[test]
+fn a_first_install_is_stored_and_the_next_worktree_shares_it() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("store");
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy, stored: true, .. } = f.ensure(&a) else { panic!() };
+    assert_eq!(f.runs(), 1);
+    let store = f.store();
+    let stored = store.copy_dir(&copy).join("node_modules");
+    assert!(stored.join("pkg/index.js").is_file());
+    assert!(!stored.join(".cache").exists(), "caches aren't stored");
+    assert!(!stored.join(".tasktrail-deps").exists(), "the marker isn't stored");
+    // The worktree keeps its own folder, untouched (its cache too).
+    assert!(a.join("node_modules/.cache/blob").is_file());
+    assert_eq!(f.ensure(&a), Done::Current { copy: copy.clone() });
+
+    // The second worktree with the same lockfile gets the folder without an install.
+    let b = f.worktree("feature/b");
+    let Done::Shared { copy: c2, files, .. } = f.ensure(&b) else { panic!() };
+    assert_eq!((c2.as_str(), f.runs()), (copy.as_str(), 1));
+    assert_eq!(files, 3);
+    assert_eq!(std::fs::read_to_string(b.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    assert!(!b.join("node_modules/.cache").exists(), "a reused copy starts its own caches");
+    // The state file is the worktree's own; package files are shared with the store.
+    assert_ne!(share::file_id(&b.join("node_modules/.package-lock.json")), share::file_id(&stored.join(".package-lock.json")));
+    if store.index().method == Some(share::Method::Hardlink) {
+        assert_eq!(share::file_id(&b.join("node_modules/pkg/index.js")), share::file_id(&stored.join("pkg/index.js")));
+    }
+    assert!(Marker::read(&b.join("node_modules")).is_some_and(|m| m.name == copy && m.shared));
+    let idx = store.index();
+    assert_eq!(idx.copies[&copy].worktrees.len(), 2, "{idx:?}");
+
+    // Deleting is safe: each way of removing a worktree leaves the stored files and the
+    // other worktrees alone.
+    let c = f.worktree("feature/c");
+    f.ensure(&c);
+    let d = f.worktree("feature/d");
+    f.ensure(&d);
+    let t = cleanup::Target {
+        repo: f.primary.clone(),
+        branch: "feature/b".into(),
+        worktree: Some(b.clone()),
+        created: true,
+        in_primary: false,
+        helpers: vec![],
+        destinations: vec!["main".into()],
+        landed_as_copies: false,
+        shared_with: vec![],
+    };
+    let r = cleanup::remove(&t, false, false, None);
+    assert!(r.worktree && !b.exists(), "{r:?}");
+    git(&f.primary, &["worktree", "remove", "--force", &c.display().to_string()]).unwrap();
+    assert!(!c.exists());
+    std::fs::remove_dir_all(&d).unwrap();
+    for (p, size, _) in store.record(&copy).unwrap().files {
+        assert_eq!(std::fs::metadata(store.copy_dir(&copy).join(&p)).unwrap().len(), size, "{p}");
+    }
+    assert_eq!(std::fs::read_to_string(stored.join("pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    assert_eq!(std::fs::read_to_string(a.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    assert!(store.healthy(&copy), "nothing in the copy changed");
+
+    // And the other way: deleting the stored copy leaves a worktree's files intact.
+    let e = f.worktree("feature/e");
+    f.ensure(&e);
+    share::remove_tree(&store.copy_dir(&copy)).unwrap();
+    assert_eq!(std::fs::read_to_string(e.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    assert_eq!(std::fs::read_to_string(a.join("node_modules/pkg/index.js")).unwrap(), "module.exports = require(\"./lib/a\")");
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn a_failed_install_stores_nothing_and_a_changed_lockfile_is_stored_under_its_new_key() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("fail");
+    let a = f.worktree("feature/a");
+    std::fs::write(a.join("FAIL"), "").unwrap();
+    assert!(deps::ensure(&f.ctx, &a, Options::default(), &mut |_| {}).is_err());
+    let store = f.store();
+    assert!(store.index().copies.is_empty());
+    assert!(std::fs::read_dir(&store.dir).map(|d| d.flatten().all(|e| !e.file_name().to_string_lossy().starts_with("npm"))).unwrap_or(true));
+    std::fs::remove_file(a.join("FAIL")).unwrap();
+    // The install changes the lockfile: the copy is stored under the key after it.
+    std::fs::write(a.join("CHANGE_LOCK"), "").unwrap();
+    let Done::Installed { copy, stored: true, .. } = f.ensure(&a) else { panic!() };
+    let b = f.worktree("feature/b");
+    // b has the original lockfile: another key, so its own install.
+    let Done::Installed { copy: other, .. } = f.ensure(&b) else { panic!() };
+    assert_ne!(copy, other);
+    assert_eq!(f.runs(), 3);
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn two_ensures_for_one_new_key_install_once() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Arc::new(Fixture::new("lock"));
+    let a = f.worktree("feature/a");
+    let b = f.worktree("feature/b");
+    std::fs::write(a.join("SLOW"), "").unwrap();
+    std::fs::write(b.join("SLOW"), "").unwrap();
+    let waited = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let threads: Vec<_> = [(a.clone(), "TK-1"), (b.clone(), "TK-2")]
+        .into_iter()
+        .map(|(tree, holder)| {
+            let f = f.clone();
+            let waited = waited.clone();
+            std::thread::spawn(move || {
+                let mut ctx = f.ctx.clone();
+                ctx.holder = holder.into();
+                deps::ensure(&ctx, &tree, Options::default(), &mut |m| {
+                    if m.starts_with("Waiting") {
+                        waited.lock().unwrap().push(m.to_string());
+                    }
+                })
+                .unwrap()
+            })
+        })
+        .collect();
+    let done: Vec<Done> = threads.into_iter().map(|t| t.join().unwrap().remove(0).done).collect();
+    assert_eq!(f.runs(), 1, "{done:?}");
+    assert!(done.iter().any(|d| matches!(d, Done::Shared { .. })), "{done:?}");
+    let w = waited.lock().unwrap();
+    assert!(w.iter().any(|m| m.contains("TK-1's install") || m.contains("TK-2's install")), "{w:?}");
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn with_the_store_on_another_drive_the_worktree_gets_a_normal_install() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    // A folder that fails the check (a file where the folder should be) is never replaced
+    // by another folder: the worktree gets its own install and the error.
+    let mut f = Fixture::new("refused");
+    std::fs::create_dir_all(f.root.join("data")).unwrap();
+    std::fs::write(f.root.join("data/deps"), "not a folder").unwrap();
+    f.ctx.global = GlobalDeps::default();
+    let a = f.worktree("feature/a");
+    let r = deps::ensure(&f.ctx, &a, Options::default(), &mut |_| {}).unwrap();
+    assert!(matches!(&r[0].done, Done::Own { installed: true, .. }), "{r:?}");
+    assert!(r[0].refused.is_some());
+    assert!(a.join("node_modules/pkg/index.js").is_file());
+    let _ = std::fs::remove_dir_all(&f.root);
+}

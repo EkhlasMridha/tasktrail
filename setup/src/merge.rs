@@ -86,8 +86,10 @@ pub fn start(ctx: &MergeCtx, task: &str, into: &str, task_worktree: Option<&Path
     progress("Making the merge worktree…");
     let worktree = merge_worktree_path(ctx, task, into);
     if worktree.exists() {
-        let _ = git(dir, &["worktree", "remove", "--force", &worktree.display().to_string()]);
-        let _ = std::fs::remove_dir_all(&worktree);
+        remove_worktree(dir, &worktree);
+        if worktree.exists() {
+            bail!("the old merge worktree {} couldn't be removed", worktree.display());
+        }
     }
     std::fs::create_dir_all(worktree.parent().expect("parent"))?;
     let wt = worktree.display().to_string();
@@ -179,7 +181,7 @@ pub fn clean_up_task(dir: &Path, task_worktree: &Path) -> Option<String> {
         return Some(format!("{} kept: it has uncommitted changes", task_worktree.display()));
     }
     let p = task_worktree.display().to_string();
-    match git(dir, &["worktree", "remove", &p]) {
+    match crate::deps::unlink(task_worktree).and_then(|()| git(dir, &["worktree", "remove", &p])) {
         Ok(_) => {
             let _ = git(dir, &["worktree", "prune"]);
             Some(format!("removed the worktree {p} (the branch stays)"))
@@ -255,9 +257,17 @@ fn merge_worktree_path(ctx: &MergeCtx, task: &str, into: &str) -> PathBuf {
     ctx.merges_dir.join(format!("{}--{}", safe(task), safe(into)))
 }
 
-fn remove_worktree(dir: &Path, worktree: &Path) {
+/// Removes a merge worktree. Its `node_modules` junction to the primary checkout goes
+/// first, and is checked gone: `git worktree remove --force` (and some other tools) have
+/// deleted through a junction into its target (PLAN-31, 31.3.8). If the link can't be
+/// removed, the worktree stays.
+pub fn remove_worktree(dir: &Path, worktree: &Path) {
+    if let Err(e) = crate::deps::unlink(worktree) {
+        tracing::warn!("kept {}: {e:#}", worktree.display());
+        return;
+    }
     let _ = git(dir, &["worktree", "remove", "--force", &worktree.display().to_string()]);
-    let _ = std::fs::remove_dir_all(worktree);
+    let _ = tasktrail_core::share::remove_tree(worktree);
     let _ = git(dir, &["worktree", "prune"]);
 }
 
@@ -643,6 +653,36 @@ mod tests {
         assert!(clean_up_task(&dir, &task_tree).unwrap().contains("removed"));
         assert!(!task_tree.exists() && g::exists(&dir, "refs/heads/feature/x"));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn removing_a_merge_worktree_leaves_the_primary_node_modules_alone() {
+        // PLAN-31, 31.3.8: the junction (symlink here) goes first, never what it points at.
+        let root = std::env::temp_dir().join(format!("tt-merge-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = repo(&root);
+        std::fs::write(dir.join(".gitignore"), "node_modules\n").unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/husky")).unwrap();
+        std::fs::write(dir.join("node_modules/husky/index.js"), "keep").unwrap();
+        let mut settings = MergeSettings::default();
+        settings.link_node_modules = true;
+        let ctx = MergeCtx { primary: dir.clone(), settings, merges_dir: root.join("merges") };
+        let task_tree = root.join("app.task");
+        git(&dir, &["worktree", "add", "-q", "-b", "feature/x", &task_tree.display().to_string(), "main"]).unwrap();
+        commit(&dir, "a.txt", "main side\n", "main change");
+        commit(&task_tree, "a.txt", "task side\n", "task change");
+        let Outcome::Conflicts { worktree, .. } = start(&ctx, "feature/x", "main", None, &mut |_| {}).unwrap() else { panic!() };
+        let wt = PathBuf::from(&worktree);
+        assert!(tasktrail_core::share::is_link(&wt.join("node_modules")), "the merge worktree has the link");
+        cancel(&ctx, &wt);
+        assert!(!wt.exists());
+        assert_eq!(std::fs::read_to_string(dir.join("node_modules/husky/index.js")).unwrap(), "keep");
+        // A leftover merge worktree is removed the same way when a merge starts again.
+        let Outcome::Conflicts { worktree, .. } = start(&ctx, "feature/x", "main", None, &mut |_| {}).unwrap() else { panic!() };
+        let Outcome::Conflicts { .. } = start(&ctx, "feature/x", "main", None, &mut |_| {}).unwrap() else { panic!() };
+        cancel(&ctx, Path::new(&worktree));
+        assert_eq!(std::fs::read_to_string(dir.join("node_modules/husky/index.js")).unwrap(), "keep");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

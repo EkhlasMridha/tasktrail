@@ -1,0 +1,295 @@
+//! Getting a worktree its dependencies (PLAN-31, 31.3.4 and 31.3.5): reuse a stored copy
+//! when one has the worktree's key, else install in the worktree itself and store the
+//! result. Safe to call any time.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tasktrail_core::proc;
+use tasktrail_core::settings::{GlobalDeps, ProjectSettings, ShareMethod};
+use tasktrail_core::share::{self, Method, Mirror};
+
+use super::detect::{detect, package_json, Detected};
+use super::folder::{self, Disks, Refused, Source};
+use super::key::{self, KeyEnv, KeyInputs};
+use super::store::{FileLock, Marker, Store, CACHES, STATE_FILES};
+
+/// An install may take long (native builds); the lock waits as long.
+const INSTALL_LIMIT: Duration = Duration::from_secs(3600);
+
+/// What `ensure` needs to know about the project.
+#[derive(Debug, Clone)]
+pub struct Ctx {
+    /// The project id (the store's subfolder).
+    pub repo_id: String,
+    /// The shown name, for messages.
+    pub name: String,
+    pub primary: PathBuf,
+    pub settings: ProjectSettings,
+    pub global: GlobalDeps,
+    pub data_dir: PathBuf,
+    /// Who installs, for "waiting for TK-12's install of the same dependencies".
+    pub holder: String,
+    /// The worktree's branch, kept with a new copy.
+    pub branch: Option<String>,
+}
+
+impl Ctx {
+    pub fn project(&self) -> folder::Project {
+        folder::Project::new(&self.name, &self.primary, &self.settings)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Reinstall even if the worktree's `node_modules` is current (`--fresh`).
+    pub fresh: bool,
+}
+
+/// What happened to one Node project in the worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Done {
+    /// Its `node_modules` already came from the copy for its key.
+    Current { copy: String },
+    /// A stored copy was put in the worktree.
+    Shared { copy: String, secs: u64, files: u64 },
+    /// Installed in the worktree; `stored`: the result became a new copy.
+    Installed { copy: String, stored: bool, secs: u64 },
+    /// Not shared: the package manager shares by itself, sharing is off, or no store
+    /// folder can be used. `installed`: the install ran because `node_modules` was missing.
+    Own { label: String, why: String, installed: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    /// The Node project's folder, relative to the worktree (empty: the root).
+    pub rel: String,
+    pub done: Done,
+    /// Things the user should know (an after-link step that failed, a refused folder).
+    pub notes: Vec<String>,
+    /// The store folder refused, when that is why nothing is shared.
+    pub refused: Option<Refused>,
+}
+
+impl Report {
+    /// One line for the timeline and the command line.
+    pub fn line(&self) -> String {
+        let at = if self.rel.is_empty() { String::new() } else { format!("{}: ", self.rel) };
+        match &self.done {
+            Done::Current { copy } => format!("{at}dependencies are current ({copy})"),
+            Done::Shared { copy, secs, .. } => format!("{at}shared stored dependencies {} ({})", short(copy), secs_text(*secs)),
+            Done::Installed { copy, stored: true, secs } => format!("{at}installed dependencies for a new lockfile and stored them as {} ({})", short(copy), secs_text(*secs)),
+            Done::Installed { copy, stored: false, secs } => format!("{at}installed dependencies ({}; {} was stored meanwhile)", secs_text(*secs), short(copy)),
+            Done::Own { label, why, installed } => format!("{at}own install ({label}{}){}", if why.is_empty() { String::new() } else { format!(": {why}") }, if *installed { ", installed now" } else { "" }),
+        }
+    }
+}
+
+/// `yarn1-3f9c1a2b7d04e6f1` → `yarn1-3f9c…`.
+pub fn short(copy: &str) -> String {
+    match copy.split_once('-') {
+        Some((pm, key)) if key.len() > 4 => format!("{pm}-{}…", &key[..4]),
+        _ => copy.to_string(),
+    }
+}
+
+fn secs_text(s: u64) -> String {
+    if s >= 60 { format!("{} m {} s", s / 60, s % 60) } else { format!("{s} s") }
+}
+
+/// The Node projects in a worktree, relative to it (empty: the root).
+pub fn node_projects(worktree: &Path, settings: &ProjectSettings) -> Vec<String> {
+    super::scan::node_projects(worktree, &settings.deps)
+}
+
+/// Makes sure every Node project in `worktree` has its `node_modules`.
+pub fn ensure(ctx: &Ctx, worktree: &Path, opts: Options, progress: &mut dyn FnMut(&str)) -> Result<Vec<Report>> {
+    ensure_with(ctx, worktree, opts, progress, &folder::RealDisks)
+}
+
+pub fn ensure_with(ctx: &Ctx, worktree: &Path, opts: Options, progress: &mut dyn FnMut(&str), disks: &dyn Disks) -> Result<Vec<Report>> {
+    let mut reports = Vec::new();
+    for rel in node_projects(worktree, &ctx.settings) {
+        let dir = if rel.is_empty() { worktree.to_path_buf() } else { worktree.join(&rel) };
+        let Some(det) = detect(&dir) else { continue };
+        let mut r = one(ctx, worktree, &det, opts, progress, disks).with_context(|| format!("dependencies of {}", dir.display()))?;
+        r.rel = rel;
+        reports.push(r);
+    }
+    Ok(reports)
+}
+
+fn own(det: &Detected, why: String, refused: Option<Refused>, ctx: &Ctx, progress: &mut dyn FnMut(&str)) -> Result<Report> {
+    let nm = det.dir.join("node_modules");
+    let mut installed = false;
+    if !nm.exists() {
+        progress("Installing dependencies…");
+        install(ctx, det)?;
+        installed = true;
+    }
+    Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why, installed }, notes: vec![], refused })
+}
+
+fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut dyn FnMut(&str), disks: &dyn Disks) -> Result<Report> {
+    if !det.shares() {
+        let why = format!("{} shares files through its own store", det.label());
+        return own(det, why, None, ctx, progress);
+    }
+    if !ctx.settings.deps.shared {
+        return Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why: "sharing is off for this project".into(), installed: false }, notes: vec![], refused: None });
+    }
+    let project = ctx.project();
+    let (folder_dir, source, probed) = match folder::resolve(&project, &ctx.global, &ctx.data_dir, disks) {
+        Ok(x) => x,
+        Err(r) => return own(det, r.message.clone(), Some(r), ctx, progress),
+    };
+    let store = Store::new(&folder_dir, &ctx.repo_id);
+    let method = match ctx.settings.deps.method {
+        ShareMethod::Auto => match store.index().method {
+            Some(m) if m <= probed => m,
+            _ => {
+                store.update_index(|i| i.method = Some(probed))?;
+                probed
+            }
+        },
+        ShareMethod::Clone => Method::Clone,
+        ShareMethod::Hardlink => Method::Hardlink,
+        ShareMethod::Copy => Method::Copy,
+    };
+    let env = KeyEnv::detect(det);
+    let inputs = inputs(ctx, worktree, det);
+    let name = key::copy_name(det, &env, &key::key(det, &env, &inputs)?);
+    let nm = det.dir.join("node_modules");
+    let mut notes = Vec::new();
+    if source == Source::Default {
+        tracing::debug!("{}: using the default store folder {}", ctx.name, folder_dir.display());
+    }
+    if !opts.fresh && Marker::read(&nm).is_some_and(|m| m.name == name) {
+        store.note_use(&name, &det.dir)?;
+        return Ok(Report { rel: String::new(), done: Done::Current { copy: name }, notes, refused: None });
+    }
+    if !opts.fresh && store.healthy(&name) {
+        let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name, secs, files }, notes, refused: None });
+    }
+    let lock_path = store.dir.join(format!("{name}.lock"));
+    std::fs::create_dir_all(&store.dir).with_context(|| format!("creating {}", store.dir.display()))?;
+    let lock = FileLock::acquire(&lock_path, &ctx.holder, INSTALL_LIMIT, &mut |holder| {
+        progress(&format!("Waiting for {holder}'s install of the same dependencies…"));
+    })?;
+    if !opts.fresh && store.healthy(&name) {
+        drop(lock);
+        let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name, secs, files }, notes, refused: None });
+    }
+    let start = Instant::now();
+    // A folder whose files are shared must never be installed into: a package manager
+    // that rewrites files in place would change them in the store and other worktrees.
+    if nm.exists() && (opts.fresh || Marker::read(&nm).is_some_and(|m| m.shared) || share::is_link(&nm)) {
+        store.trash(&nm);
+    }
+    progress("Installing dependencies (first time for this lockfile)…");
+    install(ctx, det)?;
+    // The install may have changed the lockfile.
+    let name2 = key::copy_name(det, &env, &key::key(det, &env, &inputs)?);
+    let secs = start.elapsed().as_secs();
+    if name2 != name {
+        drop(lock);
+    }
+    if store.copy_dir(&name2).is_dir() && store.record(&name2).is_some() {
+        Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
+        return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None });
+    }
+    progress("Storing the dependencies for other worktrees…");
+    let stored = store.store(&name2, &det.dir, &["node_modules".to_string()], &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
+    Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: stored && method != Method::Copy }.write(&nm)?;
+    if stored {
+        store.note_use(&name2, &det.dir)?;
+    }
+    Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None })
+}
+
+fn inputs(ctx: &Ctx, worktree: &Path, det: &Detected) -> KeyInputs {
+    KeyInputs { root: worktree.to_path_buf(), key_files: ctx.settings.deps.key_files.clone(), workspace_dirs: super::scan::workspace_dirs(det) }
+}
+
+/// How files go between a worktree and the store: state files and generated folders
+/// copied, caches skipped (31.3.3).
+pub fn mirror_opts(ctx: &Ctx, method: Method, rewrite: Option<(PathBuf, PathBuf)>) -> Mirror {
+    let mut copy: Vec<String> = STATE_FILES.iter().map(|s| s.to_string()).collect();
+    copy.extend(ctx.settings.deps.copy_paths.iter().cloned());
+    Mirror { method, copy, skip: CACHES.iter().map(|s| s.to_string()).collect(), rewrite, ..Mirror::default() }
+}
+
+/// Puts the stored copy `name` in the worktree (31.3.5): under a temporary name first,
+/// renamed into place when complete; the old folder goes to the store's trash; then the
+/// after-link step. Returns the seconds taken and the files shared.
+fn materialize(ctx: &Ctx, store: &Store, name: &str, det: &Detected, method: Method, progress: &mut dyn FnMut(&str), notes: &mut Vec<String>) -> Result<(u64, u64)> {
+    let start = Instant::now();
+    progress("Sharing stored dependencies…");
+    let record = store.record(name).context("the stored copy has no record")?;
+    let copy = store.copy_dir(name);
+    let made_from = PathBuf::from(&record.made_from);
+    let mut files = 0;
+    let folders = if record.folders.is_empty() { vec!["node_modules".to_string()] } else { record.folders.clone() };
+    for f in &folders {
+        let target = det.dir.join(f);
+        let tmp = target.with_file_name(format!("node_modules.tt-incoming-{}", std::process::id()));
+        let _ = share::remove_tree(&tmp);
+        if let Some(parent) = tmp.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let opts = mirror_opts(ctx, method, Some((made_from.clone(), det.dir.clone())));
+        match share::mirror(&copy.join(f), &tmp, &opts) {
+            Ok(stats) => files += stats.files(),
+            Err(e) => {
+                let _ = share::remove_tree(&tmp);
+                return Err(e);
+            }
+        }
+        store.trash(&target);
+        share::rename_retry(&tmp, &target).with_context(|| format!("moving the shared folder into {}", target.display()))?;
+    }
+    let nm = det.dir.join("node_modules");
+    Marker { name: name.into(), store: store.dir.display().to_string(), shared: method != Method::Copy }.write(&nm)?;
+    if let Err(e) = after_link(ctx, det, progress) {
+        notes.push(format!("the after-link step failed: {e:#}"));
+    }
+    store.note_use(name, &det.dir)?;
+    Ok((start.elapsed().as_secs(), files))
+}
+
+/// The after-link step (31.3.5): by default the project's `prepare` and `postinstall`
+/// scripts, as a normal install runs them (husky's hooks, `prisma generate`).
+fn after_link(ctx: &Ctx, det: &Detected, progress: &mut dyn FnMut(&str)) -> Result<()> {
+    let step = ctx.settings.deps.after_link.trim();
+    let lines: Vec<String> = match step {
+        "" | "none" => vec![],
+        "lifecycle" => {
+            let pkg = package_json(&det.dir).unwrap_or_default();
+            ["prepare", "postinstall"]
+                .into_iter()
+                .filter(|s| pkg.get("scripts").and_then(|x| x.get(*s)).and_then(|v| v.as_str()).is_some_and(|v| !v.trim().is_empty()))
+                .map(|s| det.run_script(s))
+                .collect()
+        }
+        custom => vec![custom.to_string()],
+    };
+    for line in lines {
+        progress(&format!("Running {line}…"));
+        let mut cmd = proc::shell(&line);
+        cmd.current_dir(&det.dir);
+        proc::run(cmd, Duration::from_secs(900)).with_context(|| line.clone())?;
+    }
+    Ok(())
+}
+
+/// The project's `install` command if set, else the locked install.
+fn install(ctx: &Ctx, det: &Detected) -> Result<()> {
+    let line = ctx.settings.install.as_deref().map(str::trim).filter(|l| !l.is_empty()).unwrap_or(det.locked_install()).to_string();
+    let mut cmd = proc::shell(&line);
+    cmd.current_dir(&det.dir);
+    proc::run(cmd, INSTALL_LIMIT).with_context(|| format!("{line} failed"))?;
+    Ok(())
+}

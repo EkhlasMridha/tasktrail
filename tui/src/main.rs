@@ -3,6 +3,7 @@
 mod bench;
 mod clipboard;
 mod config;
+mod deps;
 mod editor;
 mod find;
 mod hits;
@@ -146,6 +147,12 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
     /// Where your agents' instruction files are (planner.md, worker.md, ...) and which
     /// ones are in use. Settings → Agent rules → i opens one in your editor.
     Agents,
+    /// Shared dependencies: one stored copy of each set of dependencies, shared by the
+    /// worktrees (PLAN-31). Turn it on with `tasktrail config set deps.shared true`.
+    Deps {
+        #[command(subcommand)]
+        action: DepsCmd,
+    },
     /// The task's dev server: where its app runs, and starting it. Agents run these.
     Dev {
         #[command(subcommand)]
@@ -348,6 +355,24 @@ enum RulesAction {
 }
 
 #[derive(Subcommand)]
+enum DepsCmd {
+    /// Where the store is, whether it passes the drive check, and the stored copies.
+    Status {
+        /// A folder in the project (default: the current one).
+        path: Option<std::path::PathBuf>,
+    },
+    /// Give a worktree its node_modules: from a stored copy, or a fresh install that is
+    /// then stored. A Worktrunk install hook can run `tasktrail deps ensure .`.
+    Ensure {
+        /// The worktree (default: the current folder).
+        path: Option<std::path::PathBuf>,
+        /// Reinstall even if node_modules is current.
+        #[arg(long)]
+        fresh: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum DaemonAction {
     /// Show whether the daemon runs, its sessions and memory.
     Status,
@@ -391,6 +416,8 @@ fn main() {
         Some(Command::Agents) => tools::agents(),
         Some(Command::Editor { action: EditorCmd::Attach { path, editor } }) => editor::attach(path, editor),
         Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),
+        Some(Command::Deps { action: DepsCmd::Status { path } }) => deps::status(path),
+        Some(Command::Deps { action: DepsCmd::Ensure { path, fresh } }) => deps::ensure(path, fresh),
         Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
         Some(Command::Dev { action: DevCmd::Start { card, project } }) => tools::dev_start(card, project),
         Some(Command::Agent { action }) => (|| {

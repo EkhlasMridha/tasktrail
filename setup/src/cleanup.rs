@@ -114,6 +114,8 @@ pub fn run(t: &Target, registry: Option<&Path>) -> Result<Vec<String>> {
     }
     if let Some(tree) = t.worktree.as_ref().filter(|w| w.exists() && t.created && !t.in_primary) {
         let s = tree.display().to_string();
+        // A `node_modules` link goes first, so nothing deletes through it (PLAN-31, 31.3.8).
+        crate::deps::unlink(tree)?;
         git(&t.repo, &["worktree", "remove", &s])?;
         let _ = git(&t.repo, &["worktree", "prune"]);
         notes.push(format!("removed {s}"));
@@ -174,7 +176,7 @@ pub fn remove(t: &Target, branch: bool, force: bool, registry: Option<&Path>) ->
         Some(tree) if has_changes(tree) => r.notes.push(format!("{name}: kept {} (it has uncommitted changes)", tree.display())),
         Some(tree) => {
             let s = tree.display().to_string();
-            match git(&t.repo, &["worktree", "remove", &s]) {
+            match crate::deps::unlink(tree).and_then(|()| git(&t.repo, &["worktree", "remove", &s])) {
                 Ok(_) => {
                     r.worktree = true;
                     r.notes.push(format!("{name}: removed the worktree {s}"));

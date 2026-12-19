@@ -17,6 +17,8 @@ pub mod team;
 pub mod transcript;
 pub mod urls;
 pub mod settings;
+pub mod share;
+pub mod volume;
 pub mod store;
 
 /// TaskTrail's version number: `0.1.<commits>`, which the installer works out from git

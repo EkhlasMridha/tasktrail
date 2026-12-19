@@ -4,6 +4,7 @@
 
 pub mod cleanup;
 pub mod commit_hook;
+pub mod deps;
 pub mod dev;
 pub mod envfiles;
 pub mod git;

@@ -54,6 +54,78 @@ pub struct ProjectSettings {
     pub move_events: Vec<MoveEvent>,
     /// How the task's time is logged (PLAN-29, 29.8).
     pub worklog: WorklogSettings,
+    /// One stored copy of each set of dependencies, shared by the worktrees (PLAN-31).
+    pub deps: DepsSettings,
+}
+
+/// Shared dependencies for one project (PLAN-31, 31.3.15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DepsSettings {
+    /// Worktrees get their `node_modules` from stored copies. Off: one install per worktree.
+    pub shared: bool,
+    /// This project's store folder (`{primary}`, `{repo}` replaced); empty: the folder for
+    /// its drive, else the global one.
+    pub store: Option<String>,
+    /// How files are shared: auto (clone, then hard link, then copy) or one of them.
+    pub method: ShareMethod,
+    /// Folders (relative to the repo) that hold Node projects; empty: found by scanning.
+    pub paths: Vec<String>,
+    /// How deep the scan for Node projects goes.
+    pub scan_depth: u32,
+    /// Files (relative to the repo) whose content changes what ends up in `node_modules`,
+    /// for example `prisma/schema.prisma`.
+    pub key_files: Vec<String>,
+    /// Folders inside `node_modules` copied per worktree, never shared (generated clients).
+    pub copy_paths: Vec<String>,
+    /// After a stored copy is put in a worktree: `lifecycle` (the root `prepare` and
+    /// `postinstall` scripts), `none`, or a command.
+    pub after_link: String,
+    /// Unused copies are deleted after this many days.
+    pub keep_days: u32,
+    /// The most recently used unused copies always kept.
+    pub keep_unused: u32,
+    /// Delete the oldest unused copies first when the store is bigger (GB).
+    pub max_gb: Option<u32>,
+}
+
+impl Default for DepsSettings {
+    fn default() -> Self {
+        DepsSettings {
+            shared: false,
+            store: None,
+            method: ShareMethod::Auto,
+            paths: vec![],
+            scan_depth: 3,
+            key_files: vec![],
+            copy_paths: vec![".prisma".into()],
+            after_link: "lifecycle".into(),
+            keep_days: 7,
+            keep_unused: 2,
+            max_gb: None,
+        }
+    }
+}
+
+impl DepsSettings {
+    /// The project's own store folder, when one is set.
+    pub fn own_store(&self) -> Option<&str> {
+        self.store.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareMethod {
+    #[default]
+    Auto,
+    Clone,
+    Hardlink,
+    Copy,
+}
+
+impl ShareMethod {
+    pub const ALL: [&'static str; 4] = ["auto", "clone", "hardlink", "copy"];
 }
 
 /// The task's time for the worklog.
@@ -301,6 +373,7 @@ impl Default for ProjectSettings {
             review_rounds: 3,
             move_events: vec![],
             worklog: WorklogSettings::default(),
+            deps: DepsSettings::default(),
         }
     }
 }
@@ -437,6 +510,29 @@ pub struct GlobalSettings {
     /// The task view copies a mouse selection as soon as the drag ends, as most Linux
     /// terminals do (PLAN-29, 29.4). Off: right-click, `y`, Enter or Ctrl+C copies.
     pub copy_on_select: bool,
+    /// Where shared dependencies are stored (PLAN-31, 31.3.2).
+    pub deps: GlobalDeps,
+}
+
+/// The store folders for shared dependencies (PLAN-31, 31.3.2, 31.3.15).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalDeps {
+    /// The "Shared dependencies folder"; empty: `<data folder>/deps`.
+    pub store_dir: Option<String>,
+    /// A folder per drive (`D:` on Windows, a mount point elsewhere), for the projects on
+    /// that drive that have no folder of their own.
+    pub drive_dirs: BTreeMap<String, String>,
+    /// Folders used before a change, still handed out until emptied by cleanup.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub old_dirs: Vec<String>,
+}
+
+impl GlobalDeps {
+    /// The global folder, when one is set.
+    pub fn own_dir(&self) -> Option<&str> {
+        self.store_dir.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
 }
 
 /// Background git updates: how often TaskTrail fetches while a window is open.
@@ -645,6 +741,7 @@ impl Default for GlobalSettings {
             git: GitSettings::default(),
             data_folder: None,
             copy_on_select: false,
+            deps: GlobalDeps::default(),
         }
     }
 }

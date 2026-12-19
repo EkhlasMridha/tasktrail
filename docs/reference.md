@@ -28,6 +28,7 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
   - [Shared worktrees](#shared-worktrees)
+  - [Shared dependencies](#shared-dependencies)
   - [Merging](#merging)
   - [Cloning a task for another branch](#cloning-a-task-for-another-branch)
   - [VivaOS integration](#vivaos-integration)
@@ -463,6 +464,22 @@ Several cards can work on one branch in one worktree, for example a feature spli
 - **Own commits:** every commit is tagged with the card whose agent made it, so each card keeps its own commit list. Agents are told which cards share the branch and to work only on their own task. The Reviewer reviews only the card's own commits, not the whole branch.
 - **Cleaning up:** **`D`** keeps the worktree and branch until the last card sharing them is done.
 
+### Shared dependencies
+
+Ten worktrees of a Node project normally hold ten copies of nearly the same `node_modules`. With shared dependencies on, TaskTrail stores the files of each distinct set of dependencies once per project, and every worktree still gets its own real `node_modules` folder inside the project. The files in it are hard links to (or, on disks that support it, copy-on-write clones of) one stored copy, so Node, TypeScript, ESLint, Next.js, Vite and Jest see exactly what a normal install gives them.
+
+- **Off by default.** Turn it on per project: `tasktrail config set deps.shared true`.
+- **One copy per set of dependencies.** A copy is named by a fingerprint of the lockfile, the install-related fields of `package.json` (not its version or scripts), `.npmrc` / `.yarnrc` / `.yarnrc.yml`, `patches/`, the package manager's major version, Node's module version, the system, and any `deps.key_files`. Branches with different dependencies get different copies.
+- **The first install** for a fingerprint runs in the worktree itself (the project's `install` command, else `npm ci`, `yarn install --frozen-lockfile` or `yarn install --immutable`), so its own scripts run where they expect. The result is then stored, by sharing its files, in seconds and with no extra disk.
+- **The next worktree** with the same fingerprint gets the stored files in seconds instead of an install, then runs the project's `prepare` and `postinstall` scripts (husky, `prisma generate`) as an install would (`deps.after_link`).
+- **Copied, not shared:** the package managers' own state files (`node_modules/.package-lock.json`, `.yarn-integrity`, …) and `deps.copy_paths` (default `.prisma`). **Skipped:** tool caches (`node_modules/.cache`, `.vite`), so each worktree starts its own.
+- **Deleting a worktree removes only the worktree.** Each worktree holds its own names for the files, so deleting it with anything (TaskTrail, `git worktree remove --force`, Explorer, `rm -rf`) leaves the stored copy and every other worktree working. Deleting a stored copy never breaks a worktree either.
+- **Same drive only.** Hard links and clones only work within one drive (one mounted disk on Linux and macOS). TaskTrail finds the drive of each project's worktrees and only accepts a store folder on it. A folder on another drive, or on a network drive, FAT or exFAT, is refused with the reason and a folder to pick instead, and sharing stays off for that project until you set one. TaskTrail never falls back to another folder by itself.
+- **Where the store is:** the project's own folder (`deps.store`), else the folder set for its drive (`deps.drive_dirs`, global), else the global `deps.store_dir`, which by default is `deps` in TaskTrail's data folder. On Windows the data folder is usually on `C:`, so for repos on `D:` set one folder for that drive: `tasktrail config set --global deps.drive_dirs '{"D:":"D:\\.tasktrail-deps"}'`.
+- **pnpm, Bun and Yarn Plug'n'Play** already share files through their own stores: TaskTrail just installs once.
+- **Merge worktrees** keep their link to your main checkout's `node_modules` (`merge.link_node_modules`). TaskTrail removes that link before it removes any worktree, so nothing deletes through it.
+- `tasktrail deps status` shows the store folder, whether it passes the drive check, and the stored copies. `tasktrail deps ensure [path] [--fresh]` gives a worktree its `node_modules` (a Worktrunk install hook can run `tasktrail deps ensure .`).
+
 ### Merging
 
 - **Moving a card onto a destination column** merges the task's branch into that branch locally. TaskTrail never pushes.
@@ -643,6 +660,8 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail agent size <s\|m\|l\|xl> [why]` | In an agent's session: rate the task's size, for the buffer of its logged time. |
 | `tasktrail agent state <text>` | In an agent's session: record where it is (done, doing, next), when a large part of the work is finished. TaskTrail gives it back to the agent, with its own note of the agent's last steps, if it starts it again after a restart. |
 | `tasktrail agents` | Show the folder of your agents' instruction files and which ones are in use. |
+| `tasktrail deps status [path]` | Shared dependencies: the store folder, whether it passes the drive check, the Node projects found and the stored copies. |
+| `tasktrail deps ensure [path] [--fresh]` | Give a worktree its `node_modules`: from a stored copy, or an install that is then stored. `--fresh` reinstalls. |
 | `tasktrail dev url` / `tasktrail dev start` | In an agent's session: where the task's app runs and whether its dev server is running; start it (not for the Planner). |
 | `tasktrail -f <tasks> [-p <project>] [--json]` | Find tasks across every project (see [Command line for scripts and AI agents](#command-line-for-scripts-and-ai-agents)). |
 | `tasktrail editor install [--vsix <file>]` | Install TaskTrail for VS Code into the editor from Settings → Editor (VS Code, Cursor or VSCodium). |
@@ -686,6 +705,12 @@ tasktrail config show
 | `checks.retries` | `2` | How many times in a row a failure goes back to the Worker (`0`: never). |
 | `review_rounds` | `3` | How many times the Reviewer may send a card back to the Worker before the card waits for you (`0`: never). |
 | `default_source` | — | The branch a card's branch is made from when the Planner finishes, so the Worker can start without you. |
+| `deps.shared` | `false` | Share one stored copy of each set of dependencies between the worktrees (see [Shared dependencies](#shared-dependencies)). |
+| `deps.store` | — | This project's store folder (`{primary}`, `{repo}` replaced). Must be on the drive of its worktrees. |
+| `deps.method` | `auto` | How files are shared: `auto` (clone, then hard link, then copy), `clone`, `hardlink` or `copy`. |
+| `deps.key_files` | `[]` | Files whose content changes what ends up in `node_modules`, e.g. `["prisma/schema.prisma"]`. |
+| `deps.copy_paths` | `[".prisma"]` | Folders in `node_modules` copied per worktree instead of shared. |
+| `deps.after_link` | `lifecycle` | After a stored copy is put in a worktree: `lifecycle` (`prepare` and `postinstall`), `none`, or a command. |
 | `adapter` | `none` | `none` for local tasks only, or `vivaos`. |
 | `worklog.buffer` | S 10% (5–30 m), M 20% (10–60 m), L 30% (15–120 m), XL 40% (20–180 m) | The buffer added to a task's time by its size: a share of the span, at least and at most so many minutes. Example: `{"m":{"share":25,"min":10,"max":60}}`. |
 
@@ -701,6 +726,8 @@ tasktrail config show
 | `copy_on_select` | `false` | Copy the task view's text when you let go of the mouse. |
 | `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
 | `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. |
+| `deps.store_dir` | `<data folder>/deps` | The shared dependencies folder for all projects. Refused while a project that would use it is on another drive. |
+| `deps.drive_dirs` | `{}` | A store folder per drive, e.g. `{"D:":"D:\\.tasktrail-deps"}`, for the projects on that drive without a folder of their own. |
 | `agents.max_workers` | `3` | Workers and Reviewers that run at once, across all projects. More wait in a queue by card priority, then first come. `0` means no limit. |
 | `agents.resume_after_restart` | `true` | Start the agents that were running when the daemon stopped again when it starts. |
 | `agents.worker_continues_planner` | `true` | The Worker's first start carries on the Planner's conversation, on the Worker's model (same provider only). |

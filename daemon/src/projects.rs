@@ -45,7 +45,10 @@ impl Daemon {
             ClientMsg::GetConfig => self.send_config(Some(client)),
             ClientMsg::SetGlobalSettings { mut settings } => {
                 let folder = settings.data_folder.take();
-                self.choose_data_folder(client, folder)
+                let old = self.store.global_settings();
+                tasktrail_setup::deps::check_global_save(&self.store, &settings.deps, &old.deps)
+                    .map_err(|r| anyhow::anyhow!("{r}"))
+                    .and_then(|()| self.choose_data_folder(client, folder))
                     .and_then(|()| self.store.save_global_settings(&settings))
                     .map(|()| tasktrail_vivaos::mcp::set_enabled(settings.integrations.vivaos_bridge))
                     .and_then(|()| self.send_config(None))
@@ -505,7 +508,10 @@ impl Daemon {
 
     fn set_settings(&mut self, client: ClientId, project: &str, settings: tasktrail_core::settings::ProjectSettings) -> Result<()> {
         let store = self.store.clone();
+        let global = store.global_settings();
         let p = self.project_mut(project)?;
+        // Shared dependencies: the store folder must be on the project's drive (PLAN-31).
+        tasktrail_setup::deps::check_project_save(&p.state.meta, &settings, &global.deps, store.data_dir()).map_err(|r| anyhow::anyhow!("{r}"))?;
         let was = p.state.meta.settings.adapter;
         p.state.set_settings(settings)?;
         store.save_meta(&p.state.meta)?;
