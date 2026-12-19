@@ -375,7 +375,11 @@ impl Daemon {
                         s.state = StepState::Skipped { reason: why.clone() };
                         let short = why.split(':').next().unwrap_or(why).to_string();
                         let job = &mut self.jobs.list[i].job;
-                        job.kept.push(if matches!(work, Work::Branch { .. }) { format!("{short}: {}", why.split(": ").nth(1).unwrap_or_default()) } else { short });
+                        job.kept.push(match work {
+                            Work::Branch { .. } => format!("{short}: {}", why.split(": ").nth(1).unwrap_or_default()),
+                            Work::Board { .. } => why.clone(),
+                            _ => short,
+                        });
                     }
                     None => s.state = StepState::Done,
                 }
@@ -455,14 +459,22 @@ impl Daemon {
 
     fn on_job_finished(&mut self, i: usize) {
         let job = self.jobs.list[i].job.clone();
-        let mut text = match job.kind {
-            JobKind::DeleteCard => format!("{} deleted", job.card),
-            JobKind::BoardEvent | JobKind::Cleanup => format!("{}: {}", job.card, job.what),
-        };
-        let summary = job.summary();
-        if !summary.is_empty() {
-            text = format!("{text} ({summary})");
+        // A board event or `D`: the card learns what is gone first, then the notice says
+        // what happened, as before (PLAN.md 26).
+        if job.kind != JobKind::DeleteCard {
+            self.after_board_job(i);
         }
+        let text = match job.kind {
+            JobKind::DeleteCard => {
+                let summary = job.summary();
+                if summary.is_empty() { format!("{} deleted", job.card) } else { format!("{} deleted ({summary})", job.card) }
+            }
+            JobKind::BoardEvent | JobKind::Cleanup => {
+                let notes: Vec<String> = job.steps.iter().flat_map(|s| s.notes.iter().cloned()).collect();
+                let notes = if notes.is_empty() { "nothing to remove".to_string() } else { notes.join("; ") };
+                if job.kind == JobKind::Cleanup { format!("{} cleaned up: {notes}", job.card) } else { format!("{}: {}: {notes}", job.card, job.what) }
+            }
+        };
         info!(job = job.id, "{text}");
         self.notify(&job.project, &[DaemonMsg::Notice { text }]);
         if let Some(waiting) = self.jobs.waiting.remove(&job.id) {
@@ -472,9 +484,6 @@ impl Daemon {
                     self.send(w.client, &DaemonMsg::Error { message: format!("{e:#}") });
                 }
             }
-        }
-        if job.kind != JobKind::DeleteCard {
-            self.after_board_job(i);
         }
     }
 

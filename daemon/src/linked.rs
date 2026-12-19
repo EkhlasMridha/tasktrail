@@ -13,7 +13,7 @@ use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId};
 use tasktrail_setup::cleanup::{self, Target};
 use tasktrail_setup::merge::{self, MergeCtx, Outcome, Presence};
 use tasktrail_setup::{Choice, Ctx};
-use tracing::info;
+
 
 use crate::projects::timeline;
 use crate::state::{ClientId, Daemon, Event};
@@ -22,7 +22,8 @@ pub enum LinkedEvent {
     Opened { client: ClientId, project: ProjectId, card: CardId, made: Vec<Linked>, notes: Vec<String> },
     Merged { client: ClientId, project: ProjectId, card: CardId, placements: Vec<(String, Placement)>, notes: Vec<String> },
     Planned { client: ClientId, project: ProjectId, card: CardId, plan: cleanup::Plan },
-    Cleaned { client: ClientId, project: ProjectId, card: CardId, result: Result<Vec<String>, String> },
+    /// `D` was confirmed and nothing blocks it: it runs as a background job.
+    CleanupJob { client: ClientId, project: ProjectId, card: CardId, targets: Vec<Target>, registry: Option<PathBuf> },
 }
 
 /// What git says about a linked branch: per project, its presence in each destination
@@ -283,6 +284,8 @@ impl Daemon {
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
         let shell = self.store.shell_log(&project, &card);
+        // Checked and confirmed: the work is a background job (PLAN-32 32.3.11), after one
+        // more look at the plan off the event loop.
         tokio::task::spawn_blocking(move || {
             let _shell = tasktrail_core::proc::log_to(shell);
             let mut plan = cleanup::Plan::default();
@@ -295,19 +298,7 @@ impl Daemon {
                 let _ = events.blocking_send(Event::Linked(LinkedEvent::Planned { client, project, card, plan }));
                 return;
             }
-            let mut notes = Vec::new();
-            let mut result = Ok(());
-            for t in &targets {
-                match cleanup::run(t, registry.as_deref()) {
-                    Ok(n) => notes.extend(n),
-                    Err(e) => {
-                        result = Err(format!("{e:#} (done before it: {})", if notes.is_empty() { "nothing".into() } else { notes.join(", ") }));
-                        break;
-                    }
-                }
-            }
-            let result = result.map(|()| notes);
-            let _ = events.blocking_send(Event::Linked(LinkedEvent::Cleaned { client, project, card, result }));
+            let _ = events.blocking_send(Event::Linked(LinkedEvent::CleanupJob { client, project, card, targets, registry }));
         });
         Ok(())
     }
@@ -348,17 +339,16 @@ impl Daemon {
                 self.send(client, &DaemonMsg::CleanupPlan { project, card, steps: plan.steps, blocked: plan.blocked });
                 (client, Ok(vec![]))
             }
-            LinkedEvent::Cleaned { client, project, card, result } => {
-                let r = result.map_err(anyhow::Error::msg).and_then(|notes| {
-                    info!(project, card, "cleaned up");
-                    self.change_card_pub(&project, &card, |c| {
-                        c.workspace = None;
-                        c.linked.clear();
-                    })?;
-                    timeline(&store, &project, &card, now(), "cleaned", &notes.join(", "));
-                    Ok(vec![format!("{card} cleaned up: {}", notes.join(", "))])
-                });
-                (client, r)
+            LinkedEvent::CleanupJob { client, project, card, targets, registry } => {
+                let linked: Vec<Option<String>> = self
+                    .projects
+                    .get(&project)
+                    .and_then(|p| p.state.cards.get(&card))
+                    .map(|c| std::iter::once(None).chain(c.linked.iter().map(|l| Some(l.project.clone()))).collect())
+                    .unwrap_or_default();
+                let named: Vec<(Option<String>, Target)> = targets.into_iter().enumerate().map(|(i, t)| (linked.get(i).cloned().flatten(), t)).collect();
+                self.board_job(tasktrail_core::jobs::JobKind::Cleanup, &project, &card, "Clean up".into(), named, true, false, registry);
+                (client, Ok(vec![format!("{card}: cleaning up in the background (y: Background jobs)")]))
             }
         };
         match result {

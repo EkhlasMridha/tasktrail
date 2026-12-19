@@ -6,22 +6,12 @@ use std::path::PathBuf;
 
 use tasktrail_core::model::now;
 use tasktrail_core::settings::MoveAction;
-use tasktrail_proto::{CardId, DaemonMsg, ProjectId};
-use tasktrail_setup::cleanup::{self, Removed, Target};
+use tasktrail_proto::DaemonMsg;
+use tasktrail_setup::cleanup::{self, Target};
 use tracing::{info, warn};
 
 use crate::projects::timeline;
-use crate::state::{Daemon, Event};
-
-/// A board event's git work, done.
-pub struct BoardEventDone {
-    pub project: ProjectId,
-    pub card: CardId,
-    /// What the user called it: "Review → Ready to merge: remove the worktree".
-    pub what: String,
-    /// The card's own repo first, then its linked repos (by name).
-    pub results: Vec<(Option<String>, Removed)>,
-}
+use crate::state::Daemon;
 
 impl Daemon {
     /// A card moved `from` → `to`: runs the project's board events for that move.
@@ -60,15 +50,31 @@ impl Daemon {
         self.dequeue(project, card, true);
         info!(project, card, what, "board event");
         self.notify(project, &[DaemonMsg::Notice { text: format!("{card}: {what}…") }]);
+        // A background job (PLAN-32 32.3.11): a slow or failed removal shows in the window
+        // and can be retried; the rules stay as they were.
         let registry = self.store.global_settings().port_registry_path();
-        let events = self.events.clone();
-        let shell = self.store.shell_log(project, card);
-        let (project, card) = (project.to_string(), card.to_string());
-        tokio::task::spawn_blocking(move || {
-            let _shell = tasktrail_core::proc::log_to(shell);
-            let results = targets.into_iter().map(|(name, t)| (name, cleanup::remove(&t, branch, force, registry.as_deref()))).collect();
-            let _ = events.blocking_send(Event::BoardMoved(BoardEventDone { project, card, what, results }));
-        });
+        self.board_job(tasktrail_core::jobs::JobKind::BoardEvent, project, card, what, targets, branch, force, registry);
+    }
+
+    /// A board event's or **`D`**'s git work as a job: one step per repo.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn board_job(&mut self, kind: tasktrail_core::jobs::JobKind, project: &str, card: &str, what: String, targets: Vec<(Option<String>, Target)>, branch: bool, force: bool, registry: Option<PathBuf>) {
+        use crate::jobs::{new_job, push, Stored, Work};
+        let Some(p) = self.projects.get(project) else { return };
+        let title = p.state.cards.get(card).map(|c| c.title.clone()).unwrap_or_default();
+        let mut job = Stored { job: new_job(kind, project, &p.state.meta.name, card, &title, what), work: vec![] };
+        let linked = targets.len() > 1;
+        for (name, t) in targets {
+            let repo = name.clone().unwrap_or_else(|| t.repo.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+            let label = match (branch, linked) {
+                (true, true) => format!("Remove the worktree and the branch {} ({repo})", t.branch),
+                (true, false) => format!("Remove the worktree and the branch {}", t.branch),
+                (false, true) => format!("Remove the worktree folder ({repo})"),
+                (false, false) => "Remove the worktree folder".to_string(),
+            };
+            push(&mut job, label, Work::Board { target: t, branch, force, registry: registry.clone() }, false);
+        }
+        self.add_job(job);
     }
 
     /// The card's worktrees to clean up: its own repo first, then its linked repos (by
@@ -111,43 +117,6 @@ impl Daemon {
             ));
         }
         targets
-    }
-
-    /// A board event's git work is done: the card learns what is gone, and every window
-    /// is told.
-    pub(crate) fn on_board_event_done(&mut self, done: BoardEventDone) {
-        let BoardEventDone { project, card, what, results } = done;
-        let changed = self.change_card_pub(&project, &card, |c| {
-            for (repo, r) in &results {
-                match repo {
-                    None => {
-                        if r.branch {
-                            c.workspace = None;
-                        } else if r.worktree {
-                            if let Some(ws) = c.workspace.as_mut() {
-                                ws.missing = true;
-                            }
-                        }
-                    }
-                    Some(name) => {
-                        if r.branch {
-                            c.linked.retain(|l| l.project != *name);
-                        } else if r.worktree {
-                            if let Some(l) = c.linked.iter_mut().find(|l| l.project == *name) {
-                                l.workspace.missing = true;
-                            }
-                        }
-                    }
-                }
-            }
-        });
-        if let Err(e) = changed {
-            warn!(project, card, "board event: {e:#}");
-        }
-        let notes: Vec<String> = results.iter().flat_map(|(_, r)| r.notes.iter().cloned()).collect();
-        let notes = if notes.is_empty() { "nothing to remove".to_string() } else { notes.join("; ") };
-        timeline(&self.store, &project, &card, now(), "board event", &format!("{what}: {notes}"));
-        self.notify(&project, &[DaemonMsg::Notice { text: format!("{card}: {what}: {notes}") }]);
     }
 }
 
@@ -197,7 +166,10 @@ impl Daemon {
         }
         let notes: Vec<String> = s.job.steps.iter().flat_map(|st| st.notes.iter().cloned()).collect();
         let notes = if notes.is_empty() { "nothing to remove".to_string() } else { notes.join("; ") };
-        timeline(&self.store, &project, &card, now(), "board event", &format!("{}: {notes}", s.job.what));
+        match s.job.kind {
+            tasktrail_core::jobs::JobKind::Cleanup => timeline(&self.store, &project, &card, now(), "cleaned", &notes),
+            _ => timeline(&self.store, &project, &card, now(), "board event", &format!("{}: {notes}", s.job.what)),
+        }
     }
 }
 
