@@ -40,7 +40,203 @@ pub(crate) fn refresh_one(ctx: &Ctx, ws: &Workspace, running: bool) -> Option<Wo
     Some(ws)
 }
 
+/// A project's store folder is cleaned at most this often after git activity.
+const GC_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The store folders every registered project uses with these global settings (and its
+/// own settings, or `own` in their place for one project).
+fn folders_in_use(store: &tasktrail_core::store::Store, global: &tasktrail_core::settings::GlobalDeps, own: Option<(&str, &tasktrail_core::settings::ProjectSettings)>) -> Vec<std::path::PathBuf> {
+    let data = store.data_dir();
+    store
+        .projects()
+        .iter()
+        .filter_map(|r| store.load_meta(&r.id).ok())
+        .map(|m| {
+            let settings = match own {
+                Some((id, s)) if id == m.id => s.clone(),
+                _ => m.settings.clone(),
+            };
+            let p = deps::folder::Project::new(&m.name, Path::new(&m.repo_path), &settings);
+            deps::folder::choose(&p, global, data, &deps::folder::RealDisks).0
+        })
+        .collect()
+}
+
+/// Adds folders to `old_dirs` (no duplicates).
+fn add_old(global: &mut tasktrail_core::settings::GlobalDeps, dirs: Vec<std::path::PathBuf>) {
+    for d in dirs {
+        let s = d.display().to_string();
+        if !global.old_dirs.iter().any(|o| tasktrail_core::paths::same_dir(Path::new(o), &d)) {
+            global.old_dirs.push(s);
+        }
+    }
+}
+
 impl Daemon {
+    /// Global settings are about to be saved: store folders no project uses any more go
+    /// into `old_dirs` (31.3.2, pick 19).
+    pub(crate) fn deps_global_change(&self, new: &mut tasktrail_core::settings::GlobalSettings) {
+        let old = self.store.global_settings();
+        if old.deps.store_dir == new.deps.store_dir && old.deps.drive_dirs == new.deps.drive_dirs {
+            return;
+        }
+        let before = folders_in_use(&self.store, &old.deps, None);
+        let after = folders_in_use(&self.store, &new.deps, None);
+        add_old(&mut new.deps, deps::left_behind(&before, &after));
+    }
+
+    /// A project's settings are about to be saved: a store folder it leaves goes into the
+    /// global `old_dirs` when no other project uses it.
+    pub(crate) fn deps_project_change(&self, project: &str, old: &tasktrail_core::settings::ProjectSettings, new: &tasktrail_core::settings::ProjectSettings) {
+        if old.deps.store == new.deps.store && old.setup.worktree_path == new.setup.worktree_path {
+            return;
+        }
+        let mut global = self.store.global_settings();
+        let before = folders_in_use(&self.store, &global.deps, Some((project, old)));
+        let after = folders_in_use(&self.store, &global.deps, Some((project, new)));
+        let left = deps::left_behind(&before, &after);
+        if left.is_empty() {
+            return;
+        }
+        add_old(&mut global.deps, left);
+        if let Err(e) = self.store.save_global_settings(&global) {
+            warn!(project, "the old shared dependencies folder wasn't noted: {e:#}");
+        }
+    }
+
+    /// The data folder moves (31.3.2, pick 22): `deps` stays where it is. Projects that use
+    /// the default folder and are on another drive than the new data folder keep sharing
+    /// from the old one, set as their own folder; for the others the old one drains.
+    /// Returns the names of the projects that were given the old folder.
+    pub(crate) fn deps_data_move(&mut self, settings: &mut tasktrail_core::settings::GlobalSettings, target: &Path) -> Vec<String> {
+        let old_dir = deps::folder::default_dir(self.store.data_dir());
+        if settings.deps.own_dir().is_some() || !old_dir.is_dir() {
+            return vec![];
+        }
+        let target_vol = tasktrail_core::volume::of(target).ok();
+        let mut pinned = Vec::new();
+        let mut drains = false;
+        for r in self.store.projects() {
+            let Ok(mut meta) = self.store.load_meta(&r.id) else { continue };
+            let p = deps::folder::Project::new(&meta.name, Path::new(&meta.repo_path), &meta.settings);
+            if deps::folder::choose(&p, &settings.deps, self.store.data_dir(), &deps::folder::RealDisks).1 != deps::folder::Source::Default {
+                continue;
+            }
+            let other_drive = match (tasktrail_core::volume::of(&p.worktrees_dir).ok(), &target_vol) {
+                (Some(a), Some(b)) => a.id != b.id,
+                _ => false,
+            };
+            if other_drive && meta.settings.deps.shared {
+                meta.settings.deps.store = Some(old_dir.display().to_string());
+                if self.store.save_meta(&meta).is_ok() {
+                    if let Some(p) = self.projects.get_mut(&meta.id) {
+                        p.state.meta.settings.deps.store = meta.settings.deps.store.clone();
+                    }
+                    pinned.push(meta.name.clone());
+                }
+            } else {
+                drains = true;
+            }
+        }
+        if drains {
+            add_old(&mut settings.deps, vec![old_dir]);
+        }
+        pinned
+    }
+
+    /// Cleans a project's stored copies in the background (31.3.14); at most every ten
+    /// minutes unless `now`.
+    pub(crate) fn deps_gc(&mut self, project: &str, now: bool) {
+        let at = std::time::Instant::now();
+        if !now && self.deps_gc_at.get(project).is_some_and(|t| at.duration_since(*t) < GC_EVERY) {
+            return;
+        }
+        self.deps_gc_at.insert(project.to_string(), at);
+        self.deps_gc_many(vec![project.to_string()]);
+    }
+
+    /// Cleans every registered project's copies (when the daemon starts, and daily).
+    pub(crate) fn deps_gc_all(&mut self) {
+        let ids: Vec<String> = self.store.projects().into_iter().map(|r| r.id).collect();
+        let at = std::time::Instant::now();
+        for id in &ids {
+            self.deps_gc_at.insert(id.clone(), at);
+        }
+        self.deps_gc_many(ids);
+    }
+
+    fn deps_gc_many(&mut self, ids: Vec<String>) {
+        let store = self.store.clone();
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let global = store.global_settings();
+            let mut drained = Vec::new();
+            for id in ids {
+                let Ok(meta) = store.load_meta(&id) else { continue };
+                let (done, gone) = deps::gc_project(&meta.name, &meta.id, Path::new(&meta.repo_path), &meta.settings, &global.deps, store.data_dir(), false);
+                for (dir, r) in done {
+                    for line in r.lines(false).iter().filter(|l| l.starts_with("deleted")) {
+                        tracing::info!(project = id, store = %dir.display(), "shared dependencies: {line}");
+                    }
+                }
+                drained.extend(gone);
+            }
+            drained.sort();
+            drained.dedup();
+            if !drained.is_empty() {
+                let _ = events.blocking_send(Event::Work(WorkEvent::DepsDrained { dirs: drained }));
+            }
+        });
+    }
+
+    /// Old store folders that are empty now leave `old_dirs`.
+    pub(crate) fn on_deps_drained(&mut self, dirs: Vec<String>) {
+        let mut g = self.store.global_settings();
+        let before = g.deps.old_dirs.len();
+        g.deps.old_dirs.retain(|d| !dirs.contains(d) || Path::new(d).is_dir() && !deps::gc::is_empty(Path::new(d)));
+        if g.deps.old_dirs.len() != before {
+            if let Err(e) = self.store.save_global_settings(&g) {
+                warn!("old shared dependencies folders not dropped: {e:#}");
+            }
+        }
+    }
+
+    /// "Move existing copies" (31.3.2): every project's copies in old store folders on the
+    /// same drive as its folder now are renamed into it.
+    pub(crate) fn move_deps_copies(&mut self, client: crate::state::ClientId) {
+        let store = self.store.clone();
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let global = store.global_settings();
+            let olds = deps::gc::old_dirs(&global.deps, store.data_dir());
+            let mut moved = 0;
+            let mut errors = Vec::new();
+            for r in store.projects() {
+                let Ok(meta) = store.load_meta(&r.id) else { continue };
+                let p = deps::folder::Project::new(&meta.name, Path::new(&meta.repo_path), &meta.settings);
+                let (to, _) = deps::folder::choose(&p, &global.deps, store.data_dir(), &deps::folder::RealDisks);
+                let Ok(to_vol) = tasktrail_core::volume::of(&to) else { continue };
+                for from in &olds {
+                    if tasktrail_core::volume::of(from).is_ok_and(|v| v.id == to_vol.id) {
+                        match deps::gc::move_project_copies(from, &to, &meta.id) {
+                            Ok(n) => moved += n,
+                            Err(e) => errors.push(format!("{e:#}")),
+                        }
+                    }
+                }
+            }
+            let gone: Vec<String> = global.deps.old_dirs.iter().filter(|d| deps::gc::remove_if_empty(Path::new(d)) || !Path::new(d).exists()).cloned().collect();
+            let mut text = format!("Moved {moved} stored cop{} into the new shared dependencies folder", if moved == 1 { "y" } else { "ies" });
+            if !errors.is_empty() {
+                text = format!("{text}; not moved: {}", errors.join("; "));
+            }
+            let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
+            if !gone.is_empty() {
+                let _ = events.blocking_send(Event::Work(WorkEvent::DepsDrained { dirs: gone }));
+            }
+        });
+    }
+
     /// Works out the settings group's view of a project's shared dependencies (off the
     /// event loop: it walks the store for the real disk use).
     pub(crate) fn send_deps_status(&mut self, client: crate::state::ClientId, project: &str) -> anyhow::Result<()> {
@@ -77,6 +273,8 @@ impl Daemon {
             let running = self.dev_session(&c.id).is_some() || c.checks.as_ref().is_some_and(|k| k.state == CheckState::Running);
             cards.push((c.id.clone(), ws.clone(), running));
         }
+        // Removed worktrees leave copies unused: clean up now and then.
+        self.deps_gc(project, false);
         if cards.is_empty() {
             return;
         }

@@ -541,6 +541,16 @@ impl App {
     /// `f` uses the suggested folder as this project's store and turns sharing on; `F`
     /// sets it as the folder for that whole drive (31.3.2: one confirm).
     fn on_key_deps(&mut self, tab: Tab, key: Key) -> Option<Vec<Effect>> {
+        // Settings → All projects: M moves the copies of old store folders (31.3.2).
+        if tab == Tab::Global && key.code == KeyCode::Char('M') && self.settings_fields(Tab::Global).get(self.settings.row).is_some_and(|f| f.path.starts_with("/deps/")) {
+            let olds = self.config.as_ref().map(|c| c.settings.deps.old_dirs.len()).unwrap_or(0);
+            if olds == 0 {
+                self.message = Some("No old shared dependencies folders to move copies from".into());
+                return Some(vec![]);
+            }
+            self.message = Some("Moving existing copies into the new folder…".into());
+            return Some(vec![Effect::Send(ClientMsg::MoveDepsCopies)]);
+        }
         if tab != Tab::Project || !self.on_deps_field() || !matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F')) {
             return None;
         }

@@ -124,3 +124,43 @@ pub fn run(command: Vec<String>) -> Result<()> {
     }
     Ok(())
 }
+
+/// `tasktrail deps gc [path] [--dry-run]`: deletes unused stored copies (PLAN-31, 31.3.14).
+pub fn gc(path: Option<PathBuf>, dry_run: bool) -> Result<()> {
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    let (data, meta, _info) = project_of(&path)?;
+    let global = data.global_settings().deps;
+    let (done, drained) = deps::gc_project(&meta.name, &meta.id, Path::new(&meta.repo_path), &meta.settings, &global, data.data_dir(), dry_run);
+    if done.is_empty() {
+        println!("No stored copies for {}.", meta.name);
+    }
+    for (dir, r) in done {
+        println!("{}:", dir.display());
+        for l in r.lines(dry_run) {
+            println!("  {l}");
+        }
+        if r.bytes > 0 {
+            println!("  {} {}", if dry_run { "would free up to" } else { "freed up to" }, deps::usage::size_text(r.bytes));
+        }
+    }
+    for d in drained {
+        println!("{} the old folder {d} (empty)", if dry_run { "would remove" } else { "removed" });
+    }
+    Ok(())
+}
+
+/// `tasktrail deps move`: renames the copies in old store folders into the folder each
+/// project uses now, when it is the same drive (PLAN-31, 31.3.2).
+pub fn move_copies() -> Result<()> {
+    crate::runtime()?.block_on(async {
+        let mut c = tasktrail_client::conn::connect(tasktrail_proto::ClientKind::Tool, "deps", true).await?;
+        c.link.send(tasktrail_proto::ClientMsg::MoveDepsCopies);
+        let text = crate::project::wait(&mut c, |m| match m {
+            tasktrail_proto::DaemonMsg::Notice { text } => Some(text),
+            _ => None,
+        })
+        .await?;
+        println!("{text}");
+        Ok(())
+    })
+}

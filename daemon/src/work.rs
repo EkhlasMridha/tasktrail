@@ -51,6 +51,8 @@ pub enum WorkEvent {
     /// A worktree's shared dependencies changed (PLAN-31).
     Deps { project: ProjectId, card: CardId, ws: Box<Workspace> },
     DepsStatus { client: ClientId, project: ProjectId, status: tasktrail_proto::DepsStatusView },
+    /// Old store folders that cleanup emptied.
+    DepsDrained { dirs: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -642,6 +644,7 @@ impl Daemon {
             WorkEvent::AutoStarted { project, card, prefix, source, stay, result } => self.on_auto_workspace(project, card, prefix, source, stay, result),
             WorkEvent::Deps { project, card, ws } => self.on_deps_done(&project, &card, *ws),
             WorkEvent::DepsStatus { client, project, status } => self.send(client, &DaemonMsg::DepsStatus { project, status }),
+            WorkEvent::DepsDrained { dirs } => self.on_deps_drained(dirs),
             WorkEvent::DevReady { client, project, card, result } => {
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|plan| self.start_dev(client, &project, &card, plan));
                 if let Err(e) = outcome {

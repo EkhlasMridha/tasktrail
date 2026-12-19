@@ -486,6 +486,9 @@ Ten worktrees of a Node project normally hold ten copies of nearly the same `nod
 - **pnpm, Bun and Yarn Plug'n'Play** already share files through their own stores: TaskTrail just installs once.
 - **Setup providers:** with the `script` provider, a `node_modules` the script installed is taken over (stored if its fingerprint is new, without installing again). With Worktrunk, change its `post-start.install` hook to `tasktrail deps ensure .`; until then TaskTrail takes over what the hook installed when the dev server or checks start, and says so once.
 - **Merge worktrees** keep their link to your main checkout's `node_modules` (`merge.link_node_modules`). TaskTrail removes that link before it removes any worktree, so nothing deletes through it.
+- **Cleanup:** a copy is in use while a worktree's `node_modules` came from it. A copy nothing uses is deleted `deps.keep_days` (7) days after it was last used, except the `deps.keep_unused` (2) most recently used, so the destination branch's dependencies stay ready; `deps.max_gb` deletes the oldest unused copies first when the store is bigger. Edited copies go as soon as nothing uses them. Cleanup runs when the daemon starts, daily, and after git activity (at most every ten minutes); `tasktrail deps gc [--dry-run]` runs it now.
+- **Changing the store folder:** existing copies stay where they are, and every worktree keeps working. New copies go to the new folder, the old folder still hands out its copies until the new one has the same set, and cleanup empties it and then removes it. On the same drive, **`M`** on the folder's row in Settings → All projects (or `tasktrail deps move`) moves the copies at once, by renaming them, so they stay shared.
+- **Moving the data folder** leaves `deps` where it is. Projects that use the default folder and are on another drive than the new data folder get the old `deps` folder as their own folder, and keep sharing as before; the notice names them.
 - `tasktrail deps status` shows the store folder, whether it passes the drive check, and the stored copies. `tasktrail deps ensure [path] [--fresh]` gives a worktree its `node_modules` (a Worktrunk install hook can run `tasktrail deps ensure .`).
 
 ### Merging
@@ -669,6 +672,8 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail agent state <text>` | In an agent's session: record where it is (done, doing, next), when a large part of the work is finished. TaskTrail gives it back to the agent, with its own note of the agent's last steps, if it starts it again after a restart. |
 | `tasktrail agents` | Show the folder of your agents' instruction files and which ones are in use. |
 | `tasktrail deps status [path]` | Shared dependencies: the store folder, whether it passes the drive check, the Node projects found and the stored copies. |
+| `tasktrail deps gc [path] [--dry-run]` | Delete stored copies nothing uses (after `deps.keep_days`, keeping the `deps.keep_unused` most recent); `--dry-run` only says what would go. |
+| `tasktrail deps move` | After the store folder changed: move the old folder's copies into the new one when it's the same drive. |
 | `tasktrail deps run -- <command>` | In a shared worktree: change dependencies (`yarn add zod`) without touching files other worktrees share; the result is stored for them. |
 | `tasktrail deps ensure [path] [--fresh]` | Give a worktree its `node_modules`: from a stored copy, or an install that is then stored. `--fresh` reinstalls. |
 | `tasktrail dev url` / `tasktrail dev start` | In an agent's session: where the task's app runs and whether its dev server is running; start it (not for the Planner). |
@@ -720,6 +725,8 @@ tasktrail config show
 | `deps.paths` | `[]` | Folders (in the repo) that hold Node projects; empty: found by scanning `deps.scan_depth` (3) folders deep. |
 | `deps.key_files` | `[]` | Files whose content changes what ends up in `node_modules`, e.g. `["prisma/schema.prisma"]`. |
 | `deps.copy_paths` | `[".prisma"]` | Folders in `node_modules` copied per worktree instead of shared. |
+| `deps.keep_days` / `deps.keep_unused` | `7` / `2` | Unused stored copies are deleted after this many days, except this many of the most recently used. |
+| `deps.max_gb` | — | Delete the oldest unused copies first when the store is bigger than this. |
 | `deps.after_link` | `lifecycle` | After a stored copy is put in a worktree: `lifecycle` (`prepare` and `postinstall`), `none`, or a command. |
 | `adapter` | `none` | `none` for local tasks only, or `vivaos`. |
 | `worklog.buffer` | S 10% (5–30 m), M 20% (10–60 m), L 30% (15–120 m), XL 40% (20–180 m) | The buffer added to a task's time by its size: a share of the span, at least and at most so many minutes. Example: `{"m":{"share":25,"min":10,"max":60}}`. |

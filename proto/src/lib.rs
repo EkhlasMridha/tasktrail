@@ -146,6 +146,9 @@ pub enum ClientMsg {
     /// The project's shared dependencies: its drive, store folder, check and disk use
     /// (PLAN-31, for the settings group).
     GetDepsStatus { project: ProjectId },
+    /// "Move existing copies": copies in old store folders on the same drive go into the
+    /// folders in use now (PLAN-31, 31.3.2).
+    MoveDepsCopies,
 
     // --- workspaces and dev servers (build step 4) ---
     /// Branches to choose from for a card's workspace.

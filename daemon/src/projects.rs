@@ -48,7 +48,8 @@ impl Daemon {
                 let old = self.store.global_settings();
                 tasktrail_setup::deps::check_global_save(&self.store, &settings.deps, &old.deps)
                     .map_err(|r| anyhow::anyhow!("{r}"))
-                    .and_then(|()| self.choose_data_folder(client, folder))
+                    .map(|()| self.deps_global_change(&mut settings))
+                    .and_then(|()| self.choose_data_folder(client, folder, &mut settings))
                     .and_then(|()| self.store.save_global_settings(&settings))
                     .map(|()| tasktrail_vivaos::mcp::set_enabled(settings.integrations.vivaos_bridge))
                     .and_then(|()| self.send_config(None))
@@ -63,6 +64,10 @@ impl Daemon {
             }
             ClientMsg::SetRules { project, rules } => self.set_rules(project, &rules),
             ClientMsg::GetDepsStatus { project } => self.send_deps_status(client, &project),
+            ClientMsg::MoveDepsCopies => {
+                self.move_deps_copies(client);
+                Ok(())
+            }
             msg @ (ClientMsg::FinishMerge { .. }
             | ClientMsg::CancelMerge { .. }
             | ClientMsg::OpenMerge { .. }
@@ -513,6 +518,9 @@ impl Daemon {
         let p = self.project_mut(project)?;
         // Shared dependencies: the store folder must be on the project's drive (PLAN-31).
         tasktrail_setup::deps::check_project_save(&p.state.meta, &settings, &global.deps, store.data_dir()).map_err(|r| anyhow::anyhow!("{r}"))?;
+        let old_settings = p.state.meta.settings.clone();
+        self.deps_project_change(project, &old_settings, &settings);
+        let p = self.project_mut(project)?;
         let was = p.state.meta.settings.adapter;
         p.state.set_settings(settings)?;
         store.save_meta(&p.state.meta)?;
@@ -528,7 +536,7 @@ impl Daemon {
     /// after a change.
     /// The data folder chosen in the settings, for the next daemon start; empty: the
     /// default. The data moves there then (`paths::pin_data_dir`).
-    fn choose_data_folder(&mut self, client: ClientId, folder: Option<String>) -> Result<()> {
+    fn choose_data_folder(&mut self, client: ClientId, folder: Option<String>, settings: &mut tasktrail_core::settings::GlobalSettings) -> Result<()> {
         use tasktrail_core::paths;
         let folder = folder.map(|f| f.trim().trim_matches('"').to_string()).filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
         let target = folder.clone().unwrap_or_else(paths::default_data_dir);
@@ -539,6 +547,8 @@ impl Daemon {
         }
         let now = self.store.data_dir().to_path_buf();
         let moving = paths::choose_data_dir(folder.as_deref(), &now)?;
+        // Shared dependencies stay in the old folder (PLAN-31, pick 22).
+        let pinned = if paths::same_dir(&target, &now) { vec![] } else { self.deps_data_move(settings, &target) };
         info!(folder = %target.display(), moving, "data folder chosen for the next start");
         let restart = "close every TaskTrail window (or run `tasktrail daemon stop`) to restart it";
         let text = if paths::same_dir(&target, &now) {
@@ -547,6 +557,11 @@ impl Daemon {
             format!("TaskTrail's data moves to {} when the daemon restarts (copied from {}, which stays as it is): {restart}", target.display(), now.display())
         } else {
             format!("TaskTrail uses the data already in {} when the daemon restarts: {restart}", target.display())
+        };
+        let text = if pinned.is_empty() {
+            text
+        } else {
+            format!("{text}. Shared dependencies stay in {}: {} keep sharing from there (set as their own folder, on their drive)", now.join("deps").display(), pinned.join(", "))
         };
         self.send(client, &DaemonMsg::Notice { text });
         Ok(())

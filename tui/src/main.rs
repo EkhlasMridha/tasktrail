@@ -377,6 +377,18 @@ enum DepsCmd {
         #[arg(required = true, num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true)]
         command: Vec<String>,
     },
+    /// Delete stored copies nothing uses: after deps.keep_days, keeping the
+    /// deps.keep_unused most recently used; edited copies once unused.
+    Gc {
+        /// A folder in the project (default: the current one).
+        path: Option<std::path::PathBuf>,
+        /// Only say what would go.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Move the copies of old store folders (after the folder setting changed) into the
+    /// folders in use now, when they are on the same drive.
+    Move,
 }
 
 #[derive(Subcommand)]
@@ -426,6 +438,8 @@ fn main() {
         Some(Command::Deps { action: DepsCmd::Status { path } }) => deps::status(path),
         Some(Command::Deps { action: DepsCmd::Ensure { path, fresh } }) => deps::ensure(path, fresh),
         Some(Command::Deps { action: DepsCmd::Run { command } }) => deps::run(command),
+        Some(Command::Deps { action: DepsCmd::Gc { path, dry_run } }) => deps::gc(path, dry_run),
+        Some(Command::Deps { action: DepsCmd::Move }) => deps::move_copies(),
         Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
         Some(Command::Dev { action: DevCmd::Start { card, project } }) => tools::dev_start(card, project),
         Some(Command::Agent { action }) => (|| {

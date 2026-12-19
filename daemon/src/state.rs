@@ -166,6 +166,10 @@ pub struct Daemon {
     pub(crate) git_pending: HashSet<String>,
     /// When each project was last fetched in the background.
     pub(crate) git_fetched: HashMap<String, std::time::Instant>,
+    /// When each project's shared dependencies were last cleaned (PLAN-31).
+    pub(crate) deps_gc_at: HashMap<String, std::time::Instant>,
+    /// When every project's were (daily).
+    pub(crate) deps_gc_all_at: Option<std::time::Instant>,
     /// Editor windows on a card's worktree, by their `editor attach` connection (29.7 C).
     pub(crate) editors: HashMap<ClientId, crate::editor::EditorLink>,
     /// When `v` opened a card in the editor (`project/card`), so the window's own entry
@@ -237,6 +241,8 @@ impl Daemon {
             git_watchers: HashMap::new(),
             git_pending: HashSet::new(),
             git_fetched: HashMap::new(),
+            deps_gc_at: HashMap::new(),
+            deps_gc_all_at: None,
             editors: HashMap::new(),
             editor_launched: HashMap::new(),
             resolve_runs: HashMap::new(),
@@ -274,6 +280,9 @@ impl Daemon {
         tasktrail_vivaos::mcp::set_enabled(self.store.global_settings().integrations.vivaos_bridge);
         self.start_watchdog();
         self.start_git_timer();
+        // Unused shared dependency copies go when the daemon starts, then daily (PLAN-31).
+        self.deps_gc_all_at = Some(std::time::Instant::now());
+        self.deps_gc_all();
         // The agents' instruction files have their folder (and its README).
         if let Err(e) = tasktrail_core::agent_files::ensure(self.store.data_dir()) {
             warn!("the agents folder wasn't made: {e:#}");

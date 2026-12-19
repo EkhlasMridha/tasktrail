@@ -10,6 +10,7 @@
 pub mod detect;
 pub mod ensure;
 pub mod folder;
+pub mod gc;
 pub mod key;
 pub mod scan;
 pub mod store;
@@ -249,4 +250,41 @@ pub fn status_view(name: &str, repo_id: &str, primary: &Path, settings: &Project
         v.lines.push(line);
     }
     v
+}
+
+/// Cleans a project's copies in its store folder and in the old store folders (31.3.14).
+/// Returns, for each folder that had copies, what happened, and the old folders that are
+/// empty now (removed unless `dry_run`; the caller drops them from `old_dirs`).
+pub fn gc_project(name: &str, repo_id: &str, primary: &Path, settings: &ProjectSettings, global: &GlobalDeps, data_dir: &Path, dry_run: bool) -> (Vec<(std::path::PathBuf, gc::Gc)>, Vec<String>) {
+    let p = folder::Project::new(name, primary, settings);
+    let (dir, _) = folder::choose(&p, global, data_dir, &folder::RealDisks);
+    let mut out = Vec::new();
+    let mut folders = vec![dir];
+    folders.extend(gc::old_dirs(global, data_dir));
+    for f in folders {
+        let store = store::Store::new(&f, repo_id);
+        if !store.dir.is_dir() {
+            continue;
+        }
+        match gc::gc(&store, primary, &settings.deps, dry_run) {
+            Ok(r) => out.push((store.dir.clone(), r)),
+            Err(e) => tracing::warn!("cleaning {}: {e:#}", store.dir.display()),
+        }
+    }
+    let mut drained = Vec::new();
+    for raw in &global.old_dirs {
+        let d = folder::expand(raw, data_dir);
+        if !d.exists() || (!dry_run && gc::remove_if_empty(&d)) || (dry_run && gc::is_empty(&d)) {
+            drained.push(raw.clone());
+        }
+    }
+    (out, drained)
+}
+
+/// The store folders a settings change leaves behind (31.3.2, pick 19): every folder some
+/// project used before the change and none uses after it. They go into `old_dirs`, where
+/// their copies are still handed out until the new folder has the same key, and cleanup
+/// drains them.
+pub fn left_behind(before: &[std::path::PathBuf], after: &[std::path::PathBuf]) -> Vec<std::path::PathBuf> {
+    before.iter().filter(|b| b.is_dir() && !after.iter().any(|a| tasktrail_core::paths::same_dir(a, b))).cloned().collect()
 }

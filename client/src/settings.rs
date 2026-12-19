@@ -117,7 +117,7 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     adv("Resolver model · Claude", "/models/resolver", claude_model(), "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced. `tasktrail editor install` adds TaskTrail for VS Code"),
     f("Data folder", "/data_folder", Kind::OptText, "where TaskTrail keeps projects, tasks, plans and agent sessions: any full path, on any drive, e.g. D:\\tasktrail-data. The data is copied there when TaskTrail restarts (close every window, or run `tasktrail daemon stop`); the old folder is left as it was"),
-    f("Shared dependencies folder", "/deps/store_dir", Kind::OptText, "where shared dependencies are stored for projects without their own folder; empty: TaskTrail's data folder. Refused while a project that uses it is on another drive"),
+    f("Shared dependencies folder", "/deps/store_dir", Kind::OptText, "where shared dependencies are stored for projects without their own folder; empty: TaskTrail's data folder. Refused while a project that uses it is on another drive. After a change, old copies stay and drain; M moves them here when it's the same drive"),
     adv("Dependencies folder per drive", "/deps/drive_dirs", Kind::Map, "a store folder for every project on a drive: D: = D:\\.tasktrail-deps"),
     f("Copy on select", "/copy_on_select", Kind::Bool, "in the task view, a mouse selection is copied when you let go (off: right-click, y, Enter or Ctrl+C copies it)"),
     f("Notify: needs you", "/notifications/needs_you", Kind::Bool, "a Windows notification when an agent asks you something"),

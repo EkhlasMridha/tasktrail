@@ -123,8 +123,9 @@ pub fn pin_data_dir() -> Result<Option<String>> {
     Ok(note)
 }
 
-/// Copies the data folder's files, without the daemon's runtime files (`daemon\`) and the
-/// temporary merge worktrees (`merges\`, git's and only valid where they are). `config.json`
+/// Copies the data folder's files, without the daemon's runtime files (`daemon\`), the
+/// temporary merge worktrees (`merges\`, git's and only valid where they are) and the
+/// shared dependencies (`deps\`, PLAN-31). `config.json`
 /// goes last: a copy cut short doesn't look like a data folder (`has_data`).
 fn copy_data(from: &Path, to: &Path) -> Result<usize> {
     fn copy(from: &Path, to: &Path, n: &mut usize) -> Result<()> {
@@ -147,7 +148,9 @@ fn copy_data(from: &Path, to: &Path) -> Result<usize> {
         let entry = entry?;
         let name = entry.file_name();
         if entry.file_type()?.is_dir() {
-            if name == "daemon" || name == "merges" {
+            // Shared dependencies stay where they are (PLAN-31, 31.3.2): copying many GB
+            // would be slow and would stop the sharing.
+            if name == "daemon" || name == "merges" || name == "deps" {
                 continue;
             }
             copy(&entry.path(), &to.join(&name), &mut n)?;
@@ -197,7 +200,7 @@ mod tests {
     fn copying_leaves_out_the_daemon_and_merge_folders() {
         let root = std::env::temp_dir().join(format!("tasktrail-paths-{}", std::process::id()));
         let (from, to) = (root.join("old"), root.join("new"));
-        for dir in ["projects/p/cards/TK-1", "daemon/sessions", "merges/p/m"] {
+        for dir in ["projects/p/cards/TK-1", "daemon/sessions", "merges/p/m", "deps/p/npm10-x/node_modules"] {
             std::fs::create_dir_all(from.join(dir)).unwrap();
         }
         std::fs::write(from.join("config.json"), "{}").unwrap();
@@ -206,7 +209,7 @@ mod tests {
         std::fs::write(from.join("merges/p/m/f"), "x").unwrap();
         assert_eq!(copy_data(&from, &to).unwrap(), 2);
         assert!(has_data(&to) && to.join("projects/p/cards/TK-1/card.json").is_file());
-        assert!(!to.join("daemon").exists() && !to.join("merges").exists());
+        assert!(!to.join("daemon").exists() && !to.join("merges").exists() && !to.join("deps").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -102,6 +102,10 @@ impl Daemon {
     /// Fetches each project that has a window open and hasn't been fetched for
     /// `git.fetch_minutes`.
     pub(crate) fn on_git_tick(&mut self) {
+        if self.deps_gc_all_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(86_400)) {
+            self.deps_gc_all_at = Some(Instant::now());
+            self.deps_gc_all();
+        }
         let minutes = self.store.global_settings().git.fetch_minutes;
         if minutes == 0 {
             return;

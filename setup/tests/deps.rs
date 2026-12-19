@@ -533,3 +533,100 @@ fn a_store_inside_the_project_is_invisible_to_git() {
     assert!(matches!(f.ensure(&b), Done::Shared { .. }));
     let _ = std::fs::remove_dir_all(&f.root);
 }
+
+// --- phase 5: cleanup and moving the folder ---------------------------------------------
+
+fn bump_lock(tree: &Path, n: u32) {
+    std::fs::write(tree.join("package-lock.json"), format!(r#"{{"lockfileVersion":3,"packages":{{"node_modules/pkg":{{"version":"1.0.{n}"}}}}}}"#)).unwrap();
+    git(tree, &["commit", "-qam", &format!("lock {n}")]).unwrap();
+}
+
+#[test]
+fn cleanup_keeps_what_is_used_and_recent_and_deletes_the_rest() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let mut f = Fixture::new("gc");
+    f.ctx.settings.deps.keep_unused = 1;
+    f.ctx.settings.deps.keep_days = 7;
+    // Four copies: one in use, three unused (of which one edited).
+    let mut copies = vec![];
+    let mut trees = vec![];
+    for n in 0..4u32 {
+        let t = f.worktree(&format!("feature/{n}"));
+        bump_lock(&t, n + 1);
+        let Done::Installed { copy, .. } = f.ensure(&t) else { panic!() };
+        copies.push(copy);
+        trees.push(t);
+    }
+    let store = f.store();
+    for t in &trees[1..] {
+        git(&f.primary, &["worktree", "remove", "--force", &t.display().to_string()]).unwrap();
+    }
+    // copies[1] was used 30 days ago, copies[2] 20 days ago, copies[3] an hour ago but edited.
+    let now = deps::store::now();
+    store
+        .update_index(|i| {
+            i.copies.get_mut(&copies[1]).unwrap().last_used = now - 30 * 86_400;
+            i.copies.get_mut(&copies[2]).unwrap().last_used = now - 20 * 86_400;
+            i.copies.get_mut(&copies[3]).unwrap().last_used = now - 3600;
+            i.copies.get_mut(&copies[3]).unwrap().changed = true;
+        })
+        .unwrap();
+    let dry = deps::gc::gc(&store, &f.primary, &f.ctx.settings.deps, true).unwrap();
+    let gone: Vec<&String> = dry.deleted.iter().map(|(n, _)| n).collect();
+    assert!(gone.contains(&&copies[1]) && gone.contains(&&copies[3]) && !gone.contains(&&copies[0]) && !gone.contains(&&copies[2]), "{dry:?}");
+    assert!(copies.iter().all(|c| store.copy_dir(c).is_dir()), "a dry run deletes nothing");
+    let r = deps::gc::gc(&store, &f.primary, &f.ctx.settings.deps, false).unwrap();
+    assert_eq!(r.deleted.len(), 2, "{r:?}");
+    assert!(store.copy_dir(&copies[0]).is_dir() && store.copy_dir(&copies[2]).is_dir());
+    assert!(!store.copy_dir(&copies[1]).exists() && !store.copy_dir(&copies[3]).exists());
+    assert!(!store.index().copies.contains_key(&copies[1]));
+    // The worktree on the kept copy still works.
+    assert_eq!(std::fs::read_to_string(trees[0].join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    // Deleting the copy in use leaves its worktree working too.
+    share::remove_tree(&store.copy_dir(&copies[0])).unwrap();
+    assert_eq!(std::fs::read_to_string(trees[0].join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn a_new_store_folder_hands_out_old_copies_drains_and_moves_them() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let mut f = Fixture::new("move");
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy, .. } = f.ensure(&a) else { panic!() };
+    let old_dir = f.root.join("data/deps");
+    // The folder changes: the old one goes into old_dirs.
+    f.ctx.global.store_dir = Some(f.root.join("new-deps").display().to_string());
+    f.ctx.global.old_dirs = vec![old_dir.display().to_string()];
+    // A new worktree with the same lockfile still gets the old copy (no install).
+    let b = f.worktree("feature/b");
+    assert!(matches!(f.ensure(&b), Done::Shared { .. }));
+    assert_eq!(f.runs(), 1);
+    // A new lockfile is installed and stored in the new folder.
+    let c = f.worktree("feature/c");
+    bump_lock(&c, 9);
+    let Done::Installed { copy: newer, .. } = f.ensure(&c) else { panic!() };
+    let new_store = Store::new(&f.root.join("new-deps"), "local-app");
+    assert!(new_store.copy_dir(&newer).is_dir());
+    // "Move existing copies": the same drive, so a rename; the files stay shared.
+    let old_store = Store::new(&old_dir, "local-app");
+    let id_before = share::file_id(&old_store.copy_dir(&copy).join("node_modules/pkg/index.js"));
+    assert_eq!(deps::gc::move_copies(&old_dir, &f.root.join("new-deps")).unwrap(), 1);
+    assert_eq!(share::file_id(&new_store.copy_dir(&copy).join("node_modules/pkg/index.js")), id_before);
+    assert!(new_store.index().copies.contains_key(&copy) && !old_store.index().copies.contains_key(&copy));
+    // Cleanup finds the old folder empty and removes it.
+    let (_, drained) = deps::gc_project("app", "local-app", &f.primary, &f.ctx.settings, &f.ctx.global, &f.ctx.data_dir, false);
+    assert_eq!(drained, [old_dir.display().to_string()]);
+    assert!(!old_dir.exists());
+    // Every worktree still works.
+    for t in [&a, &b, &c] {
+        assert!(t.join("node_modules/pkg/lib/a.js").is_file());
+    }
+    let _ = std::fs::remove_dir_all(&f.root);
+}

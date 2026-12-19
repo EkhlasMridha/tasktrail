@@ -202,6 +202,14 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
         return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new(), method: Some(method) });
     }
+    // A store folder used before a change still hands out its healthy copies until the
+    // new folder has the same key (31.3.2), when it is on the same drive.
+    if !opts.fresh {
+        if let Some(old) = old_store_with(ctx, &name, disks) {
+            let (secs, files) = materialize(ctx, &old, &name, det, method, progress, &mut notes)?;
+            return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: old.users(&name), adopted: provider_install, label: String::new(), method: Some(method) });
+        }
+    }
     let lock_path = store.dir.join(format!("{name}.lock"));
     std::fs::create_dir_all(&store.dir).with_context(|| format!("creating {}", store.dir.display()))?;
     let lock = FileLock::acquire(&lock_path, &ctx.holder, INSTALL_LIMIT, &mut |holder| {
@@ -244,6 +252,17 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     }
     let users = store.users(&name2);
     Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, adopted, label: String::new(), method: Some(method).filter(|_| stored) })
+}
+
+/// An old store folder (`old_dirs`) on the worktrees' drive with a healthy copy `name`.
+fn old_store_with(ctx: &Ctx, name: &str, disks: &dyn Disks) -> Option<Store> {
+    let p = ctx.project();
+    let wt = disks.volume(&p.worktrees_dir).ok()?;
+    super::gc::old_dirs(&ctx.global, &ctx.data_dir)
+        .into_iter()
+        .filter(|d| disks.volume(d).is_ok_and(|v| v.id == wt.id))
+        .map(|d| Store::new(&d, &ctx.repo_id))
+        .find(|s| s.healthy(name))
 }
 
 fn inputs(ctx: &Ctx, worktree: &Path, det: &Detected) -> KeyInputs {
