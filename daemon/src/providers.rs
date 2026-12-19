@@ -75,14 +75,19 @@ pub(crate) fn can_resume(provider: Provider, session_id: &str) -> bool {
 /// A Codex session's rollout, `rollout-…-<id>.jsonl` under `CODEX_HOME`'s (else
 /// `~/.codex`'s) `sessions` folder, kept by year, month and day.
 pub(crate) fn codex_rollout(session_id: &str) -> Option<PathBuf> {
+    codex_rollout_in(&codex_home(), session_id)
+}
+
+/// The rollout file of a Codex session under a Codex folder.
+pub(crate) fn codex_rollout_in(home: &Path, session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty() {
         return None;
     }
-    find_rollout(&codex_home().join("sessions"), session_id, 4)
+    find_rollout(&home.join("sessions"), session_id, 4)
 }
 
 /// Codex's folder: `CODEX_HOME`, else `~/.codex`.
-fn codex_home() -> PathBuf {
+pub(crate) fn codex_home() -> PathBuf {
     match std::env::var_os("CODEX_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => {
