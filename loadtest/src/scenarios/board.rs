@@ -33,10 +33,11 @@ pub fn s0(opts: &Opts) -> Result<Vec<PathBuf>> {
         dir = report::run_dir(&opts.results, "s0", 10, &super::commit());
         let mut s = summary(opts, "s0", "Baseline: 10 cards, nothing running", 10, &world);
         let started = Instant::now();
-        let mut rig = Rig::new(&world, &dir, vec![])?;
+        // `tasktrail bench` waits for a `>` prompt (cmd's on Windows); sh's, as root, is `#`.
+        let mut rig = Rig::new(&world, &dir, vec![("PS1".to_string(), "> ".to_string())])?;
         rig.start_daemon()?;
         let bench = world.command("tasktrail").arg("bench").current_dir(world.repo()).output();
-        let bench = bench.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default();
+        let bench = bench.map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
         std::fs::write(dir.join("bench.txt"), &bench)?;
         let num = |line: &str, label: &str| -> Option<f64> {
             let l = bench.lines().find(|l| l.contains(line))?;
@@ -171,6 +172,25 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
         adds.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     s.checks.push(Check::under("s1.add_p95_ms", &format!("One card added through the CLI ({} adds), p95", opts.adds), pct(&adds, 0.95), "ms", 200.0));
+    // Each CLI call opens the project, and the daemon re-checks the cards' branches with
+    // git: wait until it has no git left running, so the idle numbers are idle.
+    let settle = Instant::now();
+    let mut quiet_since: Option<Instant> = None;
+    let mut most_children = 0usize;
+    while settle.elapsed() < Duration::from_secs(1200) {
+        let kids = world.daemon_pid().map(|d| crate::sample::tree(d, &crate::sample::parents()).len().saturating_sub(1)).unwrap_or(0);
+        most_children = most_children.max(kids);
+        if kids == 0 {
+            if quiet_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_secs(5) {
+                break;
+            }
+        } else {
+            quiet_since = None;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let settled = settle.elapsed().as_secs_f64() - 5.0;
+    s.checks.push(Check::record("s1.settle_after_adds_s", "After the adds: until the daemon's git checks are done", Some(settled.max(0.0)), "s").note(format!("up to {most_children} processes under the daemon at once")));
 
     // Idle with the board open.
     let i0 = rig.at();
@@ -223,7 +243,8 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     let opened = rig.metric_lines("project_opened", 0.0, f64::MAX);
     let bytes = opened.iter().filter_map(|l| l.fields.get("bytes")?.parse::<f64>().ok()).fold(0.0, f64::max);
     s.checks.push(Check::under("s1.board_json_mb", "Board sent on open: one JSON line", (bytes > 0.0).then_some(bytes / 1_048_576.0), "MB", 8.0));
-    let (data_bytes, data_files) = crate::du(&world.data());
+    // As seeded: the 200 cards added later aren't the board being measured.
+    let (data_bytes, data_files) = (seeded.data_bytes, seeded.data_files);
     s.checks.push(Check::under("s1.data_mb", "Data folder on disk", Some(data_bytes as f64 / 1_048_576.0), "MB", 200.0).note(format!("{data_files} files, {:.1} KB a card", data_bytes as f64 / 1024.0 / cards.max(1) as f64)));
     s.secs = started.elapsed().as_secs_f64();
     opts.done_with(&world);
@@ -252,26 +273,33 @@ pub fn s1(opts: &Opts) -> Result<Vec<PathBuf>> {
         by_size.push((n, s));
     }
     if by_size.len() > 1 {
-        let base = by_size.iter().find(|(n, _)| *n <= 10).or(by_size.first()).cloned();
-        if let Some((bn, b)) = base {
-            let get = |s: &Summary, key: &str| s.checks.iter().find(|c| c.key == key).and_then(|c| c.value);
-            let mut g = Summary { scenario: "s1-growth".into(), title: "The board's growth with its size".into(), cards: by_size.last().map(|(n, _)| *n).unwrap_or(0), ..b.clone() };
-            g.checks.clear();
-            g.charts.clear();
-            g.notes = vec![format!("Each size against the {bn}-card board. PLAN-33 33.3.5: 10,000 cards no more than 2× the 10-card time for any key.")];
-            for (n, s) in &by_size {
-                for (key, what) in [("s1.key_p95_ms", "key p95"), ("s1.board_warm_ms", "board warm"), ("s1.board_cold_ms", "board cold"), ("s1.tui_columns_p95_ms", "board view build"), ("s1.tui_mb", "TUI memory"), ("s1.daemon_idle_mb", "daemon memory")] {
-                    g.checks.push(Check::record(&format!("growth.{n}.{key}"), &format!("{n} cards: {what}"), get(s, key), if key.ends_with("mb") { "MB" } else { "ms" }));
-                }
-            }
-            if let (Some((_, top)), Some(b10)) = (by_size.iter().max_by_key(|(n, _)| *n), get(&b, "s1.key_p95_ms")) {
-                let ratio = get(top, "s1.key_p95_ms").map(|v| v / b10.max(0.001));
-                g.checks.push(Check::under("growth.key_ratio", "Largest board's key p95 ÷ the small board's", ratio, "×", 2.0));
-            }
-            let dir = report::run_dir(&opts.results, "s1-growth", g.cards, &super::commit());
-            report::write(&dir, &g)?;
-            dirs.push(dir);
-        }
+        dirs.push(growth(&opts.results, &by_size)?);
     }
     Ok(dirs)
+}
+
+/// The growth curve from S1 runs at several sizes (`tasktrail-load growth` reads them
+/// back from their folders); the folder it was written to.
+pub fn growth(results: &std::path::Path, by_size: &[(usize, Summary)]) -> Result<PathBuf> {
+    let mut by_size = by_size.to_vec();
+    by_size.sort_by_key(|(n, _)| *n);
+    let base = by_size.iter().find(|(n, _)| *n <= 10).or(by_size.first()).cloned();
+    let (bn, b) = base.ok_or_else(|| anyhow::anyhow!("no S1 runs"))?;
+    let get = |s: &Summary, key: &str| s.checks.iter().find(|c| c.key == key).and_then(|c| c.value);
+    let mut g = Summary { scenario: "s1-growth".into(), title: "The board's growth with its size".into(), cards: by_size.last().map(|(n, _)| *n).unwrap_or(0), ..b.clone() };
+    g.checks.clear();
+    g.charts.clear();
+    g.notes = vec![format!("Each size against the {bn}-card board. PLAN-33 33.3.5: 10,000 cards no more than 2× the 10-card time for any key.")];
+    for (n, s) in &by_size {
+        for (key, what) in [("s1.key_p95_ms", "key p95"), ("s1.board_warm_ms", "board warm"), ("s1.board_cold_ms", "board cold"), ("s1.tui_columns_p95_ms", "board view build"), ("s1.add_p95_ms", "CLI add p95"), ("s1.tui_mb", "TUI memory"), ("s1.daemon_idle_mb", "daemon memory")] {
+            g.checks.push(Check::record(&format!("growth.{n}.{key}"), &format!("{n} cards: {what}"), get(s, key), if key.ends_with("mb") { "MB" } else { "ms" }));
+        }
+    }
+    if let (Some((_, top)), Some(b10)) = (by_size.last(), get(&b, "s1.key_p95_ms")) {
+        let ratio = get(top, "s1.key_p95_ms").map(|v| v / b10.max(0.001));
+        g.checks.push(Check::under("growth.key_ratio", "Largest board's key p95 ÷ the small board's", ratio, "×", 2.0));
+    }
+    let dir = report::run_dir(results, "s1-growth", g.cards, &super::commit());
+    report::write(&dir, &g)?;
+    Ok(dir)
 }

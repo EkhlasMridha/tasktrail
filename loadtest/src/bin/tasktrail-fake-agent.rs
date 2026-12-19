@@ -367,7 +367,11 @@ impl Fake {
             edited += 1;
             self.edit_a_file(edited);
         }
-        self.commit(committed + 1);
+        // With Commit & log on, the last changes are left for it to commit, as a Worker
+        // that leaves the committing to Commit & log does.
+        if env("FAKE_LEAVE_UNCOMMITTED").is_none() {
+            self.commit(committed + 1);
+        }
         self.agent(&["done"]);
     }
 
@@ -417,7 +421,11 @@ impl Fake {
             Role::Worker => self.worker_turn(f),
             Role::Reviewer => self.reviewer_turn(f),
             Role::Planner => self.planner_turn(f),
-            Role::Other => self.busy(5.0, &mut |_, _| {}),
+            // Commit & log (no board role): it commits what the Worker left.
+            Role::Other => {
+                self.busy(5.0, &mut |_, _| {});
+                self.commit(1);
+            }
         }
         // Written before the Stop hook: TaskTrail may stop the agent the moment it has it.
         self.log("turn-end", "");
@@ -467,6 +475,11 @@ fn main() {
         }
     });
     let mut fake = Fake { c, rng: Rng::new(seed), out: std::io::stdout(), lines: 0, input: rx, _ballast: ballast };
+    // The kit's own test of the failure rate: say which failure this run would play.
+    if std::env::args().any(|a| a == "--plan-only") {
+        println!("{:?}", fake.failure());
+        return;
+    }
     fake.run();
 }
 

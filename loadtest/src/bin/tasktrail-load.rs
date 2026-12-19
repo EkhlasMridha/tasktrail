@@ -117,6 +117,19 @@ enum Cmd {
     },
     /// Remove a world folder (and its worktrees); says how much it freed.
     Clean { dir: PathBuf },
+    /// The growth curve from S1 runs at several sizes (their result folders).
+    Growth {
+        runs: Vec<PathBuf>,
+        #[arg(long)]
+        results: Option<PathBuf>,
+    },
+    /// Exits with an error when any of the named checks failed in these runs (for CI):
+    /// a check matches when its key ends with one of `--checks` (`all_ready`, `first_come`).
+    Gate {
+        runs: Vec<PathBuf>,
+        #[arg(long, value_delimiter = ',', required = true)]
+        checks: Vec<String>,
+    },
     /// Copy a run's summary (report.md, machine.json, summary.json) into the kept results.
     Keep {
         run: PathBuf,
@@ -221,6 +234,37 @@ fn main() -> Result<()> {
             }
             let freed = remove_world(&World::new(dir.clone(), bins));
             println!("Removed {} ({:.1} MB freed).", dir.display(), freed as f64 / 1_048_576.0);
+            Ok(())
+        }
+        Cmd::Growth { runs, results } => {
+            let mut by_size = Vec::new();
+            for r in &runs {
+                let s = report::read(r)?;
+                by_size.push((s.cards, s));
+            }
+            let dir = tasktrail_loadtest::scenarios::board::growth(&results.unwrap_or_else(|| repo_dir().join("results-local")), &by_size)?;
+            println!("{}", dir.join("report.md").display());
+            Ok(())
+        }
+        Cmd::Gate { runs, checks } => {
+            let mut failed = Vec::new();
+            let mut seen = 0;
+            for run in &runs {
+                let s = report::read(run)?;
+                for c in s.checks.iter().filter(|c| checks.iter().any(|k| c.key.ends_with(k.as_str()))) {
+                    seen += 1;
+                    if c.verdict == report::Verdict::Fail {
+                        failed.push(format!("{}: {} ({})", s.scenario, c.what, c.note));
+                    }
+                }
+            }
+            if seen == 0 {
+                bail!("none of the checks {checks:?} are in these runs");
+            }
+            if !failed.is_empty() {
+                bail!("{} check(s) failed:\n  {}", failed.len(), failed.join("\n  "));
+            }
+            println!("{seen} check(s) passed.");
             Ok(())
         }
         Cmd::Keep { run, to } => {

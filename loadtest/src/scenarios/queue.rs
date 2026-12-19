@@ -92,9 +92,16 @@ fn cards_ready(log: &WatchLog, cards: &[String]) -> usize {
 
 pub fn s2(opts: &Opts) -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
+    let (scenario, extra_title) = if opts.commit_log {
+        ("s2-commitlog", ", Commit & log on")
+    } else if opts.deps {
+        ("s2-deps", ", with node_modules")
+    } else {
+        ("s2", "")
+    };
     let base = QueueRun {
-        scenario: "s2",
-        title: format!("{} tasks, {} at once", opts.tasks, opts.limit),
+        scenario,
+        title: format!("{} tasks, {} at once{extra_title}", opts.tasks, opts.limit),
         cards: opts.cards,
         tasks: opts.tasks,
         extra: 0,
@@ -235,7 +242,8 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
         ("TASKTRAIL_LIMIT_GRACE".to_string(), "1".to_string()),
     ];
     if opts.commit_log {
-        env.push(("TASKTRAIL_COMMIT_WAIT_SECS".to_string(), "30".to_string()));
+        env.push(("TASKTRAIL_COMMIT_WAIT_SECS".to_string(), "60".to_string()));
+        env.push(("FAKE_LEAVE_UNCOMMITTED".to_string(), "1".to_string()));
     }
     let mut rig = Rig::new(&world, &dir, env)?;
     if opts.commit_log {

@@ -52,6 +52,9 @@ pub struct SeedReport {
     pub data_files: u64,
 }
 
+/// The seeded board's "now": 2026-12-11. Cards are made up to 120 days before it.
+pub const BASE_TIME: u64 = 1_797_000_000;
+
 const WORDS: &[&str] = &[
     "invoice", "export", "report", "login", "session", "token", "refresh", "cache", "queue", "board", "card", "filter", "search", "index", "schema", "migration", "billing",
     "payment", "refund", "receipt", "customer", "account", "profile", "avatar", "upload", "download", "import", "csv", "pdf", "email", "notify", "toast", "banner", "menu",
@@ -235,7 +238,8 @@ pub fn seed(world: &World, opts: &SeedOpts) -> Result<SeedReport> {
 
     // The cards.
     let mut r = Rng::new(opts.seed);
-    let now = tasktrail_core::model::now();
+    // A fixed clock, so the same seed makes the same files on every run (33.5).
+    let now = BASE_TIME;
     let mut refs = String::new();
     let mut n = 0usize;
     let mut per_board = BTreeMap::new();
