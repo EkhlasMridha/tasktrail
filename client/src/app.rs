@@ -297,6 +297,8 @@ pub struct App {
     pub resolver: Option<Box<ResolverView>>,
     /// The agents' rules files, once asked for.
     pub rules: Option<tasktrail_proto::RulesView>,
+    /// This project's shared dependencies, for the settings group (PLAN-31).
+    pub deps_status: Option<tasktrail_proto::DepsStatusView>,
     /// The VivaOS status rules, once asked for.
     pub status_rules: Option<tasktrail_proto::StatusRules>,
     /// The VivaOS project the import dialog searched in last (`None`: every project).
@@ -480,6 +482,9 @@ impl App {
                 let id = project.id.clone();
                 let Some(m) = self.model_mut(&id) else { return (effects, false) };
                 m.meta = project;
+                if self.screen == Screen::Settings {
+                    effects.push(Effect::Send(ClientMsg::GetDepsStatus { project: id }));
+                }
             }
             DaemonMsg::CardChanged { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
@@ -657,6 +662,11 @@ impl App {
                 self.message = Some(format!("{card}: the Planner updated the plan"));
             }
             DaemonMsg::Rules(view) => self.on_rules(*view),
+            DaemonMsg::DepsStatus { project, status } => {
+                if self.model().is_some_and(|m| m.meta.id == project) {
+                    self.deps_status = Some(status);
+                }
+            }
             DaemonMsg::Config { settings, groups } => {
                 let first = self.config.is_none();
                 self.config = Some(ConfigView { settings, groups });
@@ -2038,6 +2048,7 @@ pub(crate) mod tests {
             in_primary: false,
             created: false,
             missing: false,
+            deps: None,
         };
         let meta = p.set_workspace(card, Some(ws), 0).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
@@ -2391,6 +2402,7 @@ pub(crate) mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         };
         p.set_workspace(&a, Some(ws), 0).unwrap();
         let (meta, _) = p.move_card(&a, "wip", None, 1).unwrap();

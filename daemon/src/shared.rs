@@ -182,6 +182,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         });
         c
     }

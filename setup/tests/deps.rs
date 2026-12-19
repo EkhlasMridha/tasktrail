@@ -243,3 +243,121 @@ fn with_the_store_on_another_drive_the_worktree_gets_a_normal_install() {
     assert!(a.join("node_modules/pkg/index.js").is_file());
     let _ = std::fs::remove_dir_all(&f.root);
 }
+
+// --- phase 2: into the flow -------------------------------------------------------------
+
+fn ws_ctx(f: &Fixture, shared: bool) -> tasktrail_setup::Ctx {
+    let mut settings = f.ctx.settings.clone();
+    settings.deps.shared = shared;
+    settings.ports.enabled = false;
+    tasktrail_setup::Ctx {
+        primary: f.primary.clone(),
+        origin: None,
+        settings,
+        global: Default::default(),
+        groups: Default::default(),
+        deps: deps::DepsCtx { repo_id: "local-app".into(), name: "app".into(), data_dir: f.root.join("data"), holder: "TK-7".into() },
+    }
+}
+
+#[test]
+fn a_new_worktree_has_its_dependencies_when_it_is_made() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("flow");
+    let ctx = ws_ctx(&f, true);
+    let choice = tasktrail_setup::Choice::New { source: "main".into(), branch: "feature/a".into() };
+    let mut seen = vec![];
+    let (ws, notes) = tasktrail_setup::start(&ctx, &choice, &[], &mut |p| seen.push(p.to_string())).unwrap();
+    let tree = PathBuf::from(&ws.worktree);
+    assert!(tree.join("node_modules/pkg/index.js").is_file(), "{notes:?}");
+    assert!(ws.installed, "the install-once prefix isn't needed any more");
+    let d = ws.deps.clone().unwrap();
+    assert!(d.shared && d.copy.is_some() && d.line.contains("installed dependencies"), "{d:?}");
+    assert!(seen.iter().any(|s| s.contains("first time for this lockfile")), "{seen:?}");
+    // The next one shares the stored copy.
+    let choice = tasktrail_setup::Choice::New { source: "main".into(), branch: "feature/b".into() };
+    let (ws2, _) = tasktrail_setup::start(&ctx, &choice, &[], &mut |_| {}).unwrap();
+    let d2 = ws2.deps.unwrap();
+    assert!(d2.line.starts_with("shared stored dependencies") && d2.worktrees == 2, "{d2:?}");
+    assert_eq!(d2.summary(), format!("shared, {}, 2 worktrees", deps::ensure::short(d2.copy.as_deref().unwrap())));
+    assert_eq!(f.runs(), 1);
+
+    // With sharing off, nothing changes: no install at creation, no deps on the card.
+    let off = ws_ctx(&f, false);
+    let choice = tasktrail_setup::Choice::New { source: "main".into(), branch: "feature/c".into() };
+    let (ws3, _) = tasktrail_setup::start(&off, &choice, &[], &mut |_| {}).unwrap();
+    assert!(!Path::new(&ws3.worktree).join("node_modules").exists() && ws3.deps.is_none() && !ws3.installed);
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn a_lockfile_change_on_the_branch_is_noticed_and_installed() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("change");
+    let ctx = ws_ctx(&f, true);
+    let choice = tasktrail_setup::Choice::New { source: "main".into(), branch: "feature/a".into() };
+    let (mut ws, _) = tasktrail_setup::start(&ctx, &choice, &[], &mut |_| {}).unwrap();
+    let tree = PathBuf::from(&ws.worktree);
+    assert!(!deps::inputs_changed(&ctx, &ws));
+    let old = ws.deps.clone().unwrap().copy.unwrap();
+    // A commit on the branch changes the lockfile.
+    std::fs::write(tree.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"node_modules/pkg":{"version":"1.0.1"}}}"#).unwrap();
+    git(&tree, &["commit", "-qam", "bump pkg"]).unwrap();
+    assert!(deps::inputs_changed(&ctx, &ws));
+    deps::for_workspace(&ctx, &mut ws, false, false, &mut |_| {});
+    let new = ws.deps.clone().unwrap();
+    assert_ne!(new.copy.as_deref(), Some(old.as_str()), "{new:?}");
+    assert!(!deps::inputs_changed(&ctx, &ws));
+    assert_eq!(f.runs(), 2);
+    // The old copy is untouched (still healthy) for the worktrees on it.
+    assert!(f.store().healthy(&old));
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn a_providers_install_is_adopted() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("adopt");
+    let mut ctx = ws_ctx(&f, true);
+    ctx.settings.setup.provider = tasktrail_core::settings::SetupProvider::Script;
+    ctx.settings.setup.script = Some("git worktree add -q {worktree} {branch} && cd {worktree} && node fake-install.js".into());
+    let choice = tasktrail_setup::Choice::New { source: "main".into(), branch: "feature/a".into() };
+    let (ws, notes) = tasktrail_setup::start(&ctx, &choice, &[], &mut |_| {}).unwrap();
+    assert_eq!(f.runs(), 1, "the script's install is taken over, not run again: {notes:?}");
+    let d = ws.deps.unwrap();
+    assert!(d.shared && d.line.contains("stored them"), "{d:?}");
+    // Worktrunk's hook installed it: the same, with a note about the hook.
+    let tree = f.worktree("feature/w");
+    std::process::Command::new("node").arg("fake-install.js").current_dir(&tree).status().unwrap();
+    let mut ws = tasktrail_core::model::Workspace {
+        branch: "feature/w".into(),
+        worktree: tree.display().to_string(),
+        origin: tasktrail_core::model::WorkspaceOrigin::Existing,
+        fork_point: None,
+        env: None,
+        port: None,
+        domain: None,
+        host: None,
+        host_unlisted: false,
+        provider: tasktrail_core::settings::SetupProvider::Worktrunk,
+        installed: true,
+        in_primary: false,
+        created: true,
+        missing: false,
+        deps: None,
+    };
+    let runs = f.runs();
+    let notes = deps::for_workspace(&ctx, &mut ws, true, false, &mut |_| {});
+    assert_eq!(f.runs(), runs);
+    assert!(notes.iter().any(|n| n.contains("tasktrail deps ensure .")), "{notes:?}");
+    let _ = std::fs::remove_dir_all(&f.root);
+}

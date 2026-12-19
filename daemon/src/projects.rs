@@ -62,6 +62,7 @@ impl Daemon {
                 Ok(())
             }
             ClientMsg::SetRules { project, rules } => self.set_rules(project, &rules),
+            ClientMsg::GetDepsStatus { project } => self.send_deps_status(client, &project),
             msg @ (ClientMsg::FinishMerge { .. }
             | ClientMsg::CancelMerge { .. }
             | ClientMsg::OpenMerge { .. }

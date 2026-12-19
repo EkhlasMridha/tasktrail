@@ -33,6 +33,8 @@ pub struct CheckDone {
     pub checks: Checks,
     /// The worktree has changes not committed yet.
     pub dirty: bool,
+    /// The workspace, when its shared dependencies changed before the checks (PLAN-31).
+    pub ws: Option<Box<tasktrail_core::model::Workspace>>,
 }
 
 /// Where the task's change starts: its fork point, else its source branch.
@@ -255,6 +257,12 @@ impl Daemon {
     /// Runs the checks for a card in its worktree, off the event loop.
     pub(crate) fn run_checks(&mut self, client: Option<ClientId>, project: &str, card: &str, auto: bool) -> Result<()> {
         let store = self.store.clone();
+        // Shared dependencies: a lockfile that changed gets its copy first (PLAN-31).
+        let deps_ctx = self.work_ctx(project).ok().map(|(mut c, _, _)| {
+            c.deps.holder = card.to_string();
+            c
+        });
+        let dev_running = self.dev_session(card).is_some();
         let p = self.project_mut(project)?;
         let command = p.state.meta.settings.checks.command.clone().filter(|c| !c.trim().is_empty());
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
@@ -285,15 +293,19 @@ impl Daemon {
         let shell = store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
             let _shell = tasktrail_core::proc::log_to(shell);
+            let changed = deps_ctx.as_ref().and_then(|ctx| crate::deps::refresh_one(ctx, &ws, dev_running)).map(Box::new);
             let checks = run(Path::new(&ws.worktree), &base, command.as_deref(), &log);
             let dirty = proc::git(Path::new(&ws.worktree), &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
-            let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks, dirty }));
+            let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks, dirty, ws: changed }));
         });
         Ok(())
     }
 
     pub(crate) fn on_checked(&mut self, done: CheckDone) {
-        let CheckDone { client, project, card, auto, command, log, checks, dirty } = done;
+        let CheckDone { client, project, card, auto, command, log, checks, dirty, ws } = done;
+        if let Some(ws) = ws {
+            self.on_deps_done(&project, &card, *ws);
+        }
         let store = self.store.clone();
         let max = self.projects.get(&project).map(|p| p.state.meta.settings.checks.retries).unwrap_or(0);
         let commit = self.projects.get(&project).map(|p| p.state.meta.settings.commit.clone()).unwrap_or_default();

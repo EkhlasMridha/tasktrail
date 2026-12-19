@@ -41,7 +41,7 @@ pub fn ensure(path: Option<PathBuf>, fresh: bool) -> Result<()> {
         bail!("{} is the primary checkout: its node_modules is yours and TaskTrail never changes it. Run this in a task worktree.", info.checkout.display());
     }
     let ctx = ctx_for(&data, &meta, &info.checkout);
-    let reports = deps::ensure(&ctx, &info.checkout, Options { fresh }, &mut |line| eprintln!("{line}"))?;
+    let reports = deps::ensure(&ctx, &info.checkout, Options { fresh, adopt: true }, &mut |line| eprintln!("{line}"))?;
     if reports.is_empty() {
         println!("No Node project with a lockfile here: nothing to do.");
     }
@@ -62,28 +62,20 @@ pub fn status(path: Option<PathBuf>) -> Result<()> {
     let p = ctx.project();
     println!("{} ({})", meta.name, meta.id);
     println!("Sharing: {}", if meta.settings.deps.shared { "on" } else { "off (turn on with `tasktrail config set deps.shared true`)" });
-    match tasktrail_core::volume::of(&p.worktrees_dir) {
-        Ok(v) => println!("Worktrees: {} (on {})", p.worktrees_dir.display(), v.label()),
-        Err(e) => println!("Worktrees: {} (drive unknown: {e:#})", p.worktrees_dir.display()),
+    let v = deps::status_view(&meta.name, &meta.id, &ctx.primary, &meta.settings, &ctx.global, &ctx.data_dir, true);
+    for l in &v.lines {
+        println!("{l}");
     }
-    let (dir, source) = folder::choose(&p, &ctx.global, &ctx.data_dir, &RealDisks);
-    println!("Store folder: {} ({})", dir.display(), source.label());
-    match folder::check(&p, &dir, &RealDisks) {
-        Ok(m) => println!("Check: passed, files are shared as {}", m.label()),
-        Err(r) => {
-            println!("Check: refused: {}", r.message);
-            if let Some(s) = &r.suggestion {
-                println!("  For example: tasktrail config set deps.store \"{}\"", s.display().to_string().replace('\\', "\\\\"));
+    if let Some(r) = &v.refused {
+        println!("Refused: {r}");
+        if let Some(s) = &v.suggestion {
+            println!("  For this project: tasktrail config set deps.store \"{}\"", s.replace('\\', "\\\\"));
+            if let Some(d) = &v.drive {
+                println!("  For every project on {d}: tasktrail config set --global deps.drive_dirs '{{\"{d}\":\"{}\"}}'", s.replace('\\', "\\\\"));
             }
         }
     }
-    for rel in deps::ensure::node_projects(&info.checkout, &meta.settings) {
-        let dir = if rel.is_empty() { info.checkout.clone() } else { info.checkout.join(&rel) };
-        match deps::detect::detect(&dir) {
-            Some(d) => println!("Node project {}: {}{}", if rel.is_empty() { "." } else { &rel }, d.label(), if d.shares() { "" } else { " (shares through its own store)" }),
-            None => println!("Node project {}: no lockfile", if rel.is_empty() { "." } else { &rel }),
-        }
-    }
+    let (dir, _) = folder::choose(&p, &ctx.global, &ctx.data_dir, &RealDisks);
     let store = Store::new(&dir, &meta.id);
     let index = store.index();
     if index.copies.is_empty() {

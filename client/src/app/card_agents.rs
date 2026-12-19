@@ -309,6 +309,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         };
         p.set_workspace(&id, Some(ws), 1).unwrap();
         let (card, _) = p.move_card(&id, board, None, 2).unwrap();

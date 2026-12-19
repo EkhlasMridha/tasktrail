@@ -143,6 +143,9 @@ pub enum ClientMsg {
     GetRules { project: Option<ProjectId> },
     /// Replace a rules file: this project's, or all projects' when `project` is `None`.
     SetRules { project: Option<ProjectId>, rules: Box<RulesFile> },
+    /// The project's shared dependencies: its drive, store folder, check and disk use
+    /// (PLAN-31, for the settings group).
+    GetDepsStatus { project: ProjectId },
 
     // --- workspaces and dev servers (build step 4) ---
     /// Branches to choose from for a card's workspace.
@@ -381,6 +384,8 @@ pub enum DaemonMsg {
     PlanChanged { project: ProjectId, card: CardId, plan: String },
     /// The agents' rules (answer to GetRules, and to every window after a change).
     Rules(Box<RulesView>),
+    /// Answer to GetDepsStatus.
+    DepsStatus { project: ProjectId, status: DepsStatusView },
     /// Sent on GetConfig, and to every window when global settings or groups change.
     Config { settings: GlobalSettings, groups: Groups },
     CardChanged { project: ProjectId, card: CardMeta },
@@ -732,6 +737,18 @@ mod tests {
         let json = serde_json::to_string(&red).unwrap();
         assert_eq!(serde_json::from_str::<Span>(&json).unwrap(), red);
     }
+}
+
+/// A project's shared dependencies, as the settings group shows them (PLAN-31, 31.3.15).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DepsStatusView {
+    pub lines: Vec<String>,
+    /// Why no store folder can be used, when that is so.
+    pub refused: Option<String>,
+    /// A folder on the right drive, for a one-confirm fix.
+    pub suggestion: Option<String>,
+    /// That drive (`D:`), for "the folder for that whole drive".
+    pub drive: Option<String>,
 }
 
 /// The agents' rules files, as the Rules tab edits them.

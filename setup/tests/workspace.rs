@@ -35,7 +35,7 @@ fn ctx(primary: &Path, root: &Path, groups: Groups) -> Ctx {
     settings.domain.pattern = Some("fin{env}dev.com".into());
     settings.domain.hosts_check = true;
     settings.dev.command = Some("npm run dev -- --port {port} --env {envfile}".into());
-    Ctx { primary: primary.to_path_buf(), origin: None, settings, global, groups }
+    Ctx { primary: primary.to_path_buf(), origin: None, settings, global, groups, deps: Default::default() }
 }
 
 #[test]

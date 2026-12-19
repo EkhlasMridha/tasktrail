@@ -45,6 +45,9 @@ impl Ctx {
 pub struct Options {
     /// Reinstall even if the worktree's `node_modules` is current (`--fresh`).
     pub fresh: bool,
+    /// A `node_modules` the setup provider installed (a script, Worktrunk's hook) is taken
+    /// as the install: stored if its key is new, without installing again (31.3.13).
+    pub adopt: bool,
 }
 
 /// What happened to one Node project in the worktree.
@@ -70,6 +73,12 @@ pub struct Report {
     pub notes: Vec<String>,
     /// The store folder refused, when that is why nothing is shared.
     pub refused: Option<Refused>,
+    /// Worktrees on the same copy now.
+    pub users: u32,
+    /// The provider's own install was taken over.
+    pub adopted: bool,
+    /// The package manager (`npm`, `Yarn classic`).
+    pub label: String,
 }
 
 impl Report {
@@ -115,6 +124,7 @@ pub fn ensure_with(ctx: &Ctx, worktree: &Path, opts: Options, progress: &mut dyn
         let Some(det) = detect(&dir) else { continue };
         let mut r = one(ctx, worktree, &det, opts, progress, disks).with_context(|| format!("dependencies of {}", dir.display()))?;
         r.rel = rel;
+        r.label = det.label();
         reports.push(r);
     }
     Ok(reports)
@@ -128,7 +138,7 @@ fn own(det: &Detected, why: String, refused: Option<Refused>, ctx: &Ctx, progres
         install(ctx, det)?;
         installed = true;
     }
-    Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why, installed }, notes: vec![], refused })
+    Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why, installed }, notes: vec![], refused, users: 0, adopted: false, label: String::new() })
 }
 
 fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut dyn FnMut(&str), disks: &dyn Disks) -> Result<Report> {
@@ -137,7 +147,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         return own(det, why, None, ctx, progress);
     }
     if !ctx.settings.deps.shared {
-        return Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why: "sharing is off for this project".into(), installed: false }, notes: vec![], refused: None });
+        return Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why: "sharing is off for this project".into(), installed: false }, notes: vec![], refused: None, users: 0, adopted: false, label: String::new() });
     }
     let project = ctx.project();
     let (folder_dir, source, probed) = match folder::resolve(&project, &ctx.global, &ctx.data_dir, disks) {
@@ -157,6 +167,9 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         ShareMethod::Hardlink => Method::Hardlink,
         ShareMethod::Copy => Method::Copy,
     };
+    // One change at a time per worktree (the dev server start, the checks and a branch
+    // move can all ask at once).
+    let _tree_lock = store.tree_lock(&det.dir, &ctx.holder)?;
     let env = KeyEnv::detect(det);
     let inputs = inputs(ctx, worktree, det);
     let name = key::copy_name(det, &env, &key::key(det, &env, &inputs)?);
@@ -165,13 +178,15 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     if source == Source::Default {
         tracing::debug!("{}: using the default store folder {}", ctx.name, folder_dir.display());
     }
+    // A folder the setup provider installed (no marker): adopted, or replaced by the copy.
+    let provider_install = !opts.fresh && opts.adopt && nm.is_dir() && !share::is_link(&nm) && Marker::read(&nm).is_none();
     if !opts.fresh && Marker::read(&nm).is_some_and(|m| m.name == name) {
         store.note_use(&name, &det.dir)?;
-        return Ok(Report { rel: String::new(), done: Done::Current { copy: name }, notes, refused: None });
+        return Ok(Report { rel: String::new(), done: Done::Current { copy: name.clone() }, notes, refused: None, users: store.users(&name), adopted: false, label: String::new() });
     }
     if !opts.fresh && store.healthy(&name) {
         let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
-        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name, secs, files }, notes, refused: None });
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new() });
     }
     let lock_path = store.dir.join(format!("{name}.lock"));
     std::fs::create_dir_all(&store.dir).with_context(|| format!("creating {}", store.dir.display()))?;
@@ -181,16 +196,19 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     if !opts.fresh && store.healthy(&name) {
         drop(lock);
         let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
-        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name, secs, files }, notes, refused: None });
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new() });
     }
     let start = Instant::now();
-    // A folder whose files are shared must never be installed into: a package manager
-    // that rewrites files in place would change them in the store and other worktrees.
-    if nm.exists() && (opts.fresh || Marker::read(&nm).is_some_and(|m| m.shared) || share::is_link(&nm)) {
-        store.trash(&nm);
+    let adopted = provider_install && nm.is_dir();
+    if !adopted {
+        // A folder whose files are shared must never be installed into: a package manager
+        // that rewrites files in place would change them in the store and other worktrees.
+        if nm.exists() && (opts.fresh || Marker::read(&nm).is_some_and(|m| m.shared) || share::is_link(&nm)) {
+            store.trash(&nm);
+        }
+        progress("Installing dependencies (first time for this lockfile)…");
+        install(ctx, det)?;
     }
-    progress("Installing dependencies (first time for this lockfile)…");
-    install(ctx, det)?;
     // The install may have changed the lockfile.
     let name2 = key::copy_name(det, &env, &key::key(det, &env, &inputs)?);
     let secs = start.elapsed().as_secs();
@@ -199,7 +217,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     }
     if store.copy_dir(&name2).is_dir() && store.record(&name2).is_some() {
         Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
-        return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None });
+        return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None, users: 0, adopted, label: String::new() });
     }
     progress("Storing the dependencies for other worktrees…");
     let stored = store.store(&name2, &det.dir, &["node_modules".to_string()], &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
@@ -207,7 +225,8 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     if stored {
         store.note_use(&name2, &det.dir)?;
     }
-    Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None })
+    let users = store.users(&name2);
+    Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, adopted, label: String::new() })
 }
 
 fn inputs(ctx: &Ctx, worktree: &Path, det: &Detected) -> KeyInputs {
@@ -235,21 +254,26 @@ fn materialize(ctx: &Ctx, store: &Store, name: &str, det: &Detected, method: Met
     let folders = if record.folders.is_empty() { vec!["node_modules".to_string()] } else { record.folders.clone() };
     for f in &folders {
         let target = det.dir.join(f);
-        let tmp = target.with_file_name(format!("node_modules.tt-incoming-{}", std::process::id()));
-        let _ = share::remove_tree(&tmp);
-        if let Some(parent) = tmp.parent() {
+        // Built in the store's `.incoming` (the same drive), out of git's sight, and
+        // renamed into place when complete: a half-made folder is never used.
+        let holder = store.incoming_dir("wt");
+        let tmp = holder.join("node_modules");
+        std::fs::create_dir_all(&holder)?;
+        if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let opts = mirror_opts(ctx, method, Some((made_from.clone(), det.dir.clone())));
         match share::mirror(&copy.join(f), &tmp, &opts) {
             Ok(stats) => files += stats.files(),
             Err(e) => {
-                let _ = share::remove_tree(&tmp);
+                let _ = share::remove_tree(&holder);
                 return Err(e);
             }
         }
         store.trash(&target);
-        share::rename_retry(&tmp, &target).with_context(|| format!("moving the shared folder into {}", target.display()))?;
+        let moved = share::rename_retry(&tmp, &target).with_context(|| format!("moving the shared folder into {}", target.display()));
+        let _ = share::remove_tree(&holder);
+        moved?;
     }
     let nm = det.dir.join("node_modules");
     Marker { name: name.into(), store: store.dir.display().to_string(), shared: method != Method::Copy }.write(&nm)?;

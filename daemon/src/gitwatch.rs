@@ -81,6 +81,8 @@ impl Daemon {
         if let Err(e) = self.refresh_placements(None, project, false) {
             warn!(project, "branches not checked: {e:#}");
         }
+        // A commit, checkout or merge may have changed a worktree's lockfile (PLAN-31).
+        self.deps_after_refs(project);
     }
 
     pub(crate) fn start_git_timer(&self) {

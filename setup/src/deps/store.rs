@@ -251,6 +251,29 @@ impl Store {
         })
     }
 
+    /// How many worktrees use the copy `name`.
+    pub fn users(&self, name: &str) -> u32 {
+        self.index().copies.get(name).map(|e| e.worktrees.len() as u32).unwrap_or(0)
+    }
+
+    /// A fresh folder in `.incoming` (made by the caller).
+    pub fn incoming_dir(&self, what: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        self.dir.join(".incoming").join(format!("{what}-{}-{}-{}", std::process::id(), now_nanos(), N.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    /// The lock that keeps one change at a time in a worktree's Node project.
+    pub fn tree_lock(&self, dir: &Path, holder: &str) -> Result<FileLock> {
+        use sha2::{Digest, Sha256};
+        let norm = dir.display().to_string().replace('\\', "/");
+        let norm = if cfg!(windows) { norm.to_lowercase() } else { norm };
+        let h: String = Sha256::digest(norm.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let locks = self.dir.join(".locks");
+        std::fs::create_dir_all(&locks).with_context(|| format!("creating {}", locks.display()))?;
+        FileLock::acquire(&locks.join(format!("worktree-{h}.lock")), holder, Duration::from_secs(3600), &mut |_| {})
+    }
+
     /// The method saved for this store, else a probe between it and `target` (saved).
     pub fn method(&self, target: &Path) -> Result<Method> {
         if let Some(m) = self.index().method {

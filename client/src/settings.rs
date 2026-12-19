@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use tasktrail_core::groups::{remote_name, GroupRepo, Groups};
-use tasktrail_core::settings::{Adapter, SetupProvider};
+use tasktrail_core::settings::{Adapter, SetupProvider, ShareMethod};
 use tasktrail_proto::{GlobalSettings, ProjectMeta, Provider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +75,15 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     f("Dev command", "/dev/command", Kind::OptText, "{port} {env} {envfile} are replaced"),
     adv("Dev command when a file exists", "/dev/when_file", Kind::Map, "file = command, used instead of the dev command"),
     f("Install command", "/install", Kind::OptText, "run once in a new worktree"),
+    f("Share dependencies", "/deps/shared", Kind::Bool, "worktrees get node_modules from one stored copy per lockfile: real folders whose files are hard links or clones, so tools work as usual and deleting a worktree removes only it. The store must be on the worktrees' drive"),
+    f("Dependencies store", "/deps/store", Kind::OptText, "this project's store folder ({primary}, {repo}); empty: the folder for its drive, else the shared dependencies folder for all projects. Must be on the drive of its worktrees"),
+    adv("Sharing method", "/deps/method", Kind::Choice(&ShareMethod::ALL), "auto: clone where the disk can, else hard link, else copy"),
+    adv("Dependency key files", "/deps/key_files", Kind::List, "files whose content changes what ends up in node_modules, e.g. prisma/schema.prisma"),
+    adv("Copied per worktree", "/deps/copy_paths", Kind::List, "folders in node_modules copied instead of shared (generated clients)"),
+    adv("After sharing a copy", "/deps/after_link", Kind::Text, "lifecycle (the prepare and postinstall scripts), none, or a command"),
+    adv("Node project folders", "/deps/paths", Kind::List, "folders with a package.json and lockfile; empty: found by themselves"),
+    adv("Keep unused copies (days)", "/deps/keep_days", Kind::Number, "unused stored copies are deleted after this many days"),
+    adv("Unused copies always kept", "/deps/keep_unused", Kind::Number, "the most recently used unused copies are always kept"),
     adv("Files removed before a merge", "/merge/remove_files", Kind::List, "deleted from the task worktree first"),
     adv("Link node_modules into merges", "/merge/link_node_modules", Kind::Bool, "temporary merge worktrees use the primary checkout's"),
     adv("Git hooks during merges", "/merge/run_hooks", Kind::Bool, ""),
@@ -108,6 +117,8 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     adv("Resolver model · Claude", "/models/resolver", claude_model(), "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced. `tasktrail editor install` adds TaskTrail for VS Code"),
     f("Data folder", "/data_folder", Kind::OptText, "where TaskTrail keeps projects, tasks, plans and agent sessions: any full path, on any drive, e.g. D:\\tasktrail-data. The data is copied there when TaskTrail restarts (close every window, or run `tasktrail daemon stop`); the old folder is left as it was"),
+    f("Shared dependencies folder", "/deps/store_dir", Kind::OptText, "where shared dependencies are stored for projects without their own folder; empty: TaskTrail's data folder. Refused while a project that uses it is on another drive"),
+    adv("Dependencies folder per drive", "/deps/drive_dirs", Kind::Map, "a store folder for every project on a drive: D: = D:\\.tasktrail-deps"),
     f("Copy on select", "/copy_on_select", Kind::Bool, "in the task view, a mouse selection is copied when you let go (off: right-click, y, Enter or Ctrl+C copies it)"),
     f("Notify: needs you", "/notifications/needs_you", Kind::Bool, "a Windows notification when an agent asks you something"),
     f("Notify: finished", "/notifications/finished", Kind::Bool, "when the Worker is done (with the checks' result)"),

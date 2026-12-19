@@ -16,7 +16,11 @@ impl App {
             self.settings.tab = Tab::Global;
         }
         // Always ask: another window may have changed them.
-        vec![Effect::Send(ClientMsg::GetConfig), Effect::Send(ClientMsg::GetRules { project: self.project_id() })]
+        let mut effects = vec![Effect::Send(ClientMsg::GetConfig), Effect::Send(ClientMsg::GetRules { project: self.project_id() })];
+        if let Some(project) = self.project_id() {
+            effects.push(Effect::Send(ClientMsg::GetDepsStatus { project }));
+        }
+        effects
     }
 
     /// The fields of a settings tab (none for groups): the common ones, and the rarely
@@ -112,6 +116,9 @@ impl App {
     }
 
     fn on_key_fields(&mut self, tab: Tab, key: Key) -> Vec<Effect> {
+        if let Some(effects) = self.on_key_deps(tab, key) {
+            return effects;
+        }
         if key.code == KeyCode::Char('a') {
             self.settings.advanced = !self.settings.advanced;
             self.clamp_settings_row();
@@ -442,7 +449,7 @@ mod tests {
     fn project_fields_toggle_edit_and_refuse_bad_values() {
         let (mut app, _) = open_app(&[]);
         let effects = press(&mut app, KeyCode::Char('s'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig, ClientMsg::GetRules { .. }]));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig, ClientMsg::GetRules { .. }, ClientMsg::GetDepsStatus { .. }]));
         config(&mut app);
         // "Ports per task branch" is a toggle.
         press(&mut app, KeyCode::Char('a'));
@@ -465,6 +472,29 @@ mod tests {
         typing(&mut app, "TAG ");
         assert!(press(&mut app, KeyCode::Enter).is_empty());
         assert!(app.message.as_deref().unwrap().contains("{id}"));
+    }
+
+    #[test]
+    fn a_refused_store_folder_is_fixed_with_one_key() {
+        // PLAN-31, 31.3.2: the suggested folder on the project's drive, for the project (f)
+        // or for every project on that drive (F); sharing turns on with it.
+        let (mut app, _) = open_app(&[]);
+        press(&mut app, KeyCode::Char('s'));
+        config(&mut app);
+        let project = app.model().unwrap().meta.id.clone();
+        app.on_daemon(DaemonMsg::DepsStatus {
+            project,
+            status: tasktrail_proto::DepsStatusView { lines: vec!["Worktrees: D:\\ (on drive D:)".into()], refused: Some("on another drive".into()), suggestion: Some("D:\\.tasktrail-deps".into()), drive: Some("D:".into()) },
+        });
+        app.settings.row = PROJECT_FIELDS.iter().filter(|f| !f.advanced).position(|f| f.path == "/deps/shared").unwrap();
+        assert!(app.on_deps_field());
+        let effects = press(&mut app, KeyCode::Char('f'));
+        let [ClientMsg::SetProjectSettings { settings, .. }, ClientMsg::GetDepsStatus { .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert!(settings.deps.shared && settings.deps.store.as_deref() == Some("D:\\.tasktrail-deps"));
+        let effects = press(&mut app, KeyCode::Char('F'));
+        let [ClientMsg::SetGlobalSettings { settings: global }, ClientMsg::SetProjectSettings { settings, .. }, ClientMsg::GetDepsStatus { .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!(global.deps.drive_dirs.get("D:").map(String::as_str), Some("D:\\.tasktrail-deps"));
+        assert!(settings.deps.shared && settings.deps.store.is_none());
     }
 
     #[test]
@@ -499,5 +529,40 @@ mod tests {
         app.on_daemon(DaemonMsg::NoProject { path: "/r".into(), repo_root: Some("/r".into()), reason: "x".into() });
         let effects = press(&mut app, KeyCode::Char('i'));
         assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { .. }]));
+    }
+}
+
+impl App {
+    /// The selected field is one of the shared dependencies settings (PLAN-31).
+    pub fn on_deps_field(&self) -> bool {
+        self.settings.tab == Tab::Project && self.settings_fields(Tab::Project).get(self.settings.row).is_some_and(|f| f.path.starts_with("/deps/"))
+    }
+
+    /// `f` uses the suggested folder as this project's store and turns sharing on; `F`
+    /// sets it as the folder for that whole drive (31.3.2: one confirm).
+    fn on_key_deps(&mut self, tab: Tab, key: Key) -> Option<Vec<Effect>> {
+        if tab != Tab::Project || !self.on_deps_field() || !matches!(key.code, KeyCode::Char('f') | KeyCode::Char('F')) {
+            return None;
+        }
+        let status = self.deps_status.clone()?;
+        let folder = status.suggestion.clone()?;
+        let model = self.model()?;
+        let project = model.meta.id.clone();
+        let mut settings: ProjectSettings = model.meta.settings.clone();
+        settings.deps.shared = true;
+        let mut effects = vec![];
+        if key.code == KeyCode::Char('F') {
+            let drive = status.drive.clone()?;
+            let mut global: GlobalSettings = self.config.as_ref()?.settings.clone();
+            global.deps.drive_dirs.insert(drive.clone(), folder.clone());
+            effects.push(Effect::Send(ClientMsg::SetGlobalSettings { settings: Box::new(global) }));
+            self.message = Some(format!("{folder} is the shared dependencies folder for every project on {drive}"));
+        } else {
+            settings.deps.store = Some(folder.clone());
+            self.message = Some(format!("{folder} is this project's shared dependencies folder"));
+        }
+        effects.push(Effect::Send(ClientMsg::SetProjectSettings { project: project.clone(), settings: Box::new(settings) }));
+        effects.push(Effect::Send(ClientMsg::GetDepsStatus { project }));
+        Some(effects)
     }
 }

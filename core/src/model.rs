@@ -1164,6 +1164,48 @@ pub struct Workspace {
     /// The worktree folder is gone (found by the daemon; `w` makes it again).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub missing: bool,
+    /// Where its `node_modules` came from, with shared dependencies on (PLAN-31).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deps: Option<DepsState>,
+}
+
+/// A worktree's dependencies (PLAN-31, 31.3.15): the card row and the timeline show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DepsState {
+    /// The files are shared with a stored copy.
+    pub shared: bool,
+    /// The stored copy (`yarn1-3f9c1a2b7d04e6f1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+    /// The package manager (`npm`, `Yarn classic`, `Yarn PnP`).
+    pub label: String,
+    /// Worktrees on the same copy, when it was last set.
+    pub worktrees: u32,
+    /// What happened last, for the timeline.
+    pub line: String,
+    /// Something to act on: dependencies changed under a running dev server, a refused
+    /// store folder, an edited shared file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// A quick fingerprint of the lockfile inputs, to notice a change cheaply.
+    pub inputs: String,
+}
+
+impl DepsState {
+    /// The card row: "shared, yarn1-3f9c…, 3 worktrees" or "own install (Yarn PnP)".
+    pub fn summary(&self) -> String {
+        match (&self.copy, self.shared) {
+            (Some(c), true) => {
+                let short = match c.split_once('-') {
+                    Some((pm, key)) if key.len() > 4 => format!("{pm}-{}…", &key[..4]),
+                    _ => c.clone(),
+                };
+                format!("shared, {short}, {} worktree{}", self.worktrees, if self.worktrees == 1 { "" } else { "s" })
+            }
+            _ => format!("own install ({})", self.label),
+        }
+    }
 }
 
 impl Workspace {

@@ -624,6 +624,13 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
                 place.push_str("  (your primary checkout)");
             }
             lines.push(row("worktree", place));
+            // Shared dependencies (PLAN-31): where its node_modules came from.
+            if let Some(d) = &w.deps {
+                lines.push(row("deps", d.summary()));
+                if let Some(n) = &d.note {
+                    lines.push(Line::styled(format!(" ⚠ {n}"), Style::default().fg(Color::Yellow)));
+                }
+            }
             if let Some(e) = tasktrail_core::tasktime::editor_note(card) {
                 lines.push(Line::from(vec![Span::styled(format!(" {:<13}", "editor"), Style::default().fg(DIM)), Span::styled(e, Style::default().fg(Color::Indexed(75)))]));
             }
@@ -2298,6 +2305,25 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let tab = app.settings.tab;
     let Some(value) = app.settings_value(tab) else { return frame.render_widget(loading(), body) };
     let fields = app.settings_fields(tab);
+    // The shared dependencies group shows its drive, store, check and disk use under the
+    // list while one of its fields is selected (PLAN-31).
+    let body = match (&app.deps_status, app.on_deps_field()) {
+        (Some(status), true) => {
+            let mut info: Vec<Line> = status.lines.iter().map(|l| Line::styled(format!("  {l}"), Style::default().fg(DIM))).collect();
+            if let Some(r) = &status.refused {
+                info.push(Line::styled(format!("  ⚠ {r}"), Style::default().fg(Color::Yellow)));
+                if let Some(s) = &status.suggestion {
+                    let drive = status.drive.as_deref().map(|d| format!(" · F: for every project on {d}")).unwrap_or_default();
+                    info.push(Line::styled(format!("  f: use {s} for this project{drive}"), Style::default().fg(ACCENT)));
+                }
+            }
+            let need = info.iter().map(|l| (l.width() as u16 / body.width.max(1)) + 1).sum::<u16>() + 1;
+            let [list_area, _, info_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1), Constraint::Length(need.min(body.height / 2))]).areas(body);
+            frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: false }), info_area);
+            list_area
+        }
+        _ => body,
+    };
     let label_w = fields.iter().map(|f| f.label.len()).max().unwrap_or(10) + 3;
     let value_w = (body.width as usize).saturating_sub(label_w + 2);
     let items: Vec<ListItem> = fields
@@ -3252,6 +3278,7 @@ mod tests {
             in_primary: false,
             created: false,
             missing: false,
+            deps: None,
         };
         let card = p.set_workspace(&c.id, Some(ws), 1).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: card.clone() });
@@ -3364,6 +3391,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         };
         p.set_workspace(&c.id, Some(ws), 0).unwrap();
         p.move_card(&c.id, "wip", None, 1).unwrap();

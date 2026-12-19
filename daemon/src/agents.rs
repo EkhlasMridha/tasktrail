@@ -1452,6 +1452,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         }
     }
 
@@ -1597,6 +1598,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         };
         let mut p = tasktrail_core::project::ProjectState::new(tasktrail_core::model::ProjectMeta {
             id: "p".into(),

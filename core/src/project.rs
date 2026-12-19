@@ -663,6 +663,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         });
         let e = p.move_card(&c.id, PLANNING, None, 3).unwrap_err();
         assert!(e.to_string().contains("Review"), "{e}");
@@ -873,6 +874,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         });
         p.move_card(&a.id, WIP, None, 4).unwrap();
         let e = p.move_card(&a.id, TODO, None, 5).unwrap_err();

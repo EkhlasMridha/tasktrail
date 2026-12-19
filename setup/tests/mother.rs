@@ -27,7 +27,7 @@ fn ctx(primary: &Path, root: &Path, groups: Groups) -> Ctx {
     let global = GlobalSettings { port_registry: Some(root.join("port-blocks.txt").display().to_string()), ..Default::default() };
     let mut settings = ProjectSettings::default();
     settings.dev.command = Some("npm run dev -- --port {port}".into());
-    Ctx { primary: primary.to_path_buf(), origin: None, settings, global, groups }
+    Ctx { primary: primary.to_path_buf(), origin: None, settings, global, groups, deps: Default::default() }
 }
 
 #[test]

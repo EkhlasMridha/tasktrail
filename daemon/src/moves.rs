@@ -608,6 +608,8 @@ impl Daemon {
             }
         };
         linked.retain(|_, c| c != card);
+        let mut ctx = ctx;
+        ctx.deps.holder = card.to_string();
         let p = self.project_mut(project)?;
         let meta = &p.state.meta;
         let code = p.state.cards.get(card).map(|c| c.code().to_string()).unwrap_or_else(|| card.to_string());

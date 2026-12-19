@@ -42,7 +42,12 @@ pub(crate) fn ctx_for(store: &tasktrail_core::store::Store, base: &Ctx, repo: &P
         .and_then(|i| store.load_meta(&i.id).ok())
         .map(|m| m.settings)
         .unwrap_or_default();
-    Ctx { primary: repo.to_path_buf(), origin: info.and_then(|i| i.origin), settings, global: base.global.clone(), groups: base.groups.clone() }
+    let deps = tasktrail_setup::deps::DepsCtx {
+        repo_id: info.as_ref().filter(|i| store.exists(&i.id)).map(|i| i.id.clone()).unwrap_or_default(),
+        name: info.as_ref().map(|i| i.name.clone()).unwrap_or_default(),
+        ..base.deps.clone()
+    };
+    Ctx { primary: repo.to_path_buf(), origin: info.and_then(|i| i.origin), settings, global: base.global.clone(), groups: base.groups.clone(), deps }
 }
 
 fn exists(repo: &Path, r: &str) -> bool {

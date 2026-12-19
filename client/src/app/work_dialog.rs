@@ -358,6 +358,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         });
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: clone.clone() });
         app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
@@ -452,6 +453,7 @@ mod tests {
             in_primary: false,
             created: true,
             missing: false,
+            deps: None,
         });
         p.cards.insert(card.clone(), meta.clone());
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });

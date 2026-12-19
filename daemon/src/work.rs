@@ -11,6 +11,7 @@ use tasktrail_core::model::{now, AgentRole, BoardKind, CardStage, Linked, Worksp
 use tasktrail_proto::{
     BranchList, CardId, ClientMsg, DaemonMsg, OpenTarget, ProjectId, SessionId, WorkChoice,
 };
+use tasktrail_core::settings::SetupProvider;
 use tasktrail_setup::{commit_hook, dev, mother, Choice, Ctx};
 use tracing::{info, warn};
 
@@ -47,6 +48,9 @@ pub enum WorkEvent {
     /// `stay`: made for planning, the card stays on Planning (see `auto_workspace`).
     AutoStarted { project: ProjectId, card: CardId, prefix: String, source: String, stay: bool, result: Result<(Workspace, Vec<String>), String> },
     Notice { client: ClientId, text: String },
+    /// A worktree's shared dependencies changed (PLAN-31).
+    Deps { project: ProjectId, card: CardId, ws: Box<Workspace> },
+    DepsStatus { client: ClientId, project: ProjectId, status: tasktrail_proto::DepsStatusView },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,14 +174,17 @@ impl Daemon {
     pub(crate) fn work_ctx(&mut self, project: &str) -> Result<(Ctx, Vec<String>, HashMap<String, CardId>)> {
         let global = self.store.global_settings();
         let groups = self.store.groups()?;
+        let data_dir = self.store.data_dir().to_path_buf();
         let p = self.project_mut(project)?;
         let meta = &p.state.meta;
+        let deps = tasktrail_setup::deps::DepsCtx { repo_id: meta.id.clone(), name: meta.name.clone(), data_dir, holder: String::new() };
         let ctx = Ctx {
             primary: meta.repo_path.clone().into(),
             origin: meta.origin.clone(),
             settings: meta.settings.clone(),
             global,
             groups,
+            deps,
         };
         let destinations = p
             .state
@@ -317,6 +324,8 @@ impl Daemon {
                 return Err(e);
             }
         };
+        let mut ctx = ctx;
+        ctx.deps.holder = card.to_string();
         let (choice, prefix, source) = match choice {
             WorkChoice::New { source, branch, prefix } => (Choice::New { source: source.clone(), branch }, Some(prefix), Some(source)),
             WorkChoice::Existing { branch, use_primary } => (Choice::Existing { branch, use_primary }, None, None),
@@ -395,6 +404,8 @@ impl Daemon {
                 return Err(e);
             }
         };
+        let mut ctx = ctx;
+        ctx.deps.holder = card.to_string();
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
         let shell = self.store.shell_log(&project, &card);
@@ -425,7 +436,8 @@ impl Daemon {
         if self.dev_session(&card).is_some() {
             bail!("{card}'s dev server is already running (l shows its output)");
         }
-        let (ctx, destinations, _) = self.work_ctx(&project)?;
+        let (mut ctx, destinations, _) = self.work_ctx(&project)?;
+        ctx.deps.holder = card.clone();
         // A child of a linked group runs with its mother (unless this card runs it already).
         let mother = mother::of(&ctx).filter(|_| self.mother_sessions(&card).is_empty());
         let mctx = mother.as_ref().and_then(|m| m.repo.as_ref()).map(|r| crate::linked::ctx_for(&self.store, &ctx, r));
@@ -443,6 +455,23 @@ impl Daemon {
                 let mut ws = ws;
                 // Ports and env files again, as `wtk open` does.
                 let mut notes = tasktrail_setup::refresh(&ctx, &mut ws)?;
+                // Shared dependencies replace the install-once prefix: a cheap key check,
+                // and the matching copy (or an install) when the lockfile changed (PLAN-31).
+                if tasktrail_setup::deps::wanted(&ctx, &ws) {
+                    let before = ws.installed;
+                    ws.installed = false;
+                    let adopt = matches!(ws.provider, SetupProvider::Script | SetupProvider::Worktrunk);
+                    let mut progress = |text: &str| {
+                        let _ = events.blocking_send(Event::Work(WorkEvent::Progress { client: Some(client), project: project.clone(), card: card.clone(), text: text.to_string() }));
+                    };
+                    notes.extend(tasktrail_setup::deps::for_workspace(&ctx, &mut ws, adopt, false, &mut progress));
+                    if !ws.installed {
+                        match ws.deps.as_ref().and_then(|d| d.note.clone()) {
+                            Some(failed) if failed.starts_with("dependencies not set up") => bail!("{failed}"),
+                            _ => ws.installed = before,
+                        }
+                    }
+                }
                 let mother = match (mother, mctx) {
                     (None, _) => None,
                     (Some(m), None) => {
@@ -473,7 +502,7 @@ impl Daemon {
 
     /// The card's running dev server session, titled `dev · <card>`: the card's agents,
     /// Commit & log sessions and its mother's dev server are the card's too, but aren't it.
-    fn dev_session(&self, card: &str) -> Option<SessionId> {
+    pub(crate) fn dev_session(&self, card: &str) -> Option<SessionId> {
         let title = format!("{}{card}", tasktrail_proto::DEV_TITLE);
         self.sessions
             .iter()
@@ -611,6 +640,8 @@ impl Daemon {
                 }
             }
             WorkEvent::AutoStarted { project, card, prefix, source, stay, result } => self.on_auto_workspace(project, card, prefix, source, stay, result),
+            WorkEvent::Deps { project, card, ws } => self.on_deps_done(&project, &card, *ws),
+            WorkEvent::DepsStatus { client, project, status } => self.send(client, &DaemonMsg::DepsStatus { project, status }),
             WorkEvent::DevReady { client, project, card, result } => {
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|plan| self.start_dev(client, &project, &card, plan));
                 if let Err(e) = outcome {
@@ -641,6 +672,7 @@ impl Daemon {
             ws.worktree,
             ws.port.map(|port| format!(", port {port}")).unwrap_or_default()
         );
+        let deps_line = ws.deps.as_ref().map(|d| d.line.clone()).filter(|l| !l.is_empty());
         let mut meta = p.state.set_workspace(card, Some(ws), at)?;
         let mut moved = None;
         let mut left = None;
@@ -666,6 +698,9 @@ impl Daemon {
         store.save_card(project, &meta)?;
         store.save_boards(&p.state)?;
         timeline(&store, project, card, at, "workspace", &summary);
+        if let Some(line) = &deps_line {
+            timeline(&store, project, card, at, "deps", line);
+        }
         match remade {
             Some(Remade::Reopen) => timeline(&store, project, card, at, "reopened", "back to Work in Progress; the worktree was made again from the task branch"),
             Some(Remade::Missing) => timeline(&store, project, card, at, "workspace", "the worktree folder was gone: made again from the task branch"),
@@ -808,15 +843,20 @@ impl Daemon {
     }
 
     /// Saves a changed workspace (ports, env, installed) and tells the windows.
-    fn save_workspace(&mut self, project: &str, card: &str, ws: Workspace) -> Result<()> {
+    pub(crate) fn save_workspace(&mut self, project: &str, card: &str, ws: Workspace) -> Result<()> {
         let store = self.store.clone();
         let old = self.task_urls(project, card).ok();
         let p = self.project_mut(project)?;
         if p.state.cards.get(card).and_then(|c| c.workspace.as_ref()) == Some(&ws) {
             return Ok(());
         }
+        let old_line = p.state.cards.get(card).and_then(|c| c.workspace.as_ref()).and_then(|w| w.deps.as_ref()).map(|d| d.line.clone()).unwrap_or_default();
+        let new_line = ws.deps.as_ref().map(|d| d.line.clone()).unwrap_or_default();
         let meta = p.state.set_workspace(card, Some(ws), now())?;
         store.save_card(project, &meta)?;
+        if !new_line.is_empty() && new_line != old_line {
+            timeline(&store, project, card, now(), "deps", &new_line);
+        }
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
         // A new address: dev.json again, and the card's running agents are told (29.10).
         self.address_maybe_changed(project, card, old);

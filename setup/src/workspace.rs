@@ -29,6 +29,9 @@ pub struct Ctx {
     pub settings: ProjectSettings,
     pub global: GlobalSettings,
     pub groups: Groups,
+    /// For shared dependencies (PLAN-31): the project id, the data folder and who works
+    /// in the worktree. An empty id leaves dependencies to the install command.
+    pub deps: crate::deps::DepsCtx,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,9 +147,16 @@ pub fn start(
         in_primary,
         created,
         missing: false,
+        deps: None,
     };
     progress("Setting up env files and ports…");
     notes.extend(refresh(ctx, &mut ws)?);
+    // Shared dependencies: the worktree gets its node_modules now, before the Worker
+    // starts, so checks, lint and type checks always have it (PLAN-31, 31.3.4). Worktrunk's
+    // own hook installs in the background: its result is adopted later.
+    if crate::deps::wanted(ctx, &ws) && provider != SetupProvider::Worktrunk {
+        notes.extend(crate::deps::for_workspace(ctx, &mut ws, provider == SetupProvider::Script, false, progress));
+    }
     Ok((ws, notes))
 }
 

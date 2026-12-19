@@ -182,6 +182,7 @@ mod tests {
                 in_primary: false,
                 created: false,
                 missing: false,
+                deps: None,
             }),
             agents: vec![],
             models: Default::default(),

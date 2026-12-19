@@ -326,6 +326,7 @@ mod url_tests {
             in_primary: false,
             created: false,
             missing: false,
+            deps: None,
         }
     }
 
