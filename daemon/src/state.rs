@@ -70,6 +70,10 @@ pub enum Event {
     GitTick,
     /// An answer made off the event loop, for one window.
     Send { client: ClientId, msg: Box<DaemonMsg> },
+    /// A background job's step moved on (PLAN-32 32.3.8).
+    Job(crate::jobs::JobEvent),
+    /// A failed job's notification was clicked: show the Background jobs screen.
+    OpenJobs,
 }
 
 pub struct Config {
@@ -221,6 +225,8 @@ pub struct Daemon {
     /// Workers waiting for a free slot (PLAN.md, section 22), and the last join number.
     pub(crate) queue: Vec<crate::queue::Waiting>,
     pub(crate) queue_seq: u64,
+    /// Background jobs (PLAN-32 32.3.8).
+    pub(crate) jobs: crate::jobs::Jobs,
 }
 
 impl Daemon {
@@ -269,6 +275,7 @@ impl Daemon {
             after_remake: HashMap::new(),
             queue: Vec::new(),
             queue_seq: 0,
+            jobs: Default::default(),
         }
     }
 
@@ -283,9 +290,11 @@ impl Daemon {
         // Unused shared dependency copies go when the daemon starts, then daily (PLAN-31).
         self.deps_gc_all_at = Some(std::time::Instant::now());
         self.deps_gc_all();
-        // Deleted cards' folders left in the trash by the last run go (PLAN-32 32.3.5).
+        // Background jobs carry on where they were (PLAN-32 32.3.8); deleted cards' folders
+        // the last run left in the trash go, except those of jobs still to finish (32.3.5).
+        let open = self.load_jobs();
         let store = self.store.clone();
-        tokio::task::spawn_blocking(move || crate::trash::sweep(&store, &[]));
+        tokio::task::spawn_blocking(move || crate::trash::sweep(&store, &open));
         // The agents' instruction files have their folder (and its README).
         if let Err(e) = tasktrail_core::agent_files::ensure(self.store.data_dir()) {
             warn!("the agents folder wasn't made: {e:#}");
@@ -397,6 +406,8 @@ impl Daemon {
             Event::SessionUsage { project, card, n, usage } => self.on_session_usage(&project, &card, n, usage),
             Event::CommitTurnDone { session, clean } => self.on_commit_turn_done(&session, clean),
             Event::Send { client, msg } => self.send(client, &msg),
+            Event::Job(event) => self.on_job_event(event),
+            Event::OpenJobs => self.open_jobs_somewhere(),
             Event::Watchdog => self.on_watchdog(),
             Event::GitRefs { project } => self.on_git_refs(project),
             Event::GitSettled { project } => self.on_git_settled(&project),
@@ -438,6 +449,9 @@ impl Daemon {
                 if kind == ClientKind::Ui {
                     // A front end is open: cancel a pending idle exit.
                     self.idle_generation += 1;
+                    // Its Background jobs screen and status bar (PLAN-32 32.3.9).
+                    let jobs = self.job_views();
+                    self.send(client, &DaemonMsg::Jobs { jobs });
                     // The CLIs at their usage limit, for its banner (PLAN-30.md, 30.17b).
                     if !self.limits.is_empty() {
                         let list = self.limits_list();
@@ -829,6 +843,21 @@ impl Daemon {
         match target {
             Some(client) => self.send(client, &DaemonMsg::OpenSession { session }),
             None => notify::open_terminal_on(&format!("tasktrail://session/{session}")),
+        }
+    }
+
+    /// A failed job's notification was clicked: the most recently used front end shows the
+    /// Background jobs screen, or a new terminal opens `tasktrail jobs`.
+    fn open_jobs_somewhere(&mut self) {
+        let target = self
+            .clients
+            .iter()
+            .filter(|(_, c)| c.kind == ClientKind::Ui)
+            .max_by_key(|(_, c)| c.last_active)
+            .map(|(id, _)| *id);
+        match target {
+            Some(client) => self.send(client, &DaemonMsg::OpenJobs),
+            None => notify::open_terminal_on("tasktrail://jobs"),
         }
     }
 

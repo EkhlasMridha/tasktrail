@@ -2,8 +2,10 @@
 //! project's setup provider; the builtin engine's env files and per-branch ports; the dev
 //! server; TaskTrail's commit-tag hook. No UI code.
 
+pub mod backup;
 pub mod cleanup;
 pub mod commit_hook;
+pub mod delete;
 pub mod deps;
 pub mod dev;
 pub mod envfiles;

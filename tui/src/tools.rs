@@ -168,6 +168,30 @@ pub fn context(card: Option<String>, role: Option<String>, session: Option<u32>,
     Ok(())
 }
 
+/// `tasktrail context <card> --kept`: a deleted card's kept session history (PLAN-32
+/// 32.3.5): each kept run's context file, else where its log is.
+pub fn context_kept(card: Option<String>, role: Option<String>, session: Option<u32>, project: Option<String>) -> Result<()> {
+    let store = tasktrail_core::store::Store::open_default();
+    let (project, card) = agent_card(&store, card, project, "context --kept")?;
+    let kept = store.kept_of(&project, &card);
+    if kept.is_empty() {
+        anyhow::bail!("no kept session history for {card}");
+    }
+    let role = role.map(|r| tasktrail_core::model::AgentRole::custom(&r));
+    for (dir, k) in kept {
+        println!("# {} \"{}\": kept in {}\n", k.id, k.title, dir.display());
+        for r in k.sessions.iter().filter(|r| role.as_ref().is_none_or(|x| *x == r.role) && session.is_none_or(|n| n == r.n)) {
+            let sessions = dir.join("sessions");
+            println!("## Session {} · {}", r.n, r.role.name());
+            match std::fs::read_to_string(sessions.join(format!("{}.context.md", r.n))) {
+                Ok(text) => println!("{text}"),
+                Err(_) => println!("(no context file; its output is in {})\n", sessions.join(format!("{}.log", r.n)).display()),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The project and card a command run by an agent is about: given, else the agent's own
 /// (`TASKTRAIL_PROJECT`, `TASKTRAIL_CARD`), else the current folder's project.
 fn agent_card(store: &tasktrail_core::store::Store, card: Option<String>, project: Option<String>, cmd: &str) -> Result<(String, String)> {

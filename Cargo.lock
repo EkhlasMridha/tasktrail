@@ -1490,6 +1490,7 @@ dependencies = [
  "interprocess",
  "notify",
  "portable-pty",
+ "serde",
  "serde_json",
  "tasktrail-core",
  "tasktrail-proto",

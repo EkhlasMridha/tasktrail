@@ -27,6 +27,7 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
   - [Agent sessions, commits and the team](#agent-sessions-commits-and-the-team)
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
+  - [Deleting a card](#deleting-a-card)
   - [Shared worktrees](#shared-worktrees)
   - [Shared dependencies](#shared-dependencies)
   - [Merging](#merging)
@@ -184,7 +185,7 @@ This removes the programs, the `PATH` entry and the `tasktrail://` registration.
 | `task target <task> <branch\|none>` | The branch it is heading to. |
 | `task log <task> [N]` | An agent session's output (latest by default). |
 | `task wait <task> [--until plan-ready\|idle\|waiting\|<board>] [--timeout S]` | Block until it is true. |
-| `task delete <task> --yes [--worktree \| --branch]` | Delete it (no undo). `--worktree` also removes its worktree folder; `--branch` removes the folder and its local branch. A folder with uncommitted changes, or a branch not merged or pushed, is kept. |
+| `task delete <task> --yes [--worktree] [--branch] [--sessions] [--all] [--force] [--wait]` | Delete it, with what you name: its worktree folder, its branch (implies the folder), its session history; `--all` names every part, and with none named the project's defaults apply (`delete.*`). The card goes at once and the rest runs as a [background job](#deleting-a-card). A folder with uncommitted changes, or a branch with work that is only here, is kept and the output says why; `--force` deletes it after a backup (`tasktrail deleted`). `--wait` waits for the job and exits 1 if a step failed. `--json` lists what was kept per part. |
 
 Merge conflicts are resolved in the app (open the card, `C`): the command reports them and exits 1.
 
@@ -453,6 +454,24 @@ TaskTrail's built-in setup prepares each task's worktree:
 
 Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script, or a plain `git worktree` (see `setup.provider` under [Configuration](#configuration)).
 
+### Deleting a card
+
+**`d`** opens **Delete task** at once. The usual delete is **`d`**, **Enter**: with a merged branch and nothing uncommitted every box is ticked, and the card goes with everything it made.
+
+- **Three boxes:** the **worktree folder** (with its `node_modules`), the **branch** (with its helper branches and port block), and the **session history** (TaskTrail's logs of the card's agent runs, and the agent CLIs' own files for those runs). The card's story, plan and timeline always go. Each row says what it holds and, a moment later, its size. Settings → This project → *Deleting a card: … ticked* sets which start ticked.
+- **Warnings:** the daemon checks each part as the dialog opens (rows show *checking…* until then). A part that would lose work starts unticked, with one line saying what: *5 files changed or new, not committed*, *3 commits are only here (not in develop, not on origin)*, *2 commits not pushed to origin/feature/x*. Ticking it turns the button into **Delete, including …** in the warning colour; **Enter** deletes it, after a backup.
+- **Greyed rows** can't go, with the reason: another card works in that folder, TaskTrail didn't make it, it is your primary checkout, or (for the branch) it is still checked out in the folder you left unticked.
+- **Enter never waits:** pressed before a part's check is back, the job checks it itself and keeps it if it holds unsaved work, saying so on its line.
+- **The button says what will go:** *Delete the card only*, *Delete the card and its folder*, *Delete the card and everything it made*.
+- **Before anything goes:** its open merges are cancelled, and its agents, dev server and Commit & log stop. The dialog says so, and says when VS Code has the folder open (close it first on Windows).
+- **`origin` is never touched:** the dialog says when `origin/<branch>` exists, and the job's notes give the command to delete it yourself.
+- **Linked repos:** each box covers the card's folder or branch in every repo of its group; **→** lists them with their own warnings.
+- **Unticked session history** is kept in `projects\<id>\kept\<card>-<date>\` (**`o`** on the finished job opens it; `tasktrail context <card> --kept` reads it). Nothing deletes it by itself.
+- **Backups:** a branch with work only here, or uncommitted changes, deleted with a card is kept for `delete.backup_days` (30) days in hidden local refs (`refs/tasktrail/deleted/…`, never pushed). **`u`** on the finished job in the Background jobs window brings the branch back (as `<branch>-restored` if the name is taken; kept changes become a `git stash` entry). `tasktrail deleted list | restore <card> [--as <branch>] | forget <card>` does the same from the shell.
+- **The shared `node_modules` store is safe:** a worktree's files are hard links or clones of the stored copy, so deleting them frees only the worktree's own names. TaskTrail's remover never follows a link (junction or symlink), and never deletes anything in the store folder.
+
+**Background jobs.** The card leaves the board at once; the slow part runs as a background job that survives a daemon restart and can be retried step by step. A worktree folder is moved aside (`<folder>.deleting-<job>`) before it is removed, so git and a new card can use the name at once, and a half-removed folder is never left where git expects a worktree. A folder something still holds (on Windows: an open file, a terminal's current folder) is retried for 30 seconds, then the job fails with the program that holds it, where it can be found (*in use by Code.exe (pid 4312)*). A **`w`** on a new card that would reuse a folder or branch name still being removed waits for the job.
+
 ### Shared worktrees
 
 Several cards can work on one branch in one worktree, for example a feature split into smaller tasks.
@@ -558,7 +577,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `m`, then `← →` and `Enter` | Move the card to another column (or `m` then `1`-`9`) |
 | `Shift+← →` / `H L` | Move the card to the previous / next column |
 | `Shift+↑ ↓` / `K J` | Reorder the card within its column |
-| `d` | Delete the card. If it has a worktree, choose what goes with it: nothing, the worktree folder, or the folder and the branch |
+| `d` | Delete the card, with boxes for its worktree folder, its branch and its session history (see [Deleting a card](#deleting-a-card)). **Space** or **1**–**3** tick, **Enter** deletes, **Esc** cancels |
 | `D` | Clean up a finished task: worktrees, local branches, port block |
 | `Y` | Clone the task onto Planning, to do it again on another branch (see [Cloning a task](#cloning-a-task-for-another-branch)) |
 
@@ -663,7 +682,8 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail rules path` | Show where the agent rules files are. |
 | `tasktrail rules test [--role planner\|worker\|reviewer] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
 | `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, its allowed moves, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
-| `tasktrail context [<card>] [--role <agent>] [--session <n>] [--project <id>]` | The card's session context files in order: what each session was asked, said and changed, without its tool calls. In an agent's session, its own card is the default. |
+| `tasktrail context [<card>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | The card's session context files in order: what each session was asked, said and changed, without its tool calls. In an agent's session, its own card is the default. `--kept`: a deleted card's kept session history. |
+| `tasktrail deleted list` / `restore <card> [--as <branch>]` / `forget <card>` | Backups of work a delete removed: a branch with commits only here and uncommitted changes, kept `delete.backup_days` days. `restore` makes the branch again (kept changes become a stash entry). |
 | `tasktrail agent done` | In an agent's session: the work is finished, move the card on when the turn ends (if the rules allow it). |
 | `tasktrail agent approve` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (needs a written `review.md`). |
 | `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
@@ -728,6 +748,7 @@ tasktrail config show
 | `deps.keep_days` / `deps.keep_unused` | `7` / `2` | Unused stored copies are deleted after this many days, except this many of the most recently used. |
 | `deps.max_gb` | — | Delete the oldest unused copies first when the store is bigger than this. |
 | `deps.after_link` | `lifecycle` | After a stored copy is put in a worktree: `lifecycle` (`prepare` and `postinstall`), `none`, or a command. |
+| `delete.worktree` / `.branch` / `.sessions` | `true` | Which boxes of the delete dialog start ticked. A part with a warning still starts unticked. |
 | `adapter` | `none` | `none` for local tasks only, or `vivaos`. |
 | `worklog.buffer` | S 10% (5–30 m), M 20% (10–60 m), L 30% (15–120 m), XL 40% (20–180 m) | The buffer added to a task's time by its size: a share of the span, at least and at most so many minutes. Example: `{"m":{"share":25,"min":10,"max":60}}`. |
 
@@ -742,7 +763,8 @@ tasktrail config show
 | `editor` | `code -n {path}` | The command that opens a worktree. `tasktrail editor install` puts TaskTrail for VS Code into it. |
 | `copy_on_select` | `false` | Copy the task view's text when you let go of the mouse. |
 | `ports.base` / `ports.span` | `20000` / `10000` | The port range shared out between tasks. |
-| `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. |
+| `notifications.needs_you` / `.finished` / `.problems` | `true` | Which Windows notifications to show. `.problems` includes a failed background job. |
+| `delete.backup_days` | `30` | How long a backup of work a delete removed is kept; `0` keeps none. |
 | `deps.store_dir` | `<data folder>/deps` | The shared dependencies folder for all projects. Refused while a project that would use it is on another drive. |
 | `deps.drive_dirs` | `{}` | A store folder per drive, e.g. `{"D:":"D:\\.tasktrail-deps"}`, for the projects on that drive without a folder of their own. |
 | `agents.max_workers` | `3` | Workers and Reviewers that run at once, across all projects. More wait in a queue by card priority, then first come. `0` means no limit. |
@@ -774,7 +796,8 @@ The folder holds:
 | `config.json` | Global settings, prompt templates and the list of projects. |
 | `rules.toml` | The agents' jobs and rules for all projects (each project can have its own in `projects\<id>\`). |
 | `agents\` | Your instructions for each agent: `planner.md`, `worker.md`, `reviewer.md`, `<name>.md`. |
-| `projects\<id>\` | Each project's columns, settings and cards. |
+| `projects\<id>\` | Each project's columns, settings and cards. `.trash\` holds deleted cards' folders until their job removes them; `kept\` the session history of deleted cards you chose to keep; `deleted.json` the backups of deleted branches. |
+| `jobs.json` | The background jobs: finished ones for 7 days (the last 100), failed ones until you dismiss them. |
 | `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md`, each agent's last progress notes (`worker.state.md`, its own, and `worker.auto-state.md`, TaskTrail's), the last check failure's short report (`checks-failure.md`) and timeline. `sessions\` holds each agent session's output as text (`<n>.log`) and its context without tool calls (`<n>.context.md`). While a session runs, its raw terminal output is kept in `<n>.raw`; once the session has ended and its `<n>.log` is written, the raw file is deleted (one that couldn't be deleted then goes at the next start). The CLI's own transcript keeps the whole conversation. |
 | `daemon\` | The daemon's process id, session files and log (`daemon.log`; when it is over 5 MB as the daemon starts, it becomes `daemon.log.1`, replacing the older one). |
 

@@ -186,7 +186,15 @@ impl Daemon {
                 }
             }
             ClientMsg::MergeCard { project, card, board, mode, with } => self.request_merge(client, &project, &card, &board, Some(mode), with),
-            ClientMsg::DeleteCard { project, card, remove } => self.delete_card(&project, &card, remove),
+            ClientMsg::DeleteCard { project, card, parts } => self.delete_card(&project, &card, parts),
+            ClientMsg::GetJobs => {
+                let jobs = self.job_views();
+                self.send(client, &DaemonMsg::Jobs { jobs });
+                Ok(())
+            }
+            ClientMsg::JobAction { job, action } => self.job_action(client, &job, action),
+            ClientMsg::DeletePreview { project, card } => self.delete_preview(client, &project, &card),
+            ClientMsg::Deleted { project, action, card, as_name } => self.deleted(client, &project, action, card.as_deref(), as_name.as_deref()),
             ClientMsg::GetCard { project, card } => self.card_detail(client, &project, &card),
             ClientMsg::AddBoard { project, branch, stage } => self.change_boards(&project, |p| {
                 p.add_destination(&branch, stage).map(|_| ())
@@ -482,30 +490,106 @@ impl Daemon {
         Ok(())
     }
 
-    fn delete_card(&mut self, project: &str, card: &str, remove: tasktrail_proto::DeleteWork) -> Result<()> {
+    /// Deletes a card (PLAN-32 32.3.1): its open merges are cancelled and its programs
+    /// stop, the card leaves the board at once and its folder leaves `cards/`, and what
+    /// was ticked goes in a background job: the worktree folder, the branch, the session
+    /// history. The job checks each part again and keeps one that would lose work unless
+    /// it was ticked with its warning showing.
+    fn delete_card(&mut self, project: &str, card: &str, parts: tasktrail_core::jobs::DeleteParts) -> Result<()> {
+        use crate::jobs::{new_job, push, stop_deadline, stop_label, Stored, Work};
         let store = self.store.clone();
-        // What the user chose goes with it (read before the card leaves the state).
-        self.remove_worktrees_of_deleted(project, card, remove);
+        let p = self.projects.get(project).with_context(|| format!("project {project} is not open"))?;
+        let c = p.state.cards.get(card).cloned().with_context(|| format!("no card {card}"))?;
+        let project_name = p.state.meta.name.clone();
+        let repo = std::path::PathBuf::from(&p.state.meta.repo_path);
+        let targets = if parts.worktree || parts.branch { self.cleanup_targets(project, card, repo) } else { vec![] };
+        // Its open merges are cancelled first (as X does), so no merge worktree is left.
+        if c.placements.iter().any(|pl| pl.state.is_open()) {
+            if let Ok(ctx) = self.merge_ctx(project) {
+                for pl in c.placements.iter().filter(|pl| pl.state.is_open()) {
+                    tasktrail_setup::merge::cancel(&ctx, std::path::Path::new(pl.merge_worktree.as_deref().unwrap_or_default()));
+                    let _ = std::fs::remove_file(crate::resolve::saved_path(&store.card_dir(project, card), &pl.branch));
+                }
+            }
+        }
+        // Its agents, dev server and Commit & log stop; the job waits until they have.
+        let mut stopping = Vec::new();
+        for s in self.sessions.values_mut().filter(|s| s.info.card.as_deref() == Some(card)) {
+            if let Some(pty) = s.pty.as_mut() {
+                pty.stop();
+                stopping.push(match s.info.role {
+                    Some(r) => format!("the {}", r.name()),
+                    None if s.info.title.starts_with(tasktrail_proto::DEV_TITLE) => "the dev server".into(),
+                    None => "Commit & log".into(),
+                });
+            }
+        }
+        for s in self.sessions.keys().cloned().collect::<Vec<_>>() {
+            if self.sessions.get(&s).is_some_and(|x| x.info.card.as_deref() == Some(card) && x.pty.is_some()) {
+                self.stopped_agents.insert(s);
+            }
+        }
+        stopping.sort();
+        stopping.dedup();
+        let what = format!("Delete {card} \"{}\"", c.title);
+        let mut job = Stored { job: new_job(tasktrail_core::jobs::JobKind::DeleteCard, project, &project_name, card, &c.title, what), work: vec![] };
+        let id = job.job.id.clone();
+        push(&mut job, stop_label(&stopping), Work::Stop { card: card.into(), deadline: stop_deadline(), again: false }, stopping.is_empty());
+        let linked = targets.len() > 1;
+        let repo_label = |name: &Option<String>, t: &tasktrail_setup::cleanup::Target| -> String {
+            if !linked {
+                return String::new();
+            }
+            let n = name.clone().unwrap_or_else(|| t.repo.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+            format!(" ({n})")
+        };
+        if parts.worktree {
+            for (name, t) in targets.iter().filter(|(_, t)| t.worktree.as_ref().is_some_and(|w| w.exists())) {
+                push(&mut job, format!("Remove the worktree folder{}", repo_label(name, t)), Work::Folder { target: t.clone(), force: parts.force_worktree }, false);
+            }
+        }
+        if parts.branch {
+            let registry = store.global_settings().port_registry_path();
+            for (name, t) in &targets {
+                if tasktrail_setup::git::exists(&t.repo, &format!("refs/heads/{}", t.branch)) {
+                    push(&mut job, format!("Delete the branch {}{}", t.branch, repo_label(name, t)), Work::Branch { target: t.clone(), force: parts.force_branch, registry: registry.clone() }, false);
+                }
+            }
+        }
+        // Unticked session history is kept, readable (decision 8); the rest of the card's
+        // folder goes to the trash.
+        let mut kept_folder = None;
+        let mut cli = Vec::new();
+        if parts.sessions {
+            cli = c.sessions.iter().filter(|r| !r.session_id.is_empty()).map(|r| crate::cli_history::CliSession { provider: r.provider, id: r.session_id.clone(), transcript: r.transcript.clone() }).collect();
+        } else {
+            match store.keep_sessions(project, &c, &tasktrail_core::proc::utc(now()).chars().take(10).collect::<String>()) {
+                Ok(k) => kept_folder = k,
+                Err(e) => warn!(project, card, "session history not kept apart: {e:#}"),
+            }
+        }
+        let size = tasktrail_setup::remove_tree::count(&store.sessions_dir(project, card)).1;
         let p = self.project_mut(project)?;
         p.state.delete_card(card)?;
         self.dequeue(project, card, false);
         let p = self.project_mut(project)?;
         store.save_boards(&p.state)?;
-        // The folder leaves `cards/` at once (PLAN-32 32.3.5): renamed into the trash, or
-        // marked while a session file is still open, so the card can't come back on the
-        // next start. The trash folder is removed off the event loop.
-        let job = crate::trash::new_job_id();
-        let moved = crate::trash::move_card_out(&store, project, card, &job);
-        let (pid, cid) = (project.to_string(), card.to_string());
-        tokio::task::spawn_blocking(move || {
-            let path = moved.or_else(|| crate::trash::retry_move(&store, &pid, &cid, &job, std::time::Duration::from_secs(30)));
-            if let Some(path) = path {
-                if let Err(f) = crate::trash::remove_trashed(&path, std::time::Duration::from_secs(30), &mut |_| {}) {
-                    tracing::warn!(project = pid, card = cid, "deleted card's folder not removed yet (tried again on the next start): {f}");
-                }
-            }
-        });
         let boards = p.state.boards.clone();
+        // The folder leaves `cards/` at once (32.3.5): renamed into the trash, or marked
+        // while a session file is still open, so the card can't come back on the next start.
+        let trashed = crate::trash::move_card_out(&store, project, card, &id).unwrap_or_else(|| store.trashed_card(project, card, &id));
+        let label = if parts.sessions {
+            if size > 0 { format!("Delete the session history ({})", tasktrail_core::jobs::size_text(size)) } else { "Delete the session history".into() }
+        } else {
+            "Remove the card".into()
+        };
+        push(&mut job, label, Work::CardFolder { path: trashed, cli, card: Some((project.to_string(), card.to_string())) }, !parts.sessions);
+        if let (Some(k), Some(last)) = (kept_folder, job.job.steps.last_mut()) {
+            last.folder = Some(k.display().to_string());
+            last.notes.push(format!("session history kept in {}", k.display()));
+            job.job.kept.push("kept the session history".into());
+        }
+        self.add_job(job);
         self.notify(project, &[
             DaemonMsg::CardRemoved { project: project.into(), card: card.into() },
             DaemonMsg::BoardsChanged { project: project.into(), boards },

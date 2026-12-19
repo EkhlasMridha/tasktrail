@@ -76,7 +76,7 @@ impl Daemon {
         }
     }
 
-    fn merge_ctx(&mut self, project: &str) -> Result<MergeCtx> {
+    pub(crate) fn merge_ctx(&mut self, project: &str) -> Result<MergeCtx> {
         let merges_dir = self.store.data_dir().join("merges").join(project);
         let p = self.project_mut(project)?;
         Ok(MergeCtx { primary: p.state.meta.repo_path.clone().into(), settings: p.state.meta.settings.merge.clone(), merges_dir })

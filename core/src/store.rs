@@ -286,6 +286,21 @@ impl Store {
         Ok(Some(kept))
     }
 
+    /// The backups of deleted branches and changes (PLAN-32 32.3.3): `deleted.json` in the
+    /// project's data folder.
+    pub fn backups(&self, project: &str) -> Vec<crate::jobs::Backup> {
+        read_json(&self.project_dir(project).join("deleted.json")).unwrap_or_default()
+    }
+
+    pub fn save_backups(&self, project: &str, list: &[crate::jobs::Backup]) -> Result<()> {
+        write_json(&self.project_dir(project).join("deleted.json"), &list)
+    }
+
+    /// The background jobs (PLAN-32 32.3.8): `jobs.json` in the data folder.
+    pub fn jobs_file(&self) -> PathBuf {
+        self.data.join("jobs.json")
+    }
+
     /// The kept session history of `card`, newest first.
     pub fn kept_of(&self, project: &str, card: &str) -> Vec<(PathBuf, KeptCard)> {
         let Ok(entries) = std::fs::read_dir(self.kept_dir(project)) else { return vec![] };

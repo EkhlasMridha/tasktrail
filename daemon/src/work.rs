@@ -311,9 +311,26 @@ impl Daemon {
         result
     }
 
-    fn start_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice, stay: bool) -> Result<()> {
+    pub(crate) fn start_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice, stay: bool) -> Result<()> {
         if let WorkChoice::Share { card: with } = &choice {
             return self.share_workspace(client, project, card, with, stay);
+        }
+        // A delete still removing this folder or branch name: the workspace waits for it
+        // instead of failing (PLAN-32 32.3.8).
+        if let Ok((ctx, _, _)) = self.work_ctx(&project) {
+            let branch = match &choice {
+                WorkChoice::New { branch, .. } | WorkChoice::Existing { branch, .. } => branch.clone(),
+                WorkChoice::Share { .. } => String::new(),
+            };
+            let folder = tasktrail_setup::workspace::worktree_path(&ctx, &branch);
+            let new_branch = matches!(choice, WorkChoice::New { .. });
+            if let Some((job, by)) = self.reserved_by(Some(&folder), &ctx.primary, new_branch.then_some(branch.as_str())) {
+                let text = format!("{by}'s delete is still removing this folder or branch: {card}'s workspace starts when it is done");
+                info!(project, card, job, "workspace waits for a delete");
+                self.jobs.waiting.entry(job).or_default().push(crate::jobs::WaitingStart { project: project.clone(), card: card.clone(), choice, stay, client });
+                self.notify(&project, &[DaemonMsg::WorkProgress { project: project.clone(), card: card.clone(), text: text.clone() }, DaemonMsg::Notice { text }]);
+                return Ok(());
+            }
         }
         if !self.busy.insert(key(&project, &card)) {
             bail!("{card}'s workspace is already being made");

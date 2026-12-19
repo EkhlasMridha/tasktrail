@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, DeleteWork, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::tasktime::{self, SizeSet, TaskSize, TaskTime};
+pub use tasktrail_core::jobs::{Backup, DeleteParts, DeletePreview, Job, JobAction, JobId, JobKind, JobState, PartPreview, Step as JobStep, StepState};
 pub use tasktrail_core::rules::{Rule, RuleKind, RulesFile, RulesRole};
 pub use tasktrail_core::settings::{Adapter, AgentLimits, GlobalSettings, ProjectSettings, PromptTemplate, ProviderModels, TemplateKind, model_problem};
 pub use tasktrail_resolver::claude::FixOutcome;
@@ -20,7 +21,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -112,12 +113,30 @@ pub enum ClientMsg {
     SetCardTarget { project: ProjectId, card: CardId, target: Option<String> },
     /// Move to `board` at `index` (None: the bottom).
     MoveCard { project: ProjectId, card: CardId, board: BoardId, index: Option<u32> },
-    /// `remove`: what goes with it (its worktree folder, and its branch).
+    /// `parts`: what goes with it (PLAN-32 32.3.1): its worktree folder, its branch, its
+    /// session history. The card leaves the board at once; the rest is a background job.
     DeleteCard {
         project: ProjectId,
         card: CardId,
         #[serde(default)]
-        remove: DeleteWork,
+        parts: DeleteParts,
+    },
+    /// What deleting the card would do (PLAN-32 32.3.3): answered with DeletePreview, then
+    /// again with the sizes.
+    DeletePreview { project: ProjectId, card: CardId },
+    /// The background jobs (answered with Jobs; windows also get them on connect).
+    GetJobs,
+    /// Retry, skip, dismiss or restore a background job.
+    JobAction { job: JobId, action: JobAction },
+    /// The kept backups of deleted branches (`tasktrail deleted`): `list`, `restore`
+    /// (`as_name`: another branch name) or `forget`. Answered with Backups.
+    Deleted {
+        project: ProjectId,
+        action: DeletedAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        card: Option<CardId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        as_name: Option<String>,
     },
     /// Story, plan and timeline, read when a card is opened.
     GetCard { project: ProjectId, card: CardId },
@@ -302,6 +321,15 @@ pub enum ClientMsg {
     StopResolveClaude { project: ProjectId, card: CardId, branch: String },
 }
 
+/// What `tasktrail deleted` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeletedAction {
+    List,
+    Restore,
+    Forget,
+}
+
 /// What an agent asks TaskTrail to do with its card (`tasktrail agent …`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -361,6 +389,17 @@ pub enum DaemonMsg {
     MergeDone { project: ProjectId, card: CardId },
     /// Something worth a line in the status bar.
     Notice { text: String },
+    /// Every background job (PLAN-32 32.3.8): on connect, on GetJobs, and to every window
+    /// when a job starts, changes state or ends.
+    Jobs { jobs: Vec<Job> },
+    /// A folder removal's progress (at most four times a second).
+    JobProgress { job: JobId, step: u32, done: u64, total: u64, bytes: u64 },
+    /// What deleting a card would do; `sized` once the sizes are in.
+    DeletePreview { project: ProjectId, card: CardId, preview: DeletePreview },
+    /// The kept backups of deleted branches, and what an action did.
+    Backups { project: ProjectId, list: Vec<Backup>, #[serde(default)] notes: Vec<String> },
+    /// A failed job's notification was clicked: show the Background jobs screen.
+    OpenJobs,
     /// The agent CLIs, on ListProviders.
     Providers { list: Vec<ProviderInfo> },
     /// The CLIs at their usage limit now (PLAN-30.md, 30.17b), sent to every window when it

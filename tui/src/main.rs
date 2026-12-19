@@ -3,6 +3,7 @@
 mod bench;
 mod clipboard;
 mod config;
+mod deleted;
 mod deps;
 mod editor;
 mod find;
@@ -143,6 +144,22 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         /// The project id (default: the agent's, else the current folder's).
         #[arg(long)]
         project: Option<String>,
+        /// A deleted card's session history that was kept (PLAN-32).
+        #[arg(long)]
+        kept: bool,
+    },
+    /// Backups of work a delete removed (PLAN-32): a branch with commits only here, and
+    /// uncommitted changes, kept 30 days in hidden refs. `u` in the Background jobs window
+    /// restores one too.
+    Deleted {
+        #[command(subcommand)]
+        action: DeletedCmd,
+        /// The project id (default: the current folder's).
+        #[arg(long, global = true)]
+        project: Option<String>,
+        /// Output as JSON.
+        #[arg(long, global = true)]
+        json: bool,
     },
     /// Where your agents' instruction files are (planner.md, worker.md, ...) and which
     /// ones are in use. Settings → Agent rules → i opens one in your editor.
@@ -192,6 +209,22 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long, default_value_t = 3000)]
         lines: u32,
     },
+}
+
+#[derive(Subcommand)]
+enum DeletedCmd {
+    /// Card, branch, date, commits, changes kept.
+    List,
+    /// Makes the branch again (as `<branch>-restored` if the name is taken); kept changes
+    /// become a stash entry to apply in a worktree of it.
+    Restore {
+        card: String,
+        /// Another name for the branch.
+        #[arg(long = "as")]
+        as_name: Option<String>,
+    },
+    /// Removes the backup now.
+    Forget { card: String },
 }
 
 #[derive(Subcommand)]
@@ -431,7 +464,13 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
-        Some(Command::Context { card, role, session, project }) => tools::context(card, role, session, project),
+        Some(Command::Context { card, role, session, project, kept: false }) => tools::context(card, role, session, project),
+        Some(Command::Context { card, role, session, project, kept: true }) => tools::context_kept(card, role, session, project),
+        Some(Command::Deleted { action, project, json }) => match action {
+            DeletedCmd::List => deleted::run(tasktrail_proto::DeletedAction::List, None, None, project, json),
+            DeletedCmd::Restore { card, as_name } => deleted::run(tasktrail_proto::DeletedAction::Restore, Some(card), as_name, project, json),
+            DeletedCmd::Forget { card } => deleted::run(tasktrail_proto::DeletedAction::Forget, Some(card), None, project, json),
+        },
         Some(Command::Agents) => tools::agents(),
         Some(Command::Editor { action: EditorCmd::Attach { path, editor } }) => editor::attach(path, editor),
         Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),

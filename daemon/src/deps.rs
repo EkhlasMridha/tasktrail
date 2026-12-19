@@ -157,6 +157,8 @@ impl Daemon {
 
     /// Cleans every registered project's copies (when the daemon starts, and daily).
     pub(crate) fn deps_gc_all(&mut self) {
+        // Backups of deleted work older than the setting go too (PLAN-32 32.3.3).
+        self.sweep_backups();
         let ids: Vec<String> = self.store.projects().into_iter().map(|r| r.id).collect();
         let at = std::time::Instant::now();
         for id in &ids {

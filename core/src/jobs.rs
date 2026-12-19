@@ -264,6 +264,10 @@ pub struct PartPreview {
     /// Lines under the row: one per linked repo, the fetch age under a branch warning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub details: Vec<String>,
+    /// The branch is checked out in the card's folder: it can go only with the folder (the
+    /// dialog greys it while the folder is unticked).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_folder: bool,
 }
 
 /// What a delete would do, from the same targets the job uses (32.3.3).

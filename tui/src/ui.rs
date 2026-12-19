@@ -1092,32 +1092,7 @@ pub(crate) fn dialog_block(title: &str) -> Block<'_> {
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: &mut Hits) {
     match dialog {
         Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits, &app.help_max, &app.help_groups),
-        Dialog::ConfirmDelete { card, title, worktree: false, .. } => {
-            confirm(frame, area, "Delete task", &format!("Delete {card} \"{title}\"? Its story and history go too."), hits)
-        }
-        Dialog::ConfirmDelete { card, title, index, .. } => {
-            let options = [
-                "Only the card (the worktree folder and branch stay)",
-                "The card and its worktree folder (the branch stays)",
-                "The card, its worktree folder and its local branch",
-            ];
-            let mut lines = vec![Line::raw(format!(" Delete {card} \"{}\"? Its story and history go too.", clip(title, 60))), Line::raw(""), Line::raw(" What else goes?")];
-            let first_option = lines.len();
-            for (i, text) in options.iter().enumerate() {
-                let (mark, style) = if *index == i { ("▌", Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD)) } else { (" ", Style::default()) };
-                lines.push(Line::styled(format!("{mark}{} {text}", i + 1), style));
-            }
-            lines.push(Line::raw(""));
-            lines.push(Line::styled(" Uncommitted changes keep the folder; a branch not merged or pushed is kept.", Style::default().fg(DIM)));
-            let rect = centered(area, 80, lines.len() as u16 + 2);
-            hits.add(rect, Target::Dialog);
-            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
-            for i in 0..options.len() {
-                hits.line(inner, first_option + i, Target::Row(i));
-            }
-            frame.render_widget(Clear, rect);
-            frame.render_widget(Paragraph::new(lines).block(dialog_block("Delete task")), rect);
-        }
+        Dialog::Delete(d) => draw_delete(frame, d, area, hits),
         Dialog::Sessions { card, index } => {
             let list = app.card_sessions(card);
             let mut lines = vec![];
@@ -2563,6 +2538,72 @@ fn draw_board_events(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, 
 }
 
 /// A yes/no question, with its keys as buttons.
+/// The delete dialog (PLAN-32 32.3.2): three boxes, a warning under a row that would lose
+/// work, greyed rows with the reason, and the button that names what goes.
+fn draw_delete(frame: &mut Frame, d: &tasktrail_client::app::delete_dialog::DeleteDialog, area: Rect, hits: &mut Hits) {
+    use tasktrail_client::app::delete_dialog::Part;
+    use tasktrail_client::keys::{Key, KeyCode};
+    let warn = Style::default().fg(Color::Yellow);
+    let mut lines = vec![Line::raw(format!(" Delete {} \"{}\"?", d.card, clip(&d.title, 60))), Line::raw("")];
+    let mut row_lines = Vec::new();
+    for (i, p) in d.rows().into_iter().enumerate() {
+        row_lines.push(lines.len());
+        let selected = d.selected == i;
+        let greyed = d.greyed(p);
+        let mark = if greyed.is_some() { "[-]" } else if d.is_ticked(p) { "[x]" } else { "[ ]" };
+        let what = if greyed.is_some() || d.checked(p) { d.what(p) } else { format!("{} · checking…", d.what(p)) };
+        let mut style = if selected { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+        if greyed.is_some() {
+            style = style.fg(DIM);
+        }
+        lines.push(Line::styled(format!("{}{mark} {} {:<16} {}", if selected { "▌" } else { " " }, i + 1, p.label(), clip(&what, 54)), style));
+        if let Some(why) = greyed {
+            lines.push(Line::styled(format!("        {why}"), Style::default().fg(DIM)));
+        } else if let Some(w) = d.warning(p) {
+            lines.push(Line::styled(format!("        {}", clip(&w, 66)), warn));
+        }
+        let details = d.details(p);
+        if selected && d.expanded {
+            for line in details {
+                lines.push(Line::styled(format!("        {}", clip(&line, 66)), Style::default().fg(DIM)));
+            }
+        } else if details.len() > 1 && p != Part::Sessions {
+            lines.push(Line::styled("        → each repo".to_string(), Style::default().fg(FAINT)));
+        } else if let Some(one) = details.first().filter(|l| l.contains("fetched")) {
+            lines.push(Line::styled(format!("        {one}"), Style::default().fg(DIM)));
+        }
+    }
+    if let Some(pre) = &d.preview {
+        if !pre.lines.is_empty() {
+            lines.push(Line::raw(""));
+            for l in &pre.lines {
+                lines.push(Line::styled(format!(" {}", clip(l, 70)), Style::default().fg(DIM)));
+            }
+        }
+    }
+    lines.push(Line::raw(""));
+    let button = format!(" {} ", d.button());
+    let button_style = if d.loses().is_some() { Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) };
+    let button_line = lines.len();
+    lines.push(Line::from(vec![Span::raw(" "), Span::styled(button.clone(), button_style), Span::raw("  "), Span::styled(" Cancel ", Style::default().bg(KEY_BG))]));
+    let width = lines.iter().map(|l| l.width() as u16).max().unwrap_or(40).clamp(56, 84) + 2;
+    let rect = centered(area, width, lines.len() as u16 + 2);
+    hits.add(rect, Target::Dialog);
+    let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+    for (i, l) in row_lines.iter().enumerate() {
+        hits.line(inner, *l, Target::Row(i));
+    }
+    // The button deletes, Cancel closes.
+    if button_line < inner.height as usize {
+        let y = inner.y + button_line as u16;
+        let bw = button.chars().count() as u16;
+        hits.add(Rect { x: inner.x + 1, y, width: bw, height: 1 }, Target::Key(Key::plain(KeyCode::Enter)));
+        hits.add(Rect { x: inner.x + 3 + bw, y, width: 8, height: 1 }, Target::Key(Key::plain(KeyCode::Esc)));
+    }
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).block(dialog_block("Delete task")), rect);
+}
+
 fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str, hits: &mut Hits) {
     let rect = centered(area, 60, 6);
     hits.add(rect, Target::Dialog);

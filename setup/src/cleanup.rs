@@ -11,7 +11,7 @@ use crate::git as g;
 use crate::ports::Registry;
 
 /// One repo's part of a task.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Target {
     /// The repo's primary checkout.
     pub repo: PathBuf,
@@ -39,7 +39,7 @@ pub struct Plan {
     pub blocked: Vec<String>,
 }
 
-fn landed_in(t: &Target) -> Option<String> {
+pub(crate) fn landed_in(t: &Target) -> Option<String> {
     let tip = g::commit_of(&t.repo, &format!("refs/heads/{}", t.branch)).ok()?;
     t.destinations.iter().find_map(|d| {
         [d.clone(), format!("origin/{d}")]
@@ -49,7 +49,7 @@ fn landed_in(t: &Target) -> Option<String> {
 }
 
 /// Uncommitted or untracked files (ignored ones don't count).
-fn has_changes(tree: &Path) -> bool {
+pub(crate) fn has_changes(tree: &Path) -> bool {
     git(tree, &["status", "--porcelain"]).map_or(true, |o| !o.trim().is_empty())
 }
 
@@ -151,7 +151,7 @@ pub struct Removed {
 pub const FORCE_HINT: &str = "; the event's \"even if not merged\" removes it anyway";
 
 /// Whether the branch's tip is on origin (pushed): its work isn't only here.
-fn pushed(t: &Target) -> bool {
+pub(crate) fn pushed(t: &Target) -> bool {
     let Ok(tip) = g::commit_of(&t.repo, &format!("refs/heads/{}", t.branch)) else { return false };
     let remote = format!("refs/remotes/origin/{}", t.branch);
     g::exists(&t.repo, &remote) && git(&t.repo, &["merge-base", "--is-ancestor", &tip, &remote]).is_ok()

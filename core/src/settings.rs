@@ -56,6 +56,38 @@ pub struct ProjectSettings {
     pub worklog: WorklogSettings,
     /// One stored copy of each set of dependencies, shared by the worktrees (PLAN-31).
     pub deps: DepsSettings,
+    /// Which boxes of the delete dialog start ticked (PLAN-32 32.3.10).
+    pub delete: DeleteDefaults,
+}
+
+/// "When a card is deleted: start with these ticked" (PLAN-32 32.3.10). A part with a
+/// warning still starts unticked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeleteDefaults {
+    pub worktree: bool,
+    pub branch: bool,
+    pub sessions: bool,
+}
+
+impl Default for DeleteDefaults {
+    fn default() -> Self {
+        DeleteDefaults { worktree: true, branch: true, sessions: true }
+    }
+}
+
+/// Backups of unsaved work a delete removed (PLAN-32 32.3.3, 32.3.10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlobalDelete {
+    /// Days a backup is kept; 0 keeps none.
+    pub backup_days: u32,
+}
+
+impl Default for GlobalDelete {
+    fn default() -> Self {
+        GlobalDelete { backup_days: 30 }
+    }
 }
 
 /// Shared dependencies for one project (PLAN-31, 31.3.15).
@@ -374,6 +406,7 @@ impl Default for ProjectSettings {
             move_events: vec![],
             worklog: WorklogSettings::default(),
             deps: DepsSettings::default(),
+            delete: DeleteDefaults::default(),
         }
     }
 }
@@ -512,6 +545,8 @@ pub struct GlobalSettings {
     pub copy_on_select: bool,
     /// Where shared dependencies are stored (PLAN-31, 31.3.2).
     pub deps: GlobalDeps,
+    /// How long backups of deleted work are kept (PLAN-32).
+    pub delete: GlobalDelete,
 }
 
 /// The store folders for shared dependencies (PLAN-31, 31.3.2, 31.3.15).
@@ -742,6 +777,7 @@ impl Default for GlobalSettings {
             data_folder: None,
             copy_on_select: false,
             deps: GlobalDeps::default(),
+            delete: GlobalDelete::default(),
         }
     }
 }

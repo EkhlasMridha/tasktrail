@@ -6,7 +6,7 @@
 //! (PLAN.md, section 3).
 
 use tasktrail_proto::{
-    BoardId, CardId, ClientMsg, DaemonMsg, DeleteWork, SessionId, SessionInfo, TimelineEvent,
+    BoardId, CardId, ClientMsg, DaemonMsg, SessionId, SessionInfo, TimelineEvent,
 };
 
 mod settings_screen;
@@ -23,6 +23,7 @@ pub mod tracker;
 pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
+pub mod delete_dialog;
 mod history;
 mod projects;
 mod mouse;
@@ -124,9 +125,8 @@ pub const TASK_CODE_QUESTION: &str =
 #[derive(Debug, Clone)]
 pub enum Dialog {
     Task(TaskForm),
-    /// `worktree`: the card has a worktree, so the dialog asks what goes with it; `index`:
-    /// 0 only the card, 1 and its worktree folder, 2 and its branch too.
-    ConfirmDelete { card: CardId, title: String, worktree: bool, index: usize },
+    /// `d`: delete a card, with checkboxes for what goes with it (PLAN-32 32.3.2).
+    Delete(Box<delete_dialog::DeleteDialog>),
     /// Adding a column (`b`): a branch, or a regular one.
     AddColumn(Box<crate::columns::AddColumnForm>),
     ConfirmRemoveBoard {
@@ -282,6 +282,8 @@ pub struct App {
     pub providers: Option<Vec<tasktrail_proto::ProviderInfo>>,
     /// The CLIs at their usage limit now (PLAN-30.md, 30.17b).
     pub limits: Vec<tasktrail_proto::UsageLimit>,
+    /// Every background job, as the daemon lists them (PLAN-32 32.3.8).
+    pub jobs: Vec<tasktrail_proto::Job>,
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
     /// Quick start (`W`) waiting for the branches, with no dialog shown.
@@ -635,6 +637,22 @@ impl App {
             DaemonMsg::Queue { list } => self.queue = list,
             DaemonMsg::Providers { list } => self.providers = Some(list),
             msg @ DaemonMsg::Switched { .. } => self.on_switched(&msg),
+            DaemonMsg::Jobs { jobs } => self.jobs = jobs,
+            DaemonMsg::JobProgress { job, step, done, total, bytes } => {
+                if let Some(s) = self.jobs.iter_mut().find(|j| j.id == job).and_then(|j| j.steps.get_mut(step as usize)) {
+                    s.done = done;
+                    s.total = total;
+                    s.bytes = bytes;
+                }
+            }
+            DaemonMsg::DeletePreview { card, preview, .. } => {
+                if let Some(Dialog::Delete(d)) = &mut self.dialog {
+                    if d.card == card {
+                        d.on_preview(preview);
+                    }
+                }
+            }
+            DaemonMsg::Backups { .. } | DaemonMsg::OpenJobs => {}
             DaemonMsg::Limits { list } => {
                 // A limit that is over: going back is offered on the same key (decision 19).
                 let over: Vec<tasktrail_proto::Provider> = self.limits.iter().map(|l| l.provider).filter(|p| !list.iter().any(|l| l.provider == *p)).collect();
@@ -828,7 +846,7 @@ impl App {
             KeyCode::Char('z') => return self.toggle_minimized(),
             KeyCode::Enter => return self.open_card(),
             KeyCode::Char('e') => return self.edit_card(),
-            KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
+            KeyCode::Char('d') | KeyCode::Delete => return self.ask_delete(),
             KeyCode::Char('m') => {
                 if let Some(card) = self.selected_card() {
                     let target = self.move_start(&card);
@@ -1066,17 +1084,20 @@ impl App {
         }
     }
 
-    fn ask_delete(&mut self) {
+    /// `d`: the delete dialog opens at once from what the board knows, and asks the
+    /// daemon for its checks (PLAN-32 32.3.2).
+    fn ask_delete(&mut self) -> Vec<Effect> {
         let card = match (&self.screen, &self.card) {
             (Screen::Card, Some(view)) => Some(view.id.clone()),
             _ => self.selected_card(),
         };
-        let Some(card) = card else { return };
-        let row = self.model().and_then(|m| m.cards.get(&card));
-        let title = row.map(|c| c.title.clone()).unwrap_or_default();
-        let worktree = row.is_some_and(|c| c.workspace.as_ref().is_some_and(|w| !w.in_primary));
-        // The worktree folder goes by default: an old one only takes room.
-        self.dialog = Some(Dialog::ConfirmDelete { card, title, worktree, index: usize::from(worktree) });
+        let Some(card) = card else { return vec![] };
+        let Some(m) = self.model() else { return vec![] };
+        let Some(meta) = m.cards.get(&card) else { return vec![] };
+        let defaults = m.meta.settings.delete;
+        let project = m.meta.id.clone();
+        self.dialog = Some(Dialog::Delete(Box::new(delete_dialog::DeleteDialog::new(meta, defaults))));
+        vec![Effect::Send(ClientMsg::DeletePreview { project, card })]
     }
 
     /// The keys that act on a card: the same on the board (the selected card) and in the
@@ -1121,7 +1142,7 @@ impl App {
                 self.card = None;
             }
             KeyCode::Char('e') => return self.edit_card(),
-            KeyCode::Char('d') | KeyCode::Delete => self.ask_delete(),
+            KeyCode::Char('d') | KeyCode::Delete => return self.ask_delete(),
             KeyCode::Char('m') => {
                 if let Some(view) = self.card.take() {
                     self.screen = Screen::Board;
@@ -1308,24 +1329,32 @@ impl App {
                     _ => {}
                 }
             }
-            Dialog::ConfirmDelete { card, worktree, index, .. } => match key.code {
-                KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') if *worktree => *index = (*index + 1) % 3,
-                KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') if *worktree => *index = (*index + 2) % 3,
-                KeyCode::Char(c @ '1'..='3') if *worktree => *index = c as usize - '1' as usize,
-                KeyCode::Char('y') | KeyCode::Enter => {
-                    let card = card.clone();
-                    let remove = match (*worktree, *index) {
-                        (false, _) | (_, 0) => DeleteWork::Nothing,
-                        (_, 1) => DeleteWork::Worktree,
-                        _ => DeleteWork::Branch,
-                    };
-                    self.dialog = None;
-                    if let Some(project) = project {
-                        return vec![Effect::Send(ClientMsg::DeleteCard { project, card, remove })];
+            Dialog::Delete(d) => {
+                let rows = d.rows().len();
+                match key.code {
+                    KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') if rows > 0 => {
+                        d.selected = (d.selected + 1) % rows;
+                        d.expanded = false;
                     }
+                    KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') if rows > 0 => {
+                        d.selected = (d.selected + rows - 1) % rows;
+                        d.expanded = false;
+                    }
+                    KeyCode::Char(' ') => d.toggle(d.selected),
+                    KeyCode::Char(c @ '1'..='3') => d.toggle(c as usize - '1' as usize),
+                    KeyCode::Right => d.expanded = true,
+                    KeyCode::Left => d.expanded = false,
+                    KeyCode::Char('y') | KeyCode::Enter => {
+                        let (card, parts) = (d.card.clone(), d.parts());
+                        self.dialog = None;
+                        if let Some(project) = project {
+                            return vec![Effect::Send(ClientMsg::DeleteCard { project, card, parts })];
+                        }
+                    }
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => self.dialog = None,
+                    _ => {}
                 }
-                _ => self.dialog = None,
-            },
+            }
             Dialog::LeaveQueue { card, .. } => match key.code {
                 KeyCode::Char('y') | KeyCode::Enter => {
                     let card = card.clone();
@@ -1672,8 +1701,11 @@ impl App {
                 }
             }
             Some(Dialog::RenameProject { .. }) => return "type the new name · Enter save · Esc cancel",
-            Some(Dialog::ConfirmDelete { worktree: true, .. }) => return "↑↓ or 1/2/3 choose · y or Enter delete · any other key cancels",
-            Some(Dialog::ConfirmDelete { .. }) | Some(Dialog::ConfirmRemoveBoard { .. }) | Some(Dialog::LeaveQueue { .. }) => {
+            Some(Dialog::Delete(d)) if d.only_the_card() => return "Enter delete · Esc cancel",
+            Some(Dialog::Delete(d)) if d.rows().len() == 1 => return "Space or 1 tick · Enter delete · Esc cancel",
+            Some(Dialog::Delete(d)) if d.rows().len() == 2 => return "Space or 1-2 tick · Enter delete · Esc cancel",
+            Some(Dialog::Delete(_)) => return "Space or 1-3 tick · Enter delete · Esc cancel",
+            Some(Dialog::ConfirmRemoveBoard { .. }) | Some(Dialog::LeaveQueue { .. }) => {
                 return "y yes · any other key no"
             }
             Some(Dialog::Help { .. }) => return "↑↓ PgUp PgDn scroll · Tab next section · Esc close",

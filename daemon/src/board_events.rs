@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use tasktrail_core::model::now;
 use tasktrail_core::settings::MoveAction;
-use tasktrail_proto::{CardId, DaemonMsg, DeleteWork, ProjectId};
+use tasktrail_proto::{CardId, DaemonMsg, ProjectId};
 use tasktrail_setup::cleanup::{self, Removed, Target};
 use tracing::{info, warn};
 
@@ -21,8 +21,6 @@ pub struct BoardEventDone {
     pub what: String,
     /// The card's own repo first, then its linked repos (by name).
     pub results: Vec<(Option<String>, Removed)>,
-    /// The card was deleted: only the notice is left to send.
-    pub deleted: bool,
 }
 
 impl Daemon {
@@ -69,7 +67,7 @@ impl Daemon {
         tokio::task::spawn_blocking(move || {
             let _shell = tasktrail_core::proc::log_to(shell);
             let results = targets.into_iter().map(|(name, t)| (name, cleanup::remove(&t, branch, force, registry.as_deref()))).collect();
-            let _ = events.blocking_send(Event::BoardMoved(BoardEventDone { project, card, what, results, deleted: false }));
+            let _ = events.blocking_send(Event::BoardMoved(BoardEventDone { project, card, what, results }));
         });
     }
 
@@ -115,69 +113,10 @@ impl Daemon {
         targets
     }
 
-    /// A card is being deleted: its sessions stop, and what the user chose goes off the
-    /// event loop: its worktree folders, and with [`DeleteWork::Branch`] its local
-    /// branches. A folder with uncommitted changes, one TaskTrail didn't make or one other
-    /// cards share stays, and so does a branch whose work is in no destination and not on
-    /// origin. Call before the card leaves the state.
-    pub(crate) fn remove_worktrees_of_deleted(&mut self, project: &str, card: &str, remove: DeleteWork) {
-        if remove == DeleteWork::Nothing {
-            return;
-        }
-        let branch = remove == DeleteWork::Branch;
-        let Some(p) = self.projects.get(project) else { return };
-        let repo = PathBuf::from(&p.state.meta.repo_path);
-        let targets = self.cleanup_targets(project, card, repo);
-        // Its agents and dev server hold the folder (on Windows): they stop first.
-        for s in self.sessions.values_mut().filter(|s| s.info.card.as_deref() == Some(card)) {
-            if let Some(pty) = s.pty.as_mut() {
-                pty.stop();
-            }
-        }
-        if targets.is_empty() {
-            return;
-        }
-        info!(project, card, branch, "card deleted: removing its worktree");
-        let registry = self.store.global_settings().port_registry_path();
-        let events = self.events.clone();
-        let (project, card) = (project.to_string(), card.to_string());
-        tokio::task::spawn_blocking(move || {
-            let results = targets
-                .into_iter()
-                .map(|(name, t)| {
-                    // The stopped programs let go of the folder a moment later.
-                    let mut r = cleanup::remove(&t, branch, false, registry.as_deref());
-                    for _ in 0..20 {
-                        if r.worktree || !r.notes.iter().any(|n| n.contains("couldn't remove")) {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        r = cleanup::remove(&t, branch, false, registry.as_deref());
-                    }
-                    // The board event's way to delete it anyway doesn't apply here.
-                    for n in &mut r.notes {
-                        *n = n.replace(cleanup::FORCE_HINT, "");
-                    }
-                    (name, r)
-                })
-                .collect();
-            let what = "deleted".to_string();
-            let _ = events.blocking_send(Event::BoardMoved(BoardEventDone { project, card, what, results, deleted: true }));
-        });
-    }
-
     /// A board event's git work is done: the card learns what is gone, and every window
     /// is told.
     pub(crate) fn on_board_event_done(&mut self, done: BoardEventDone) {
-        let BoardEventDone { project, card, what, results, deleted } = done;
-        if deleted {
-            let notes: Vec<String> = results.iter().flat_map(|(_, r)| r.notes.iter().cloned()).collect();
-            if !notes.is_empty() {
-                info!(project, card, notes = notes.join("; "), "deleted card's worktree");
-                self.notify(&project, &[DaemonMsg::Notice { text: format!("{card} {what}: {}", notes.join("; ")) }]);
-            }
-            return;
-        }
+        let BoardEventDone { project, card, what, results } = done;
         let changed = self.change_card_pub(&project, &card, |c| {
             for (repo, r) in &results {
                 match repo {
@@ -210,4 +149,68 @@ impl Daemon {
         timeline(&self.store, &project, &card, now(), "board event", &format!("{what}: {notes}"));
         self.notify(&project, &[DaemonMsg::Notice { text: format!("{card}: {what}: {notes}") }]);
     }
+}
+
+impl Daemon {
+    /// A board event's or **`D`**'s job ended (PLAN-32 32.3.11): the card learns what is
+    /// gone, read from disk (a folder that isn't there, a branch that isn't there), and its
+    /// timeline says what happened.
+    pub(crate) fn after_board_job(&mut self, i: usize) {
+        let s = self.jobs.list[i].clone();
+        let (project, card) = (s.job.project.clone(), s.job.card.clone());
+        let mut gone: Vec<(Option<String>, bool, bool)> = Vec::new();
+        for (step, w) in s.job.steps.iter().zip(&s.work) {
+            if let crate::jobs::Work::Board { target, .. } = w {
+                let _ = step;
+                let tree_gone = target.worktree.as_ref().is_none_or(|w| !w.exists());
+                let branch_gone = !tasktrail_setup::git::exists(&target.repo, &format!("refs/heads/{}", target.branch));
+                let linked = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).and_then(|c| c.linked.iter().find(|l| tasktrail_core::paths::same_dir(std::path::Path::new(&l.repo), &target.repo)).map(|l| l.project.clone()));
+                gone.push((linked, tree_gone, branch_gone));
+            }
+        }
+        let changed = self.change_card_pub(&project, &card, |c| {
+            for (repo, tree_gone, branch_gone) in &gone {
+                match repo {
+                    None => {
+                        if *branch_gone && *tree_gone {
+                            c.workspace = None;
+                        } else if *tree_gone {
+                            if let Some(ws) = c.workspace.as_mut() {
+                                ws.missing = true;
+                            }
+                        }
+                    }
+                    Some(name) => {
+                        if *branch_gone && *tree_gone {
+                            c.linked.retain(|l| l.project != *name);
+                        } else if *tree_gone {
+                            if let Some(l) = c.linked.iter_mut().find(|l| l.project == *name) {
+                                l.workspace.missing = true;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        if let Err(e) = changed {
+            warn!(project, card, "board event: {e:#}");
+        }
+        let notes: Vec<String> = s.job.steps.iter().flat_map(|st| st.notes.iter().cloned()).collect();
+        let notes = if notes.is_empty() { "nothing to remove".to_string() } else { notes.join("; ") };
+        timeline(&self.store, &project, &card, now(), "board event", &format!("{}: {notes}", s.job.what));
+    }
+}
+
+/// A board event's or **`D`**'s git work for one repo, as a job step (PLAN-32 32.3.11):
+/// the same rules as before (a worktree with changes stays; an unmerged branch only with
+/// "even if not merged"), through the job so a slow or failed removal shows in the window.
+pub(crate) fn run_board_step(t: &Target, branch: bool, force: bool, registry: Option<&std::path::Path>, _job: &str, _report: &mut dyn FnMut(tasktrail_setup::remove_tree::Progress)) -> tasktrail_setup::delete::Outcome {
+    let r = cleanup::remove(t, branch, force, registry);
+    let mut out = tasktrail_setup::delete::Outcome::default();
+    let kept: Vec<String> = r.notes.iter().filter(|n| n.contains("kept") || n.contains("couldn't")).cloned().collect();
+    out.notes = r.notes;
+    if !kept.is_empty() {
+        out.kept = Some(kept.join("; "));
+    }
+    out
 }

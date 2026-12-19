@@ -249,19 +249,34 @@ pub enum TaskCmd {
         #[arg(long, default_value_t = 600)]
         timeout: u64,
     },
-    /// Delete a task and its history. There is no undo.
+    /// Delete a task and its history, with what it made (PLAN-32). With no part named, the
+    /// project's defaults apply (Settings: "When a card is deleted"). A part that would
+    /// lose work is kept unless --force is given, and the output says what was kept and why.
     Delete {
         /// The task: its id (TT-3) or number (3).
         card: String,
-        /// Needed: there is no undo.
+        /// Needed: there is no undo for the card itself.
         #[arg(long)]
         yes: bool,
-        /// Also remove its worktree folder (kept if it has uncommitted changes).
+        /// Its worktree folder (with its node_modules).
         #[arg(long)]
         worktree: bool,
-        /// Also remove its worktree folder and its local branch (kept if not merged or pushed).
+        /// Its local branch, helper branches and port block (implies --worktree, as before).
         #[arg(long)]
         branch: bool,
+        /// Its session history: TaskTrail's logs of its agent runs and the CLIs' own files.
+        #[arg(long)]
+        sessions: bool,
+        /// Every part.
+        #[arg(long)]
+        all: bool,
+        /// Also a part with unsaved work (uncommitted changes, commits only here): kept in a
+        /// backup for 30 days first (`tasktrail deleted`).
+        #[arg(long)]
+        force: bool,
+        /// Wait for the background job; exit 1 if a step failed.
+        #[arg(long)]
+        wait: bool,
     },
 }
 
@@ -497,20 +512,92 @@ impl Session {
             }
             TaskCmd::Log { card, n } => self.log(&card, n).await,
             TaskCmd::Wait { card, until, timeout } => self.until(&card, &until, timeout).await,
-            TaskCmd::Delete { card, yes, worktree, branch } => {
+            TaskCmd::Delete { card, yes, worktree, branch, sessions, all, force, wait } => {
                 let id = self.card_id(&card)?;
                 if !yes {
                     bail!("deleting {id} can't be undone: add --yes to do it");
                 }
-                let remove = match (worktree, branch) {
-                    (_, true) => tasktrail_proto::DeleteWork::Branch,
-                    (true, false) => tasktrail_proto::DeleteWork::Worktree,
-                    _ => tasktrail_proto::DeleteWork::Nothing,
+                let d = self.view.meta.settings.delete;
+                let named = worktree || branch || sessions;
+                let mut parts = if all {
+                    tasktrail_proto::DeleteParts::all()
+                } else if named {
+                    tasktrail_proto::DeleteParts { worktree: worktree || branch, branch, sessions, ..Default::default() }
+                } else {
+                    tasktrail_proto::DeleteParts { worktree: d.worktree, branch: d.branch, sessions: d.sessions, ..Default::default() }
                 };
-                self.send(ClientMsg::DeleteCard { project: self.project.clone(), card: id.clone(), remove });
+                // The same checks as the dialog: what would be kept, and why.
+                self.send(ClientMsg::DeletePreview { project: self.project.clone(), card: id.clone() });
+                let want = id.clone();
+                let preview = self.wait(QUICK, "the delete's checks", move |m| match m {
+                    DaemonMsg::DeletePreview { card, preview, .. } if card == want => Some(preview),
+                    _ => None,
+                }).await?;
+                let mut kept: Vec<(&str, String)> = Vec::new();
+                for (name, on, part) in [("worktree", parts.worktree, &preview.worktree), ("branch", parts.branch, &preview.branch), ("sessions", parts.sessions, &preview.sessions)] {
+                    if !on || !part.present {
+                        continue;
+                    }
+                    if !part.can {
+                        kept.push((name, part.reason.clone().unwrap_or_else(|| "kept".into())));
+                    } else if let Some(w) = &part.warning {
+                        if !force {
+                            kept.push((name, format!("kept: {w} (--force deletes it after a backup)")));
+                        }
+                    }
+                }
+                if force {
+                    parts.force_worktree = parts.worktree && preview.worktree.warning.is_some();
+                    parts.force_branch = parts.branch && preview.branch.warning.is_some();
+                }
+                self.send(ClientMsg::DeleteCard { project: self.project.clone(), card: id.clone(), parts });
                 let gone = id.clone();
                 self.wait(QUICK, "the delete", move |m| matches!(m, DaemonMsg::CardRemoved { card, .. } if card == gone).then_some(())).await?;
-                self.say(json!({ "ok": true, "done": format!("{id} deleted") }), &format!("{id} deleted."))
+                let mut text = format!("{id} deleted.");
+                for (name, why) in &kept {
+                    text.push_str(&format!("\n  {name}: {why}"));
+                }
+                let mut value = json!({ "ok": true, "done": format!("{id} deleted"), "kept": kept.iter().map(|(n, w)| json!({ "part": n, "why": w })).collect::<Vec<_>>() });
+                if wait {
+                    // Asked again each second: a tool connection gets the list only when it asks.
+                    let start = std::time::Instant::now();
+                    let job = loop {
+                        self.send(ClientMsg::GetJobs);
+                        let want = id.clone();
+                        let found = self
+                            .wait(QUICK, "the background jobs", move |m| match m {
+                                DaemonMsg::Jobs { jobs } => Some(jobs.into_iter().find(|j| j.card == want && j.kind == tasktrail_proto::JobKind::DeleteCard && matches!(j.state, tasktrail_proto::JobState::Done | tasktrail_proto::JobState::Failed))),
+                                _ => None,
+                            })
+                            .await?;
+                        if let Some(j) = found {
+                            break j;
+                        }
+                        if start.elapsed() > Duration::from_secs(SLOW) {
+                            bail!("the background job for {id} didn't finish in {SLOW}s: `tasktrail jobs` shows where it is");
+                        }
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    };
+                    let summary = job.summary();
+                    if !summary.is_empty() {
+                        text.push_str(&format!("\n  {summary}"));
+                    }
+                    let failed = job.state == tasktrail_proto::JobState::Failed;
+                    if failed {
+                        for st in &job.steps {
+                            if let tasktrail_proto::StepState::Failed { error, holder, next } = &st.state {
+                                text.push_str(&format!("\n  {} failed: {}{}. {next}", st.label, error, holder.as_ref().map(|h| format!(" ({h})")).unwrap_or_default()));
+                            }
+                        }
+                    }
+                    value["job"] = serde_json::to_value(&job)?;
+                    self.say(value, &text)?;
+                    if failed {
+                        std::process::exit(1);
+                    }
+                    return Ok(());
+                }
+                self.say(value, &text)
             }
         }
     }
