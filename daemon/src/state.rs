@@ -283,6 +283,9 @@ impl Daemon {
         // Unused shared dependency copies go when the daemon starts, then daily (PLAN-31).
         self.deps_gc_all_at = Some(std::time::Instant::now());
         self.deps_gc_all();
+        // Deleted cards' folders left in the trash by the last run go (PLAN-32 32.3.5).
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || crate::trash::sweep(&store, &[]));
         // The agents' instruction files have their folder (and its README).
         if let Err(e) = tasktrail_core::agent_files::ensure(self.store.data_dir()) {
             warn!("the agents folder wasn't made: {e:#}");

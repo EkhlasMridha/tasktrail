@@ -51,6 +51,20 @@ pub struct RegisteredProject {
     pub repo_path: String,
 }
 
+/// The key in `card.json` that marks a card being deleted (PLAN-32 32.3.5).
+pub const DELETING: &str = "deleting";
+
+/// What is kept with unticked session history (PLAN-32 32.3.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptCard {
+    pub id: CardId,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub sessions: Vec<SessionRecord>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct BoardsFile {
     boards: Vec<Board>,
@@ -118,8 +132,13 @@ impl Store {
         let mut cards = HashMap::new();
         if let Ok(entries) = std::fs::read_dir(dir.join("cards")) {
             for entry in entries.flatten() {
-                // One unreadable card must not hide the whole project.
-                if let Ok(mut card) = read_json::<CardMeta>(&entry.path().join("card.json")) {
+                // One unreadable card must not hide the whole project. A card being deleted
+                // (PLAN-32 32.3.5: its folder couldn't be moved to the trash yet) stays gone.
+                let Ok(raw) = read_json::<serde_json::Value>(&entry.path().join("card.json")) else { continue };
+                if raw.get(DELETING).is_some() {
+                    continue;
+                }
+                if let Ok(mut card) = serde_json::from_value::<CardMeta>(raw) {
                     // The story file says whether there is a story: older cards don't record it.
                     card.has_story = !self.read_story(id, &card.id).trim().is_empty();
                     cards.insert(card.id.clone(), card);
@@ -156,6 +175,127 @@ impl Store {
             std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
         }
         Ok(())
+    }
+
+    // --- deleting cards (PLAN-32, 32.3.5) ------------------------------------------
+    //
+    // A deleted card's folder is renamed into the project's `.trash` at once (same drive,
+    // instant), and removed there by a background job. The loader only reads `cards/`, so
+    // the card can't come back on the next start even if the removal fails. When the rename
+    // itself fails (a session file still open on Windows), `card.json` is marked
+    // `"deleting": <job>` and the loader skips it until the rename succeeds.
+
+    /// The project's trash: `projects/<id>/.trash/`.
+    pub fn trash_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join(".trash")
+    }
+
+    /// Where unticked session history is kept: `projects/<id>/kept/`.
+    pub fn kept_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join("kept")
+    }
+
+    /// Where a deleted card's folder goes for job `job`.
+    pub fn trashed_card(&self, project: &str, card: &str, job: &str) -> PathBuf {
+        self.trash_dir(project).join(format!("{card}-{job}"))
+    }
+
+    /// Moves a deleted card's folder into the trash. Already moved (or never made): done.
+    pub fn trash_card(&self, project: &str, card: &str, job: &str) -> Result<PathBuf> {
+        let from = self.card_dir(project, card);
+        let to = self.trashed_card(project, card, job);
+        if !from.exists() {
+            return Ok(to);
+        }
+        std::fs::create_dir_all(self.trash_dir(project))?;
+        std::fs::rename(&from, &to).with_context(|| format!("moving {} to the trash", from.display()))?;
+        Ok(to)
+    }
+
+    /// Marks a deleted card's `card.json` so the loader skips it while its folder can't be
+    /// moved to the trash.
+    pub fn mark_deleting(&self, project: &str, card: &str, job: &str) -> Result<()> {
+        let path = self.card_dir(project, card).join("card.json");
+        let mut v: serde_json::Value = read_json(&path)?;
+        if let Some(o) = v.as_object_mut() {
+            o.insert(DELETING.into(), serde_json::Value::String(job.into()));
+        }
+        write_json(&path, &v)
+    }
+
+    /// Cards marked as being deleted, with their job: (card, job).
+    pub fn deleting_cards(&self, project: &str) -> Vec<(CardId, String)> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(self.project_dir(project).join("cards")) {
+            for entry in entries.flatten() {
+                if let Ok(v) = read_json::<serde_json::Value>(&entry.path().join("card.json")) {
+                    if let (Some(job), Some(id)) = (v.get(DELETING).and_then(|j| j.as_str()), v.get("id").and_then(|i| i.as_str())) {
+                        out.push((id.to_string(), job.to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// What is in the project's trash: (folder, the job that put it there).
+    pub fn trash_entries(&self, project: &str) -> Vec<(PathBuf, String)> {
+        let Ok(entries) = std::fs::read_dir(self.trash_dir(project)) else { return vec![] };
+        entries
+            .flatten()
+            .map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                // `<card>-<job>`: the job id is the last part (it has no `-`).
+                let job = name.rsplit('-').next().unwrap_or_default().to_string();
+                (e.path(), job)
+            })
+            .collect()
+    }
+
+    /// Unticked session history (32.3.5, decision 8): the card's `sessions/` and
+    /// `shell.log` move to `kept/<card>-<date>/`, with a small `card.json` (code, title,
+    /// branch, the session records) so the logs are still readable. Returns the folder,
+    /// or `None` when there was nothing to keep.
+    pub fn keep_sessions(&self, project: &str, card: &CardMeta, date: &str) -> Result<Option<PathBuf>> {
+        let dir = self.card_dir(project, &card.id);
+        let sessions = dir.join("sessions");
+        let shell = dir.join("shell.log");
+        if !sessions.exists() && !shell.exists() && card.sessions.is_empty() {
+            return Ok(None);
+        }
+        let mut kept = self.kept_dir(project).join(format!("{}-{date}", card.id));
+        let mut n = 2;
+        while kept.exists() {
+            kept = self.kept_dir(project).join(format!("{}-{date}-{n}", card.id));
+            n += 1;
+        }
+        std::fs::create_dir_all(&kept)?;
+        if sessions.exists() {
+            std::fs::rename(&sessions, kept.join("sessions")).with_context(|| format!("keeping {}", sessions.display()))?;
+        }
+        if shell.exists() {
+            std::fs::rename(&shell, kept.join("shell.log")).with_context(|| format!("keeping {}", shell.display()))?;
+        }
+        let summary = KeptCard {
+            id: card.id.clone(),
+            title: card.title.clone(),
+            branch: card.workspace.as_ref().map(|w| w.branch.clone()),
+            sessions: card.sessions.clone(),
+        };
+        write_json(&kept.join("card.json"), &summary)?;
+        Ok(Some(kept))
+    }
+
+    /// The kept session history of `card`, newest first.
+    pub fn kept_of(&self, project: &str, card: &str) -> Vec<(PathBuf, KeptCard)> {
+        let Ok(entries) = std::fs::read_dir(self.kept_dir(project)) else { return vec![] };
+        let mut v: Vec<(PathBuf, KeptCard)> = entries
+            .flatten()
+            .filter_map(|e| read_json::<KeptCard>(&e.path().join("card.json")).ok().map(|k| (e.path(), k)))
+            .filter(|(_, k)| k.id.eq_ignore_ascii_case(card))
+            .collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        v
     }
 
     pub fn write_story(&self, project: &str, card: &str, story: &str) -> Result<()> {
@@ -363,6 +503,27 @@ mod tests {
         assert_eq!(store.load("host-a-b").unwrap().meta.name, "Billing");
         assert_eq!(store.projects().len(), 1);
         assert_eq!(store.projects()[0].name, "Billing");
+
+        // A card being deleted whose folder couldn't go to the trash stays gone (32.3.5).
+        let doomed = p.create_card("Doomed", 4).unwrap();
+        store.save_card("host-a-b", &doomed).unwrap();
+        store.save_boards(&p).unwrap();
+        store.mark_deleting("host-a-b", &doomed.id, "j7").unwrap();
+        p.delete_card(&doomed.id).unwrap();
+        store.save_boards(&p).unwrap();
+        assert!(!store.load("host-a-b").unwrap().cards.contains_key(&doomed.id));
+        assert_eq!(store.deleting_cards("host-a-b"), vec![(doomed.id.clone(), "j7".to_string())]);
+        let t = store.trash_card("host-a-b", &doomed.id, "j7").unwrap();
+        assert!(t.join("card.json").exists() && !store.card_dir("host-a-b", &doomed.id).exists());
+        assert_eq!(store.trash_entries("host-a-b"), vec![(t.clone(), "j7".to_string())]);
+        assert!(store.load("host-a-b").unwrap().cards.get(&doomed.id).is_none());
+
+        // Unticked session history is kept, readable.
+        std::fs::create_dir_all(store.sessions_dir("host-a-b", &card.id)).unwrap();
+        std::fs::write(store.sessions_dir("host-a-b", &card.id).join("1.log"), "hello").unwrap();
+        let kept = store.keep_sessions("host-a-b", &card, "2026-12-19").unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(kept.join("sessions/1.log")).unwrap(), "hello");
+        assert_eq!(store.kept_of("host-a-b", &card.id)[0].1.title, "Login page");
 
         store.delete_card("host-a-b", &card.id).unwrap();
         let loaded = store.load("host-a-b").unwrap();

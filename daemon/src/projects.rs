@@ -491,7 +491,20 @@ impl Daemon {
         self.dequeue(project, card, false);
         let p = self.project_mut(project)?;
         store.save_boards(&p.state)?;
-        store.delete_card(project, card)?;
+        // The folder leaves `cards/` at once (PLAN-32 32.3.5): renamed into the trash, or
+        // marked while a session file is still open, so the card can't come back on the
+        // next start. The trash folder is removed off the event loop.
+        let job = crate::trash::new_job_id();
+        let moved = crate::trash::move_card_out(&store, project, card, &job);
+        let (pid, cid) = (project.to_string(), card.to_string());
+        tokio::task::spawn_blocking(move || {
+            let path = moved.or_else(|| crate::trash::retry_move(&store, &pid, &cid, &job, std::time::Duration::from_secs(30)));
+            if let Some(path) = path {
+                if let Err(f) = crate::trash::remove_trashed(&path, std::time::Duration::from_secs(30), &mut |_| {}) {
+                    tracing::warn!(project = pid, card = cid, "deleted card's folder not removed yet (tried again on the next start): {f}");
+                }
+            }
+        });
         let boards = p.state.boards.clone();
         self.notify(project, &[
             DaemonMsg::CardRemoved { project: project.into(), card: card.into() },

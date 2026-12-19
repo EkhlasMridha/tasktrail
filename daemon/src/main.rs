@@ -41,6 +41,7 @@ mod context;
 mod switch;
 mod limit;
 mod slim;
+mod trash;
 
 use std::time::Duration;
 

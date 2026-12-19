@@ -8,9 +8,11 @@ pub mod deps;
 pub mod dev;
 pub mod envfiles;
 pub mod git;
+pub mod holders;
 pub mod merge;
 pub mod mother;
 pub mod ports;
+pub mod remove_tree;
 pub mod workspace;
 
 pub use workspace::{branch_list, refresh, start, Choice, Ctx};

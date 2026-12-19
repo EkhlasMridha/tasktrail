@@ -1534,11 +1534,13 @@ name = "tasktrail-setup"
 version = "1.1.0"
 dependencies = [
  "anyhow",
+ "junction",
  "serde",
  "serde_json",
  "sha2",
  "tasktrail-core",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

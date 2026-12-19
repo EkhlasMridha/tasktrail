@@ -252,6 +252,24 @@ pub fn status_view(name: &str, repo_id: &str, primary: &Path, settings: &Project
     v
 }
 
+/// A deleted worktree uses no stored copy any more (PLAN-32 32.3.4): drops it from the
+/// index of the project's store folder and of the old store folders. Never touches a copy.
+pub fn note_unuse(name: &str, repo_id: &str, primary: &Path, settings: &ProjectSettings, global: &GlobalDeps, data_dir: &Path, worktree: &Path) -> bool {
+    let p = folder::Project::new(name, primary, settings);
+    let (dir, _) = folder::choose(&p, global, data_dir, &folder::RealDisks);
+    let mut folders = vec![dir];
+    folders.extend(gc::old_dirs(global, data_dir));
+    let mut found = false;
+    for f in folders {
+        let store = store::Store::new(&f, repo_id);
+        match store.note_unuse(worktree) {
+            Ok(b) => found |= b,
+            Err(e) => tracing::warn!("forgetting {} in {}: {e:#}", worktree.display(), store.dir.display()),
+        }
+    }
+    found
+}
+
 /// Cleans a project's copies in its store folder and in the old store folders (31.3.14).
 /// Returns, for each folder that had copies, what happened, and the old folders that are
 /// empty now (removed unless `dry_run`; the caller drops them from `old_dirs`).

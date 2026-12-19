@@ -251,6 +251,24 @@ impl Store {
         })
     }
 
+    /// Notes that `worktree` uses no copy any more (it was deleted, PLAN-32 32.3.4), so
+    /// `tasktrail deps status` is right at once instead of after the next cleanup.
+    pub fn note_unuse(&self, worktree: &Path) -> Result<bool> {
+        if !self.index_path().exists() {
+            return Ok(false);
+        }
+        let w = worktree.display().to_string().replace('\\', "/");
+        self.update_index(|i| {
+            let mut found = false;
+            for e in i.copies.values_mut() {
+                let before = e.worktrees.len();
+                e.worktrees.retain(|x| if cfg!(windows) { !x.eq_ignore_ascii_case(&w) } else { x != &w });
+                found |= e.worktrees.len() != before;
+            }
+            found
+        })
+    }
+
     /// How many worktrees use the copy `name`.
     pub fn users(&self, name: &str) -> u32 {
         self.index().copies.get(name).map(|e| e.worktrees.len() as u32).unwrap_or(0)
@@ -409,6 +427,22 @@ mod tests {
         // A lock whose process is gone is stale.
         std::fs::write(&path, serde_json::to_vec(&LockInfo { pid: 999_999_999, started: 0, holder: "old".into() }).unwrap()).unwrap();
         let _l = FileLock::acquire(&path, "new", Duration::from_secs(2), &mut |_| {}).unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_deleted_worktree_is_forgotten_without_touching_copies() {
+        let d = std::env::temp_dir().join(format!("tt-unuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let store = Store::new(&d, "repo");
+        assert!(!store.note_unuse(Path::new("/w/a")).unwrap(), "no index yet: nothing to do");
+        store.note_use("c1", Path::new("/w/a")).unwrap();
+        store.note_use("c1", Path::new("/w/b")).unwrap();
+        assert_eq!(store.users("c1"), 2);
+        assert!(store.note_unuse(Path::new("/w/a")).unwrap());
+        assert_eq!(store.users("c1"), 1);
+        assert!(store.index().copies.contains_key("c1"), "the copy itself stays for the existing cleanup");
+        assert!(!store.note_unuse(Path::new("/w/a")).unwrap());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

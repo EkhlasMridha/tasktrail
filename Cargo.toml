@@ -42,7 +42,7 @@ tauri-winrt-notification = "0.8"
 tracing = "0.1"
 widestring = "1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Storage_FileSystem", "Win32_System_RestartManager"] }
 # PLAN-31: shared dependencies (the key, copy-on-write clones, junctions on Windows).
 sha2 = "0.10"
 reflink-copy = "0.1"
