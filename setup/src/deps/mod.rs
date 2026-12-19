@@ -126,6 +126,7 @@ pub fn for_workspace(ctx: &crate::workspace::Ctx, ws: &mut tasktrail_core::model
                     state.shared = shared;
                     state.copy = Some(copy.clone());
                     state.worktrees = first.users.max(1);
+                    state.hard_links = shared && first.method == Some(tasktrail_core::share::Method::Hardlink);
                 }
                 Done::Own { .. } => {}
             }
@@ -135,6 +136,9 @@ pub fn for_workspace(ctx: &crate::workspace::Ctx, ws: &mut tasktrail_core::model
                     state.note = Some(refused.message.clone());
                 }
                 notes.extend(r.notes.iter().cloned());
+                if r.notes.iter().any(|n| n == ensure::EDITED_NOTE) {
+                    state.note = Some(ensure::EDITED_NOTE.into());
+                }
                 if r.adopted && ws.provider == tasktrail_core::settings::SetupProvider::Worktrunk {
                     notes.push("Worktrunk's install hook installed this worktree's node_modules: change its post-start.install command to `tasktrail deps ensure .` so new worktrees reuse stored copies".into());
                 }

@@ -361,3 +361,70 @@ fn a_providers_install_is_adopted() {
     assert!(notes.iter().any(|n| n.contains("tasktrail deps ensure .")), "{notes:?}");
     let _ = std::fs::remove_dir_all(&f.root);
 }
+
+// --- phase 3: dependency changes ---------------------------------------------------------
+
+#[test]
+fn deps_run_stores_the_change_and_leaves_the_old_copy_alone() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("run");
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy: old, .. } = f.ensure(&a) else { panic!() };
+    let b = f.worktree("feature/b");
+    assert!(matches!(f.ensure(&b), Done::Shared { .. }));
+    // A fake `yarn add zod`: package.json and the lockfile change, then the install.
+    let mut run = |dir: &Path| -> anyhow::Result<()> {
+        std::fs::write(dir.join("package.json"), r#"{"name":"app","dependencies":{"pkg":"1.0.0","zod":"3.0.0"},"scripts":{}}"#)?;
+        std::fs::write(dir.join("package-lock.json"), r#"{"lockfileVersion":3,"packages":{"node_modules/pkg":{"version":"1.0.0"},"node_modules/zod":{"version":"3.0.0"}}}"#)?;
+        let ok = std::process::Command::new("node").arg("fake-install.js").current_dir(dir).status()?.success();
+        std::fs::create_dir_all(dir.join("node_modules/zod"))?;
+        std::fs::write(dir.join("node_modules/zod/index.js"), "module.exports = 'zod'")?;
+        anyhow::ensure!(ok, "install failed");
+        Ok(())
+    };
+    let r = deps::ensure::run_change(&f.ctx, &b, &b, &mut run, &mut |_| {}).unwrap().unwrap();
+    let Done::Installed { copy: new, stored: true, .. } = &r.done else { panic!("{r:?}") };
+    assert_ne!(new, &old);
+    let store = f.store();
+    assert!(store.copy_dir(new).join("node_modules/zod/index.js").is_file());
+    assert!(store.healthy(&old), "the old copy's files are unchanged");
+    assert!(!store.copy_dir(&old).join("node_modules/zod").exists());
+    assert!(a.join("node_modules/pkg/lib/a.js").is_file() && !a.join("node_modules/zod").exists());
+    assert!(Marker::read(&b.join("node_modules")).is_some_and(|m| &m.name == new));
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn an_edited_shared_file_marks_the_copy_changed() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = Fixture::new("edited");
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy, .. } = f.ensure(&a) else { panic!() };
+    let store = f.store();
+    if store.index().method != Some(share::Method::Hardlink) {
+        eprintln!("skipped: this disk clones, so an edit stays in its worktree");
+        return;
+    }
+    // Someone edits a package file in place, through the worktree.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(a.join("node_modules/pkg/lib/a.js"), "module.exports = 43").unwrap();
+    assert!(!store.healthy(&copy));
+    assert!(store.index().copies[&copy].changed);
+    // It isn't handed to a new worktree (which gets its own install), and the card of the
+    // worktree on it gets the note.
+    let b = f.worktree("feature/b");
+    assert!(matches!(f.ensure(&b), Done::Installed { .. }));
+    let r = deps::ensure(&f.ctx, &a, Options::default(), &mut |_| {}).unwrap();
+    assert!(r[0].notes.iter().any(|n| n == deps::ensure::EDITED_NOTE), "{r:?}");
+    // `--fresh` reinstalls the worktree.
+    let r = deps::ensure(&f.ctx, &a, Options { fresh: true, adopt: false }, &mut |_| {}).unwrap();
+    assert!(matches!(r[0].done, Done::Installed { .. }), "{r:?}");
+    assert_eq!(std::fs::read_to_string(a.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    let _ = std::fs::remove_dir_all(&f.root);
+}

@@ -15,6 +15,9 @@ use super::folder::{self, Disks, Refused, Source};
 use super::key::{self, KeyEnv, KeyInputs};
 use super::store::{FileLock, Marker, Store, CACHES, STATE_FILES};
 
+/// The note for a worktree on a copy whose files were edited after it was stored.
+pub const EDITED_NOTE: &str = "a shared dependency file was edited; `tasktrail deps ensure --fresh` reinstalls this worktree";
+
 /// An install may take long (native builds); the lock waits as long.
 const INSTALL_LIMIT: Duration = Duration::from_secs(3600);
 
@@ -79,6 +82,8 @@ pub struct Report {
     pub adopted: bool,
     /// The package manager (`npm`, `Yarn classic`).
     pub label: String,
+    /// How the files are shared with the store, when they are.
+    pub method: Option<Method>,
 }
 
 impl Report {
@@ -138,7 +143,7 @@ fn own(det: &Detected, why: String, refused: Option<Refused>, ctx: &Ctx, progres
         install(ctx, det)?;
         installed = true;
     }
-    Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why, installed }, notes: vec![], refused, users: 0, adopted: false, label: String::new() })
+    Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why, installed }, notes: vec![], refused, users: 0, adopted: false, label: String::new(), method: None })
 }
 
 fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut dyn FnMut(&str), disks: &dyn Disks) -> Result<Report> {
@@ -147,7 +152,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         return own(det, why, None, ctx, progress);
     }
     if !ctx.settings.deps.shared {
-        return Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why: "sharing is off for this project".into(), installed: false }, notes: vec![], refused: None, users: 0, adopted: false, label: String::new() });
+        return Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why: "sharing is off for this project".into(), installed: false }, notes: vec![], refused: None, users: 0, adopted: false, label: String::new(), method: None });
     }
     let project = ctx.project();
     let (folder_dir, source, probed) = match folder::resolve(&project, &ctx.global, &ctx.data_dir, disks) {
@@ -182,11 +187,19 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     let provider_install = !opts.fresh && opts.adopt && nm.is_dir() && !share::is_link(&nm) && Marker::read(&nm).is_none();
     if !opts.fresh && Marker::read(&nm).is_some_and(|m| m.name == name) {
         store.note_use(&name, &det.dir)?;
-        return Ok(Report { rel: String::new(), done: Done::Current { copy: name.clone() }, notes, refused: None, users: store.users(&name), adopted: false, label: String::new() });
+        if Marker::read(&nm).is_some_and(|m| m.shared) && store.index().copies.get(&name).is_some_and(|e| e.changed) {
+            notes.push(EDITED_NOTE.into());
+        }
+        return Ok(Report { rel: String::new(), done: Done::Current { copy: name.clone() }, notes, refused: None, users: store.users(&name), adopted: false, label: String::new(), method: Some(method) });
+    }
+    // The worktree moves off a copy it shared: check that copy's files now, so an edit
+    // made through this worktree marks it changed for everyone (31.3.6).
+    if let Some(old) = Marker::read(&nm).filter(|m| m.shared && m.name != name) {
+        let _ = store.healthy(&old.name);
     }
     if !opts.fresh && store.healthy(&name) {
         let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
-        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new() });
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new(), method: Some(method) });
     }
     let lock_path = store.dir.join(format!("{name}.lock"));
     std::fs::create_dir_all(&store.dir).with_context(|| format!("creating {}", store.dir.display()))?;
@@ -196,7 +209,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     if !opts.fresh && store.healthy(&name) {
         drop(lock);
         let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
-        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new() });
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new(), method: Some(method) });
     }
     let start = Instant::now();
     let adopted = provider_install && nm.is_dir();
@@ -217,7 +230,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     }
     if store.copy_dir(&name2).is_dir() && store.record(&name2).is_some() {
         Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
-        return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None, users: 0, adopted, label: String::new() });
+        return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None, users: 0, adopted, label: String::new(), method: None });
     }
     progress("Storing the dependencies for other worktrees…");
     let stored = store.store(&name2, &det.dir, &["node_modules".to_string()], &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
@@ -226,7 +239,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         store.note_use(&name2, &det.dir)?;
     }
     let users = store.users(&name2);
-    Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, adopted, label: String::new() })
+    Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, adopted, label: String::new(), method: Some(method).filter(|_| stored) })
 }
 
 fn inputs(ctx: &Ctx, worktree: &Path, det: &Detected) -> KeyInputs {
@@ -316,4 +329,69 @@ fn install(ctx: &Ctx, det: &Detected) -> Result<()> {
     cmd.current_dir(&det.dir);
     proc::run(cmd, INSTALL_LIMIT).with_context(|| format!("{line} failed"))?;
     Ok(())
+}
+
+/// `tasktrail deps run -- <command>` (31.3.6): changes a shared worktree's dependencies
+/// without touching shared files. The worktree's `node_modules` goes to the store's trash
+/// (only its own names: the stored copy keeps its files), the command runs (a full install
+/// from the package manager's cache, writing only new files), and the result is stored
+/// under its new key. `run` runs the command in the folder it is given.
+pub fn run_change(ctx: &Ctx, worktree: &Path, cwd: &Path, run: &mut dyn FnMut(&Path) -> Result<()>, progress: &mut dyn FnMut(&str)) -> Result<Option<Report>> {
+    // The Node project the command is for: the one holding `cwd`, else the root.
+    let projects = node_projects(worktree, &ctx.settings);
+    let rel = projects
+        .iter()
+        .filter(|r| {
+            let d = if r.is_empty() { worktree.to_path_buf() } else { worktree.join(r) };
+            cwd.starts_with(&d)
+        })
+        .max_by_key(|r| r.len())
+        .cloned();
+    let Some(det) = rel.as_ref().and_then(|r| detect(&if r.is_empty() { worktree.to_path_buf() } else { worktree.join(r) })) else {
+        run(cwd)?;
+        return Ok(None);
+    };
+    let nm = det.dir.join("node_modules");
+    if !det.shares() || !ctx.settings.deps.shared {
+        run(cwd)?;
+        return Ok(None);
+    }
+    let (folder_dir, _, probed) = match folder::resolve(&ctx.project(), &ctx.global, &ctx.data_dir, &folder::RealDisks) {
+        Ok(x) => x,
+        Err(r) => {
+            progress(&format!("Not shared: {}", r.message));
+            run(cwd)?;
+            return Ok(None);
+        }
+    };
+    let store = Store::new(&folder_dir, &ctx.repo_id);
+    let method = store.index().method.filter(|m| *m <= probed).unwrap_or(probed);
+    let _tree_lock = store.tree_lock(&det.dir, &ctx.holder)?;
+    let start = Instant::now();
+    if let Some(old) = Marker::read(&nm).filter(|m| m.shared) {
+        let _ = store.healthy(&old.name);
+    }
+    if nm.exists() && (Marker::read(&nm).is_some_and(|m| m.shared) || share::is_link(&nm)) {
+        progress("Moving this worktree's shared node_modules aside (the stored copy stays as it is)…");
+        store.trash(&nm);
+    }
+    run(cwd)?;
+    let env = KeyEnv::detect(&det);
+    let name = key::copy_name(&det, &env, &key::key(&det, &env, &inputs(ctx, worktree, &det))?);
+    let secs = start.elapsed().as_secs();
+    if !nm.is_dir() {
+        return Ok(None);
+    }
+    if store.copy_dir(&name).is_dir() && store.record(&name).is_some() {
+        Marker { name: name.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
+        return Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored: false, secs }, notes: vec![], refused: None, users: 0, adopted: false, label: det.label(), method: None }));
+    }
+    progress("Storing the new dependencies for other worktrees…");
+    let stored = store.store(&name, &det.dir, &["node_modules".to_string()], &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
+    Marker { name: name.clone(), store: store.dir.display().to_string(), shared: stored && method != Method::Copy }.write(&nm)?;
+    if stored {
+        store.note_use(&name, &det.dir)?;
+    }
+    let users = store.users(&name);
+    Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored, secs }, notes: vec![], refused: None, users, adopted: false, label: det.label(), method: Some(method).filter(|_| stored) }))
 }

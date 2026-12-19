@@ -97,3 +97,30 @@ pub fn status(path: Option<PathBuf>) -> Result<()> {
     }
     Ok(())
 }
+
+/// `tasktrail deps run -- <command>`: changes the worktree's dependencies without touching
+/// files it shares with other worktrees (PLAN-31, 31.3.6).
+pub fn run(command: Vec<String>) -> Result<()> {
+    if command.is_empty() {
+        bail!("give the command after --, for example: tasktrail deps run -- yarn add zod");
+    }
+    let cwd = std::env::current_dir()?;
+    let (data, meta, info) = project_of(&cwd)?;
+    if tasktrail_core::paths::same_dir(&info.checkout, Path::new(&meta.repo_path)) {
+        bail!("{} is the primary checkout: run the command there yourself, its node_modules isn't shared", info.checkout.display());
+    }
+    let ctx = ctx_for(&data, &meta, &info.checkout);
+    let line = command.join(" ");
+    let mut run = |dir: &Path| -> Result<()> {
+        let status = tasktrail_core::proc::shell(&line).current_dir(dir).stdin(std::process::Stdio::inherit()).status().with_context(|| format!("running {line}"))?;
+        if !status.success() {
+            bail!("{line} failed ({status})");
+        }
+        Ok(())
+    };
+    match deps::ensure::run_change(&ctx, &info.checkout, &cwd, &mut run, &mut |l| eprintln!("{l}"))? {
+        Some(r) => println!("{}", r.line()),
+        None => println!("Done ({line} ran as it is: this worktree's node_modules isn't shared)."),
+    }
+    Ok(())
+}

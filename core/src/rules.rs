@@ -1299,6 +1299,31 @@ pub struct GuardSession {
     pub places: Places,
     pub global_rules: PathBuf,
     pub project_rules: PathBuf,
+    /// TaskTrail's own rules for this session, beside the user's: the shared
+    /// dependencies rule in a worktree whose files are hard links (PLAN-31, 31.3.6).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub builtin: Vec<Rule>,
+}
+
+/// The name of TaskTrail's shared dependencies rule.
+pub const DEPS_RULE: &str = "shared dependencies";
+
+/// The built-in rule for a worktree whose `node_modules` shares files with other worktrees
+/// by hard links (PLAN-31, 31.3.6): a package manager that rewrites files in place would
+/// change them everywhere, so dependency changes go through `tasktrail deps run`.
+pub fn deps_rule() -> Rule {
+    let deny = [
+        "npm install *", "npm i *", "npm ci *", "npm uninstall *", "npm un *", "npm rm *", "npm remove *", "npm update *", "npm up *", "npm add *",
+        "yarn", "yarn -*", "yarn add *", "yarn remove *", "yarn upgrade *", "yarn up *", "yarn install *",
+    ];
+    Rule {
+        name: DEPS_RULE.into(),
+        kind: RuleKind::Shell,
+        deny: deny.iter().map(|s| s.to_string()).collect(),
+        only: vec![],
+        message: "This worktree's node_modules shares files with other worktrees. Change dependencies with `tasktrail deps run -- <your command>`, for example `tasktrail deps run -- yarn add zod`.".into(),
+        off: false,
+    }
 }
 
 impl GuardSession {
@@ -1317,7 +1342,9 @@ impl GuardSession {
 
     /// The rules as they are now.
     pub fn rules(&self) -> Result<RoleRules> {
-        load(&self.global_rules, Some(&self.project_rules), self.role)
+        let mut r = load(&self.global_rules, Some(&self.project_rules), self.role)?;
+        r.rules.extend(self.builtin.iter().cloned());
+        Ok(r)
     }
 
     /// Checks a hook payload: `Ok(None)` when it may run.
@@ -1781,4 +1808,21 @@ deny = ["curl *"]
         assert_eq!(serde_json::from_str::<AgentRole>("\"worker\"").unwrap(), AgentRole::Worker);
         assert_eq!(sec.board(), "agent:security");
     }
+
+    #[test]
+    fn the_shared_dependencies_rule_stops_installs_and_nothing_else() {
+        // PLAN-31, 31.5 phase 3.
+        let rules = [deps_rule()];
+        let places = Places { worktree: "/w/app.x".into(), ..Default::default() };
+        let blocked = |c: &str| check_calls(&rules, &places, "/w/app.x", &[Call::Shell(c.into())]).is_some();
+        for c in ["npm install", "npm install zod", "npm i -D vitest", "npm ci", "npm uninstall react", "npm update", "yarn", "yarn add zod", "yarn remove x", "yarn upgrade", "yarn install --frozen-lockfile", "yarn --frozen-lockfile", "cd web && yarn add x"] {
+            assert!(blocked(c), "{c} is an install");
+        }
+        for c in ["npm test", "npm run build", "yarn lint", "npx tsc --noEmit", "yarn test", "npm run install-hooks", "tasktrail deps run -- yarn add zod", "yarn dev -p 3000"] {
+            assert!(!blocked(c), "{c} isn't");
+        }
+        let b = check_calls(&rules, &places, "/w/app.x", &[Call::Shell("yarn add zod".into())]).unwrap();
+        assert!(b.message.contains("tasktrail deps run -- yarn add zod"), "{b:?}");
+    }
+
 }

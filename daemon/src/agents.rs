@@ -360,6 +360,12 @@ impl Daemon {
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
         let (mut rules, mut guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
+        // A worktree whose node_modules are hard links to a stored copy: installs go through
+        // `tasktrail deps run`, so shared files are never rewritten (PLAN-31, 31.3.6).
+        if meta.workspace.as_ref().and_then(|w| w.deps.as_ref()).is_some_and(|d| d.hard_links && d.shared) {
+            guard.builtin.push(tasktrail_core::rules::deps_rule());
+            rules.rules.push(tasktrail_core::rules::deps_rule());
+        }
         // The user's file is the whole job: the rules' job text gives way (their rules stay).
         if own_raw.is_some() {
             rules.job.clear();
@@ -1228,6 +1234,7 @@ fn agent_rules(
         places,
         global_rules: rules::global_path(data),
         project_rules: project_path,
+        builtin: vec![],
     };
     Ok((merged, guard))
 }

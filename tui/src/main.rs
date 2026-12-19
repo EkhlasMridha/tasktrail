@@ -370,6 +370,13 @@ enum DepsCmd {
         #[arg(long)]
         fresh: bool,
     },
+    /// Change dependencies in a shared worktree: `tasktrail deps run -- yarn add zod`. Its
+    /// node_modules is moved aside (the stored copy stays as it is), the command runs, and
+    /// the result is stored for other worktrees.
+    Run {
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true)]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -418,6 +425,7 @@ fn main() {
         Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),
         Some(Command::Deps { action: DepsCmd::Status { path } }) => deps::status(path),
         Some(Command::Deps { action: DepsCmd::Ensure { path, fresh } }) => deps::ensure(path, fresh),
+        Some(Command::Deps { action: DepsCmd::Run { command } }) => deps::run(command),
         Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
         Some(Command::Dev { action: DevCmd::Start { card, project } }) => tools::dev_start(card, project),
         Some(Command::Agent { action }) => (|| {

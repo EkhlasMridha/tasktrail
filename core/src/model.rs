@@ -1190,6 +1190,10 @@ pub struct DepsState {
     pub note: Option<String>,
     /// A quick fingerprint of the lockfile inputs, to notice a change cheaply.
     pub inputs: String,
+    /// The files are hard links (not clones): agents change dependencies through
+    /// `tasktrail deps run` (31.3.6).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hard_links: bool,
 }
 
 impl DepsState {
