@@ -255,6 +255,8 @@ pub struct Rig {
 impl Rig {
     pub fn new(world: &World, out: &Path, daemon_env: Vec<(String, String)>) -> Result<Rig> {
         std::fs::create_dir_all(out)?;
+        // The harness's own connection goes to this world's daemon only.
+        world.enter();
         let t0 = Instant::now();
         Ok(Rig {
             world: world.clone(),
@@ -346,14 +348,20 @@ impl Rig {
         Ok(())
     }
 
+    /// The window from `from` to `to` (seconds of the run) in Unix milliseconds.
+    fn window(&self, from: f64, to: f64) -> (u128, u128) {
+        let ms = |s: f64| if s >= 1e12 { u128::MAX } else { self.t0_ms.saturating_add((s.max(0.0) * 1000.0) as u128) };
+        (ms(from), ms(to))
+    }
+
     /// Times in the daemon's log from `from` to `to` (seconds of the run).
     pub fn metric_lines(&self, kind: &str, from: f64, to: f64) -> Vec<MLine> {
-        let (a, b) = (self.t0_ms + (from * 1000.0) as u128, self.t0_ms + (to * 1000.0) as u128);
+        let (a, b) = self.window(from, to);
         read_metrics(&self.metrics).into_iter().filter(|l| l.kind == kind && l.ms >= a && l.ms <= b).collect()
     }
 
     pub fn frame_lines(&self, kind: &str, from: f64, to: f64) -> Vec<MLine> {
-        let (a, b) = (self.t0_ms + (from * 1000.0) as u128, self.t0_ms + (to * 1000.0) as u128);
+        let (a, b) = self.window(from, to);
         read_metrics(&self.frames).into_iter().filter(|l| l.kind == kind && l.ms >= a && l.ms <= b).collect()
     }
 

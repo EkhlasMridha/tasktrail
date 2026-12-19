@@ -175,24 +175,18 @@ fn repeat(opts: &Opts, q: &QueueRun) -> Result<Vec<PathBuf>> {
 /// the slot it took was freed (seconds).
 fn handovers(log: &WatchLog) -> Vec<f64> {
     let slot = |r: &str| r == "worker" || r == "reviewer";
-    let mut frees: Vec<f64> = log.sessions.values().filter(|s| slot(&s.role)).filter_map(|s| s.ended).collect();
-    frees.sort_by(f64::total_cmp);
+    let frees: Vec<f64> = log.sessions.values().filter(|s| slot(&s.role)).filter_map(|s| s.ended).collect();
     let mut starts: Vec<(f64, String, String)> = log.sessions.values().filter(|s| slot(&s.role)).map(|s| (s.started, s.card.clone(), s.role.clone())).collect();
     starts.sort_by(|a, b| a.0.total_cmp(&b.0));
     let queued_before = |t: f64, card: &str, role: &str| log.entered_queue.iter().any(|(at, c, r)| *at <= t && c == card && r == role);
     let mut out = Vec::new();
-    let mut fi = 0;
     for (t, card, role) in starts {
         if !queued_before(t, &card, &role) {
             continue;
         }
-        // The latest free at or before this start that no earlier start took.
-        while fi + 1 < frees.len() && frees[fi + 1] <= t {
-            fi += 1;
-        }
-        if fi < frees.len() && frees[fi] <= t {
-            out.push(t - frees[fi]);
-            fi += 1;
+        // The latest slot freed at or before this start.
+        if let Some(f) = frees.iter().copied().filter(|f| *f <= t).fold(None, |m: Option<f64>, f| Some(m.map_or(f, |m| m.max(f)))) {
+            out.push(t - f);
         }
     }
     out
@@ -375,6 +369,12 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
         ));
     }
     std::fs::write(rig.out.join("tasks.csv"), csv)?;
+    let mut sc = String::from("session,card,role,started,ended,statuses\n");
+    for (id, x) in &log.sessions {
+        let st: Vec<String> = x.statuses.iter().map(|(t, l)| format!("{:.2}:{l}", t + offset)).collect();
+        sc.push_str(&format!("{id},{},{},{:.2},{},{}\n", x.card, x.role, x.started + offset, x.ended.map(|e| format!("{:.2}", e + offset)).unwrap_or_default(), st.join(" ")));
+    }
+    std::fs::write(rig.out.join("sessions.csv"), sc)?;
 
     let done = cards_ready(&log, &cards);
     let ok_cards: Vec<&String> = cards.iter().collect();

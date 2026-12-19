@@ -60,7 +60,7 @@ fn profile(name: &str) -> Profile {
         "normal" => Profile { worker: (180.0, 360.0), reviewer: (60.0, 120.0), planner: (60.0, 120.0), lines_per_sec: 20.0, burst_every: 45.0, burst_lines: 500 },
         "burst" => Profile { worker: (180.0, 360.0), reviewer: (60.0, 120.0), planner: (60.0, 120.0), lines_per_sec: 2000.0, burst_every: 20.0, burst_lines: 2000 },
         // "quick", and anything else.
-        _ => Profile { worker: (20.0, 40.0), reviewer: (10.0, 20.0), planner: (10.0, 20.0), lines_per_sec: 20.0, burst_every: 15.0, burst_lines: 500 },
+        _ => Profile { worker: (20.0, 40.0), reviewer: (10.0, 20.0), planner: (10.0, 20.0), lines_per_sec: 20.0, burst_every: 45.0, burst_lines: 500 },
     }
 }
 
@@ -212,7 +212,8 @@ impl Fake {
         let start = Instant::now();
         let tool_every = 60.0 / self.c.tools_per_min.max(0.1) * self.c.scale;
         let mut next_tool = tool_every * (0.3 + 0.7 * self.rng.unit());
-        let mut next_burst = p.burst_every * self.c.scale * (0.5 + self.rng.unit());
+        // Output per second stays as the profile says, whatever the scale.
+        let mut next_burst = p.burst_every * (0.5 + self.rng.unit());
         // Lines are printed in small batches: at 2,000 a second, one write per line would
         // measure the fake, not TaskTrail.
         let tick = 0.05_f64;
@@ -237,7 +238,7 @@ impl Fake {
                     batch.push_str("\r\n");
                     self.lines += 1;
                 }
-                next_burst += p.burst_every * self.c.scale * (0.5 + self.rng.unit());
+                next_burst += p.burst_every * (0.5 + self.rng.unit());
             }
             if !batch.is_empty() {
                 let _ = self.out.write_all(batch.as_bytes());
@@ -418,8 +419,9 @@ impl Fake {
             Role::Planner => self.planner_turn(f),
             Role::Other => self.busy(5.0, &mut |_, _| {}),
         }
-        self.hook("Stop", serde_json::json!({ "stop_hook_active": false }));
+        // Written before the Stop hook: TaskTrail may stop the agent the moment it has it.
         self.log("turn-end", "");
+        self.hook("Stop", serde_json::json!({ "stop_hook_active": false }));
         if self.c.exit_after_turn {
             self.log("exit", "how=after-turn code=0");
             return;
