@@ -270,6 +270,20 @@ pub fn note_unuse(name: &str, repo_id: &str, primary: &Path, settings: &ProjectS
     found
 }
 
+/// Waits (at most `limit`) for a dependency install running in a worktree that is about
+/// to be deleted, and holds its lock so none starts meanwhile (PLAN-32 32.3.4). `None`
+/// when the project doesn't share dependencies, or the wait ran out.
+#[allow(clippy::too_many_arguments)]
+pub fn hold_for_delete(name: &str, repo_id: &str, primary: &Path, settings: &ProjectSettings, global: &GlobalDeps, data_dir: &Path, worktree: &Path, limit: std::time::Duration) -> Option<store::FileLock> {
+    if !settings.deps.shared {
+        return None;
+    }
+    let p = folder::Project::new(name, primary, settings);
+    let (dir, _) = folder::choose(&p, global, data_dir, &folder::RealDisks);
+    let store = store::Store::new(&dir, repo_id);
+    store.tree_lock_wait(worktree, "a delete", limit).map_err(|e| tracing::warn!("an install still runs in {}: {e:#}", worktree.display())).ok()
+}
+
 /// Cleans a project's copies in its store folder and in the old store folders (31.3.14).
 /// Returns, for each folder that had copies, what happened, and the old folders that are
 /// empty now (removed unless `dry_run`; the caller drops them from `old_dirs`).

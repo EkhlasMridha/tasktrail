@@ -283,13 +283,19 @@ impl Store {
 
     /// The lock that keeps one change at a time in a worktree's Node project.
     pub fn tree_lock(&self, dir: &Path, holder: &str) -> Result<FileLock> {
+        self.tree_lock_wait(dir, holder, Duration::from_secs(3600))
+    }
+
+    /// [`Store::tree_lock`], waiting at most `limit` (a delete waits 30 seconds for an
+    /// install in the worktree, PLAN-32 32.3.4).
+    pub fn tree_lock_wait(&self, dir: &Path, holder: &str, limit: Duration) -> Result<FileLock> {
         use sha2::{Digest, Sha256};
         let norm = dir.display().to_string().replace('\\', "/");
         let norm = if cfg!(windows) { norm.to_lowercase() } else { norm };
         let h: String = Sha256::digest(norm.as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect();
         let locks = self.dir.join(".locks");
         std::fs::create_dir_all(&locks).with_context(|| format!("creating {}", locks.display()))?;
-        FileLock::acquire(&locks.join(format!("worktree-{h}.lock")), holder, Duration::from_secs(3600), &mut |_| {})
+        FileLock::acquire(&locks.join(format!("worktree-{h}.lock")), holder, limit, &mut |_| {})
     }
 
     /// The method saved for this store, else a probe between it and `target` (saved).

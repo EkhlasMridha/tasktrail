@@ -576,7 +576,15 @@ fn run_work(store: &tasktrail_core::store::Store, job: &Job, work: &Work, report
     match work {
         Work::Stop { .. } => Ok(Outcome::default()),
         Work::Folder { target, force } => {
-            let backup = store.global_settings().delete.backup_days > 0;
+            let global = store.global_settings();
+            let backup = global.delete.backup_days > 0;
+            // A dependency install running in the worktree finishes first (up to 30 s),
+            // and none starts while it goes (32.3.4).
+            let _lock = target.worktree.as_ref().filter(|w| w.exists()).and_then(|w| {
+                let reg = store.projects().into_iter().find(|p| tasktrail_core::paths::same_dir(Path::new(&p.repo_path), &target.repo))?;
+                let meta = store.load_meta(&reg.id).ok()?;
+                tasktrail_setup::deps::hold_for_delete(&meta.name, &meta.id, Path::new(&meta.repo_path), &meta.settings, &global.deps, store.data_dir(), w, PATIENCE)
+            });
             delete::remove_folder(&FolderJob { target, card: &job.card, title: &job.title, job: &job.id, force: *force, patience: PATIENCE, backup }, report)
         }
         Work::Branch { target, force, registry } => {
