@@ -79,7 +79,14 @@ pub enum ClientMsg {
     HookEvent { session: SessionId, event: String, payload: serde_json::Value },
     /// From `tasktrail agent …` in an agent's session: it is done, needs the user, or sends
     /// its card back (PLAN.md, 23.4). Answered with AgentAnswer.
-    AgentEvent { session: SessionId, action: AgentAction },
+    AgentEvent {
+        session: SessionId,
+        action: AgentAction,
+        /// When the `tasktrail agent` process started (PLAN-34 34.3.5): the agent ran it in
+        /// this order, whatever order its messages arrive in. `None` from an older CLI.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stamp: Option<u64>,
+    },
     Ping { id: u64 },
     Status,
     Shutdown,
@@ -445,6 +452,9 @@ pub enum DaemonMsg {
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
     /// What TaskTrail did with an agent's event, as the agent is told it.
     AgentAnswer { ok: bool, text: String },
+    /// `tasktrail agent`'s message was read: TaskTrail has it, and answers once the event
+    /// loop has handled it (PLAN-34 34.3.5 item 5).
+    Received,
     /// One agent session's output as text, or why it can't be read.
     SessionLog { project: ProjectId, card: CardId, n: u32, text: Result<String, String> },
     /// What cleaning up the card would do, and what stops it.

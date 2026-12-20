@@ -186,6 +186,14 @@ impl Daemon {
     /// workflow, not a resume.
     pub(crate) fn resume_after_restart(&mut self) {
         let resume = self.store.global_settings().agents.resume_after_restart;
+        // Every agent to resume, across projects, first (PLAN-34 34.3.6 item 3): then the
+        // ones that were running start, oldest first, and take their slots as if they had
+        // never stopped; then the ones that waited go back in the queue in their old order.
+        let order = crate::queue::read_queue_order();
+        let seq_of = |project: &str, card: &str, role: AgentRole| order.waiting.iter().find(|e| e.project == project && e.card == card && e.role == role).map(|e| e.seq);
+        let mut running: Vec<(u64, String, String, AgentRole, bool)> = Vec::new();
+        let mut queued: Vec<(u64, u64, String, String, AgentRole)> = Vec::new();
+        let mut reviews: Vec<(String, String)> = Vec::new();
         for entry in self.store.projects() {
             if self.projects.contains_key(&entry.id) {
                 continue;
@@ -198,26 +206,40 @@ impl Daemon {
                 }
             };
             // What was running, read before opening the project marks it interrupted.
-            let mut runs: Vec<(String, AgentRole, bool)> = Vec::new();
+            let mut runs = 0;
             if resume {
                 for c in state.cards.values() {
                     for a in c.agents.iter().filter(|a| was_running(&a.status)) {
-                        runs.push((c.id.clone(), a.role, was_working(&a.status)));
+                        runs += 1;
+                        if a.status == AgentStatus::Queued {
+                            // Not in the saved order (an older daemon's): after those that are,
+                            // by when the card's agent record was made.
+                            let seq = seq_of(&entry.id, &c.id, a.role).unwrap_or(u64::MAX);
+                            queued.push((seq, a.started_at, entry.id.clone(), c.id.clone(), a.role));
+                        } else {
+                            running.push((a.started_at, entry.id.clone(), c.id.clone(), a.role, was_working(&a.status)));
+                        }
                     }
                 }
             }
-            let reviews: Vec<String> = state.cards.values().filter(|c| c.waits.as_deref().is_some_and(crate::review::waits_for_commit)).map(|c| c.id.clone()).collect();
-            if runs.is_empty() && reviews.is_empty() {
+            let waiting: Vec<String> = state.cards.values().filter(|c| c.waits.as_deref().is_some_and(crate::review::waits_for_commit)).map(|c| c.id.clone()).collect();
+            if runs == 0 && waiting.is_empty() {
                 continue;
             }
             let id = self.adopt(state).state.meta.id.clone();
-            for (card, role, working) in runs {
-                self.restart_agent(&id, &card, role, working);
-            }
-            for card in reviews {
-                if self.agent_session(&card, AgentRole::Reviewer).is_none() {
-                    self.review_after_wait(&id, &card, Some("TaskTrail restarted while the Reviewer waited for Commit & log: the Reviewer starts"));
-                }
+            reviews.extend(waiting.into_iter().map(|c| (id.clone(), c)));
+        }
+        running.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
+        queued.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)));
+        for (_, project, card, role, working) in running {
+            self.restart_agent(&project, &card, role, working);
+        }
+        for (_, _, project, card, role) in queued {
+            self.restart_agent(&project, &card, role, false);
+        }
+        for (project, card) in reviews {
+            if self.agent_session(&card, AgentRole::Reviewer).is_none() {
+                self.review_after_wait(&project, &card, Some("TaskTrail restarted while the Reviewer waited for Commit & log: the Reviewer starts"));
             }
         }
     }

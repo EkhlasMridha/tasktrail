@@ -17,6 +17,8 @@ pub fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     // under `.git/worktrees/` this very moment: git then fails reading it. Up to three
     // more tries, after 100, 300 and 900 ms (PLAN-34 34.3.7 item 2).
     let mut waits = [100u64, 300, 900].into_iter();
+    // TaskTrail's own worktree steps take turns (PLAN-34 34.3.7): the retry is for others.
+    let _turn = crate::repo_lane::turn(dir);
     let out = loop {
         match git(dir, &["worktree", "list", "--porcelain"]) {
             Ok(out) => break out,

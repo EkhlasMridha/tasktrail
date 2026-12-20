@@ -25,12 +25,42 @@ const AUTO_ROWS: u16 = 30;
 
 impl Daemon {
     /// An agent's `tasktrail agent …`: checked now, answered with what will happen.
-    pub(crate) fn on_agent_event(&mut self, client: ClientId, session: &SessionId, action: AgentAction) {
+    pub(crate) fn on_agent_event(&mut self, client: ClientId, session: &SessionId, action: AgentAction, stamp: Option<u64>) {
+        let verdict = matches!(action, AgentAction::Done | AgentAction::Approve | AgentAction::SendBack { .. });
         let (ok, text) = match self.accept_agent_event(session, action) {
             Ok(text) => (true, text),
             Err(e) => (false, format!("{e:#}")),
         };
         self.send(client, &DaemonMsg::AgentAnswer { ok, text });
+        if ok && verdict {
+            self.late_verdict(session, stamp);
+        }
+    }
+
+    /// A verdict the agent gave before its turn ended but that arrived after (PLAN-34
+    /// 34.3.5, pick 7): it counts as if it had come first, the "needs you" goes and the card
+    /// moves on. If the user typed in the session meanwhile, it is only a note.
+    fn late_verdict(&mut self, session: &SessionId, stamp: Option<u64>) {
+        let Some(stamp) = stamp else { return };
+        let Some(nv) = self.no_verdict.get(session).cloned() else { return };
+        if nv.stop.is_none_or(|stop| stamp >= stop) {
+            return;
+        }
+        self.no_verdict.remove(session);
+        let Some(link) = self.agent_links.get(session).cloned() else { return };
+        let who = link.role.name();
+        let at = now();
+        if nv.user_acted {
+            self.set_pending(session, None);
+            timeline(&self.store, &link.project, &link.card, at, "agent", &format!("the {who}'s verdict came after its turn ended, and you had answered it meanwhile: nothing moves"));
+            self.notify(&link.project, &[DaemonMsg::Notice { text: format!("{}'s {who} gave its verdict late; you answered it meanwhile, so the card stays", link.card) }]);
+            return;
+        }
+        info!(card = link.card, role = who, "a verdict came after the turn's end: it counts");
+        tasktrail_core::metrics::line("late_verdict", 0, format_args!("card={} role={who}", link.card));
+        timeline(&self.store, &link.project, &link.card, at, "agent", &format!("the {who}'s verdict came just after its turn ended: it counts"));
+        self.set_waits(&link.project, &link.card, None);
+        self.carry_out_event(session);
     }
 
     /// The moves the user allows a board's agent, from the rules files.

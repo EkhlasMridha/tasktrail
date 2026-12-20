@@ -149,6 +149,17 @@ impl Store {
         }
     }
 
+    /// Writes a file behind the caller when the store writes behind (else at once).
+    pub fn write_file_behind(&self, path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+        match &self.writer {
+            Some(w) => {
+                w.put(path, bytes);
+                Ok(())
+            }
+            None => write_atomic(&path, &bytes),
+        }
+    }
+
     /// Waits until every card and board given so far is on disk.
     pub fn flush(&self) {
         if let Some(w) = &self.writer {

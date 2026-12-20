@@ -30,11 +30,21 @@ pub(crate) struct GuardWatch {
     pub(crate) checked: bool,
     /// Calls stopped since the agent's turn began.
     pub(crate) blocks: u32,
+    /// A tool ran before any rule check came: since when (looked at again after 2 s).
+    pub(crate) unchecked_since: Option<Instant>,
 }
+
+/// How long a `PostToolUse` waits for its `PreToolUse` before the agent counts as
+/// running unchecked.
+pub(crate) const LATE_CHECK: Duration = Duration::from_secs(2);
+
+/// Why an agent whose calls aren't being checked is stopped.
+pub(crate) const UNCHECKED: &str = "its tools ran without TaskTrail's rule check, so TaskTrail stopped it. \
+                            Start it again; if this happens again, the agent CLI isn't running TaskTrail's hooks.";
 
 impl GuardWatch {
     pub(crate) fn new(on: bool) -> GuardWatch {
-        GuardWatch { on, started: Instant::now(), hooks: false, checked: false, blocks: 0 }
+        GuardWatch { on, started: Instant::now(), hooks: false, checked: false, blocks: 0, unchecked_since: None }
     }
 
     /// Follows a hook event. `Err`: the agent's calls run without the rule check, so it
@@ -44,15 +54,16 @@ impl GuardWatch {
         match event {
             "PreToolUse" => {
                 self.checked = true;
+                self.unchecked_since = None;
                 if blocked {
                     self.blocks += 1;
                 }
             }
-            // A tool ran, but its check never did.
+            // A tool ran, but its check hasn't come: it may still be on its way (each hook is
+            // its own process, and they can arrive out of order). The daemon looks again in
+            // 2 s, and stops the agent only if it still hasn't (PLAN-34 34.3.5 item 3).
             "PostToolUse" if self.on && !self.checked => {
-                return Err("its tools ran without TaskTrail's rule check, so TaskTrail stopped it. \
-                            Start it again; if this happens again, the agent CLI isn't running TaskTrail's hooks."
-                    .into());
+                self.unchecked_since.get_or_insert_with(Instant::now);
             }
             "UserPromptSubmit" | "Stop" => self.blocks = 0,
             _ => {}
@@ -177,9 +188,14 @@ mod tests {
 
     #[test]
     fn a_tool_that_ran_unchecked_stops_the_agent() {
+        // A PostToolUse before its PreToolUse waits for it (PLAN-34 34.3.5): the daemon
+        // stops the agent only if none came within 2 s.
         let mut g = GuardWatch::new(true);
         assert!(g.on_hook("UserPromptSubmit", false).is_ok());
-        assert!(g.on_hook("PostToolUse", false).is_err());
+        assert!(g.on_hook("PostToolUse", false).is_ok());
+        assert!(g.unchecked_since.is_some() && !g.checked);
+        g.on_hook("PreToolUse", false).unwrap();
+        assert!(g.unchecked_since.is_none() && g.checked, "the late check came: nothing stops");
         let mut g = GuardWatch::new(true);
         g.on_hook("PreToolUse", false).unwrap();
         assert!(g.on_hook("PostToolUse", false).is_ok());

@@ -157,7 +157,7 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
 
         // The plan is written and the Planner says it is done.
         std::fs::write(card_dir.join("plan.md"), "1. Add the export\n2. Test it\n").unwrap();
-        c.link.send(ClientMsg::AgentEvent { session: info.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        c.link.send(ClientMsg::AgentEvent { session: info.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
         let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
         assert!(ok && text.contains("approv"), "the Planner is told the plan waits for approval: {text}");
         hook(&info.id, r#"{"hook_event_name":"Stop"}"#);
@@ -216,7 +216,7 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
 
         // Done: the card stays, and the Worker comes back, told to read the new plan.
         std::fs::write(card_dir.join("plan.md"), "1. Add the export\n2. Test it\n3. Also CSV\n").unwrap();
-        c.link.send(ClientMsg::AgentEvent { session: planner.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        c.link.send(ClientMsg::AgentEvent { session: planner.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
         let DaemonMsg::AgentAnswer { ok, .. } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
         assert!(ok);
         hook(&planner.id, r#"{"hook_event_name":"Stop"}"#);

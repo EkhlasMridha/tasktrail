@@ -618,7 +618,7 @@ impl App {
         // everything else may (PLAN-34 34.3.1 step 2).
         if !matches!(
             msg,
-            DaemonMsg::TermGrid { .. } | DaemonMsg::TermRows { .. } | DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::JobProgress { .. } | DaemonMsg::SessionLog { .. } | DaemonMsg::ProjectFound { .. } | DaemonMsg::CardChanged { .. }
+            DaemonMsg::TermGrid { .. } | DaemonMsg::TermRows { .. } | DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::Received | DaemonMsg::JobProgress { .. } | DaemonMsg::SessionLog { .. } | DaemonMsg::ProjectFound { .. } | DaemonMsg::CardChanged { .. }
         ) {
             self.view_changed();
         }
@@ -887,7 +887,7 @@ impl App {
                     self.settings_came();
                 }
             }
-            DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::ProjectFound { .. } => return (effects, false),
+            DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::Received | DaemonMsg::ProjectFound { .. } => return (effects, false),
         }
         (effects, true)
     }

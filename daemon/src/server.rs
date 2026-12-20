@@ -41,25 +41,37 @@ pub async fn listen() -> Result<Option<Listener>> {
     }
 }
 
-pub async fn accept_loop(listener: Listener, events: mpsc::Sender<Event>) {
+/// The event loop's two ways in (PLAN-34 34.3.5 item 4): `control` carries what an agent
+/// waits on (connections, hooks, `tasktrail agent`) and is always read first; `events`
+/// carries the rest, terminal output included.
+#[derive(Clone)]
+pub struct Lanes {
+    pub events: mpsc::Sender<Event>,
+    pub control: mpsc::Sender<Event>,
+}
+
+pub async fn accept_loop(listener: Listener, lanes: Lanes) {
     let mut next: ClientId = 1;
     loop {
         match listener.accept().await {
             Ok(conn) => {
                 let id = next;
                 next += 1;
-                tokio::spawn(serve(conn, id, events.clone()));
+                tokio::spawn(serve(conn, id, lanes.clone()));
             }
             Err(e) => warn!("accepting a connection failed: {e}"),
         }
     }
 }
 
-async fn serve(conn: Stream, client: ClientId, events: mpsc::Sender<Event>) {
+async fn serve(conn: Stream, client: ClientId, lanes: Lanes) {
     // `&Stream` reads and writes, so one shared stream serves both directions.
     let conn = Arc::new(conn);
     let (outbox, mut rx) = mpsc::channel::<Arc<[u8]>>(OUTBOX);
-    if events.send(Event::Connected { client, outbox }).await.is_err() {
+    let received = outbox.clone();
+    // A connection comes in on the control lane, so its first message never waits behind
+    // a thousand screen updates to be known.
+    if lanes.control.send(Event::Connected { client, outbox }).await.is_err() {
         return;
     }
 
@@ -95,7 +107,13 @@ async fn serve(conn: Stream, client: ClientId, events: mpsc::Sender<Event>) {
             }
             Ok(_) => match proto::decode::<ClientMsg>(&line) {
                 Ok(msg) => {
-                    if events.send(Event::Message { client, msg }).await.is_err() {
+                    let control = matches!(msg, ClientMsg::Hello { .. } | ClientMsg::HookEvent { .. } | ClientMsg::AgentEvent { .. });
+                    // "Got it" at once: the answer follows once the loop has handled it.
+                    if matches!(msg, ClientMsg::AgentEvent { .. }) {
+                        let _ = received.send(proto::encode(&tasktrail_proto::DaemonMsg::Received).into()).await;
+                    }
+                    let lane = if control { &lanes.control } else { &lanes.events };
+                    if lane.send(Event::Message { client, msg }).await.is_err() {
                         break;
                     }
                 }
@@ -103,6 +121,7 @@ async fn serve(conn: Stream, client: ClientId, events: mpsc::Sender<Event>) {
             },
         }
     }
-    let _ = events.send(Event::Disconnected { client }).await;
+    // After its messages: the control lane is read first, so they are handled before this.
+    let _ = lanes.events.send(Event::Disconnected { client }).await;
     writer.abort();
 }

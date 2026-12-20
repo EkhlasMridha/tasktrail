@@ -40,6 +40,8 @@ pub enum Event {
     Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
     ProjectFound { client: ClientId, path: String, found: crate::projects::Found, light: bool },
+    /// 2 s after a tool ran before its rule check came: still no check, the agent stops.
+    GuardRecheck { session: SessionId },
     /// A Reviewer's next round's facts were read on the git lane.
     ReviewFacts { project: String, card: String, facts: Box<crate::review::ReviewFacts> },
     /// An agent's git facts were read on the git lane: it starts now.
@@ -98,6 +100,7 @@ impl Event {
             Event::ProjectFound { .. } => "ProjectFound",
             Event::Prepared { .. } => "Prepared",
             Event::ReviewFacts { .. } => "ReviewFacts",
+            Event::GuardRecheck { .. } => "GuardRecheck",
             Event::Work(_) => "Work",
             Event::Merge(_) => "Merge",
             Event::Tracker(_) => "Tracker",
@@ -208,6 +211,9 @@ impl Session {
     }
 }
 
+/// Ended sessions per project in the list sent to windows.
+const ENDED_SESSIONS_LISTED: usize = 20;
+
 pub struct Daemon {
     config: Config,
     pub(crate) events: mpsc::Sender<Event>,
@@ -245,6 +251,10 @@ pub struct Daemon {
     pub(crate) git_facts: crate::merges::GitFacts,
     /// Agents whose prompt's git facts are being read, their slots held (PLAN-34 34.3.3).
     pub(crate) preparing: HashMap<(String, String, tasktrail_core::model::AgentRole), crate::agents::Preparing>,
+    /// Each agent's last `Stop` hook stamp, and its turns that ended with no verdict
+    /// (PLAN-34 34.3.5).
+    pub(crate) stop_stamps: HashMap<SessionId, u64>,
+    pub(crate) no_verdict: HashMap<SessionId, crate::agents::NoVerdict>,
     /// Facts read for an agent, taken by its start.
     pub(crate) prepared: HashMap<(String, String, tasktrail_core::model::AgentRole), crate::agents::Prepared>,
     /// When each project's shared dependencies were last cleaned (PLAN-31).
@@ -333,6 +343,8 @@ impl Daemon {
             git_lane: crate::lane::GitLane::new(),
             git_facts: Default::default(),
             preparing: HashMap::new(),
+            stop_stamps: HashMap::new(),
+            no_verdict: HashMap::new(),
             prepared: HashMap::new(),
             deps_gc_at: HashMap::new(),
             deps_gc_all_at: None,
@@ -367,7 +379,7 @@ impl Daemon {
     }
 
     /// Runs until the daemon should exit.
-    pub async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
+    pub async fn run(mut self, mut rx: mpsc::Receiver<Event>, mut control: mpsc::Receiver<Event>) {
         self.schedule_idle_check();
         // VivaOS calls go to the vivaos bridge directly when they can (PLAN-30.md, 30.1b).
         tasktrail_vivaos::mcp::set_finder(crate::slim::vivaos_entry);
@@ -400,7 +412,16 @@ impl Daemon {
                 }
             });
         }
-        while let Some(event) = rx.recv().await {
+        loop {
+            // The control lane first: hooks and agents' commands never wait behind output.
+            let event = tokio::select! {
+                biased;
+                Some(e) = control.recv() => e,
+                e = rx.recv() => match e {
+                    Some(e) => e,
+                    None => break,
+                },
+            };
             // The load test's timing lines (PLAN-33): how long each event held the loop,
             // and how many waited behind it.
             let timed = tasktrail_core::metrics::start().map(|t| {
@@ -416,7 +437,7 @@ impl Daemon {
             let flow = self.handle(event);
             tasktrail_core::metrics::mark_loop(false);
             if let Some((t, what)) = timed {
-                tasktrail_core::metrics::took("event", t, format_args!("kind={what} waiting={}", rx.len()));
+                tasktrail_core::metrics::took("event", t, format_args!("kind={what} waiting={} control={}", rx.len(), control.len()));
             }
             if flow.is_break() {
                 break;
@@ -521,6 +542,12 @@ impl Daemon {
             Event::ProjectFound { client, path, found, light } => self.on_project_found(client, path, found, light),
             Event::Prepared { project, card, role, prepared } => self.on_prepared(project, card, role, *prepared),
             Event::ReviewFacts { project, card, facts } => self.on_review_facts(&project, &card, *facts),
+            Event::GuardRecheck { session } => {
+                let unchecked = self.sessions.get(&session).is_some_and(|s| s.pty.is_some() && s.guard.on && !s.guard.checked && s.guard.unchecked_since.is_some());
+                if unchecked {
+                    self.stop_unchecked(&session, crate::guard::UNCHECKED);
+                }
+            }
             Event::Work(event) => self.on_work_event(event),
             Event::Merge(event) => self.on_merge_event(event),
             Event::Tracker(event) => self.on_tracker_event(event),
@@ -636,7 +663,7 @@ impl Daemon {
             ClientMsg::HookEvent { session, event, payload } => {
                 self.on_hook(&session, &event, &payload)
             }
-            ClientMsg::AgentEvent { session, action } => self.on_agent_event(client, &session, action),
+            ClientMsg::AgentEvent { session, action, stamp } => self.on_agent_event(client, &session, action, stamp),
             ClientMsg::Ping { id } => self.send(client, &DaemonMsg::Pong { id }),
             ClientMsg::Status => {
                 let status = self.status();
@@ -829,8 +856,24 @@ impl Daemon {
         self.send_to(&subscribers, &msg);
     }
 
+    /// Running sessions and the 20 most recent ended ones per project (PLAN-34 34.3.8
+    /// item 1); older ended ones stay in each card's session history.
     fn session_list(&self) -> Vec<SessionInfo> {
-        self.order.iter().filter_map(|id| self.sessions.get(id)).map(|s| s.info.clone()).collect()
+        let all: Vec<&SessionInfo> = self.order.iter().filter_map(|id| self.sessions.get(id)).map(|s| &s.info).collect();
+        let mut ended: HashMap<Option<&tasktrail_proto::ProjectId>, usize> = HashMap::new();
+        let mut keep = vec![false; all.len()];
+        for (i, info) in all.iter().enumerate().rev() {
+            if info.status.is_running() {
+                keep[i] = true;
+            } else {
+                let n = ended.entry(info.project.as_ref()).or_default();
+                if *n < ENDED_SESSIONS_LISTED {
+                    *n += 1;
+                    keep[i] = true;
+                }
+            }
+        }
+        all.into_iter().zip(keep).filter(|(_, k)| *k).map(|(info, _)| info.clone()).collect()
     }
 
     fn kill_all(&mut self) {
@@ -853,9 +896,19 @@ impl Daemon {
         let old = s.info.status.clone();
         s.last_sign = Instant::now();
         let blocked = payload["tasktrail_blocked"].as_str().map(str::to_string);
+        let waited = s.guard.unchecked_since.is_some();
         if let Err(why) = s.guard.on_hook(event, blocked.is_some()) {
             self.stop_unchecked(session, &why);
             return;
+        }
+        // A tool ran before its check came: look again in 2 s (PLAN-34 34.3.5 item 3).
+        if !waited && s.guard.unchecked_since.is_some() {
+            let events = self.events.clone();
+            let id = session.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(crate::guard::LATE_CHECK).await;
+                let _ = events.send(Event::GuardRecheck { session: id }).await;
+            });
         }
         match event {
             "Notification" => {
@@ -928,6 +981,9 @@ impl Daemon {
         self.on_agent_status(session);
         match event {
             "Stop" => {
+                if let Some(stamp) = payload["tasktrail_stamp"].as_u64() {
+                    self.stop_stamps.insert(session.clone(), stamp);
+                }
                 self.write_context(session);
                 // At the usage limit, the turn isn't finished: no checks, no Commit & log.
                 if !was_limited {

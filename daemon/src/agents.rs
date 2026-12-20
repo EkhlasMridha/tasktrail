@@ -78,6 +78,14 @@ fn clone_locks(checkout: &str, ws: &tasktrail_core::model::Workspace) -> Vec<Str
     crate::review::lock_files(&names)
 }
 
+/// An agent's turn that ended with no verdict: when (its `Stop` hook's stamp), and whether
+/// the user answered it since.
+#[derive(Debug, Clone)]
+pub(crate) struct NoVerdict {
+    pub(crate) stop: Option<u64>,
+    pub(crate) user_acted: bool,
+}
+
 /// An agent whose start waits for its git facts: its slot is held meanwhile.
 #[derive(Debug, Clone)]
 pub(crate) struct Preparing {
@@ -1006,10 +1014,15 @@ impl Daemon {
         let Some(link) = self.agent_links.get(session).cloned() else { return };
         // What the agent asked for with `tasktrail agent …` comes first (PLAN.md, 23.4).
         if turn == Turn::Finished && self.carry_out_event(session) {
+            self.no_verdict.remove(session);
             return;
         }
-        // The user answered it: what it waited for is settled, and so is an old request.
+        // The user answered it: what it waited for is settled, and so is an old request. A
+        // verdict from before that arrives now is only a note (PLAN-34 pick 7).
         if turn == Turn::Started {
+            if let Some(nv) = self.no_verdict.get_mut(session) {
+                nv.user_acted = true;
+            }
             if let Some(l) = self.agent_links.get_mut(session) {
                 l.pending = None;
             }
@@ -1035,6 +1048,10 @@ impl Daemon {
             };
             self.set_waits(&link.project, &link.card, Some(why));
             self.toast(crate::watch::Toast::NeedsYou, session, &toast);
+            // Its verdict may still be on its way (PLAN-34 34.3.5): one stamped before this
+            // turn's end counts when it comes.
+            let stop = self.stop_stamps.get(session).copied();
+            self.no_verdict.insert(session.clone(), NoVerdict { stop, user_acted: false });
         }
     }
 

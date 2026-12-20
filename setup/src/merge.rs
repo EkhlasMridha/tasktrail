@@ -181,6 +181,7 @@ pub fn clean_up_task(dir: &Path, task_worktree: &Path) -> Option<String> {
         return Some(format!("{} kept: it has uncommitted changes", task_worktree.display()));
     }
     let p = task_worktree.display().to_string();
+    let _turn = crate::repo_lane::turn(dir);
     match crate::deps::unlink(task_worktree).and_then(|()| git(dir, &["worktree", "remove", &p])) {
         Ok(_) => {
             let _ = git(dir, &["worktree", "prune"]);
@@ -266,6 +267,7 @@ pub fn remove_worktree(dir: &Path, worktree: &Path) {
         tracing::warn!("kept {}: {e:#}", worktree.display());
         return;
     }
+    let _turn = crate::repo_lane::turn(dir);
     let _ = git(dir, &["worktree", "remove", "--force", &worktree.display().to_string()]);
     let _ = tasktrail_core::share::remove_tree(worktree);
     let _ = git(dir, &["worktree", "prune"]);

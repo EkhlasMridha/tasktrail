@@ -884,6 +884,21 @@ impl Daemon {
     }
 }
 
+/// Repos whose hooks this daemon run installed (and whether vivasync tagged commits then).
+fn hooks_set() -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>> = std::sync::OnceLock::new();
+    SET.get_or_init(Default::default)
+}
+
+/// Due unless this run already installed them with the same vivasync setting.
+fn hooks_due(primary: &std::path::Path, vivasync: bool) -> bool {
+    hooks_set().lock().unwrap_or_else(|e| e.into_inner()).get(primary) != Some(&vivasync)
+}
+
+fn hooks_done(primary: &std::path::Path, vivasync: bool) {
+    hooks_set().lock().unwrap_or_else(|e| e.into_inner()).insert(primary.to_path_buf(), vivasync);
+}
+
 /// Makes a card's workspace (off the event loop): the worktree, then commit tagging, the
 /// agents' push stop and vivasync's card for it.
 pub(crate) fn make_workspace(
@@ -895,17 +910,32 @@ pub(crate) fn make_workspace(
     progress: &mut dyn FnMut(&str),
 ) -> Result<(Workspace, Vec<String>)> {
     let (ws, mut notes) = tasktrail_setup::start(ctx, choice, destinations, progress)?;
-    // Without vivasync, TaskTrail tags commits itself (PLAN.md, Step 11).
-    if !ctx.global.integrations.vivasync {
-        match commit_hook::install(&ctx.primary, tasktrail_exe) {
-            Ok(note) => notes.extend(note),
-            Err(e) => notes.push(format!("commit tagging not set up: {e:#}")),
+    // The repo's hooks, once per repo per daemon run, not once per worktree (PLAN-34
+    // 34.3.7 item 3): a burst of approvals doesn't write the same files a hundred times.
+    if hooks_due(&ctx.primary, ctx.global.integrations.vivasync) {
+        let _turn = tasktrail_setup::repo_lane::turn(&ctx.primary);
+        let mut ok = true;
+        // Without vivasync, TaskTrail tags commits itself (PLAN.md, Step 11).
+        if !ctx.global.integrations.vivasync {
+            match commit_hook::install(&ctx.primary, tasktrail_exe) {
+                Ok(note) => notes.extend(note),
+                Err(e) => {
+                    ok = false;
+                    notes.push(format!("commit tagging not set up: {e:#}"))
+                }
+            }
         }
-    }
-    // Agents under rules never push (PLAN.md, 23.3).
-    match commit_hook::install_pre_push(&ctx.primary) {
-        Ok(note) => notes.extend(note),
-        Err(e) => notes.push(format!("the agents' push stop not set up: {e:#}")),
+        // Agents under rules never push (PLAN.md, 23.3).
+        match commit_hook::install_pre_push(&ctx.primary) {
+            Ok(note) => notes.extend(note),
+            Err(e) => {
+                ok = false;
+                notes.push(format!("the agents' push stop not set up: {e:#}"))
+            }
+        }
+        if ok {
+            hooks_done(&ctx.primary, ctx.global.integrations.vivasync);
+        }
     }
     // vivasync tags commits from the branch name, else from the worktree's card.
     if let Some((viva, code)) = worktree_card {

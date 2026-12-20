@@ -19,9 +19,15 @@ pub fn hook() -> Result<()> {
     let Ok(session) = std::env::var("TASKTRAIL_SESSION") else {
         return Ok(()); // Not one of TaskTrail's sessions.
     };
+    // When this hook started: its place among the agent's other hooks and commands, however
+    // they arrive (PLAN-34 34.3.5).
+    let stamp = tasktrail_core::model::stamp();
     let mut raw = String::new();
     let _ = std::io::stdin().take(4 * 1024 * 1024).read_to_string(&mut raw);
     let mut payload: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
+    if payload.is_object() {
+        payload["tasktrail_stamp"] = serde_json::Value::from(stamp);
+    }
     let event = payload["hook_event_name"].as_str().unwrap_or("Unknown").to_string();
 
     if event == "PreToolUse" && std::env::var_os("TASKTRAIL_GUARD").is_some() {
@@ -376,13 +382,21 @@ pub fn agent(action: tasktrail_proto::AgentAction) -> Result<()> {
         .ok()
         .filter(|s| !s.is_empty())
         .context("only an agent TaskTrail started can run this (TASKTRAIL_SESSION isn't set)")?;
+    // When this command started: a verdict that arrives after the turn's end still counts
+    // when the agent ran it before (PLAN-34 34.3.5).
+    let stamp = Some(tasktrail_core::model::stamp());
     let rt = crate::runtime()?;
-    let (ok, text) = rt.block_on(async {
-        tokio::time::timeout(Duration::from_secs(10), async {
+    let received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let got = received.clone();
+    let answer = rt.block_on(async {
+        // TaskTrail says at once that it has the message, and answers when it has handled
+        // it: under load that can take a while, so the wait is long (34.3.5 item 5).
+        tokio::time::timeout(Duration::from_secs(60), async {
             let mut c = conn::connect(ClientKind::Tool, "agent", false).await?;
-            c.link.send(ClientMsg::AgentEvent { session, action });
+            c.link.send(ClientMsg::AgentEvent { session, action, stamp });
             while let Some(msg) = c.inbox.recv().await {
                 match msg {
+                    DaemonMsg::Received => got.store(true, std::sync::atomic::Ordering::Relaxed),
                     DaemonMsg::AgentAnswer { ok, text } => return Ok((ok, text)),
                     DaemonMsg::Error { message } => return Ok((false, message)),
                     _ => {}
@@ -391,8 +405,15 @@ pub fn agent(action: tasktrail_proto::AgentAction) -> Result<()> {
             anyhow::bail!("the daemon closed the connection")
         })
         .await
-        .context("TaskTrail did not answer; tell the user")?
-    })?;
+    });
+    let (ok, text) = match answer {
+        Ok(answer) => answer?,
+        Err(_) if received.load(std::sync::atomic::Ordering::Relaxed) => {
+            println!("TaskTrail has your request and will act on it; it is busy right now. End your turn as you planned.");
+            return Ok(());
+        }
+        Err(_) => anyhow::bail!("TaskTrail did not answer; tell the user"),
+    };
     println!("{text}");
     if !ok {
         std::process::exit(1);
