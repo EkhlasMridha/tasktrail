@@ -28,7 +28,9 @@ fn summary(opts: &Opts, scenario: &str, title: &str, cards: usize, world: &crate
 pub fn s0(opts: &Opts) -> Result<Vec<PathBuf>> {
     let mut runs = Vec::new();
     let mut dir = PathBuf::new();
-    for _ in 0..opts.repeat.max(1) {
+    let n = opts.repeat.max(1);
+    for i in 1..=n {
+        crate::say!("S0 run {i} of {n}: baseline, 10 cards");
         let (world, _) = opts.seeded("s0", 10, 3, 10)?;
         dir = report::run_dir(&opts.results, "s0", 10, &super::commit());
         let mut s = summary(opts, "s0", "Baseline: 10 cards, nothing running", 10, &world);
@@ -36,6 +38,7 @@ pub fn s0(opts: &Opts) -> Result<Vec<PathBuf>> {
         // `tasktrail bench` waits for a `>` prompt (cmd's on Windows); sh's, as root, is `#`.
         let mut rig = Rig::new(&world, &dir, vec![("PS1".to_string(), "> ".to_string())])?;
         rig.start_daemon()?;
+        crate::say!("Running `tasktrail bench`");
         let bench = world.command("tasktrail").arg("bench").current_dir(world.repo()).output();
         let bench = bench.map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_default();
         std::fs::write(dir.join("bench.txt"), &bench)?;
@@ -49,7 +52,7 @@ pub fn s0(opts: &Opts) -> Result<Vec<PathBuf>> {
         let board = rig.wait_board(Duration::from_secs(30))?;
         s.checks.push(Check::under("s0.board_warm_ms", "Start → board, daemon running (10 cards)", Some(board * 1000.0), "ms", 100.0));
         let from = rig.at();
-        std::thread::sleep(Duration::from_secs(opts.idle_secs.min(120)));
+        crate::progress::wait(Duration::from_secs(opts.idle_secs.min(120)), "Board open and idle");
         let to = rig.at();
         rig.finish()?;
         let samples = rig.sampler.data.lock().unwrap();
@@ -94,7 +97,10 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     s.checks.push(Check::under("s1.board_cold_ms", "Start → board, daemon not running", Some(cold), "ms", if small { 300.0 } else { 2000.0 }).note(if small || cards == 10_000 { "" } else { "10,000-card mark" }));
     s.checks.push(Check::under("s1.board_warm_ms", "Start → board, daemon running", Some(warm), "ms", if small { 100.0 } else { 500.0 }).note(if small || cards == 10_000 { "" } else { "10,000-card mark" }));
 
+    crate::say!("Cold start {:.0} ms, warm start {:.0} ms", cold, warm);
+
     // The scripted session.
+    crate::say!("Typing on the board: {} j/k presses, h/l, a filter, opening cards, reordering", opts.keys);
     let k0 = rig.at();
     let pause = |n: usize| std::thread::sleep(Duration::from_millis(150 + (n as u64 * 37) % 250));
     for i in 0..opts.keys {
@@ -141,6 +147,7 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     }
     let k1 = rig.at();
     let all = rig.key_ms(k0, k1, |_| true);
+    crate::say!("Typed {} keys: p95 {} ms", all.len(), pct(&all, 0.95).map(report::fmt).unwrap_or_else(|| "-".into()));
     let moves = rig.key_ms(k0, k1, |k| k.starts_with("move") || k.starts_with("board"));
     let letters = rig.key_ms(f0, f1, |k| k == "filter letter");
     s.checks.push(Check::under("s1.key_p95_ms", "Key → frame on the board, p95 (all keys)", pct(&all, 0.95), "ms", 16.0));
@@ -167,6 +174,7 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     s.checks.push(Check::at_most("s1.tiles_over_screen", "Frames that built more tiles than fit (plus 2 per column)", (!tiles.is_empty()).then_some(over as f64), "", 0.0).note(format!("{} frames, at most {most:.0} tiles built in one", tiles.len())));
 
     // `tasktrail -f` for 20 ids, and cards added through the CLI.
+    crate::say!("`tasktrail -f` for 20 cards, then {} cards added through the CLI", opts.adds);
     let mut finds = Vec::new();
     for i in 0..20 {
         let id = format!("TT-{}", 1 + (i * 7919) % cards.max(1));
@@ -184,6 +192,7 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     s.checks.push(Check::under("s1.add_p95_ms", &format!("One card added through the CLI ({} adds), p95", opts.adds), pct(&adds, 0.95), "ms", 200.0));
     // Each CLI call opens the project, and the daemon re-checks the cards' branches with
     // git: wait until it has no git left running, so the idle numbers are idle.
+    crate::say!("Waiting for the daemon's git checks to finish");
     let settle = Instant::now();
     let mut quiet_since: Option<Instant> = None;
     let mut most_children = 0usize;
@@ -204,7 +213,7 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
 
     // Idle with the board open.
     let i0 = rig.at();
-    std::thread::sleep(Duration::from_secs(opts.idle_secs));
+    crate::progress::wait(Duration::from_secs(opts.idle_secs), "Board open and idle");
     let i1 = rig.at();
 
     // The same while one card's Worker streams output (the board open, not its window).
@@ -212,11 +221,15 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     let card = seeded.plan_ready.first().cloned();
     let mut streamed = false;
     if let Some(card) = &card {
+        crate::say!("Approving {card} so its Worker streams output");
         watch.approve(card);
         streamed = watch.until(Duration::from_secs(120), "the Worker to run", |l| l.slots_running() >= 1).is_ok();
     }
+    if !streamed {
+        crate::say!("The Worker didn't start within 2 minutes; going on without it");
+    }
     let w0 = rig.at();
-    std::thread::sleep(Duration::from_secs(opts.idle_secs));
+    crate::progress::wait(Duration::from_secs(opts.idle_secs), "Board open while one Worker streams");
     let w1 = rig.at();
     drop(watch);
     rig.finish()?;
@@ -281,7 +294,9 @@ pub fn s1(opts: &Opts) -> Result<Vec<PathBuf>> {
     for &n in &sizes {
         let mut runs = Vec::new();
         let mut dir = PathBuf::new();
-        for _ in 0..opts.repeat.max(1) {
+        let runs_n = opts.repeat.max(1);
+        for i in 1..=runs_n {
+            crate::say!("S1 at {n} cards, run {i} of {runs_n}");
             let (s, d) = s1_once(opts, n)?;
             if !dir.as_os_str().is_empty() {
                 let _ = std::fs::remove_dir_all(&dir);

@@ -218,7 +218,26 @@ pub fn write(dir: &Path, s: &Summary) -> Result<()> {
     std::fs::write(dir.join("summary.json"), serde_json::to_string_pretty(s)?)?;
     std::fs::write(dir.join("machine.json"), serde_json::to_string_pretty(&s.machine)?)?;
     std::fs::write(dir.join("report.md"), markdown(s))?;
+    say_result(dir, s);
     Ok(())
+}
+
+/// The run's result on the terminal: the counts, each FAIL, and where the report is.
+fn say_result(dir: &Path, s: &Summary) {
+    let (pass, fail) = (s.checks.iter().filter(|c| c.verdict == Verdict::Pass).count(), s.checks.iter().filter(|c| c.verdict == Verdict::Fail).count());
+    // The growth curve is drawn from earlier runs: it took no time of its own.
+    let took = if s.scenario.ends_with("growth") { String::new() } else { format!(" in {}", crate::progress::clock(std::time::Duration::from_secs_f64(s.secs.max(0.0)))) };
+    crate::say!(
+        "{} finished{took}{}: {pass} pass, {fail} fail, {} recorded",
+        s.scenario.to_uppercase(),
+        if s.timed_out { " (timed out)" } else { "" },
+        s.checks.len() - pass - fail
+    );
+    for c in s.checks.iter().filter(|c| c.verdict == Verdict::Fail) {
+        let value = c.value.map(|v| format!("{} {}", fmt(v), c.unit)).unwrap_or_else(|| "no number".into());
+        crate::say!("  FAIL {}: {} (mark: {})", c.what, value.trim_end(), c.mark);
+    }
+    crate::say!("Report: {}", dir.join("report.md").display());
 }
 
 pub fn read(dir: &Path) -> Result<Summary> {

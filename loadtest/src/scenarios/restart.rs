@@ -103,6 +103,7 @@ pub fn s5(opts: &Opts) -> Result<Vec<PathBuf>> {
     rig.wait_board(Duration::from_secs(120))?;
     let watch = Watch::connect(&world.repo(), Duration::from_secs(60))?;
     let cards: Vec<String> = seeded.plan_ready.iter().take(tasks).cloned().collect();
+    crate::say!("Approving {} ({} at a time), then restarting the daemon twice", crate::progress::n(cards.len(), "task"), crate::progress::n(opts.limit as usize, "agent"));
     for c in &cards {
         watch.approve(c);
     }
@@ -118,11 +119,13 @@ pub fn s5(opts: &Opts) -> Result<Vec<PathBuf>> {
     for how in ["clean", "killed"] {
         let before = state(&watch.as_ref().unwrap().snapshot(), &cards);
         s.notes.push(format!("{how}: before the stop, {} running and {} waiting.", before.running.len(), before.queue.len()));
+        crate::say!("Restart ({how}): {} running and {} waiting before it", before.running.len(), before.queue.len());
         drop(watch.take());
         rig.quit_tui();
         match how {
             "clean" => rig.stop_daemon(),
             _ => {
+                crate::say!("Killing the daemon outright");
                 if let Some(pid) = world.daemon_pid().filter(|&p| p > 1) {
                     // Only the daemon, as End task does; its agents go with their terminals.
                     if cfg!(windows) {
@@ -146,6 +149,7 @@ pub fn s5(opts: &Opts) -> Result<Vec<PathBuf>> {
         rig.start_tui()?;
         let board = rig.wait_board(Duration::from_secs(60))?;
         let w = after_restart(&mut s, &mut rig, how, &before, &cards, limit, restarted, board)?;
+        crate::say!("Back after the {how} restart: {} running, {} waiting", state(&w.snapshot(), &cards).running.len(), state(&w.snapshot(), &cards).queue.len());
         // The killed restart comes once the queue has moved on a little.
         std::thread::sleep(Duration::from_secs(20));
         watch = Some(w);

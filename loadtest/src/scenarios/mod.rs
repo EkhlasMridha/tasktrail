@@ -75,13 +75,18 @@ impl Opts {
     pub fn seeded(&self, label: &str, cards: usize, queue: usize, max_workers: u32) -> Result<(World, seed::SeedReport)> {
         let world = self.world(label, cards);
         let plan_ready = queue.max(150.min(cards * 15 / 1000)).min(cards);
+        crate::say!("Making the mock board: {cards} cards, {plan_ready} ready to approve, in {}", world.root.display());
         let report = seed::seed(&world, &SeedOpts { cards, seed: self.seed, plan_ready, deps: self.deps, max_workers, ..Default::default() })?;
+        crate::say!("Seeded {} cards in {:.1} s", report.cards, report.secs);
         Ok((world, report))
     }
 
     pub fn done_with(&self, world: &World) {
-        if !self.keep {
-            remove_world(world);
+        if self.keep {
+            crate::say!("Kept the world (--keep): {}", world.root.display());
+        } else {
+            let freed = remove_world(world);
+            crate::say!("Removed the world ({:.0} MB)", freed as f64 / 1_048_576.0);
         }
     }
 }

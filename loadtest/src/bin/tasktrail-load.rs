@@ -10,7 +10,7 @@ use clap::{Parser, Subcommand};
 use tasktrail_loadtest::scenarios::{self, Opts};
 use tasktrail_loadtest::seed::{self, SeedOpts};
 use tasktrail_loadtest::world::{Bins, World};
-use tasktrail_loadtest::{report, scenarios::remove_world};
+use tasktrail_loadtest::{report, say, scenarios::remove_world};
 
 #[derive(Parser)]
 #[command(name = "tasktrail-load", version, about = "TaskTrail's load test kit (PLAN-33)")]
@@ -144,6 +144,7 @@ fn repo_dir() -> PathBuf {
 }
 
 fn main() -> Result<()> {
+    tasktrail_loadtest::progress::begin();
     let cli = Cli::parse();
     let bins = cli.bin_dir.clone().map(|dir| Bins { dir }).unwrap_or_else(Bins::next_to_me);
     match cli.cmd {
@@ -217,7 +218,17 @@ fn main() -> Result<()> {
                 play: !no_play,
                 bins,
             };
-            for dir in scenarios::run(&opts)? {
+            say!(
+                "Load test {}: {} run(s), results in {}, worlds in {}",
+                sc.to_uppercase(),
+                opts.repeat.max(1),
+                opts.results.display(),
+                opts.worlds.display()
+            );
+            say!("Progress shows here; the TUI it drives runs in a hidden terminal of its own, so it isn't shown.");
+            let dirs = scenarios::run(&opts)?;
+            say!("All done. Report(s):");
+            for dir in dirs {
                 println!("{}", dir.join("report.md").display());
             }
             Ok(())

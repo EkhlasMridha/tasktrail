@@ -44,6 +44,7 @@ pub fn s6(opts: &Opts) -> Result<Vec<PathBuf>> {
     let mut approved = 0usize;
     'limits: for limit in [20u32, 50] {
         // The limit is a setting: written while the daemon is stopped.
+        crate::say!("Stress at {limit} agents at once");
         rig.quit_tui();
         rig.stop_daemon();
         let store = tasktrail_core::store::Store::new(world.data());
@@ -66,7 +67,10 @@ pub fn s6(opts: &Opts) -> Result<Vec<PathBuf>> {
         }
         approved += batch;
         let phase_end = (Instant::now() + Duration::from_secs(opts.time_limit / 2)).min(deadline);
+        crate::say!("Approved {batch} tasks; typing on the board until it stops being smooth");
         let mut n = 0u64;
+        let mut tick = crate::progress::Every::new(Duration::from_secs(30));
+        tick.due();
         while Instant::now() < phase_end {
             n += 1;
             let k = if n % 9 == 0 { "k" } else { "j" };
@@ -90,11 +94,15 @@ pub fn s6(opts: &Opts) -> Result<Vec<PathBuf>> {
                 break 'limits;
             }
             smooth_up_to = smooth_up_to.max(running);
+            if tick.due() {
+                crate::say!("{} running, key p95 {p95:.1} ms, {free:.1} GB free; smooth so far up to {smooth_up_to}", crate::progress::n(running, "agent"));
+            }
         }
         if Instant::now() >= deadline {
             break;
         }
     }
+    crate::say!("Stopped by {stopped_by}");
     rig.finish()?;
     s.checks.push(Check::record("s6.smooth_up_to", "Smooth up to this many agents at once", Some(smooth_up_to as f64), "agents").higher_is_better().note(format!("stopped by {stopped_by}")));
     let keys: Vec<f64> = rig.keys.iter().filter_map(|(_, k)| k.ms).collect();

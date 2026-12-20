@@ -226,9 +226,18 @@ impl Watch {
     /// Waits until `pred` holds for the log; how long it took.
     pub fn until(&self, timeout: Duration, what: &str, pred: impl Fn(&WatchLog) -> bool) -> Result<f64> {
         let start = Instant::now();
+        let mut tick = crate::progress::Every::new(Duration::from_secs(30));
+        tick.due();
         loop {
             if pred(&self.log.lock().unwrap()) {
                 return Ok(start.elapsed().as_secs_f64());
+            }
+            if tick.due() {
+                let (running, queued) = {
+                    let l = self.log.lock().unwrap();
+                    (l.slots_running(), l.queue_now().len())
+                };
+                crate::say!("Still waiting for {what} ({}): {} running, {queued} waiting", crate::progress::clock(start.elapsed()), crate::progress::n(running, "agent"));
             }
             if start.elapsed() > timeout {
                 bail!("timed out after {:.0} s waiting for {what}", timeout.as_secs_f64());

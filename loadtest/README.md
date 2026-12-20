@@ -37,11 +37,11 @@ touched, and the run stops if something already answers on its pipe.
 
 You need Git, Rust (`rustup`, stable) and this repo, as for building TaskTrail.
 
-1. **Get the branch and build** (PowerShell, in the repo folder):
+1. **Get main and build** (PowerShell, in the repo folder):
 
    ```powershell
-   git fetch origin
-   git checkout claude/project-thread-1l6kf0
+   git checkout main
+   git pull
    cargo build --release --workspace
    ```
 
@@ -59,8 +59,9 @@ You need Git, Rust (`rustup`, stable) and this repo, as for building TaskTrail.
    The shipped default stays at 3 for everyone else until S2 and S4 show what 10 agents
    do to 16 GB.
 
-4. **Run everything overnight** with the script, which runs the scenarios one after another
-   and writes a log next to the results:
+4. **Run everything overnight** with the script, which runs the scenarios one after another,
+   shows each step in the window and writes the same lines to `run-pc-<date>.log` next to
+   the results:
 
    ```powershell
    powershell -ExecutionPolicy Bypass -File loadtest\run-pc.ps1
@@ -81,8 +82,16 @@ You need Git, Rust (`rustup`, stable) and this repo, as for building TaskTrail.
    target\release\tasktrail-load run s6 --repeat 1        # optional, about 2 hours
    ```
 
-   Each command prints where its `report.md` is. Leave the PC alone while it runs: the kit
-   types into its own terminal, and your mouse and keyboard aren't used.
+   A run says what it is doing as it goes, one line per step with the time since it
+   started: the world it makes, the board opening, the typing, each idle wait with the
+   time left every minute, and the tasks every 30 seconds (`12 of 50 tasks ready to merge,
+   10 agents running, 28 waiting`). At the end it prints the pass and fail counts, each
+   FAIL, and where its `report.md` is. The board itself is never shown: the kit runs it in
+   a hidden terminal of its own and types there, so your mouse and keyboard aren't used.
+   Leave the PC alone while it runs.
+
+   The progress lines go to stderr and the report paths to stdout, so
+   `tasktrail-load run s0 2>$null` prints only the paths.
 
 5. **Optional, Windows Defender**: the 10,000-card board is 30,000+ small files, which
    Defender scans when TaskTrail reads them. To see how much that costs, add

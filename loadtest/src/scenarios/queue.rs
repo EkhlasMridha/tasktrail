@@ -167,7 +167,9 @@ pub fn s4(opts: &Opts) -> Result<Vec<PathBuf>> {
 fn repeat(opts: &Opts, q: &QueueRun) -> Result<Vec<PathBuf>> {
     let mut runs = Vec::new();
     let mut dir = PathBuf::new();
-    for _ in 0..opts.repeat.max(1) {
+    let n = opts.repeat.max(1);
+    for i in 1..=n {
+        crate::say!("{} run {i} of {n}: {}", q.scenario.to_uppercase(), q.title);
         let (s, d) = queue_once(opts, q)?;
         if !dir.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&dir);
@@ -276,6 +278,13 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
     };
 
     // The burst of approvals.
+    crate::say!(
+        "Approving {} at once ({} at a time{}){}",
+        crate::progress::n(cards.len(), "task"),
+        crate::progress::n(q.limit as usize, "agent"),
+        if q.fail_rate > 0.0 { format!(", {:.0}% crashes, hangs and usage limits each", q.fail_rate * 100.0) } else { String::new() },
+        if q.play { "; typing on the board while they run" } else { "" }
+    );
     let a0 = rig.at();
     for c in &cards {
         watch.approve(c);
@@ -291,6 +300,8 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
     let mut last_change = (Instant::now(), 0usize, 0usize);
     let mut timed_out = false;
     let mut stuck = false;
+    let mut tick = crate::progress::Every::new(Duration::from_secs(30));
+    let mut said_done = usize::MAX;
     loop {
         let (done, running, queued, log) = {
             let l = watch.log.lock().unwrap();
@@ -314,9 +325,18 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
                 watch.set_priority(c, true);
             }
             high_at = Some(watch.at());
+            crate::say!("Marked {} waiting cards high", high_set.len());
             s.notes.push(format!("With {} Workers still waiting ({done} tasks ready), {} of them were marked high: {}.", waiting.len(), high_set.len(), high_set.join(", ")));
         }
+        // A line when a task is ready (at most every 5 s), and every 30 s regardless.
+        let changed = done != said_done && tick.since() >= Duration::from_secs(5);
+        if changed || tick.due() {
+            crate::say!("{done} of {total_tasks} tasks ready to merge, {} running, {queued} waiting", crate::progress::n(running, "agent"));
+            said_done = done;
+            tick.restart();
+        }
         if done >= total_tasks {
+            crate::say!("All {total_tasks} tasks are ready to merge");
             break;
         }
         if (done, running + queued) != (last_change.1, last_change.2) {
@@ -326,6 +346,7 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
         // for 3 minutes and nothing waits.
         if q.fail_rate > 0.0 && queued == 0 && last_change.0.elapsed() > Duration::from_secs(180) {
             stuck = true;
+            crate::say!("Stopping: {done} of {total_tasks} ready, nothing waiting and nothing moved for 3 minutes (failures on purpose)");
             break;
         }
         // Without failures on purpose too: nothing running, nothing waiting, nothing moved
@@ -334,10 +355,12 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
             stuck = true;
             let waiting: Vec<String> = cards.iter().filter(|c| log.cards.get(*c).is_some_and(|l| l.home != tasktrail_core::model::READY)).map(|c| format!("{c} ({})", log.cards.get(c).and_then(|l| l.waits.clone()).unwrap_or_else(|| "no note".into()))).collect();
             s.notes.push(format!("Stopped early: nothing ran or waited for 5 minutes, and these tasks wait for the user: {}", waiting.join("; ")));
+            crate::say!("Stopping early: nothing ran or waited for 5 minutes; {} tasks wait for the user (listed in the report)", waiting.len());
             break;
         }
         if Instant::now() > deadline {
             timed_out = true;
+            crate::say!("Stopping: the time limit ({}) passed with {done} of {total_tasks} ready", crate::progress::clock(Duration::from_secs(q.time_limit)));
             break;
         }
         std::thread::sleep(Duration::from_millis(500));

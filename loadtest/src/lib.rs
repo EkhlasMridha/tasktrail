@@ -5,8 +5,10 @@
 //! - [`world`]: the isolation of a run (data folder, pipe, Claude config, repo);
 //! - [`term`], [`sample`], [`watch`]: the terminal driver, the process sampler and the
 //!   connection that follows the queue;
-//! - [`scenarios`] and [`report`]: S0 to S6, the pass marks, `report.md` and `compare`.
+//! - [`scenarios`] and [`report`]: S0 to S6, the pass marks, `report.md` and `compare`;
+//! - [`progress`]: the lines a run prints while it runs.
 
+pub mod progress;
 pub mod report;
 pub mod rng;
 pub mod sample;

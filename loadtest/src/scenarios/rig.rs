@@ -286,11 +286,15 @@ impl Rig {
 
     pub fn start_daemon(&mut self) -> Result<f64> {
         let t = Instant::now();
+        crate::say!("Starting the daemon");
         self.daemon = Some(self.world.start_daemon(&self.daemon_vars())?);
         Ok(t.elapsed().as_secs_f64())
     }
 
     pub fn stop_daemon(&mut self) {
+        if self.daemon.is_some() || self.world.daemon_answers() {
+            crate::say!("Stopping the daemon");
+        }
         self.world.stop_daemon();
         if let Some(mut d) = self.daemon.take() {
             let _ = d.kill();
@@ -303,6 +307,7 @@ impl Rig {
     pub fn start_tui(&mut self) -> Result<()> {
         let mut extra = self.daemon_vars();
         extra.push(("TASKTRAIL_FRAME_LOG".into(), self.frames.display().to_string()));
+        crate::say!("Opening the board in a hidden terminal of its own ({}x{})", crate::term::COLS, crate::term::ROWS);
         let tui = Tui::start(&self.world, &extra)?;
         self.sampler.tui_pid.store(tui.pid().unwrap_or(0), Ordering::Relaxed);
         self.tui = Some(tui);
@@ -314,7 +319,9 @@ impl Rig {
     pub fn wait_board(&mut self, timeout: Duration) -> Result<f64> {
         let tui = self.tui.as_mut().ok_or_else(|| anyhow::anyhow!("no TUI"))?;
         tui.wait_for("To do", timeout)?;
-        Ok(tui.wait_for("TT-", timeout)?.as_secs_f64())
+        let secs = tui.wait_for("TT-", timeout)?.as_secs_f64();
+        crate::say!("The board is on screen ({:.0} ms after start)", secs * 1000.0);
+        Ok(secs)
     }
 
     pub fn quit_tui(&mut self) {
@@ -335,6 +342,7 @@ impl Rig {
 
     /// Ends the run: the TUI, the daemon, the sampler; the CSVs are written.
     pub fn finish(&mut self) -> Result<()> {
+        crate::say!("Closing the board and the daemon; writing the samples and logs");
         self.quit_tui();
         self.stop_daemon();
         self.sampler.stop();
