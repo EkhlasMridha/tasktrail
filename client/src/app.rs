@@ -452,6 +452,9 @@ impl App {
                 }
             }
         }
+        if let Some(cols) = self.narrow_view(&filter, gen) {
+            return cols;
+        }
         self.view_patch.borrow_mut().clear();
         let timed = tasktrail_core::metrics::start();
         let cols = std::sync::Arc::new(self.columns_untimed());
@@ -467,6 +470,44 @@ impl App {
         }
         *self.view.borrow_mut() = Some(ViewCache { gen, filter: filter.to_string(), fetching: self.fetching.clone(), cols: cols.clone(), index });
         cols
+    }
+
+    /// A filter typed further narrows the kept view instead of building it (PLAN-34 34.3.1
+    /// step 6): with the same `in:` parts and text that only grew, every card the new
+    /// filter keeps was kept before, so dropping rows gives what a build would.
+    fn narrow_view(&self, filter: &str, gen: u64) -> Option<std::sync::Arc<Vec<Column>>> {
+        if !self.view_patch.borrow().is_empty() {
+            return None;
+        }
+        let model = self.model()?;
+        let mut view = self.view.borrow_mut();
+        let v = view.as_mut().filter(|v| v.gen == gen && v.fetching == self.fetching && v.filter != filter)?;
+        let (old, new) = (crate::board::Filter::parse(&v.filter), crate::board::Filter::parse(filter));
+        if old.inside != new.inside || old.outside != new.outside || !new.text.starts_with(&old.text) {
+            return None;
+        }
+        let timed = tasktrail_core::metrics::start();
+        let kept = std::mem::replace(&mut v.cols, std::sync::Arc::new(Vec::new()));
+        let mut cols: Vec<Column> = std::sync::Arc::try_unwrap(kept).unwrap_or_else(|a| (*a).clone());
+        for col in cols.iter_mut() {
+            col.cards.retain(|row| model.cards.get(&row.id).is_some_and(|c| model.keeps(&new, c)));
+        }
+        if let Some(t) = timed {
+            let rows: usize = cols.iter().map(|c| c.cards.len()).sum();
+            tasktrail_core::metrics::took("columns", t, format_args!("rows={rows} narrowed=1"));
+        }
+        let mut index: std::collections::HashMap<CardId, Vec<(usize, usize)>> = std::collections::HashMap::new();
+        for (ci, col) in cols.iter().enumerate() {
+            for (ri, row) in col.cards.iter().enumerate() {
+                index.entry(row.id.clone()).or_default().push((ci, ri));
+            }
+        }
+        let cols = std::sync::Arc::new(cols);
+        *v = ViewCache { gen, filter: filter.to_string(), fetching: self.fetching.clone(), cols: cols.clone(), index };
+        if cfg!(debug_assertions) {
+            debug_assert_eq!(*cols, self.columns_untimed(), "the narrowed board view differs from a fresh one");
+        }
+        Some(cols)
     }
 
     /// Makes the rows of cards that changed in place again in a built view; false when one
@@ -2425,8 +2466,16 @@ pub(crate) mod tests {
                     app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
                 }
                 6 => {
-                    for c in ['/', ['a', 'u', 'i', 'n'][next(4)]] {
-                        app.on_key(key(c));
+                    // Typing a filter letter by letter (each letter narrows the kept view),
+                    // now and then taking one back.
+                    app.on_key(key('/'));
+                    for _ in 0..=next(3) {
+                        if next(4) == 0 {
+                            app.on_key(Key::plain(KeyCode::Backspace));
+                        } else {
+                            app.on_key(key(['a', 'u', 'i', 'n', 's', ' '][next(6)]));
+                        }
+                        assert_eq!(*app.columns(), app.columns_untimed(), "step {step}, typing");
                     }
                     app.on_key(Key::plain(KeyCode::Enter));
                 }

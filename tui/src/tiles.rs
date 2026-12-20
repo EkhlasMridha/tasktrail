@@ -70,29 +70,15 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
     let first = {
         let mut scroll = ctx.app.tile_scroll.borrow_mut();
         let prev = scroll.get(&ctx.col.board_id).copied().unwrap_or(0).min(total - 1);
-        let fits_from = |built: &mut std::collections::HashMap<usize, (Vec<Line<'static>>, Right)>, from: usize| -> bool {
-            // A tile is at least one line: more tiles than lines can't fit.
-            if selected + 1 - from > room.max(1) {
-                return false;
-            }
-            let mut used = 0;
-            for i in from..=selected {
-                used += build(built, i).0 + gap(i);
-                if used > room + gap(selected) {
-                    return false;
-                }
-            }
-            true
-        };
+        // From the selected tile upwards, as many as fit, stopping at the kept offset: if
+        // everything from the offset to the selection fits, the offset stays. Walking up
+        // from the selection builds only tiles that will be shown (PLAN-34 34.3.9).
         let first = if selected < prev {
             selected
-        } else if fits_from(&mut built, prev) {
-            prev
         } else {
-            // From the selected tile upwards, as many as fit.
             let mut first = selected;
             let mut used = build(&mut built, selected).0;
-            while first > 0 {
+            while first > prev {
                 let h = build(&mut built, first - 1).0 + 1;
                 if used + h > room {
                     break;
