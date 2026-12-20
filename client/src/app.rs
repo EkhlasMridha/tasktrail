@@ -360,6 +360,10 @@ pub struct App {
     view_gen: std::cell::Cell<u64>,
     /// Cards that changed in place since the view was built: only their rows are made again.
     view_patch: std::cell::RefCell<Vec<CardId>>,
+    /// While the TUI takes a batch of daemon messages, the selection is fixed once after
+    /// it, not after each one: each fix builds the board view (PLAN-34 34.3.1 step 2).
+    batching: bool,
+    fix_pending: bool,
     /// Each column's first tile shown, by board id: moved only when the selection leaves
     /// what is shown (PLAN-34 34.3.1 step 4).
     pub tile_scroll: std::cell::RefCell<std::collections::HashMap<String, usize>>,
@@ -655,6 +659,28 @@ impl App {
     /// Applies a daemon message. Returns what to send in reply and whether the screen
     /// changed (the front end redraws only then).
     pub fn on_daemon(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
+        let out = self.on_daemon_batched(msg);
+        self.settle();
+        out
+    }
+
+    /// As [`App::on_daemon`], but the selection is fixed later, by [`App::settle`]: the TUI
+    /// takes all waiting messages this way and settles once before it draws.
+    pub fn on_daemon_batched(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
+        self.batching = true;
+        let out = self.on_daemon_now(msg);
+        self.batching = false;
+        out
+    }
+
+    /// Fixes the selection if messages taken in a batch moved the board.
+    pub fn settle(&mut self) {
+        if std::mem::take(&mut self.fix_pending) {
+            self.fix_selection();
+        }
+    }
+
+    fn on_daemon_now(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
         // A live window's screen, a log page or a reply changes nothing the board shows;
         // everything else may (PLAN-34 34.3.1 step 2).
         if !matches!(
@@ -942,6 +968,11 @@ impl App {
 
     /// Keeps the selection on the same card after the board changed, else in range.
     fn fix_selection(&mut self) {
+        if self.batching {
+            self.fix_pending = true;
+            return;
+        }
+        self.fix_pending = false;
         let cols = self.columns();
         self.rows.resize(cols.len(), 0);
         if let Some(focus) = &self.focus {
@@ -970,6 +1001,7 @@ impl App {
     // --- keys ----------------------------------------------------------------------
 
     pub fn on_key(&mut self, key: Key) -> Vec<Effect> {
+        self.settle();
         // Moving the selection builds nothing; a filter letter rebuilds through the filter
         // text it changes. Any other key may change what a tile says (a busy text), so the
         // next frame builds the view again, once (PLAN-34 34.3.1 step 2).
@@ -1781,6 +1813,7 @@ impl App {
 
     /// Pasted text goes to the open text field, or to the attached session.
     pub fn on_paste(&mut self, text: String) -> Vec<Effect> {
+        self.settle();
         let out = self.on_paste_untracked(text);
         self.view_changed();
         out

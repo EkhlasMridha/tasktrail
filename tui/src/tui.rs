@@ -127,6 +127,9 @@ async fn event_loop(
     loop {
         let pace = if urgent { FRAME } else { DAEMON_FRAME };
         if dirty && last_draw.elapsed() >= pace {
+            // Messages taken since the last frame fix the selection once, here (PLAN-34
+            // 34.3.1 step 2): one board view per frame, not one per message.
+            app.settle();
             let timed = tasktrail_core::metrics::start();
             app.tiles_built.set(0);
             app.tiles_shown.set(0);
@@ -157,7 +160,7 @@ async fn event_loop(
                 let Some(msg) = msg else {
                     anyhow::bail!("lost the connection to the daemon");
                 };
-                let (effects, changed) = app.on_daemon(msg);
+                let (effects, changed) = app.on_daemon_batched(msg);
                 dirty |= changed;
                 urgent |= changed && (app.attached.is_some() || last_input.elapsed() < ANSWER);
                 if apply(&link, app, effects) { return Ok(()) }
@@ -179,7 +182,7 @@ async fn event_loop(
             last_input = Instant::now();
         }
         while let Ok(msg) = inbox.try_recv() {
-            let (effects, changed) = app.on_daemon(msg);
+            let (effects, changed) = app.on_daemon_batched(msg);
             dirty |= changed;
             urgent |= changed && (app.attached.is_some() || last_input.elapsed() < ANSWER);
             if apply(&link, app, effects) {
