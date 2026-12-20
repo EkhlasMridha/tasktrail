@@ -15,6 +15,7 @@ pub mod merge;
 pub mod mother;
 pub mod ports;
 pub mod remove_tree;
+pub mod snapshot;
 pub mod workspace;
 
 pub use workspace::{branch_list, refresh, start, Choice, Ctx};

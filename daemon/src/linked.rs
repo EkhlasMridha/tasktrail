@@ -183,27 +183,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Checks one card's linked branches (in a refresh's background job).
-    pub(crate) fn check_linked(c: &tasktrail_core::model::CardMeta, destinations: &[String]) -> Vec<LinkedCheck> {
-        c.linked
-            .iter()
-            .map(|l| {
-                let repo = Path::new(&l.repo);
-                let fork = l.workspace.fork_point.as_ref().map(|f| f.commit.as_str());
-                let presence = merge::presence(repo, &l.workspace.branch, fork, destinations).unwrap_or_default();
-                let pushed = l
-                    .placements
-                    .iter()
-                    .filter_map(|p| match &p.state {
-                        PlacementState::Merged { commit } if merge::on_origin(repo, commit, &p.branch) => Some(p.branch.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                LinkedCheck { project: l.project.clone(), presence, pushed }
-            })
-            .collect()
-    }
-
     /// Puts a refresh's linked checks on the card; whether anything changed.
     pub(crate) fn apply_linked(linked: &mut [Linked], checks: &[LinkedCheck], at: u64) -> bool {
         let before: Vec<Vec<Placement>> = linked.iter().map(|l| l.placements.clone()).collect();

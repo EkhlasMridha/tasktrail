@@ -257,21 +257,26 @@ impl Daemon {
 
     /// After git's refs moved: every card worktree of the project whose lockfile inputs
     /// changed gets its dependencies again (31.3.6).
-    pub(crate) fn deps_after_refs(&mut self, project: &str) {
+    ///
+    /// `moved`: only the worktrees of these branches, the ones whose tip moved (PLAN-34
+    /// 34.3.2 item 7); `None`: every worktree.
+    pub(crate) fn deps_after_refs(&mut self, project: &str, moved: Option<&std::collections::HashSet<String>>) {
         let Ok((ctx, _, _)) = self.work_ctx(project) else { return };
         if !ctx.settings.deps.shared {
             return;
         }
         let Some(p) = self.projects.get(project) else { return };
-        let mut seen: Vec<String> = Vec::new();
+        // Seen worktrees by their folder as compared (case and slashes on Windows): a set,
+        // not a search of a list per card.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut cards: Vec<(String, Workspace, bool)> = Vec::new();
         for c in p.state.cards.values() {
-            let Some(ws) = c.workspace.as_ref().filter(|w| !w.missing && !w.in_primary && Path::new(&w.worktree).is_dir()) else { continue };
+            let Some(ws) = c.workspace.as_ref().filter(|w| moved.is_none_or(|m| m.contains(&w.branch))) else { continue };
+            let Some(ws) = Some(ws).filter(|w| !w.missing && !w.in_primary && Path::new(&w.worktree).is_dir()) else { continue };
             // Cards sharing a worktree: once.
-            if seen.iter().any(|s| tasktrail_core::model::same_path(s, &ws.worktree)) {
+            if !seen.insert(path_key(&ws.worktree)) {
                 continue;
             }
-            seen.push(ws.worktree.clone());
             let running = self.dev_session(&c.id).is_some() || c.checks.as_ref().is_some_and(|k| k.state == CheckState::Running);
             cards.push((c.id.clone(), ws.clone(), running));
         }
@@ -306,6 +311,11 @@ impl Daemon {
             warn!(project, card, "dependencies not saved on the card: {e:#}");
         }
     }
+}
+
+/// A worktree folder as `same_path` compares it (slashes, case), for a set.
+fn path_key(p: &str) -> String {
+    p.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
 #[cfg(test)]

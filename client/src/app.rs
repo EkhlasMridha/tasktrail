@@ -358,6 +358,8 @@ pub struct App {
     view: std::cell::RefCell<Option<ViewCache>>,
     /// Bumped whenever something the board view is built from may have changed.
     view_gen: std::cell::Cell<u64>,
+    /// Cards that changed in place since the view was built: only their rows are made again.
+    view_patch: std::cell::RefCell<Vec<CardId>>,
     /// Each column's first tile shown, by board id: moved only when the selection leaves
     /// what is shown (PLAN-34 34.3.1 step 4).
     pub tile_scroll: std::cell::RefCell<std::collections::HashMap<String, usize>>,
@@ -383,6 +385,8 @@ struct ViewCache {
     filter: String,
     fetching: Vec<crate::board::PendingTile>,
     cols: std::sync::Arc<Vec<Column>>,
+    /// Where each card's rows are: (column, row).
+    index: std::collections::HashMap<CardId, Vec<(usize, usize)>>,
 }
 
 impl App {
@@ -427,19 +431,92 @@ impl App {
     pub fn columns(&self) -> std::sync::Arc<Vec<Column>> {
         let filter = self.filter.text();
         let gen = self.view_gen.get();
-        if let Some(v) = self.view.borrow().as_ref() {
-            if v.gen == gen && v.filter == filter && v.fetching == self.fetching {
-                return v.cols.clone();
+        {
+            let mut view = self.view.borrow_mut();
+            if let Some(v) = view.as_mut().filter(|v| v.gen == gen && v.filter == filter && v.fetching == self.fetching) {
+                let patch = std::mem::take(&mut *self.view_patch.borrow_mut());
+                if patch.is_empty() || self.patch_view(v, &patch) {
+                    // Debug builds compare the kept view with a fresh one now and then, so a
+                    // change that misses the counters shows in the tests (34.4, risk 1).
+                    if cfg!(debug_assertions) {
+                        thread_local!(static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+                        let n = LOOKS.with(|l| {
+                            l.set(l.get() + 1);
+                            l.get()
+                        });
+                        if n % 100 == 0 {
+                            debug_assert_eq!(*v.cols, self.columns_untimed(), "the kept board view is stale");
+                        }
+                    }
+                    return v.cols.clone();
+                }
             }
         }
+        self.view_patch.borrow_mut().clear();
         let timed = tasktrail_core::metrics::start();
         let cols = std::sync::Arc::new(self.columns_untimed());
         if let Some(t) = timed {
             let rows: usize = cols.iter().map(|c| c.cards.len()).sum();
             tasktrail_core::metrics::took("columns", t, format_args!("rows={rows}"));
         }
-        *self.view.borrow_mut() = Some(ViewCache { gen, filter: filter.to_string(), fetching: self.fetching.clone(), cols: cols.clone() });
+        let mut index: std::collections::HashMap<CardId, Vec<(usize, usize)>> = std::collections::HashMap::new();
+        for (ci, col) in cols.iter().enumerate() {
+            for (ri, row) in col.cards.iter().enumerate() {
+                index.entry(row.id.clone()).or_default().push((ci, ri));
+            }
+        }
+        *self.view.borrow_mut() = Some(ViewCache { gen, filter: filter.to_string(), fetching: self.fetching.clone(), cols: cols.clone(), index });
         cols
+    }
+
+    /// Makes the rows of cards that changed in place again in a built view; false when one
+    /// of them can't be (it isn't in the view but is on a board now): the view is built.
+    fn patch_view(&self, v: &mut ViewCache, cards: &[CardId]) -> bool {
+        let Some(model) = self.model() else { return false };
+        let timed = tasktrail_core::metrics::start();
+        let cols = std::sync::Arc::make_mut(&mut v.cols);
+        for id in cards {
+            let Some(card) = model.cards.get(id) else { return false };
+            let Some(at) = v.index.get(id) else {
+                // Not shown: fine while no board lists it (it may be on its way).
+                if model.boards.iter().any(|b| b.card_ids.iter().any(|c| c == id)) {
+                    return false;
+                }
+                continue;
+            };
+            for &(ci, ri) in at {
+                let Some(board) = model.boards.iter().find(|b| b.id == cols[ci].board_id) else { return false };
+                let mut row = model.row_of(card, board);
+                self.decorate_one(&mut row);
+                cols[ci].cards[ri] = row;
+            }
+        }
+        if let Some(t) = timed {
+            tasktrail_core::metrics::took("columns_patch", t, format_args!("cards={}", cards.len()));
+        }
+        true
+    }
+
+    /// One row's live parts, as [`App::columns_untimed`] adds them to every row.
+    fn decorate_one(&self, row: &mut crate::board::CardRow) {
+        let Some(model) = self.model() else { return };
+        if row.ready {
+            row.ready = model.cards.get(&row.id).is_some_and(|c| self.prompt_ready(c));
+        }
+        let mine = || self.sessions.iter().filter(|s| s.status.is_running() && s.card.as_deref() == Some(row.id.as_str()));
+        row.running = mine().any(|s| s.role.is_none() && !tasktrail_proto::is_commit_session(s) && s.title.starts_with(tasktrail_proto::DEV_TITLE));
+        if let Some(s) = mine().filter(|s| s.role.is_some()).last() {
+            row.live = true;
+            row.agent = Some((s.role.expect("agent"), s.status.clone()));
+            row.activity = s.last_event.clone();
+            row.provider = s.provider.or(row.provider);
+        }
+        row.committing = mine().find(|s| s.role.is_none() && tasktrail_proto::is_commit_session(s)).map(|s| s.status.clone());
+        if !self.busy.is_empty() || self.setting_up.is_some() {
+            row.busy = self.busy_text(&row.id);
+        }
+        let project = model.meta.id.as_str();
+        row.queued = self.queue.iter().find(|q| q.project == project && q.card == row.id).map(|q| q.position);
     }
 
     /// Something the board view is built from may have changed: the next look builds it.
@@ -541,7 +618,7 @@ impl App {
         // everything else may (PLAN-34 34.3.1 step 2).
         if !matches!(
             msg,
-            DaemonMsg::TermGrid { .. } | DaemonMsg::TermRows { .. } | DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::JobProgress { .. } | DaemonMsg::SessionLog { .. } | DaemonMsg::ProjectFound { .. }
+            DaemonMsg::TermGrid { .. } | DaemonMsg::TermRows { .. } | DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::JobProgress { .. } | DaemonMsg::SessionLog { .. } | DaemonMsg::ProjectFound { .. } | DaemonMsg::CardChanged { .. }
         ) {
             self.view_changed();
         }
@@ -589,14 +666,30 @@ impl App {
                 }
             }
             DaemonMsg::CardChanged { project, card } => {
+                let filter = crate::board::Filter::parse(&self.filter.text());
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
-                m.cards.insert(card.id.clone(), card);
+                let id = card.id.clone();
+                let new_keeps = m.keeps(&filter, &card);
+                let old = m.put_card(card);
+                // One card changed where it already was: its rows are made again in the
+                // built view, not the whole board (PLAN-34 34.3.1 step 5). A change to where
+                // it shows (its placements, whether the filter keeps it, a clone's code)
+                // builds the view again.
+                let in_place = old.as_ref().is_some_and(|o| {
+                    let new = &m.cards[&id];
+                    o.placements == new.placements && m.keeps(&filter, o) == new_keeps && o.code() == new.code() && o.waits == new.waits
+                });
+                if in_place {
+                    self.view_patch.borrow_mut().push(id);
+                } else {
+                    self.view_changed();
+                }
             }
             // Its tile went in settle_busy; the card itself comes as CardChanged.
             DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } | DaemonMsg::EditorCard { .. } => {}
             DaemonMsg::CardRemoved { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
-                m.cards.remove(&card);
+                m.remove_card(&card);
                 if self.card.as_ref().map(|c| &c.id) == Some(&card) {
                     self.card = None;
                     self.screen = Screen::Board;

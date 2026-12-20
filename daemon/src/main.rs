@@ -45,6 +45,7 @@ mod trash;
 mod jobs;
 mod cli_history;
 mod deleting;
+mod lane;
 
 use std::time::Duration;
 

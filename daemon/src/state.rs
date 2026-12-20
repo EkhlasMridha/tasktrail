@@ -233,6 +233,10 @@ pub struct Daemon {
     /// Each project's branch check while it runs, and the one asked for meanwhile: one runs
     /// and one waits per project, whatever the number of triggers (PLAN-34 34.3.2 item 4).
     pub(crate) branch_checks: HashMap<String, crate::merges::CheckFlight>,
+    /// Background git work runs here, on a few threads (PLAN-34 34.3.2 item 6).
+    pub(crate) git_lane: crate::lane::GitLane,
+    /// Each repo's last branch snapshot, and answers that never change (34.3.2).
+    pub(crate) git_facts: crate::merges::GitFacts,
     /// When each project's shared dependencies were last cleaned (PLAN-31).
     pub(crate) deps_gc_at: HashMap<String, std::time::Instant>,
     /// When every project's were (daily).
@@ -311,6 +315,8 @@ impl Daemon {
             git_pending: HashSet::new(),
             git_fetched: HashMap::new(),
             branch_checks: HashMap::new(),
+            git_lane: crate::lane::GitLane::new(),
+            git_facts: Default::default(),
             deps_gc_at: HashMap::new(),
             deps_gc_all_at: None,
             editors: HashMap::new(),

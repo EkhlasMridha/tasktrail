@@ -10,6 +10,10 @@ pub struct ProjectModel {
     pub meta: ProjectMeta,
     pub boards: Vec<Board>,
     pub cards: HashMap<CardId, CardMeta>,
+    /// Each card's lower-cased title and tags, made once when the card comes, so typing a
+    /// filter checks prepared text instead of lower-casing every card per letter (PLAN-34
+    /// 34.3.1 step 6). Kept by [`ProjectModel::put_card`] and [`ProjectModel::remove_card`].
+    search: HashMap<CardId, String>,
 }
 
 /// What a column is: it decides what moving a card there does.
@@ -148,15 +152,44 @@ impl ColumnKind {
 
 impl ProjectModel {
     pub fn new(view: ProjectView) -> Self {
-        ProjectModel {
-            meta: view.meta,
-            boards: view.boards,
-            cards: view.cards.into_iter().map(|c| (c.id.clone(), c)).collect(),
+        let cards: HashMap<CardId, CardMeta> = view.cards.into_iter().map(|c| (c.id.clone(), c)).collect();
+        let search = cards.values().map(|c| (c.id.clone(), search_text(c))).collect();
+        ProjectModel { meta: view.meta, boards: view.boards, cards, search }
+    }
+
+    /// A card came or changed; the card it replaced, if any.
+    pub fn put_card(&mut self, card: CardMeta) -> Option<CardMeta> {
+        self.search.insert(card.id.clone(), search_text(&card));
+        self.cards.insert(card.id.clone(), card)
+    }
+
+    pub fn remove_card(&mut self, id: &str) -> Option<CardMeta> {
+        self.search.remove(id);
+        self.cards.remove(id)
+    }
+
+    /// Whether the filter keeps the card, from its prepared text.
+    pub fn keeps(&self, filter: &Filter, c: &CardMeta) -> bool {
+        match self.search.get(&c.id) {
+            Some(text) => filter.keeps_text(c, text),
+            None => filter.keeps(c),
         }
     }
 
+    /// The rows of one card as the columns show it, by column index: the card's own board,
+    /// and the destination boards it is placed in. For updating a built view in place
+    /// (PLAN-34 34.3.1 step 5).
+    pub fn row_of(&self, card: &CardMeta, board: &Board) -> CardRow {
+        let branch = match &board.kind {
+            BoardKind::Destination { branch, .. } => Some(branch.as_str()),
+            _ => None,
+        };
+        let placed_only = branch.is_some() && !board.card_ids.iter().any(|id| *id == card.id);
+        self.make_row(card, branch, placed_only)
+    }
+
     /// Planning's warning when more plans wait for approval than the project's limit.
-    fn too_many_plans(&self, board: &tasktrail_proto::Board) -> Option<String> {
+    pub fn too_many_plans(&self, board: &tasktrail_proto::Board) -> Option<String> {
         let limit = self.meta.settings.planning_limit as usize;
         if limit == 0 || board.kind != BoardKind::Planning {
             return None;
@@ -168,6 +201,44 @@ impl ProjectModel {
             .filter(|c| c.waits.as_deref().is_some_and(|w| w.starts_with(tasktrail_core::model::PLAN_READY)))
             .count();
         (waiting > limit).then(|| format!("{waiting} plans wait for you"))
+    }
+
+    fn make_row(&self, c: &CardMeta, branch: Option<&str>, placed_only: bool) -> CardRow {
+        CardRow {
+            id: c.id.clone(),
+            code: c.code().to_string(),
+            title: c.title.clone(),
+            workspace: c.workspace.is_some(),
+            port: c.workspace.as_ref().and_then(|w| w.port),
+            running: false,
+            agent: c.agents.last().map(|a| (a.role, a.status.clone())),
+            provider: c.agents.last().map(|a| a.provider),
+            live: false,
+            placement: branch.and_then(|br| c.placement(br).cloned()),
+            placed_only,
+            branch: c.workspace.as_ref().map(|w| w.branch.clone()),
+            source: c.workspace.as_ref().and_then(|w| match &w.origin {
+                tasktrail_proto::WorkspaceOrigin::NewFromSource { source } => Some(source.clone()),
+                tasktrail_proto::WorkspaceOrigin::Existing => w.fork_point.as_ref().map(|f| f.branch.clone()),
+            }),
+            issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
+            clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
+            tracker_project: c.tracker.as_ref().map(|t| t.project.trim().to_string()).filter(|p| !p.is_empty()),
+            prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
+            ready: c.prompt_ready,
+            no_story: !c.has_story,
+            target: c.target.clone(),
+            busy: None,
+            activity: None,
+            checks: c.checks.clone(),
+            missing: c.workspace.as_ref().is_some_and(|w| w.missing),
+            priority: c.priority,
+            queued: None,
+            waits: c.waits.clone(),
+            committing: None,
+            round: (c.review_rounds > 0).then(|| (c.review_rounds, self.meta.settings.review_rounds + c.extra_rounds)),
+            editor: c.editor.as_ref().map(|e| e.editor.clone()),
+        }
     }
 
     /// The columns to draw, with `filter` applied (see [`Filter`]).
@@ -199,42 +270,8 @@ impl ProjectModel {
                 let cards = ids
                     .into_iter()
                     .filter_map(|id| self.cards.get(id))
-                    .filter(|c| filter.keeps(c))
-                    .map(|c| CardRow {
-                        id: c.id.clone(),
-                        code: c.code().to_string(),
-                        title: c.title.clone(),
-                        workspace: c.workspace.is_some(),
-                        port: c.workspace.as_ref().and_then(|w| w.port),
-                        running: false,
-                        agent: c.agents.last().map(|a| (a.role, a.status.clone())),
-                        provider: c.agents.last().map(|a| a.provider),
-                        live: false,
-                        placement: branch.and_then(|br| c.placement(br).cloned()),
-                        placed_only: branch.is_some() && !own.contains(c.id.as_str()),
-                        branch: c.workspace.as_ref().map(|w| w.branch.clone()),
-                        source: c.workspace.as_ref().and_then(|w| match &w.origin {
-                            tasktrail_proto::WorkspaceOrigin::NewFromSource { source } => Some(source.clone()),
-                            tasktrail_proto::WorkspaceOrigin::Existing => w.fork_point.as_ref().map(|f| f.branch.clone()),
-                        }),
-                        issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
-                        clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
-                        tracker_project: c.tracker.as_ref().map(|t| t.project.trim().to_string()).filter(|p| !p.is_empty()),
-                        prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
-                        ready: c.prompt_ready,
-                        no_story: !c.has_story,
-                        target: c.target.clone(),
-                        busy: None,
-                        activity: None,
-                        checks: c.checks.clone(),
-                        missing: c.workspace.as_ref().is_some_and(|w| w.missing),
-                        priority: c.priority,
-                        queued: None,
-                        waits: c.waits.clone(),
-                        committing: None,
-                        round: (c.review_rounds > 0).then(|| (c.review_rounds, self.meta.settings.review_rounds + c.extra_rounds)),
-                        editor: c.editor.as_ref().map(|e| e.editor.clone()),
-                    })
+                    .filter(|c| self.keeps(&filter, c))
+                    .map(|c| self.make_row(c, branch, branch.is_some() && !own.contains(c.id.as_str())))
                     .collect();
                 Column {
                     board_id: b.id.clone(),
@@ -264,6 +301,14 @@ impl ProjectModel {
     }
 }
 
+/// A card's title, then each of its tags, lower-cased, one per line: what a filter's words
+/// are looked for in.
+fn search_text(c: &CardMeta) -> String {
+    let mut parts = vec![c.title.to_lowercase()];
+    parts.extend(c.tags().iter().map(|t| t.to_lowercase()));
+    parts.join("\n")
+}
+
 /// The board filter: words match a card's id or title (any case); `in:<branch>` keeps
 /// cards whose work is in that branch, `-in:<branch>` (or `!in:`) cards whose work isn't
 /// yet (PLAN.md, Step 7: "in dev but not yet in main").
@@ -289,6 +334,13 @@ impl Filter {
         }
         f.text = words.join(" ");
         f
+    }
+
+    /// As [`Filter::keeps`], with the card's lower-cased title and tags already made
+    /// (`search_text`).
+    pub fn keeps_text(&self, c: &CardMeta, text: &str) -> bool {
+        let is_in = |b: &String| c.placement(b).is_some_and(|p| p.state.is_in());
+        (self.text.is_empty() || text.split('\n').any(|part| part.contains(&self.text))) && self.inside.iter().all(is_in) && !self.outside.iter().any(is_in)
     }
 
     pub fn keeps(&self, c: &CardMeta) -> bool {
