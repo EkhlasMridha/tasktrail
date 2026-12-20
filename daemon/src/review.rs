@@ -276,16 +276,45 @@ impl Daemon {
             return;
         }
         // An agent that ran before on this card gets the next round; a new one, its prompt.
-        let followup = (meta.review_rounds > 0 || meta.agent(role).is_some()).then(|| {
-            let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
-            let facts = meta.workspace.as_ref().map(|ws| ReviewFacts::of(&meta, ws, &crate::checks::base_of(ws), command.as_deref())).unwrap_or_default();
-            match role {
-                AgentRole::Reviewer => next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1, &facts),
-                _ => again_prompt(meta.review_rounds + 1, &facts),
+        // The next round's facts come from git: read on the git lane, not on the event loop
+        // (PLAN-34 34.3.3 item 2); the agent starts when they are back.
+        let again = meta.review_rounds > 0 || meta.agent(role).is_some();
+        match meta.workspace.clone().filter(|_| again) {
+            Some(ws) => {
+                let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
+                let events = self.events.clone();
+                let (project, card) = (project.to_string(), card.to_string());
+                self.git_lane.run(move || {
+                    let facts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ReviewFacts::of(&meta, &ws, &crate::checks::base_of(&ws), command.as_deref()))).unwrap_or_default();
+                    let _ = events.blocking_send(Event::ReviewFacts { project, card, facts: Box::new(facts) });
+                });
             }
-        });
+            None => {
+                let followup = again.then(|| self.round_prompt(project, card, &meta, role, &ReviewFacts::default()));
+                info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
+                self.arrived_with(project, card, &meta.home_board.clone(), followup);
+            }
+        }
+    }
+
+    /// The next round's facts were read: the next agent looks at the work, if the card is
+    /// still where it was checked.
+    pub(crate) fn on_review_facts(&mut self, project: &str, card: &str, facts: ReviewFacts) {
+        let Some(meta) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned() else { return };
+        let Some(role) = self.role_of_board(project, &meta.home_board) else { return };
+        if !(role == AgentRole::Reviewer || role.is_custom()) {
+            return;
+        }
+        let followup = Some(self.round_prompt(project, card, &meta, role, &facts));
         info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
         self.arrived_with(project, card, &meta.home_board.clone(), followup);
+    }
+
+    fn round_prompt(&self, project: &str, card: &str, meta: &CardMeta, role: AgentRole, facts: &ReviewFacts) -> String {
+        match role {
+            AgentRole::Reviewer => next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1, facts),
+            _ => again_prompt(meta.review_rounds + 1, facts),
+        }
     }
 
     /// A Commit & log run ended: a Reviewer waiting for it starts.

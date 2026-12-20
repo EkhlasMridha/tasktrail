@@ -510,6 +510,9 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
     let (slow, note) = rig.slow_events(a0, end);
     s.checks.push(Check::record(&format!("{}.loop_over_50ms", q.scenario), "Daemon loop events over 50 ms", Some(slow as f64), ""));
     s.notes.extend(note);
+    let (on_loop, note) = rig.git_on_loop(a0, end);
+    s.checks.push(Check::record(&format!("{}.git_on_loop", q.scenario), "Git processes started on the daemon's loop", Some(on_loop as f64), ""));
+    s.notes.extend(note);
     let refs = rig.branch_checks(a0, end, Some("refs"));
     let git: Vec<f64> = refs.iter().filter_map(|l| l.fields.get("git")?.parse().ok()).collect();
     let dests = refs.iter().filter_map(|l| l.fields.get("dests")?.parse::<f64>().ok()).fold(0.0, f64::max);

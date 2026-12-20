@@ -31,6 +31,8 @@ pub struct Store {
     /// `config.json`'s settings as last read, shared by every copy of this store (PLAN-34
     /// 34.3.3 item 4): read again only when this process saved it or the file changed.
     settings: std::sync::Arc<std::sync::Mutex<Option<CachedSettings>>>,
+    /// Cards and boards written behind the caller (the daemon's event loop), when on.
+    writer: Option<std::sync::Arc<crate::writer::Writer>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -92,7 +94,7 @@ fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
 
 impl Store {
     pub fn new(data: impl Into<PathBuf>) -> Self {
-        Store { data: data.into(), settings: Default::default() }
+        Store { data: data.into(), settings: Default::default(), writer: None }
     }
 
     /// The store in TaskTrail's data folder.
@@ -139,7 +141,24 @@ impl Store {
         read_json(&self.project_dir(id).join("project.json"))
     }
 
+    /// Writes cards and boards on a thread of their own from now on (PLAN-34 34.3.3 item 3):
+    /// the daemon's loop doesn't wait on the disk for them.
+    pub fn write_behind(&mut self) {
+        if self.writer.is_none() {
+            self.writer = Some(crate::writer::Writer::start());
+        }
+    }
+
+    /// Waits until every card and board given so far is on disk.
+    pub fn flush(&self) {
+        if let Some(w) = &self.writer {
+            w.flush();
+        }
+    }
+
     pub fn load(&self, id: &str) -> Result<ProjectState> {
+        // What waits to be written is part of the project.
+        self.flush();
         let t = crate::metrics::start();
         let dir = self.project_dir(id);
         let meta: ProjectMeta = read_json(&dir.join("project.json"))?;
@@ -180,7 +199,11 @@ impl Store {
     pub fn save_boards(&self, state: &ProjectState) -> Result<()> {
         let t = crate::metrics::start();
         let file = BoardsFile { boards: state.boards.clone(), last_task: state.last_task };
-        let r = write_json(&self.project_dir(&state.meta.id).join("boards.json"), &file);
+        let path = self.project_dir(&state.meta.id).join("boards.json");
+        let r = match &self.writer {
+            Some(w) => serde_json::to_vec_pretty(&file).map(|bytes| w.put(path, bytes)).map_err(Into::into),
+            None => write_json(&path, &file),
+        };
         if let Some(t) = t {
             let cards: usize = state.boards.iter().map(|b| b.card_ids.len()).sum();
             crate::metrics::took("boards_write", t, format_args!("cards={cards}"));
@@ -193,15 +216,29 @@ impl Store {
     pub fn save_card(&self, project: &str, card: &CardMeta) -> Result<()> {
         let t = crate::metrics::start();
         let dir = self.card_dir(project, &card.id);
-        std::fs::create_dir_all(&dir)?;
-        let r = write_json(&dir.join("card.json"), card);
+        let r = match &self.writer {
+            Some(w) => serde_json::to_vec_pretty(card).map(|bytes| w.put(dir.join("card.json"), bytes)).map_err(Into::into),
+            None => {
+                std::fs::create_dir_all(&dir)?;
+                write_json(&dir.join("card.json"), card)
+            }
+        };
         if let Some(t) = t {
             crate::metrics::took("card_write", t, format_args!("card={}", card.id));
         }
         r
     }
 
+    /// A card's folder is going away: its waiting writes are dropped, and nothing more is
+    /// written there.
+    fn forget_card(&self, project: &str, card: &str) {
+        if let Some(w) = &self.writer {
+            w.forget(&self.card_dir(project, card));
+        }
+    }
+
     pub fn delete_card(&self, project: &str, card: &str) -> Result<()> {
+        self.forget_card(project, card);
         let dir = self.card_dir(project, card);
         if dir.exists() {
             std::fs::remove_dir_all(&dir).with_context(|| format!("deleting {}", dir.display()))?;
@@ -234,6 +271,11 @@ impl Store {
 
     /// Moves a deleted card's folder into the trash. Already moved (or never made): done.
     pub fn trash_card(&self, project: &str, card: &str, job: &str) -> Result<PathBuf> {
+        // Its newest `card.json` goes with it (or stays for a mark, if the move fails).
+        if let Some(w) = &self.writer {
+            w.write_now(&self.card_dir(project, card).join("card.json"));
+        }
+        self.forget_card(project, card);
         let from = self.card_dir(project, card);
         let to = self.trashed_card(project, card, job);
         if !from.exists() {
@@ -248,6 +290,11 @@ impl Store {
     /// moved to the trash.
     pub fn mark_deleting(&self, project: &str, card: &str, job: &str) -> Result<()> {
         let path = self.card_dir(project, card).join("card.json");
+        // Its newest `card.json` first, then nothing more is written behind.
+        if let Some(w) = &self.writer {
+            w.write_now(&path);
+        }
+        self.forget_card(project, card);
         let mut v: serde_json::Value = read_json(&path)?;
         if let Some(o) = v.as_object_mut() {
             o.insert(DELETING.into(), serde_json::Value::String(job.into()));

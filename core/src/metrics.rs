@@ -117,10 +117,26 @@ pub fn git_started() {
     GIT_HERE.with(|g| g.set(g.get() + 1));
     // In debug builds, git started on the daemon's loop is a slow call in the wrong place:
     // it says where, so the tests catch it before the PC does.
-    if cfg!(debug_assertions) && ON_LOOP.with(|l| l.get()) {
+    // Release builds say it too while the load test's timing lines are on.
+    if (cfg!(debug_assertions) || on()) && ON_LOOP.with(|l| l.get()) {
         let at = std::panic::Location::caller();
-        eprintln!("tasktraild: warning: git started on the event loop ({at})");
-        line("git_on_loop", 0, format_args!("at={at}"));
+        // The daemon's own frames that led here: the helper the git ran in says little.
+        // With line tables, their files and lines; without (release), their names.
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let mut from: Vec<String> = trace.lines().map(str::trim).filter(|l| l.starts_with("at ") && l.contains("daemon/src/")).take(3).map(String::from).collect();
+        if from.is_empty() {
+            from = trace
+                .lines()
+                .map(str::trim)
+                .filter_map(|l| l.split_once(": ").map(|(_, f)| f))
+                .filter(|f| f.starts_with("tasktraild::") && !f.contains("::state::Daemon::run"))
+                .take(3)
+                .map(|f| f.rsplit_once("::h").map_or(f, |(name, _)| name).to_string())
+                .collect();
+        }
+        eprintln!("tasktraild: warning: git started on the event loop ({at}) from {}", from.join(" < "));
+        tracing::warn!("git started on the event loop ({at}) from {}", from.join(" < "));
+        line("git_on_loop", 0, format_args!("at={at} from={}", from.join("<").replace(' ', "")));
     }
 }
 

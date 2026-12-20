@@ -246,6 +246,7 @@ impl Daemon {
                     Started::Queued(_) => "waits for a slot to start again",
                     Started::Remaking { .. } => "starts again once its worktree is made again",
                     Started::Making => "starts again once its worktree is made",
+                    Started::Preparing => "starts again once its prompt is ready",
                 };
                 info!(project, card, role = role.name(), how, "agent after a restart");
                 timeline(&self.store, project, card, now(), "agent", &format!("the {} was running when TaskTrail stopped: {how}", role.name()));

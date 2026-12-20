@@ -40,6 +40,10 @@ pub enum Event {
     Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
     ProjectFound { client: ClientId, path: String, found: crate::projects::Found, light: bool },
+    /// A Reviewer's next round's facts were read on the git lane.
+    ReviewFacts { project: String, card: String, facts: Box<crate::review::ReviewFacts> },
+    /// An agent's git facts were read on the git lane: it starts now.
+    Prepared { project: String, card: String, role: tasktrail_core::model::AgentRole, prepared: Box<crate::agents::Prepared> },
     /// Workspace and dev server work finished (or moved on) off the event loop.
     Work(crate::work::WorkEvent),
     /// Merge and placement work finished (or moved on) off the event loop.
@@ -92,6 +96,8 @@ impl Event {
             Event::DeliverInput { .. } => "DeliverInput",
             Event::Checked(_) => "Checked",
             Event::ProjectFound { .. } => "ProjectFound",
+            Event::Prepared { .. } => "Prepared",
+            Event::ReviewFacts { .. } => "ReviewFacts",
             Event::Work(_) => "Work",
             Event::Merge(_) => "Merge",
             Event::Tracker(_) => "Tracker",
@@ -237,6 +243,10 @@ pub struct Daemon {
     pub(crate) git_lane: crate::lane::GitLane,
     /// Each repo's last branch snapshot, and answers that never change (34.3.2).
     pub(crate) git_facts: crate::merges::GitFacts,
+    /// Agents whose prompt's git facts are being read, their slots held (PLAN-34 34.3.3).
+    pub(crate) preparing: HashMap<(String, String, tasktrail_core::model::AgentRole), crate::agents::Preparing>,
+    /// Facts read for an agent, taken by its start.
+    pub(crate) prepared: HashMap<(String, String, tasktrail_core::model::AgentRole), crate::agents::Prepared>,
     /// When each project's shared dependencies were last cleaned (PLAN-31).
     pub(crate) deps_gc_at: HashMap<String, std::time::Instant>,
     /// When every project's were (daily).
@@ -303,7 +313,12 @@ impl Daemon {
             events,
             clients: HashMap::new(),
             projects: HashMap::new(),
-            store: tasktrail_core::store::Store::open_default(),
+            store: {
+                // Cards and boards are written behind the loop (PLAN-34 34.3.3 item 3, pick 2).
+                let mut store = tasktrail_core::store::Store::open_default();
+                store.write_behind();
+                store
+            },
             busy: HashSet::new(),
             agent_links: HashMap::new(),
             auto_notes: HashMap::new(),
@@ -317,6 +332,8 @@ impl Daemon {
             branch_checks: HashMap::new(),
             git_lane: crate::lane::GitLane::new(),
             git_facts: Default::default(),
+            preparing: HashMap::new(),
+            prepared: HashMap::new(),
             deps_gc_at: HashMap::new(),
             deps_gc_all_at: None,
             editors: HashMap::new(),
@@ -407,6 +424,8 @@ impl Daemon {
         }
         tasktrail_core::metrics::flush();
         self.kill_all();
+        // A clean stop leaves every card and board on disk.
+        self.store.flush();
     }
 
     fn handle(&mut self, event: Event) -> std::ops::ControlFlow<()> {
@@ -500,6 +519,8 @@ impl Daemon {
             }
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
             Event::ProjectFound { client, path, found, light } => self.on_project_found(client, path, found, light),
+            Event::Prepared { project, card, role, prepared } => self.on_prepared(project, card, role, *prepared),
+            Event::ReviewFacts { project, card, facts } => self.on_review_facts(&project, &card, *facts),
             Event::Work(event) => self.on_work_event(event),
             Event::Merge(event) => self.on_merge_event(event),
             Event::Tracker(event) => self.on_tracker_event(event),

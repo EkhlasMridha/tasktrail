@@ -243,6 +243,9 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     let (slow, note) = rig.slow_events(0.0, f64::MAX);
     s.checks.push(Check::record("s1.loop_over_50ms", "Daemon loop events over 50 ms", Some(slow as f64), ""));
     s.notes.extend(note);
+    let (on_loop, note) = rig.git_on_loop(0.0, f64::MAX);
+    s.checks.push(Check::record("s1.git_on_loop", "Git processes started on the daemon's loop", Some(on_loop as f64), ""));
+    s.notes.extend(note);
     // PLAN-34 34.3.9: the full branch check, start to end, on the job itself.
     let checks: Vec<f64> = rig.branch_checks(0.0, f64::MAX, None).iter().map(|l| l.us / 1000.0).collect();
     s.checks.push(Check::under("s1.branch_check_max_ms", "Full branch check, start to end (longest)", max(&checks), "ms", 1000.0).note(format!("{} checks", checks.len())));

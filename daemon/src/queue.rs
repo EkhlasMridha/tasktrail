@@ -57,12 +57,15 @@ impl Daemon {
     /// Workers running now. One TaskTrail is stopping already counts as gone, so its slot
     /// is free at once.
     pub(crate) fn workers_running(&self) -> usize {
-        self.agent_links
+        let running = self
+            .agent_links
             .iter()
             .filter(|(id, l)| {
                 l.role.uses_slot() && !self.stopped_agents.contains(*id) && self.sessions.get(*id).is_some_and(|s| s.pty.is_some())
             })
-            .count()
+            .count();
+        // One being prepared off the loop holds its slot (PLAN-34 34.3.3 item 1).
+        running + self.preparing.keys().filter(|(_, _, role)| role.uses_slot()).count()
     }
 
     fn has_free_slot(&self) -> bool {
@@ -259,7 +262,7 @@ impl Daemon {
                     self.notify(&w.project, &[DaemonMsg::Notice { text: format!("{}'s {} started: a slot came free", w.card, w.role.name()) }]);
                     self.toast(crate::watch::Toast::Finished, &id, "Started: it was waiting for a free slot");
                 }
-                Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making) => {}
+                Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making | Started::Preparing) => {}
                 Err(e) => {
                     let who = w.role.name();
                     warn!(card = w.card, "the queued {who} didn't start: {e:#}");

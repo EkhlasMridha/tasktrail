@@ -377,6 +377,20 @@ impl Rig {
         (slow.len(), note)
     }
 
+    /// Git started on the daemon's event loop between `from` and `to` (PLAN-34 34.3.3 item
+    /// 5): how many, and a note with where from, most often first.
+    pub fn git_on_loop(&self, from: f64, to: f64) -> (usize, Option<String>) {
+        let lines = self.metric_lines("git_on_loop", from, to);
+        let mut by: HashMap<String, usize> = HashMap::new();
+        for l in &lines {
+            *by.entry(l.fields.get("from").or(l.fields.get("at")).cloned().unwrap_or_default()).or_default() += 1;
+        }
+        let mut by: Vec<(String, usize)> = by.into_iter().collect();
+        by.sort_by(|a, b| b.1.cmp(&a.1));
+        let note = (!lines.is_empty()).then(|| format!("Git started on the daemon's loop {} times: {}.", lines.len(), by.iter().take(5).map(|(w, n)| format!("{n}× {w}")).collect::<Vec<_>>().join("; ")));
+        (lines.len(), note)
+    }
+
     /// The daemon's full branch checks between `from` and `to`, optionally only those of one
     /// trigger (`refs`, `open`, `merge`, `fetch`).
     pub fn branch_checks(&self, from: f64, to: f64, why: Option<&str>) -> Vec<MLine> {

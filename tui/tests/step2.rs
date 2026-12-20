@@ -164,6 +164,9 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         next(&mut b, "CardRemoved", |m| matches!(m, DaemonMsg::CardRemoved { card, .. } if *card == doomed)).await;
         card.id
     });
+    // Cards and boards are written behind the daemon's loop (PLAN-34 pick 2): a hard kill
+    // right after a change can lose the last ~100 ms, so the kill waits that long.
+    std::thread::sleep(std::time::Duration::from_millis(300));
     drop(daemon);
 
     // A new daemon reads everything back from disk.

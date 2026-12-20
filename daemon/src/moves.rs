@@ -571,7 +571,7 @@ impl Daemon {
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
                 }
             }
-            Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making) => {}
+            Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making | Started::Preparing) => {}
             Err(e) => {
                 warn!(card, "the {} didn't start by itself: {e:#}", role.name());
                 timeline(&self.store.clone(), project, card, now(), "agent", &format!("the {} didn't start by itself: {e:#}", role.name()));
