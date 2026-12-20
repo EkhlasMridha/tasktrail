@@ -29,7 +29,7 @@ pub enum MergeEvent {
         picked: Option<Picked>,
         result: Result<(Outcome, Vec<String>), String>,
     },
-    Refreshed { client: Option<ClientId>, project: ProjectId, cards: Vec<CardCheck>, notes: Vec<String> },
+    Refreshed { clients: Vec<ClientId>, project: ProjectId, cards: Vec<CardCheck>, notes: Vec<String> },
     /// The resolver's conflicts were loaded (build step 7).
     Resolver {
         client: ClientId,
@@ -42,6 +42,20 @@ pub enum MergeEvent {
     Fixes { client: ClientId, project: ProjectId, card: CardId, branch: String, result: Result<FixOutcome, String> },
     /// The resolved files could not be written: the merge stays open.
     ResolveFailed { client: ClientId, project: ProjectId, card: CardId, message: String },
+}
+
+/// A project's branch check in flight, and what was asked while it ran: it runs once more
+/// when it ends, with a fetch if any of them wanted one, answering every window that asked.
+#[derive(Debug, Default)]
+pub(crate) struct CheckFlight {
+    pub(crate) again: Option<Again>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Again {
+    pub(crate) fetch: bool,
+    pub(crate) clients: Vec<ClientId>,
+    pub(crate) why: &'static str,
 }
 
 /// What git says about one card's branches.
@@ -405,16 +419,24 @@ impl Daemon {
                     self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
                 }
             }
-            MergeEvent::Refreshed { client, project, cards, notes } => {
+            MergeEvent::Refreshed { clients, project, cards, notes } => {
                 if let Err(e) = self.apply_checks(&project, cards) {
                     warn!(project, "placements not updated: {e:#}");
                 }
-                if let Some(c) = client {
+                for c in clients {
                     let text = match notes.first() {
                         Some(n) => format!("Branches checked ({n})"),
                         None => "Branches checked".into(),
                     };
                     self.send(c, &DaemonMsg::Notice { text });
+                }
+                // Asked again while it ran: once more, now.
+                if let Some(again) = self.branch_checks.remove(&project).and_then(|f| f.again) {
+                    if self.projects.contains_key(&project) {
+                        if let Err(e) = self.start_branch_check(again.clients, &project, again.fetch, again.why) {
+                            warn!(project, "branches not checked: {e:#}");
+                        }
+                    }
                 }
             }
             MergeEvent::Resolver { client, project, card, branch, result } => self.on_resolver_loaded(client, project, card, branch, result),
@@ -585,6 +607,24 @@ impl Daemon {
     /// Checks every card's branches against git (Step 7): `fetch` first on the refresh
     /// key; without it on open and after merges.
     pub(crate) fn refresh_placements(&mut self, client: Option<ClientId>, project: &str, fetch: bool) -> Result<()> {
+        self.refresh_placements_for(client, project, fetch, if fetch { "fetch" } else { "merge" })
+    }
+
+    /// As [`Daemon::refresh_placements`], saying why for the timing lines: `refs` (a settled
+    /// ref change), `open`, `merge` or `fetch`.
+    pub(crate) fn refresh_placements_for(&mut self, client: Option<ClientId>, project: &str, fetch: bool, why: &'static str) -> Result<()> {
+        // One check per project at a time (PLAN-34 34.3.2 item 4): a trigger while one runs
+        // marks it to run again once, and returns.
+        if let Some(flight) = self.branch_checks.get_mut(project) {
+            let again = flight.again.get_or_insert_with(|| Again { why, ..Default::default() });
+            again.fetch |= fetch;
+            again.clients.extend(client);
+            return Ok(());
+        }
+        self.start_branch_check(client.into_iter().collect(), project, fetch, why)
+    }
+
+    fn start_branch_check(&mut self, clients: Vec<ClientId>, project: &str, fetch: bool, why: &'static str) -> Result<()> {
         let _timed = tasktrail_core::metrics::timer("refresh_placements");
         let p = self.project_mut(project)?;
         let dir = PathBuf::from(&p.state.meta.repo_path);
@@ -600,7 +640,12 @@ impl Daemon {
         let cards: Vec<_> = p.state.cards.values().filter(|c| c.workspace.is_some()).cloned().collect();
         let events = self.events.clone();
         let project = project.to_string();
+        self.branch_checks.insert(project.clone(), CheckFlight::default());
         tokio::task::spawn_blocking(move || {
+            // The whole check, start to end, and the git processes it started (PLAN-34 34.3.9).
+            let (started, git0) = (tasktrail_core::metrics::start(), tasktrail_core::metrics::git_here());
+            // A check that panics still ends its flight, or the project is never checked again.
+            let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut notes = Vec::new();
             if fetch {
                 notes.extend(merge::fetch(&dir));
@@ -629,8 +674,15 @@ impl Daemon {
                     let linked = Daemon::check_linked(c, &destinations);
                     CardCheck { card: c.id.clone(), presence, conflicts, pushed, tip, linked }
                 })
-                .collect();
-            let _ = events.blocking_send(Event::Merge(MergeEvent::Refreshed { client, project, cards: checks, notes }));
+                .collect::<Vec<_>>();
+            (checks, notes)
+            }));
+            let (checks, notes) = work.unwrap_or_else(|_| (Vec::new(), vec!["the check failed".to_string()]));
+            if let Some(t) = started {
+                let git = tasktrail_core::metrics::git_here() - git0;
+                tasktrail_core::metrics::took("branch_check", t, format_args!("why={why} cards={} dests={} git={git}", cards.len(), destinations.len()));
+            }
+            let _ = events.blocking_send(Event::Merge(MergeEvent::Refreshed { clients, project, cards: checks, notes }));
         });
         Ok(())
     }

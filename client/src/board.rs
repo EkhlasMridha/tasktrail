@@ -1,7 +1,7 @@
 //! A front end's copy of the open project, kept up to date from daemon messages, and the
 //! view model the board screen draws.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use tasktrail_proto::{Board, BoardKind, CardId, CardMeta, ProjectMeta, ProjectView};
 
@@ -183,11 +183,14 @@ impl ProjectModel {
                 // A destination board lists the cards living there, then the cards placed
                 // in its branch that live elsewhere (PLAN.md, 6.1 #4).
                 let mut ids: Vec<&CardId> = b.card_ids.iter().collect();
+                // The board's own cards as a set, built once: asking the list per card made
+                // a build quadratic (PLAN-34 34.3.1 step 1). Only destination boards ask.
+                let own: HashSet<&str> = if branch.is_some() { b.card_ids.iter().map(String::as_str).collect() } else { HashSet::new() };
                 if let Some(branch) = branch {
                     let mut placed: Vec<&CardMeta> = self
                         .cards
                         .values()
-                        .filter(|c| c.placement(branch).is_some() && !b.card_ids.contains(&c.id))
+                        .filter(|c| c.placement(branch).is_some() && !own.contains(c.id.as_str()))
                         .collect();
                     placed.sort_by_key(|c| (c.placement(branch).map(|p| p.at), c.id.clone()));
                     ids.extend(placed.into_iter().map(|c| &c.id));
@@ -208,7 +211,7 @@ impl ProjectModel {
                         provider: c.agents.last().map(|a| a.provider),
                         live: false,
                         placement: branch.and_then(|br| c.placement(br).cloned()),
-                        placed_only: !b.card_ids.contains(&c.id),
+                        placed_only: branch.is_some() && !own.contains(c.id.as_str()),
                         branch: c.workspace.as_ref().map(|w| w.branch.clone()),
                         source: c.workspace.as_ref().and_then(|w| match &w.origin {
                             tasktrail_proto::WorkspaceOrigin::NewFromSource { source } => Some(source.clone()),
@@ -296,8 +299,10 @@ impl Filter {
     }
 }
 
-#[cfg(test)]
-mod tests {
+/// A board of `cards` cards for tests and the board view's bench (PLAN-34 34.5): a third
+/// on Work in Progress, the rest on To do, and a `financfy-dev` destination.
+#[doc(hidden)]
+pub mod fixtures {
     use super::*;
     use tasktrail_core::project::ProjectState;
 
@@ -315,7 +320,7 @@ mod tests {
         });
         p.add_destination("financfy-dev", tasktrail_proto::Stage::Dev).unwrap();
         for i in 0..cards {
-            let c = p.create_card(&format!("Task number {i}"), i as u64).unwrap();
+            let c = p.create_card_with_id(&format!("TT-{}", i + 1), &format!("Task number {i}"), i as u64, None).unwrap();
             if i % 3 == 1 {
                 p.move_card(&c.id, "wip", None, 0).unwrap();
             }
@@ -325,6 +330,15 @@ mod tests {
             boards: p.boards.clone(),
             cards: p.cards.values().cloned().collect(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub fn sample(cards: usize) -> ProjectModel {
+        super::fixtures::sample(cards)
     }
 
     #[test]

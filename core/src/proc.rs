@@ -95,7 +95,11 @@ fn describe(cmd: &Command) -> String {
     }
 }
 
+#[track_caller]
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    if program.as_ref() == "git" {
+        crate::metrics::git_started();
+    }
     let mut cmd = Command::new(program);
     cmd.stdin(Stdio::null());
     #[cfg(windows)]
@@ -125,6 +129,7 @@ pub fn shell(line: &str) -> Command {
 }
 
 /// Runs `git -C dir args...` and returns its output; fails with git's own message.
+#[track_caller]
 pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let start = Instant::now();
     let out = command("git").arg("-C").arg(dir).args(args).output().context("running git")?;

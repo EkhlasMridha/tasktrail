@@ -154,7 +154,17 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     s.checks.push(Check::record("s1.tui_columns_p95_ms", "In the TUI: building the board view once, p95", pct(&cols, 0.95), "ms"));
     s.checks.push(Check::record("s1.tui_draw_p95_ms", "In the TUI: drawing a frame, p95", pct(&draw, 0.95), "ms"));
     let per_key = if handle.is_empty() { None } else { Some(rig.frame_lines("columns", k0, k1).len() as f64 / handle.len() as f64) };
-    s.checks.push(Check::record("s1.columns_per_key", "Board views built per key press", per_key, "×"));
+    s.checks.push(Check::at_most("s1.columns_per_key", "Board views built per key press", per_key, "×", 1.0));
+    // PLAN-34 34.3.9: a key that only moves the selection builds nothing.
+    let moves_handled = rig.frame_lines("key", k0, f0).len();
+    let per_move = (moves_handled > 0).then(|| rig.frame_lines("columns", k0, f0).len() as f64 / moves_handled as f64);
+    s.checks.push(Check::at_most("s1.columns_per_cursor_key", "Board views built per cursor key (j, k, h, l)", per_move, "×", 0.0));
+    // Tiles built per frame: only what fits, plus 2 per column.
+    let tiles = rig.frame_lines("tiles", k0, k1);
+    let field = |l: &super::rig::MLine, k: &str| l.fields.get(k).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let over = tiles.iter().filter(|l| field(l, "built") > field(l, "shown") + 2.0 * field(l, "columns")).count();
+    let most = tiles.iter().map(|l| field(l, "built")).fold(0.0, f64::max);
+    s.checks.push(Check::at_most("s1.tiles_over_screen", "Frames that built more tiles than fit (plus 2 per column)", (!tiles.is_empty()).then_some(over as f64), "", 0.0).note(format!("{} frames, at most {most:.0} tiles built in one", tiles.len())));
 
     // `tasktrail -f` for 20 ids, and cards added through the CLI.
     let mut finds = Vec::new();
@@ -230,6 +240,15 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     let ev: Vec<f64> = rig.metric_lines("event", 0.0, f64::MAX).iter().map(|l| l.us / 1000.0).collect();
     s.checks.push(Check::under("s1.loop_p99_ms", "Daemon event loop: one event, p99", pct(&ev, 0.99), "ms", 20.0));
     s.checks.push(Check::under("s1.loop_max_ms", "Daemon event loop: one event, max", max(&ev), "ms", 100.0));
+    let (slow, note) = rig.slow_events(0.0, f64::MAX);
+    s.checks.push(Check::record("s1.loop_over_50ms", "Daemon loop events over 50 ms", Some(slow as f64), ""));
+    s.notes.extend(note);
+    // PLAN-34 34.3.9: the full branch check, start to end, on the job itself.
+    let checks: Vec<f64> = rig.branch_checks(0.0, f64::MAX, None).iter().map(|l| l.us / 1000.0).collect();
+    s.checks.push(Check::under("s1.branch_check_max_ms", "Full branch check, start to end (longest)", max(&checks), "ms", 1000.0).note(format!("{} checks", checks.len())));
+    // The CI job's Linux-only gates (PLAN-34 pick 10), against this machine, not the PC.
+    s.checks.push(Check::under("s1.ci_key_p95_ms", "CI gate (Linux): key → frame p95", pct(&all, 0.95), "ms", 30.0));
+    s.checks.push(Check::under("s1.ci_loop_max_ms", "CI gate (Linux): longest loop event", max(&ev), "ms", 250.0));
     let worst = rig.metric_lines("event", 0.0, f64::MAX).into_iter().max_by(|a, b| a.us.total_cmp(&b.us));
     if let Some(w) = worst {
         s.notes.push(format!("Longest event on the daemon's loop: {} ({:.1} ms).", w.fields.get("kind").cloned().unwrap_or_default(), w.us / 1000.0));

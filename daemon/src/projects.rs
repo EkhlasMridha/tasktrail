@@ -19,7 +19,13 @@ use crate::state::{ClientId, Daemon, Event};
 pub struct Loaded {
     pub state: ProjectState,
     pub subscribers: HashSet<ClientId>,
+    /// Since when nobody has it open and no agent runs in it: it stays in memory 10
+    /// minutes more, so a run of CLI calls reads it from disk once (PLAN-34 34.3.4, pick 4).
+    pub idle_since: Option<std::time::Instant>,
 }
+
+/// How long a project nobody has open stays in memory (PLAN-34 pick 4).
+pub(crate) const KEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// What looking up a path found.
 pub enum Found {
@@ -34,11 +40,15 @@ impl Daemon {
     pub(crate) fn on_project_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::OpenProject { path } => {
-                self.find_project(client, path, false);
+                self.find_project(client, path, false, false);
+                Ok(())
+            }
+            ClientMsg::FindProject { path } => {
+                self.find_project(client, path, false, true);
                 Ok(())
             }
             ClientMsg::InitProject { path } => {
-                self.find_project(client, path, true);
+                self.find_project(client, path, true, false);
                 Ok(())
             }
             ClientMsg::SetProjectSettings { project, settings } => self.set_settings(client, &project, *settings),
@@ -217,7 +227,7 @@ impl Daemon {
 
     /// Looks up the repo of `path` (git, disk) on a blocking thread. `init` is set for
     /// `tasktrail init`.
-    fn find_project(&mut self, client: ClientId, path: String, init: bool) {
+    fn find_project(&mut self, client: ClientId, path: String, init: bool, light: bool) {
         let store = self.store.clone();
         let events = self.events.clone();
         let loaded: HashSet<ProjectId> = self.projects.keys().cloned().collect();
@@ -246,11 +256,11 @@ impl Daemon {
                 }
                 Ok(info) => Found::NotInitialized { repo_root: info.primary.display().to_string() },
             };
-            let _ = events.blocking_send(Event::ProjectFound { client, path, found });
+            let _ = events.blocking_send(Event::ProjectFound { client, path, found, light });
         });
     }
 
-    pub(crate) fn on_project_found(&mut self, client: ClientId, path: String, found: Found) {
+    pub(crate) fn on_project_found(&mut self, client: ClientId, path: String, found: Found, light: bool) {
         match found {
             Found::Failed(reason) => {
                 self.send(client, &DaemonMsg::NoProject { path, repo_root: None, reason })
@@ -278,22 +288,34 @@ impl Daemon {
                 self.send(client, &DaemonMsg::ProjectInitialized { project: meta, created });
             }
             Found::Project(state) => {
+                // Already in memory and watched: it is up to date, so opening it checks
+                // nothing again (PLAN-34 34.3.2 item 5). The first load checks, as before.
+                let fresh = !self.projects.contains_key(&state.meta.id) || !self.git_watchers.contains_key(&state.meta.id);
                 let id = self.adopt(*state).state.meta.id.clone();
                 let loaded = self.projects.get_mut(&id).expect("just adopted");
                 loaded.subscribers.insert(client);
-                let view = ProjectView {
-                    meta: loaded.state.meta.clone(),
-                    boards: loaded.state.boards.clone(),
-                    cards: loaded.state.cards.values().cloned().collect(),
-                };
-                self.send(client, &DaemonMsg::ProjectOpened { project: view });
-                let list = self.queue_list();
-                self.send(client, &DaemonMsg::Queue { list });
-                // Worktree folders deleted while it was closed show at once.
-                self.check_worktrees(&id);
-                // Which branches the cards are in, as git says now (no fetch: that's F).
-                if let Err(e) = self.refresh_placements(None, &id, false) {
-                    warn!(project = id, "placements not checked: {e:#}");
+                loaded.idle_since = None;
+                if light {
+                    // A command that doesn't print the board: no 6 MB of cards (34.3.4).
+                    let (meta, boards) = (loaded.state.meta.clone(), loaded.state.boards.clone());
+                    self.send(client, &DaemonMsg::ProjectFound { project: meta, boards });
+                } else {
+                    let view = ProjectView {
+                        meta: loaded.state.meta.clone(),
+                        boards: loaded.state.boards.clone(),
+                        cards: loaded.state.cards.values().cloned().collect(),
+                    };
+                    self.send(client, &DaemonMsg::ProjectOpened { project: view });
+                    let list = self.queue_list();
+                    self.send(client, &DaemonMsg::Queue { list });
+                }
+                if fresh {
+                    // Worktree folders deleted while it was closed show at once.
+                    self.check_worktrees(&id);
+                    // Which branches the cards are in, as git says now (no fetch: that's F).
+                    if let Err(e) = self.refresh_placements_for(None, &id, false, "open") {
+                        warn!(project = id, "placements not checked: {e:#}");
+                    }
                 }
             }
         }
@@ -332,7 +354,7 @@ impl Daemon {
     pub(crate) fn adopt(&mut self, state: ProjectState) -> &Loaded {
         let id = state.meta.id.clone();
         if !self.projects.contains_key(&id) {
-            self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new() });
+            self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new(), idle_since: None });
             self.mark_interrupted(&id);
             self.watch_git(&id);
             // The user's agents have their boards (PLAN.md, 23.7 phase 6).
@@ -344,14 +366,36 @@ impl Daemon {
     fn unsubscribe(&mut self, client: ClientId, project: &str) {
         if let Some(p) = self.projects.get_mut(project) {
             p.subscribers.remove(&client);
-            // Nobody looking and no agent running: free the memory; it is read again on
-            // the next open.
+            // Nobody looking and no agent running: the memory is freed 10 minutes from now
+            // (`drop_idle_projects`); it is read again on the next open after that.
             let idle = p.subscribers.is_empty();
             if idle && !self.has_live_agents(project) {
-                self.projects.remove(project);
-                self.git_watchers.remove(project);
-                self.git_fetched.remove(project);
+                if let Some(p) = self.projects.get_mut(project) {
+                    p.idle_since.get_or_insert_with(std::time::Instant::now);
+                }
             }
+        }
+    }
+
+    /// Frees the projects nobody has had open, with no agent running, for 10 minutes.
+    pub(crate) fn drop_idle_projects(&mut self) {
+        let old: Vec<ProjectId> = self
+            .projects
+            .iter()
+            .filter(|(_, p)| p.subscribers.is_empty() && p.idle_since.is_some_and(|t| t.elapsed() >= KEEP_IDLE))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in old {
+            if self.has_live_agents(&id) {
+                if let Some(p) = self.projects.get_mut(&id) {
+                    p.idle_since = None;
+                }
+                continue;
+            }
+            self.projects.remove(&id);
+            self.git_watchers.remove(&id);
+            self.git_fetched.remove(&id);
+            self.branch_checks.remove(&id);
         }
     }
 

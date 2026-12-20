@@ -39,7 +39,7 @@ pub enum Event {
     /// The checks after a Worker's turn finished (or ones run by hand).
     Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
-    ProjectFound { client: ClientId, path: String, found: crate::projects::Found },
+    ProjectFound { client: ClientId, path: String, found: crate::projects::Found, light: bool },
     /// Workspace and dev server work finished (or moved on) off the event loop.
     Work(crate::work::WorkEvent),
     /// Merge and placement work finished (or moved on) off the event loop.
@@ -183,6 +183,23 @@ impl Session {
     pub(crate) fn rows(&self) -> u16 {
         self.parser.screen().size().0
     }
+
+    /// An ended session nobody watches lets go of its terminal (PLAN-34 34.3.8, pick 3):
+    /// its 500 rows of scrollback and the copy of what was sent go, and its last screen is
+    /// kept, drawn again in a terminal with no scrollback, for anyone who opens it later.
+    /// The full output is in the card's session log already.
+    pub(crate) fn let_go(&mut self) {
+        if self.pty.is_some() || !self.subscribers.is_empty() {
+            return;
+        }
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let last = screen.contents_formatted();
+        let mut small = vt100::Parser::new(rows, cols, 0);
+        small.process(&last);
+        self.parser = small;
+        self.sent = Vec::new();
+    }
 }
 
 pub struct Daemon {
@@ -213,6 +230,9 @@ pub struct Daemon {
     pub(crate) git_pending: HashSet<String>,
     /// When each project was last fetched in the background.
     pub(crate) git_fetched: HashMap<String, std::time::Instant>,
+    /// Each project's branch check while it runs, and the one asked for meanwhile: one runs
+    /// and one waits per project, whatever the number of triggers (PLAN-34 34.3.2 item 4).
+    pub(crate) branch_checks: HashMap<String, crate::merges::CheckFlight>,
     /// When each project's shared dependencies were last cleaned (PLAN-31).
     pub(crate) deps_gc_at: HashMap<String, std::time::Instant>,
     /// When every project's were (daily).
@@ -290,6 +310,7 @@ impl Daemon {
             git_watchers: HashMap::new(),
             git_pending: HashSet::new(),
             git_fetched: HashMap::new(),
+            branch_checks: HashMap::new(),
             deps_gc_at: HashMap::new(),
             deps_gc_all_at: None,
             editors: HashMap::new(),
@@ -366,7 +387,11 @@ impl Daemon {
                 };
                 (t, what)
             });
+            // Git started while the loop handles an event holds every window, agent and hook:
+            // debug builds say where (PLAN-34 34.3.3 item 5).
+            tasktrail_core::metrics::mark_loop(true);
             let flow = self.handle(event);
+            tasktrail_core::metrics::mark_loop(false);
             if let Some((t, what)) = timed {
                 tasktrail_core::metrics::took("event", t, format_args!("kind={what} waiting={}", rx.len()));
             }
@@ -459,12 +484,16 @@ impl Daemon {
                         self.on_worker_turn(&session, crate::agents::Turn::Finished);
                     }
                 }
+                // Ended with nobody watching: its terminal goes (34.3.8).
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.let_go();
+                }
                 // A Worker slot may have come free.
                 self.pump_queue();
                 self.schedule_idle_check();
             }
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
-            Event::ProjectFound { client, path, found } => self.on_project_found(client, path, found),
+            Event::ProjectFound { client, path, found, light } => self.on_project_found(client, path, found, light),
             Event::Work(event) => self.on_work_event(event),
             Event::Merge(event) => self.on_merge_event(event),
             Event::Tracker(event) => self.on_tracker_event(event),
@@ -553,6 +582,7 @@ impl Daemon {
             ClientMsg::Detach { session } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.subscribers.remove(&client);
+                    s.let_go();
                 }
                 if let Some(c) = self.clients.get_mut(&client) {
                     c.attached.remove(&session);
@@ -950,7 +980,7 @@ impl Daemon {
         tasktrail_core::metrics::line(
             "tick",
             0,
-            format_args!("queued={} slots_used={} sessions={live} clients={} bytes_out={bytes} msgs_out={msgs}", self.queue.len(), self.workers_running(), self.clients.len()),
+            format_args!("queued={} slots_used={} sessions={live} clients={} bytes_out={bytes} msgs_out={msgs} git_total={}", self.queue.len(), self.workers_running(), self.clients.len(), tasktrail_core::metrics::git_total()),
         );
     }
 
@@ -993,6 +1023,7 @@ impl Daemon {
             for session in c.attached {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.subscribers.remove(&client);
+                    s.let_go();
                 }
             }
         }

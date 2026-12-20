@@ -87,6 +87,9 @@ pub enum ClientMsg {
     // --- projects, boards, cards (build step 2) ---
     /// Open the project of the repo `path` is in; the client then gets its changes.
     OpenProject { path: String },
+    /// As `OpenProject`, for a command that doesn't print the board (PLAN-34 34.3.4): the
+    /// answer is the project's info and boards only (`ProjectFound`), not every card.
+    FindProject { path: String },
     /// `tasktrail init`: register the repo `path` is in as a project.
     InitProject { path: String },
     CloseProject { project: ProjectId },
@@ -369,6 +372,8 @@ pub enum DaemonMsg {
     // --- projects, boards, cards (build step 2) ---
     /// The whole project, once, when it is opened. Changes follow as the messages below.
     ProjectOpened { project: ProjectView },
+    /// The answer to `FindProject`: the project's info and boards, with no cards.
+    ProjectFound { project: ProjectMeta, boards: Vec<Board> },
     /// The registered projects, with their agents running now.
     Projects { list: Vec<ProjectEntry> },
     /// The path is not in a git repo, or the repo is not a TaskTrail project yet.

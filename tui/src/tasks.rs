@@ -321,8 +321,11 @@ pub fn run(args: TaskArgs) -> Result<()> {
         // --project filters here instead of picking the one project (PLAN-29, 29.3a).
         return crate::find::run_plain(ids, project.into_iter().collect(), json);
     }
+    // Adding a task needs no card of the board: the project's info is enough (PLAN-34
+    // 34.3.4), so a run of adds doesn't send the whole board each time.
+    let light = matches!(&action, TaskCmd::Add { id: None, plan: false, .. });
     crate::runtime()?.block_on(async move {
-        let mut s = Session::open(project.as_deref(), json).await?;
+        let mut s = Session::open(project.as_deref(), json, light).await?;
         s.run(action).await
     })
 }
@@ -336,15 +339,14 @@ struct Session {
 }
 
 impl Session {
-    async fn open(project: Option<&str>, json: bool) -> Result<Session> {
+    async fn open(project: Option<&str>, json: bool, light: bool) -> Result<Session> {
         let given = project.map(str::to_string).or_else(|| std::env::var("TASKTRAIL_PROJECT").ok()).filter(|p| !p.trim().is_empty());
-        let (c, view) = match given {
-            None => crate::project::open().await?,
-            Some(p) => {
-                let path = if std::path::Path::new(&p).is_dir() { p.clone() } else { project_path(&p).await? };
-                crate::project::open_at(path).await?
-            }
+        let path = match given {
+            None => crate::project::cwd()?,
+            Some(p) if std::path::Path::new(&p).is_dir() => p,
+            Some(p) => project_path(&p).await?,
         };
+        let (c, view) = if light { crate::project::find_at(path).await? } else { crate::project::open_at(path).await? };
         let project = view.meta.id.clone();
         Ok(Session { c, view, project, json })
     }
@@ -369,6 +371,22 @@ impl Session {
 
     fn send(&self, msg: ClientMsg) {
         self.c.link.send(msg);
+    }
+
+    /// The board's cards, when the session was opened without them (`FindProject`).
+    async fn ensure_cards(&mut self) -> Result<()> {
+        if !self.view.cards.is_empty() {
+            return Ok(());
+        }
+        self.send(ClientMsg::OpenProject { path: self.view.meta.repo_path.clone() });
+        let view = self
+            .wait(QUICK, "the board", |m| match m {
+                DaemonMsg::ProjectOpened { project } => Some(project),
+                _ => None,
+            })
+            .await?;
+        self.view = view;
+        Ok(())
     }
 
     fn card_id(&self, input: &str) -> Result<String> {
@@ -847,14 +865,29 @@ impl Session {
                 eprintln!("note: {id} looks like a VivaOS code; it is made as a local task. If it is in VivaOS, `tasktrail task import {id}` brings its story and status.");
             }
         }
-        let known: Vec<String> = self.view.cards.iter().map(|c| c.id.clone()).collect();
-        self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default(), request: None, id });
-        let made = self
-            .wait(QUICK, "the new task", move |m| match m {
+        let made = if self.view.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos {
+            // A VivaOS task gets its id from vivasync: the new card is the one not seen before.
+            self.ensure_cards().await?;
+            let known: Vec<String> = self.view.cards.iter().map(|c| c.id.clone()).collect();
+            self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default(), request: None, id });
+            self.wait(QUICK, "the new task", move |m| match m {
                 DaemonMsg::CardChanged { card, .. } if !known.contains(&card.id) => Some(card),
                 _ => None,
             })
-            .await?;
+            .await?
+        } else {
+            // The daemon echoes this id with the new card's (the board's cards aren't needed).
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+            let request = format!("cli-{}-{nanos}", std::process::id());
+            self.send(ClientMsg::CreateCard { project: self.project.clone(), title: title.clone(), story: story.unwrap_or_default(), request: Some(request.clone()), id });
+            let new_id = self
+                .wait(QUICK, "the new task", move |m| match m {
+                    DaemonMsg::CardCreated { request: r, card, .. } if r == request => Some(card),
+                    _ => None,
+                })
+                .await?;
+            self.fetch(&new_id).await?.card
+        };
         if plan {
             // Say the new task first; the Planner's own message follows.
             if !self.json {

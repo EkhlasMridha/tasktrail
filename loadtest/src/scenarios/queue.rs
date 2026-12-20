@@ -506,6 +506,48 @@ fn queue_once(opts: &Opts, q: &QueueRun) -> Result<(Summary, PathBuf)> {
     s.charts.insert("agents running".into(), crate::stats::spark(&agents, 60));
     s.charts.insert("queue length".into(), crate::stats::spark(&queue_len, 60));
 
+    // PLAN-34 34.3.9: the new numbers.
+    let (slow, note) = rig.slow_events(a0, end);
+    s.checks.push(Check::record(&format!("{}.loop_over_50ms", q.scenario), "Daemon loop events over 50 ms", Some(slow as f64), ""));
+    s.notes.extend(note);
+    let refs = rig.branch_checks(a0, end, Some("refs"));
+    let git: Vec<f64> = refs.iter().filter_map(|l| l.fields.get("git")?.parse().ok()).collect();
+    let dests = refs.iter().filter_map(|l| l.fields.get("dests")?.parse::<f64>().ok()).fold(0.0, f64::max);
+    s.checks.push(Check::at_most(&format!("{}.git_per_ref_change", q.scenario), "Git processes per settled ref change, p95", pct(&git, 0.95), "", 3.0 + dests).note(format!("{} ref changes, {dests:.0} destination(s)", refs.len())));
+    let full: Vec<f64> = rig.branch_checks(a0, end, None).iter().map(|l| l.us / 1000.0).collect();
+    s.checks.push(Check::under(&format!("{}.branch_check_max_ms", q.scenario), "Full branch check, start to end (longest)", max(&full), "ms", 1000.0).note(format!("{} checks", full.len())));
+    let prepare: Vec<f64> = rig.metric_lines("agent_prepare", a0, end).iter().map(|l| l.us / 1000.0).collect();
+    s.checks.push(Check::under(&format!("{}.prepare_p95_ms", q.scenario), "Preparing an agent (off the loop), p95", pct(&prepare, 0.95), "ms", 1000.0).note(format!("{} prepared", prepare.len())));
+    let late = rig.metric_lines("late_verdict", a0, f64::MAX).len();
+    s.checks.push(Check::record(&format!("{}.late_verdicts", q.scenario), "Late verdicts applied", Some(late as f64), ""));
+    if q.fail_rate == 0.0 {
+        // A task left waiting for the user with nothing in the run to explain it.
+        let left: Vec<String> = cards.iter().filter(|c| log.cards.get(*c).is_some_and(|l| l.home != tasktrail_core::model::READY && l.waits.is_some())).cloned().collect();
+        let check = if q.scenario == "s4" { Check::at_most } else { |k: &str, w: &str, v: Option<f64>, u: &str, _: f64| Check::record(k, w, v, u) };
+        s.checks.push(check(&format!("{}.left_for_user", q.scenario), "Tasks left waiting for the user with no cause in the run", Some(left.len() as f64), "", 0.0).note(left.join(" ")));
+    }
+    if q.limit == 1 {
+        // The first task ready to merge, against one task's time (a Worker, a Reviewer and
+        // the checks): the review lane makes it about one task's time (PLAN-34 34.3.6).
+        let first = log.cards.values().filter_map(|c| c.boards.iter().find(|(_, b)| b == tasktrail_core::model::READY).map(|(t, _)| *t + offset)).fold(f64::MAX, f64::min);
+        let per_task: Vec<f64> = cards
+            .iter()
+            .filter_map(|c| {
+                let secs = |role: &str| turns.values().filter(|(r, cc, ..)| r == role && cc == c).filter_map(|(_, _, a, b)| b.map(|b| (b - a) as f64 / 1000.0)).sum::<f64>();
+                let t = secs("worker") + secs("reviewer");
+                (t > 0.0).then_some(t + 5.0)
+            })
+            .collect();
+        if let (true, Some(one)) = (first < f64::MAX, median(&per_task)) {
+            s.checks.push(Check::under(&format!("{}.first_ready_ratio", q.scenario), "First task ready to merge ÷ one task's time", Some((first - a0) / one), "×", 2.0).note(format!("{:.0} s against one task's {:.0} s", first - a0, one)));
+        }
+    }
+    if let (Some(b), Some(a)) = (&before, &after) {
+        let change = (a.rss as f64 - b.rss as f64) / (b.rss as f64).max(1.0) * 100.0;
+        let check = if matches!(q.scenario, "s3" | "s3-high" | "s4") { Check::under } else { |k: &str, w: &str, v: Option<f64>, u: &str, _: f64| Check::record(k, w, v, u) };
+        s.checks.push(check(&format!("{}.mem_back", q.scenario), "Daemon memory after the queue drains, change from the start", Some(change.abs()), "%", 20.0).note(format!("{:.0} → {:.0} MB", b.rss as f64 / 1_048_576.0, a.rss as f64 / 1_048_576.0)));
+    }
+
     let ev: Vec<f64> = rig.metric_lines("event", a0, end).iter().map(|l| l.us / 1000.0).collect();
     s.checks.push(Check::under(&format!("{}.loop_p99_ms", q.scenario), "Daemon event loop: one event, p99", pct(&ev, 0.99), "ms", 20.0));
     s.checks.push(Check::under(&format!("{}.loop_max_ms", q.scenario), "Daemon event loop: one event, max", max(&ev), "ms", 100.0));

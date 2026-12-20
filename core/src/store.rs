@@ -28,6 +28,9 @@ use crate::settings::GlobalSettings;
 #[derive(Debug, Clone)]
 pub struct Store {
     data: PathBuf,
+    /// `config.json`'s settings as last read, shared by every copy of this store (PLAN-34
+    /// 34.3.3 item 4): read again only when this process saved it or the file changed.
+    settings: std::sync::Arc<std::sync::Mutex<Option<CachedSettings>>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -73,9 +76,23 @@ struct BoardsFile {
     last_task: u32,
 }
 
+/// The global settings as last read, with the file's time and size then.
+#[derive(Debug)]
+struct CachedSettings {
+    settings: GlobalSettings,
+    stamp: Option<(std::time::SystemTime, u64)>,
+    checked: std::time::Instant,
+}
+
+/// A file's modified time and size, when it exists.
+fn file_stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 impl Store {
     pub fn new(data: impl Into<PathBuf>) -> Self {
-        Store { data: data.into() }
+        Store { data: data.into(), settings: Default::default() }
     }
 
     /// The store in TaskTrail's data folder.
@@ -381,13 +398,32 @@ impl Store {
         let path = self.data.join("config.json");
         let mut config: GlobalConfig = if path.exists() { read_json(&path)? } else { GlobalConfig::default() };
         change(&mut config)?;
-        write_json(&path, &config)
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let written = write_json(&path, &config);
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        written
     }
 
     // --- global settings and groups ------------------------------------------------
 
+    /// The global settings. Kept in memory: the file is looked at (its time and size) at
+    /// most once a second, and read again only when it changed or this process saved it.
     pub fn global_settings(&self) -> GlobalSettings {
-        read_json::<GlobalConfig>(&self.data.join("config.json")).map(|c| c.settings).unwrap_or_default()
+        let path = self.data.join("config.json");
+        let mut cached = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = cached.as_mut() {
+            if c.checked.elapsed() < std::time::Duration::from_secs(1) {
+                return c.settings.clone();
+            }
+            if file_stamp(&path) == c.stamp {
+                c.checked = std::time::Instant::now();
+                return c.settings.clone();
+            }
+        }
+        let stamp = file_stamp(&path);
+        let settings = read_json::<GlobalConfig>(&path).map(|c| c.settings).unwrap_or_default();
+        *cached = Some(CachedSettings { settings: settings.clone(), stamp, checked: std::time::Instant::now() });
+        settings
     }
 
     pub fn save_global_settings(&self, settings: &GlobalSettings) -> Result<()> {

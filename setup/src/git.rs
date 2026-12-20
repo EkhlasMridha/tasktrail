@@ -13,7 +13,20 @@ pub struct Worktree {
 
 /// Every worktree of the repo, the primary checkout first.
 pub fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
-    let out = git(dir, &["worktree", "list", "--porcelain"])?;
+    // Another git program (the user's own, or a worktree being made) may be writing a file
+    // under `.git/worktrees/` this very moment: git then fails reading it. Up to three
+    // more tries, after 100, 300 and 900 ms (PLAN-34 34.3.7 item 2).
+    let mut waits = [100u64, 300, 900].into_iter();
+    let out = loop {
+        match git(dir, &["worktree", "list", "--porcelain"]) {
+            Ok(out) => break out,
+            Err(e) if is_worktree_race(&format!("{e:#}")) => match waits.next() {
+                Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    };
     let mut list = Vec::new();
     let mut current: Option<Worktree> = None;
     for line in out.lines() {
@@ -28,6 +41,13 @@ pub fn worktrees(dir: &Path) -> Result<Vec<Worktree>> {
     }
     list.extend(current);
     Ok(list)
+}
+
+/// Git failed reading one of its worktree records, as it does while another git program
+/// writes it (a `locked` or `gitdir` file half written).
+fn is_worktree_race(message: &str) -> bool {
+    let m = message.to_lowercase();
+    m.contains("worktrees") && (m.contains("locked") || m.contains("gitdir") || m.contains("unable to read") || m.contains("failed to read") || m.contains("no such file"))
 }
 
 pub fn worktree_of(dir: &Path, branch: &str) -> Result<Option<Worktree>> {

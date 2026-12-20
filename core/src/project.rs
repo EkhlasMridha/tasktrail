@@ -64,9 +64,12 @@ impl ProjectState {
     /// Adds a local task at the bottom of To do, numbered after the last one: `TT-1`,
     /// `TT-2`, … Short enough to say aloud and to find in a commit log.
     pub fn create_card(&mut self, title: &str, at: u64) -> Result<CardMeta> {
+        // One pass over the cards for the numbers in use (PLAN-34 34.3.4 item 4), not one
+        // per number tried.
         let seen = self.cards.values().flat_map(|c| std::iter::once(&c.id).chain(&c.aliases)).filter_map(|id| task_number(id)).max().unwrap_or(0);
         let mut n = self.last_task.max(seen) + 1;
-        while self.cards.contains_key(&format!("TT-{n}")) || self.cards.values().any(|c| c.tags().contains(&format!("TT-{n}"))) {
+        let in_use: std::collections::HashSet<String> = self.cards.values().flat_map(|c| c.tags()).collect();
+        while self.cards.contains_key(&format!("TT-{n}")) || in_use.contains(&format!("TT-{n}")) {
             n += 1;
         }
         let card = self.create_card_with_id(&format!("TT-{n}"), title, at, None)?;

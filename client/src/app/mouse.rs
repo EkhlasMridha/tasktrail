@@ -22,6 +22,12 @@ const WHEEL_LINES: usize = 3;
 
 impl App {
     pub fn on_mouse(&mut self, m: Mouse) -> Vec<Effect> {
+        let out = self.on_mouse_untracked(m);
+        self.view_changed();
+        out
+    }
+
+    fn on_mouse_untracked(&mut self, m: Mouse) -> Vec<Effect> {
         if self.attached.is_some() {
             return self.on_mouse_attached(m);
         }
