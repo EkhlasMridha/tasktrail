@@ -77,6 +77,23 @@ pub(crate) async fn open_at(path: String) -> Result<(Connected, ProjectView)> {
     Ok((c, view))
 }
 
+/// Finds the project of a folder for a command that doesn't print the board (PLAN-34
+/// 34.3.4): its info and boards come back, not its cards (the view's cards are empty).
+pub(crate) async fn find_at(path: String) -> Result<(Connected, ProjectView)> {
+    let mut c = conn::connect(ClientKind::Tool, "board", true).await?;
+    c.link.send(ClientMsg::FindProject { path });
+    let view = wait(&mut c, |m| match m {
+        DaemonMsg::ProjectFound { project, boards } => Some(Ok(ProjectView { meta: project, boards, cards: Vec::new() })),
+        DaemonMsg::NoProject { repo_root: Some(_), .. } => {
+            Some(Err(anyhow::anyhow!("this repo is not a TaskTrail project yet: run `tasktrail init` first")))
+        }
+        DaemonMsg::NoProject { reason, .. } => Some(Err(anyhow::anyhow!(reason))),
+        _ => None,
+    })
+    .await??;
+    Ok((c, view))
+}
+
 pub fn board_list() -> Result<()> {
     crate::runtime()?.block_on(async {
         let (_c, view) = open().await?;

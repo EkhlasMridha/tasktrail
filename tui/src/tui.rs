@@ -20,6 +20,12 @@ use crate::ui;
 
 /// At most one frame per 16 ms (PLAN.md, section 2: draw only on change, max 60 fps).
 const FRAME: Duration = Duration::from_millis(16);
+/// Frames caused only by daemon messages (an agent's status, a queue move) come at most
+/// this often while agents stream; keys and their frames go first and at once (PLAN-34
+/// 34.3.1 step 7).
+const DAEMON_FRAME: Duration = Duration::from_millis(50);
+/// A daemon message this soon after a key is the key's answer: drawn at once.
+const ANSWER: Duration = Duration::from_millis(300);
 /// A spinner frame (see tiles.rs).
 const SPIN: Duration = Duration::from_millis(100);
 /// How often the task view's time panel is drawn again while the clock runs.
@@ -110,33 +116,53 @@ async fn event_loop(
     }
 
     let mut dirty = true;
-    let mut last_draw = Instant::now() - FRAME;
+    // The frame due is for a key, a click or a resize: drawn at the next 16 ms.
+    let mut urgent = true;
+    // A live agent window, or a key pressed just now: the daemon's answer is what the key
+    // waits for, so it is drawn at once too.
+    let mut last_input = Instant::now();
+    let mut last_draw = Instant::now() - DAEMON_FRAME;
     // What the last frame drew where, for the mouse.
     let mut pointer = Pointer::default();
     loop {
-        if dirty && last_draw.elapsed() >= FRAME {
+        let pace = if urgent { FRAME } else { DAEMON_FRAME };
+        if dirty && last_draw.elapsed() >= pace {
+            // Messages taken since the last frame fix the selection once, here (PLAN-34
+            // 34.3.1 step 2): one board view per frame, not one per message.
+            app.settle();
             let timed = tasktrail_core::metrics::start();
+            app.tiles_built.set(0);
+            app.tiles_shown.set(0);
             terminal.draw(|f| pointer.hits = ui::draw(f, app))?;
             if let Some(t) = timed {
                 tasktrail_core::metrics::took("draw", t, format_args!(""));
+                // Tiles built against tiles shown (PLAN-34 34.3.9): only what fits is built.
+                if app.tiles_built.get() > 0 {
+                    let columns = app.columns().iter().filter(|c| !c.minimized).count();
+                    tasktrail_core::metrics::line("tiles", 0, format_args!("built={} shown={} columns={columns}", app.tiles_built.get(), app.tiles_shown.get()));
+                }
             }
             last_draw = Instant::now();
             dirty = false;
+            urgent = false;
         }
-        let next_frame = tokio::time::Instant::from_std(last_draw + FRAME);
+        let next_frame = tokio::time::Instant::from_std(last_draw + if urgent { FRAME } else { DAEMON_FRAME });
 
         tokio::select! {
             ev = input_rx.recv() => {
                 let Some(ev) = ev else { return Ok(()) };
                 if handle_input(terminal, app, &link, &mut pointer, ev)? { return Ok(()) }
                 dirty = true;
+                urgent = true;
+                last_input = Instant::now();
             }
             msg = inbox.recv() => {
                 let Some(msg) = msg else {
                     anyhow::bail!("lost the connection to the daemon");
                 };
-                let (effects, changed) = app.on_daemon(msg);
+                let (effects, changed) = app.on_daemon_batched(msg);
                 dirty |= changed;
+                urgent |= changed && (app.attached.is_some() || last_input.elapsed() < ANSWER);
                 if apply(&link, app, effects) { return Ok(()) }
             }
             _ = tokio::time::sleep_until(next_frame), if dirty => {}
@@ -152,10 +178,13 @@ async fn event_loop(
                 return Ok(());
             }
             dirty = true;
+            urgent = true;
+            last_input = Instant::now();
         }
         while let Ok(msg) = inbox.try_recv() {
-            let (effects, changed) = app.on_daemon(msg);
+            let (effects, changed) = app.on_daemon_batched(msg);
             dirty |= changed;
+            urgent |= changed && (app.attached.is_some() || last_input.elapsed() < ANSWER);
             if apply(&link, app, effects) {
                 return Ok(());
             }

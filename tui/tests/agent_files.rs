@@ -204,7 +204,7 @@ fn own_instructions_progress_and_a_restart() {
         assert!(timeline(&card_dir).contains("carries on the Planner's conversation"), "{}", timeline(&card_dir));
 
         // It records where it is.
-        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::State { text: "step 1 done; on step 2".into() } });
+        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::State { text: "step 1 done; on step 2".into() }, stamp: None });
         let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
         assert!(ok, "{text}");
         assert_eq!(std::fs::read_to_string(card_dir.join("worker.state.md")).unwrap(), "step 1 done; on step 2\n");

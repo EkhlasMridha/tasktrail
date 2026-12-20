@@ -137,7 +137,7 @@ async fn planned_worker(c: &mut Connected, p: &str, data: &Path, title: &str) ->
     let wanted = id.clone();
     let DaemonMsg::SessionStarted { info: planner } = next(c, "Planner", move |m| matches!(m, DaemonMsg::SessionStarted { info } if info.role == Some(AgentRole::Planner) && info.card.as_deref() == Some(wanted.as_str()))).await else { unreachable!() };
     std::fs::write(card_dir.join("plan.md"), "1. Add the export\n").unwrap();
-    c.link.send(ClientMsg::AgentEvent { session: planner.id.clone(), action: tasktrail_proto::AgentAction::Done });
+    c.link.send(ClientMsg::AgentEvent { session: planner.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
     next(c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await;
     hook(&planner.id, r#"{"hook_event_name":"Stop"}"#);
     tokio::time::sleep(Duration::from_millis(500)).await;

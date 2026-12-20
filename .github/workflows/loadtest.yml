@@ -1,5 +1,6 @@
 # The load test's Linux job (PLAN-33, pick 2): on every push to main, the board at
-# 1,000 and 10,000 cards (S1) and 10 quick tasks one at a time (S3), about 10 minutes.
+# 1,000 and 10,000 cards (S1) and 10 quick tasks one at a time (S3), about 10 minutes,
+# then PLAN-34's gates and the board view's bench.
 # It catches the board getting slower and the queue breaking; the pass marks for
 # Shimul's PC are not judged here (a 2-core runner is not that PC).
 name: Load test (Linux)
@@ -56,6 +57,15 @@ jobs:
 
       - name: The queue works
         run: target/release/tasktrail-load gate "$RUNNER_TEMP"/results/*-s3-* --checks all_ready,no_double_start,first_come
+
+      # PLAN-34 pick 10: two Linux-only gates at 10,000 cards, against this runner's own
+      # marks (30 ms board key p95, 250 ms longest loop event), not the PC's.
+      - name: The board and the loop stay fast at 10,000 cards
+        run: target/release/tasktrail-load gate "$RUNNER_TEMP"/results/*-s1-10000-* --checks ci_key_p95_ms,ci_loop_max_ms
+
+      - name: The board view's bench
+        if: always()
+        run: cargo bench -p tasktrail-client --bench board -- --warm-up-time 1 --measurement-time 3 | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Compare with the kept Linux baseline
         if: always()

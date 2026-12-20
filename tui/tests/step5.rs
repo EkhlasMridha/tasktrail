@@ -231,7 +231,7 @@ fn planner_and_worker_run_as_card_agents() {
         // The user answers; the Worker says it is done and ends its turn: the checks run on
         // Work in Progress, then the card goes on to Review and the Worker stops with it.
         hook(&worker.id, r#"{"hook_event_name":"UserPromptSubmit","prompt":"also do Y"}"#);
-        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
         let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
         assert!(ok, "{text}");
         hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);

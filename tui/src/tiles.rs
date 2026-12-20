@@ -40,36 +40,77 @@ pub struct TileCtx<'a> {
 
 /// Draws the column's tiles in `inner`, keeping the selected one in view. Returns how many
 /// tiles are hidden above and below.
+///
+/// Only the tiles that fit are built (PLAN-34 34.3.1 step 4): the column keeps its scroll
+/// offset in the app, moved only when the selection leaves what is shown, so a column of
+/// 6,000 cards builds the 10 to 20 on screen, not 6,000.
 pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits) -> (usize, usize) {
     let width = inner.width as usize;
-    let selected = ctx.app.row(ctx.index).min(ctx.col.cards.len().saturating_sub(1));
-    let (mut tiles, rights): (Vec<Vec<Line>>, Vec<Right>) = ctx.col.cards.iter().enumerate().map(|(i, c)| card_tile(ctx, c, width, ctx.focused && i == selected)).unzip();
+    let cards = ctx.col.cards.len();
+    let total = cards + ctx.col.pending.len();
+    if total == 0 {
+        return (0, 0);
+    }
+    let selected = ctx.app.row(ctx.index).min(cards.saturating_sub(1));
+    // Tiles built in this frame, by index: each at most once.
+    let mut built: std::collections::HashMap<usize, (Vec<Line<'static>>, Right)> = std::collections::HashMap::new();
+    let build = |built: &mut std::collections::HashMap<usize, (Vec<Line<'static>>, Right)>, i: usize| -> (usize, Right) {
+        let (lines, right) = built.entry(i).or_insert_with(|| {
+            if i < cards {
+                card_tile(ctx, &ctx.col.cards[i], width, ctx.focused && i == selected)
+            } else {
+                (pending_tile(&ctx.col.pending[i - cards], width), Right::default())
+            }
+        });
+        (lines.len(), *right)
+    };
+    // Each tile, then a blank line between tiles.
+    let gap = |i: usize| usize::from(i + 1 < total);
+    let room = inner.height as usize;
+    let first = {
+        let mut scroll = ctx.app.tile_scroll.borrow_mut();
+        let prev = scroll.get(&ctx.col.board_id).copied().unwrap_or(0).min(total - 1);
+        // From the selected tile upwards, as many as fit, stopping at the kept offset: if
+        // everything from the offset to the selection fits, the offset stays. Walking up
+        // from the selection builds only tiles that will be shown (PLAN-34 34.3.9).
+        let first = if selected < prev {
+            selected
+        } else {
+            let mut first = selected;
+            let mut used = build(&mut built, selected).0;
+            while first > prev {
+                let h = build(&mut built, first - 1).0 + 1;
+                if used + h > room {
+                    break;
+                }
+                used += h;
+                first -= 1;
+            }
+            first
+        };
+        scroll.insert(ctx.col.board_id.clone(), first);
+        first
+    };
     // On Work in Progress and Review, the ⎇ line of a card with a worktree opens it in the
     // editor; it is the tile's last line.
     let opens = |i: usize| ctx.col.kind.is_work() && context_shows_branch(&ctx.col.cards[i]);
-    let cards = tiles.len();
-    tiles.extend(ctx.col.pending.iter().map(|p| pending_tile(p, width)));
-    // Each tile, then a blank line between tiles.
-    let height = |i: usize| tiles[i].len() + usize::from(i + 1 < tiles.len());
-    let room = inner.height as usize;
-    let mut first = 0;
-    while first < selected && (first..=selected).map(height).sum::<usize>() > room {
-        first += 1;
-    }
     let mut y = 0usize;
     let mut last = first;
-    for (i, lines) in tiles.iter().enumerate().skip(first) {
+    let mut shown_tiles = 0usize;
+    for i in first..total {
         if y >= room {
             break;
         }
-        let shown = lines.len().min(room - y);
+        let (len, r) = build(&mut built, i);
+        let lines = &built[&i].0;
+        let shown = len.min(room - y);
         let rect = Rect { x: inner.x, y: inner.y + y as u16, width: inner.width, height: shown as u16 };
         frame.render_widget(Paragraph::new(lines[..shown].to_vec()), rect);
+        shown_tiles += 1;
         if i < cards {
             hits.add(rect, Target::Card { col: ctx.index, row: i });
             // The agent on the first line opens the card's agents; ■ beside it stops it.
             let end = rect.right().saturating_sub(1);
-            let r = rights[i];
             if r.chip > 0 {
                 let x = end.saturating_sub(r.chip + r.stop);
                 hits.add(Rect { x, y: rect.y, width: r.chip, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('c')) });
@@ -77,15 +118,17 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
             if r.stop > 0 {
                 hits.add(Rect { x: end - 1, y: rect.y, width: 1, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('Q')) });
             }
-            if opens(i) && shown == lines.len() {
+            if opens(i) && shown == len {
                 let editor = KeyCode::Char('v');
                 hits.add(Rect { y: rect.bottom() - 1, height: 1, ..rect }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(editor) });
             }
         }
-        y += height(i);
+        y += len + gap(i);
         last = i + 1;
     }
-    (first, tiles.len() - last)
+    ctx.app.tiles_built.set(ctx.app.tiles_built.get() + built.len());
+    ctx.app.tiles_shown.set(ctx.app.tiles_shown.get() + shown_tiles);
+    (first, total - last)
 }
 
 /// How wide a tile's first line is on the right: the agent chip, then the stop button.

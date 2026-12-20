@@ -352,6 +352,45 @@ pub struct App {
     /// One line of feedback for the status bar.
     pub message: Option<String>,
     pub daemon_pid: Option<u32>,
+
+    // --- the board view, built once per change (PLAN-34 34.3.1) ---
+    /// The last board view built, and what it was built from.
+    view: std::cell::RefCell<Option<ViewCache>>,
+    /// Bumped whenever something the board view is built from may have changed.
+    view_gen: std::cell::Cell<u64>,
+    /// Cards that changed in place since the view was built: only their rows are made again.
+    view_patch: std::cell::RefCell<Vec<CardId>>,
+    /// While the TUI takes a batch of daemon messages, the selection is fixed once after
+    /// it, not after each one: each fix builds the board view (PLAN-34 34.3.1 step 2).
+    batching: bool,
+    fix_pending: bool,
+    /// Each column's first tile shown, by board id: moved only when the selection leaves
+    /// what is shown (PLAN-34 34.3.1 step 4).
+    pub tile_scroll: std::cell::RefCell<std::collections::HashMap<String, usize>>,
+    /// Tiles built and shown in the frame being drawn (the frame log's `tiles` line).
+    pub tiles_built: std::cell::Cell<usize>,
+    pub tiles_shown: std::cell::Cell<usize>,
+}
+
+/// A card's running sessions, for its row: its live agent (the last one listed), its first
+/// Commit & log run, and whether its dev server runs.
+#[derive(Default)]
+struct CardSessions<'a> {
+    agent: Option<&'a SessionInfo>,
+    commit: Option<&'a SessionInfo>,
+    dev: bool,
+}
+
+/// A board view and what it was built from: a newer generation, another filter or other
+/// tiles on their way mean it is built again.
+#[derive(Debug)]
+struct ViewCache {
+    gen: u64,
+    filter: String,
+    fetching: Vec<crate::board::PendingTile>,
+    cols: std::sync::Arc<Vec<Column>>,
+    /// Where each card's rows are: (column, row).
+    index: std::collections::HashMap<CardId, Vec<(usize, usize)>>,
 }
 
 impl App {
@@ -390,31 +429,187 @@ impl App {
     }
 
     /// The board columns as they are drawn (filter applied).
-    pub fn columns(&self) -> Vec<Column> {
+    ///
+    /// Built once per change, not once per look (PLAN-34 34.3.1 step 2): the view is kept
+    /// with what it was built from, and built again only when one of them moved.
+    pub fn columns(&self) -> std::sync::Arc<Vec<Column>> {
+        let filter = self.filter.text();
+        let gen = self.view_gen.get();
+        {
+            let mut view = self.view.borrow_mut();
+            if let Some(v) = view.as_mut().filter(|v| v.gen == gen && v.filter == filter && v.fetching == self.fetching) {
+                let patch = std::mem::take(&mut *self.view_patch.borrow_mut());
+                if patch.is_empty() || self.patch_view(v, &patch) {
+                    // Debug builds compare the kept view with a fresh one now and then, so a
+                    // change that misses the counters shows in the tests (34.4, risk 1).
+                    if cfg!(debug_assertions) {
+                        thread_local!(static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+                        let n = LOOKS.with(|l| {
+                            l.set(l.get() + 1);
+                            l.get()
+                        });
+                        if n % 100 == 0 {
+                            debug_assert_eq!(*v.cols, self.columns_untimed(), "the kept board view is stale");
+                        }
+                    }
+                    return v.cols.clone();
+                }
+            }
+        }
+        if let Some(cols) = self.narrow_view(&filter, gen) {
+            return cols;
+        }
+        self.view_patch.borrow_mut().clear();
         let timed = tasktrail_core::metrics::start();
-        let cols = self.columns_untimed();
+        let cols = std::sync::Arc::new(self.columns_untimed());
         if let Some(t) = timed {
             let rows: usize = cols.iter().map(|c| c.cards.len()).sum();
             tasktrail_core::metrics::took("columns", t, format_args!("rows={rows}"));
         }
+        let mut index: std::collections::HashMap<CardId, Vec<(usize, usize)>> = std::collections::HashMap::new();
+        for (ci, col) in cols.iter().enumerate() {
+            for (ri, row) in col.cards.iter().enumerate() {
+                index.entry(row.id.clone()).or_default().push((ci, ri));
+            }
+        }
+        *self.view.borrow_mut() = Some(ViewCache { gen, filter: filter.to_string(), fetching: self.fetching.clone(), cols: cols.clone(), index });
         cols
     }
 
-    fn columns_untimed(&self) -> Vec<Column> {
-        let mut cols = self.model().map(|m| m.columns(&self.filter.text())).unwrap_or_default();
-        for row in cols.iter_mut().flat_map(|c| c.cards.iter_mut()) {
-            row.running = self.dev_session(&row.id).is_some();
-            // Ready only while its template still exists.
-            row.ready = row.ready && self.model().and_then(|m| m.cards.get(&row.id)).is_some_and(|c| self.prompt_ready(c));
-            if let Some(s) = self.agent_sessions(&row.id).last() {
-                row.live = true;
-                row.agent = Some((s.role.expect("agent"), s.status.clone()));
-                row.activity = s.last_event.clone();
-                row.provider = s.provider.or(row.provider);
+    /// A filter typed further narrows the kept view instead of building it (PLAN-34 34.3.1
+    /// step 6): with the same `in:` parts and text that only grew, every card the new
+    /// filter keeps was kept before, so dropping rows gives what a build would.
+    fn narrow_view(&self, filter: &str, gen: u64) -> Option<std::sync::Arc<Vec<Column>>> {
+        if !self.view_patch.borrow().is_empty() {
+            return None;
+        }
+        let model = self.model()?;
+        let mut view = self.view.borrow_mut();
+        let v = view.as_mut().filter(|v| v.gen == gen && v.fetching == self.fetching && v.filter != filter)?;
+        let (old, new) = (crate::board::Filter::parse(&v.filter), crate::board::Filter::parse(filter));
+        if old.inside != new.inside || old.outside != new.outside || !new.text.starts_with(&old.text) {
+            return None;
+        }
+        let timed = tasktrail_core::metrics::start();
+        let kept = std::mem::replace(&mut v.cols, std::sync::Arc::new(Vec::new()));
+        let mut cols: Vec<Column> = std::sync::Arc::try_unwrap(kept).unwrap_or_else(|a| (*a).clone());
+        for col in cols.iter_mut() {
+            col.cards.retain(|row| model.cards.get(&row.id).is_some_and(|c| model.keeps(&new, c)));
+        }
+        if let Some(t) = timed {
+            let rows: usize = cols.iter().map(|c| c.cards.len()).sum();
+            tasktrail_core::metrics::took("columns", t, format_args!("rows={rows} narrowed=1"));
+        }
+        let mut index: std::collections::HashMap<CardId, Vec<(usize, usize)>> = std::collections::HashMap::new();
+        for (ci, col) in cols.iter().enumerate() {
+            for (ri, row) in col.cards.iter().enumerate() {
+                index.entry(row.id.clone()).or_default().push((ci, ri));
             }
+        }
+        let cols = std::sync::Arc::new(cols);
+        *v = ViewCache { gen, filter: filter.to_string(), fetching: self.fetching.clone(), cols: cols.clone(), index };
+        if cfg!(debug_assertions) {
+            debug_assert_eq!(*cols, self.columns_untimed(), "the narrowed board view differs from a fresh one");
+        }
+        Some(cols)
+    }
+
+    /// Makes the rows of cards that changed in place again in a built view; false when one
+    /// of them can't be (it isn't in the view but is on a board now): the view is built.
+    fn patch_view(&self, v: &mut ViewCache, cards: &[CardId]) -> bool {
+        let Some(model) = self.model() else { return false };
+        let timed = tasktrail_core::metrics::start();
+        let cols = std::sync::Arc::make_mut(&mut v.cols);
+        for id in cards {
+            let Some(card) = model.cards.get(id) else { return false };
+            let Some(at) = v.index.get(id) else {
+                // Not shown: fine while no board lists it (it may be on its way).
+                if model.boards.iter().any(|b| b.card_ids.iter().any(|c| c == id)) {
+                    return false;
+                }
+                continue;
+            };
+            for &(ci, ri) in at {
+                let Some(board) = model.boards.iter().find(|b| b.id == cols[ci].board_id) else { return false };
+                let mut row = model.row_of(card, board);
+                self.decorate_one(&mut row);
+                cols[ci].cards[ri] = row;
+            }
+        }
+        if let Some(t) = timed {
+            tasktrail_core::metrics::took("columns_patch", t, format_args!("cards={}", cards.len()));
+        }
+        true
+    }
+
+    /// One row's live parts, as [`App::columns_untimed`] adds them to every row.
+    fn decorate_one(&self, row: &mut crate::board::CardRow) {
+        let Some(model) = self.model() else { return };
+        if row.ready {
+            row.ready = model.cards.get(&row.id).is_some_and(|c| self.prompt_ready(c));
+        }
+        let mine = || self.sessions.iter().filter(|s| s.status.is_running() && s.card.as_deref() == Some(row.id.as_str()));
+        row.running = mine().any(|s| s.role.is_none() && !tasktrail_proto::is_commit_session(s) && s.title.starts_with(tasktrail_proto::DEV_TITLE));
+        if let Some(s) = mine().filter(|s| s.role.is_some()).last() {
+            row.live = true;
+            row.agent = Some((s.role.expect("agent"), s.status.clone()));
+            row.activity = s.last_event.clone();
+            row.provider = s.provider.or(row.provider);
+        }
+        row.committing = mine().find(|s| s.role.is_none() && tasktrail_proto::is_commit_session(s)).map(|s| s.status.clone());
+        if !self.busy.is_empty() || self.setting_up.is_some() {
             row.busy = self.busy_text(&row.id);
-            row.queued = self.queue_position(&row.id);
-            row.committing = self.commit_session(&row.id).map(|s| s.status.clone());
+        }
+        let project = model.meta.id.as_str();
+        row.queued = self.queue.iter().find(|q| q.project == project && q.card == row.id).map(|q| q.position);
+    }
+
+    /// Something the board view is built from may have changed: the next look builds it.
+    pub fn view_changed(&self) {
+        self.view_gen.set(self.view_gen.get() + 1);
+    }
+
+    fn columns_untimed(&self) -> Vec<Column> {
+        let Some(model) = self.model() else { return Vec::new() };
+        let mut cols = model.columns(&self.filter.text());
+        // One pass over the sessions and the queue, then one lookup per row (PLAN-34
+        // 34.3.1 step 3), instead of four scans of the session list per row.
+        let mut by_card: std::collections::HashMap<&str, CardSessions> = std::collections::HashMap::new();
+        for s in self.sessions.iter().filter(|s| s.status.is_running()) {
+            let Some(card) = s.card.as_deref() else { continue };
+            let e = by_card.entry(card).or_default();
+            if s.role.is_some() {
+                e.agent = Some(s);
+            } else if tasktrail_proto::is_commit_session(s) {
+                e.commit.get_or_insert(s);
+            } else if s.title.starts_with(tasktrail_proto::DEV_TITLE) {
+                e.dev = true;
+            }
+        }
+        let project = model.meta.id.as_str();
+        let mut queued: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        for q in self.queue.iter().filter(|q| q.project == project) {
+            queued.entry(q.card.as_str()).or_insert(q.position);
+        }
+        for row in cols.iter_mut().flat_map(|c| c.cards.iter_mut()) {
+            // Ready only while its template still exists.
+            if row.ready {
+                row.ready = model.cards.get(&row.id).is_some_and(|c| self.prompt_ready(c));
+            }
+            if let Some(cs) = by_card.get(row.id.as_str()) {
+                row.running = cs.dev;
+                if let Some(s) = cs.agent {
+                    row.live = true;
+                    row.agent = Some((s.role.expect("agent"), s.status.clone()));
+                    row.activity = s.last_event.clone();
+                    row.provider = s.provider.or(row.provider);
+                }
+                row.committing = cs.commit.map(|s| s.status.clone());
+            }
+            if !self.busy.is_empty() || self.setting_up.is_some() {
+                row.busy = self.busy_text(&row.id);
+            }
+            row.queued = queued.get(row.id.as_str()).copied();
         }
         // Imported cards load onto To do (Planning, in a project made before it).
         let entry = cols.iter().position(|c| c.kind == ColumnKind::Todo).or_else(|| cols.iter().position(|c| c.kind == ColumnKind::Planning));
@@ -464,6 +659,36 @@ impl App {
     /// Applies a daemon message. Returns what to send in reply and whether the screen
     /// changed (the front end redraws only then).
     pub fn on_daemon(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
+        let out = self.on_daemon_batched(msg);
+        self.settle();
+        out
+    }
+
+    /// As [`App::on_daemon`], but the selection is fixed later, by [`App::settle`]: the TUI
+    /// takes all waiting messages this way and settles once before it draws.
+    pub fn on_daemon_batched(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
+        self.batching = true;
+        let out = self.on_daemon_now(msg);
+        self.batching = false;
+        out
+    }
+
+    /// Fixes the selection if messages taken in a batch moved the board.
+    pub fn settle(&mut self) {
+        if std::mem::take(&mut self.fix_pending) {
+            self.fix_selection();
+        }
+    }
+
+    fn on_daemon_now(&mut self, msg: DaemonMsg) -> (Vec<Effect>, bool) {
+        // A live window's screen, a log page or a reply changes nothing the board shows;
+        // everything else may (PLAN-34 34.3.1 step 2).
+        if !matches!(
+            msg,
+            DaemonMsg::TermGrid { .. } | DaemonMsg::TermRows { .. } | DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::Received | DaemonMsg::JobProgress { .. } | DaemonMsg::SessionLog { .. } | DaemonMsg::ProjectFound { .. } | DaemonMsg::CardChanged { .. }
+        ) {
+            self.view_changed();
+        }
         let mut effects = Vec::new();
         self.settle_busy(&msg);
         match msg {
@@ -508,14 +733,30 @@ impl App {
                 }
             }
             DaemonMsg::CardChanged { project, card } => {
+                let filter = crate::board::Filter::parse(&self.filter.text());
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
-                m.cards.insert(card.id.clone(), card);
+                let id = card.id.clone();
+                let new_keeps = m.keeps(&filter, &card);
+                let old = m.put_card(card);
+                // One card changed where it already was: its rows are made again in the
+                // built view, not the whole board (PLAN-34 34.3.1 step 5). A change to where
+                // it shows (its placements, whether the filter keeps it, a clone's code)
+                // builds the view again.
+                let in_place = old.as_ref().is_some_and(|o| {
+                    let new = &m.cards[&id];
+                    o.placements == new.placements && m.keeps(&filter, o) == new_keeps && o.code() == new.code() && o.waits == new.waits
+                });
+                if in_place {
+                    self.view_patch.borrow_mut().push(id);
+                } else {
+                    self.view_changed();
+                }
             }
             // Its tile went in settle_busy; the card itself comes as CardChanged.
             DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } | DaemonMsg::EditorCard { .. } => {}
             DaemonMsg::CardRemoved { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
-                m.cards.remove(&card);
+                m.remove_card(&card);
                 if self.card.as_ref().map(|c| &c.id) == Some(&card) {
                     self.card = None;
                     self.screen = Screen::Board;
@@ -713,7 +954,7 @@ impl App {
                     self.settings_came();
                 }
             }
-            DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } => return (effects, false),
+            DaemonMsg::Pong { .. } | DaemonMsg::Status(_) | DaemonMsg::AgentAnswer { .. } | DaemonMsg::Received | DaemonMsg::ProjectFound { .. } => return (effects, false),
         }
         (effects, true)
     }
@@ -727,6 +968,11 @@ impl App {
 
     /// Keeps the selection on the same card after the board changed, else in range.
     fn fix_selection(&mut self) {
+        if self.batching {
+            self.fix_pending = true;
+            return;
+        }
+        self.fix_pending = false;
         let cols = self.columns();
         self.rows.resize(cols.len(), 0);
         if let Some(focus) = &self.focus {
@@ -755,6 +1001,35 @@ impl App {
     // --- keys ----------------------------------------------------------------------
 
     pub fn on_key(&mut self, key: Key) -> Vec<Effect> {
+        self.settle();
+        // Moving the selection builds nothing; a filter letter rebuilds through the filter
+        // text it changes. Any other key may change what a tile says (a busy text), so the
+        // next frame builds the view again, once (PLAN-34 34.3.1 step 2).
+        let keeps_view = self.is_cursor_key(&key) || (self.filtering && self.attached.is_none() && self.dialog.is_none() && self.quick_form.is_none());
+        let out = self.on_key_untracked(key);
+        if !keeps_view {
+            self.view_changed();
+        }
+        out
+    }
+
+    /// A key that only moves the board's selection.
+    fn is_cursor_key(&self, key: &Key) -> bool {
+        if self.screen != Screen::Board || self.attached.is_some() || self.dialog.is_some() || self.quick_form.is_some() || self.filtering || self.moving.is_some() {
+            return false;
+        }
+        if key.mods.ctrl || key.mods.alt {
+            return false;
+        }
+        // Shift with an arrow moves the card; a capital letter comes with Shift.
+        match key.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End => !key.mods.shift,
+            KeyCode::Char('h' | 'j' | 'k' | 'l' | 'g' | 'G') => true,
+            _ => false,
+        }
+    }
+
+    fn on_key_untracked(&mut self, key: Key) -> Vec<Effect> {
         if self.attached.is_some() {
             return self.on_key_attached(key);
         }
@@ -912,7 +1187,7 @@ impl App {
     /// Minimizes the selected column to a thin strip, or opens it again.
     fn toggle_minimized(&mut self) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
-        let Some(col) = self.columns().into_iter().nth(self.col) else { return vec![] };
+        let Some(col) = self.columns().get(self.col).cloned() else { return vec![] };
         vec![Effect::Send(ClientMsg::MinimizeBoard { project, board: col.board_id, minimized: !col.minimized })]
     }
 
@@ -1538,6 +1813,13 @@ impl App {
 
     /// Pasted text goes to the open text field, or to the attached session.
     pub fn on_paste(&mut self, text: String) -> Vec<Effect> {
+        self.settle();
+        let out = self.on_paste_untracked(text);
+        self.view_changed();
+        out
+    }
+
+    fn on_paste_untracked(&mut self, text: String) -> Vec<Effect> {
         if let Some(id) = &self.attached {
             return vec![Effect::Send(ClientMsg::TermInput { session: id.clone(), data: text })];
         }
@@ -2139,6 +2421,113 @@ pub(crate) mod tests {
         (app, p)
     }
 
+    /// PLAN-34 34.5: after random daemon messages, keys and filter edits, the cached board
+    /// view is always the one a fresh build makes.
+    #[test]
+    fn the_cached_board_is_always_the_fresh_one() {
+        let titles: Vec<String> = (0..40).map(|i| format!("Task {i} {}", ["auth", "invoice", "grn"][i % 3])).collect();
+        let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let (mut app, mut p) = open_app_with_todo(&refs);
+        p.add_destination("dev", tasktrail_proto::Stage::Dev).unwrap();
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n.max(1) as u64) as usize
+        };
+        for step in 0..600 {
+            let ids: Vec<String> = p.cards.keys().cloned().collect();
+            let card = ids[next(ids.len())].clone();
+            match next(12) {
+                0 => {
+                    let boards: Vec<String> = p.boards.iter().filter(|b| !matches!(b.kind, tasktrail_proto::BoardKind::Destination { .. })).map(|b| b.id.clone()).collect();
+                    let to = boards[next(boards.len())].clone();
+                    if p.move_card(&card, &to, None, step as u64).is_ok() {
+                        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+                        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+                    }
+                }
+                1 => {
+                    let c = p.cards.get_mut(&card).unwrap();
+                    c.title = format!("{} {}", c.title, ["auth", "x", "invoice"][step as usize % 3]);
+                    c.priority = c.priority.next();
+                    app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: c.clone() });
+                }
+                2 => {
+                    let c = p.cards.get_mut(&card).unwrap();
+                    if c.placements.is_empty() {
+                        c.placements.push(tasktrail_core::model::Placement {
+                            branch: "dev".into(),
+                            state: tasktrail_proto::PlacementState::Found,
+                            at: step as u64,
+                            merge_worktree: None,
+                            base: None,
+                            newer_commits: false,
+                            picked: None,
+                        });
+                    } else {
+                        c.placements.clear();
+                    }
+                    app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: c.clone() });
+                }
+                3 => {
+                    let mut list = Vec::new();
+                    let picked: Vec<(usize, &String)> = ids.iter().enumerate().filter(|_| next(4) == 0).collect();
+                    for (i, id) in picked {
+                        let mut s = planner_info(&format!("s{step}-{i}"), id);
+                        match next(3) {
+                            0 => {}
+                            1 => {
+                                s.role = None;
+                                s.title = format!("{}{id}", tasktrail_proto::DEV_TITLE);
+                            }
+                            _ => s.status = tasktrail_proto::AgentStatus::Exited { code: 0 },
+                        }
+                        list.push(s);
+                    }
+                    app.on_daemon(DaemonMsg::Sessions { list });
+                }
+                4 => {
+                    let list = ids.iter().filter(|_| next(5) == 0).enumerate().map(|(i, id)| tasktrail_proto::QueuedAgent { project: "p".into(), card: id.clone(), role: tasktrail_proto::AgentRole::Worker, position: i as u32 + 1 }).collect();
+                    app.on_daemon(DaemonMsg::Queue { list });
+                }
+                5 if p.cards.len() > 5 => {
+                    p.delete_card(&card).ok();
+                    app.on_daemon(DaemonMsg::CardRemoved { project: "p".into(), card: card.clone() });
+                    app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+                }
+                6 => {
+                    // Typing a filter letter by letter (each letter narrows the kept view),
+                    // now and then taking one back.
+                    app.on_key(key('/'));
+                    for _ in 0..=next(3) {
+                        if next(4) == 0 {
+                            app.on_key(Key::plain(KeyCode::Backspace));
+                        } else {
+                            app.on_key(key(['a', 'u', 'i', 'n', 's', ' '][next(6)]));
+                        }
+                        assert_eq!(*app.columns(), app.columns_untimed(), "step {step}, typing");
+                    }
+                    app.on_key(Key::plain(KeyCode::Enter));
+                }
+                7 => {
+                    app.on_key(Key::plain(KeyCode::Esc));
+                }
+                8 => {
+                    // A key that puts a busy text on the selected tile.
+                    app.on_key(key('c'));
+                    app.dialog = None;
+                }
+                _ => {
+                    app.on_key(key(['j', 'k', 'h', 'l', 'g', 'G'][next(6)]));
+                }
+            }
+            assert_eq!(*app.columns(), app.columns_untimed(), "step {step}");
+        }
+    }
+
     #[test]
     fn an_empty_to_do_shows_the_task_on_its_way() {
         // PLAN-29, 29.5: with VivaOS, a new task waits on vivasync for its id.
@@ -2152,7 +2541,7 @@ pub(crate) mod tests {
         let effects = app.on_key(Key::ctrl('s'));
         let [ClientMsg::CreateCard { request: Some(request), .. }] = &sent(&effects)[..] else { panic!("{effects:?}") };
         let request = request.clone();
-        let todo = app.columns().into_iter().find(|c| c.kind == crate::board::ColumnKind::Todo).unwrap();
+        let todo = app.columns().iter().find(|c| c.kind == crate::board::ColumnKind::Todo).cloned().unwrap();
         assert!(todo.cards.is_empty());
         assert_eq!(todo.pending.len(), 1, "the empty To do has the tile");
         assert_eq!((todo.pending[0].kind, todo.pending[0].title.as_str()), (crate::board::PendingKind::New, "Fix login"));

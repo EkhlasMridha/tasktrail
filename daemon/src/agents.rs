@@ -38,6 +38,61 @@ pub enum Started {
     /// The card had no worktree: it is being made on Planning, so the Planner plans from
     /// the code, and the Planner starts in it when it is there.
     Making,
+    /// Its slot is held while what its prompt needs from git is read off the event loop;
+    /// it starts when that comes back (PLAN-34 34.3.3 item 1).
+    Preparing,
+}
+
+/// What an agent's prompt needs from git, read on the git lane before it starts (PLAN-34
+/// 34.3.3 item 1): the Reviewer's facts, a clone's original's lock files, a hand-over's
+/// worktree state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Prepared {
+    pub(crate) facts: Option<crate::review::ReviewFacts>,
+    pub(crate) clone_locks: Option<Vec<String>>,
+    pub(crate) work: Option<crate::context::WorkState>,
+}
+
+/// The inputs of a prepare job, all owned so it runs on the git lane.
+pub(crate) struct PrepareJob {
+    meta: CardMeta,
+    facts: Option<(tasktrail_core::model::Workspace, Option<String>)>,
+    clone: Option<(String, tasktrail_core::model::Workspace)>,
+    work: Option<String>,
+}
+
+impl PrepareJob {
+    pub(crate) fn run(self) -> Prepared {
+        Prepared {
+            facts: self.facts.map(|(ws, command)| crate::review::ReviewFacts::of(&self.meta, &ws, &crate::checks::base_of(&ws), command.as_deref())),
+            clone_locks: self.clone.map(|(repo, ws)| clone_locks(&repo, &ws)),
+            work: self.work.map(|w| crate::context::WorkState::read(&w)),
+        }
+    }
+}
+
+/// The lock files a clone's original changed, which stay out of its diff (PLAN-30.md, 30.5).
+fn clone_locks(checkout: &str, ws: &tasktrail_core::model::Workspace) -> Vec<String> {
+    let range = format!("{}...{}", crate::checks::base_of(ws), ws.branch);
+    let names = tasktrail_core::proc::git(std::path::Path::new(checkout), &["diff", "--name-only", &range]).unwrap_or_default();
+    crate::review::lock_files(&names)
+}
+
+/// An agent's turn that ended with no verdict: when (its `Stop` hook's stamp), and whether
+/// the user answered it since.
+#[derive(Debug, Clone)]
+pub(crate) struct NoVerdict {
+    pub(crate) stop: Option<u64>,
+    pub(crate) user_acted: bool,
+}
+
+/// An agent whose start waits for its git facts: its slot is held meanwhile.
+#[derive(Debug, Clone)]
+pub(crate) struct Preparing {
+    pub(crate) cols: u16,
+    pub(crate) rows: u16,
+    /// The window that asked for it: its session opens there when it starts.
+    pub(crate) client: Option<ClientId>,
 }
 
 /// An agent to start once its card's worktree is made again (`Daemon::after_remake`).
@@ -99,6 +154,12 @@ impl Daemon {
                         }
                         let text = format!("{card}: making its worktree first, so the {} plans from the code; it starts there after", role.name());
                         self.send(client, &DaemonMsg::Notice { text });
+                    }
+                    // Its session opens in this window when it starts.
+                    Started::Preparing => {
+                        if let Some(p) = self.preparing.get_mut(&(project.clone(), card.clone(), role)) {
+                            p.client = Some(client);
+                        }
                     }
                 })
             }
@@ -219,6 +280,10 @@ impl Daemon {
         if let Some(id) = self.agent_session(card, role) {
             return Ok(Started::Session(id));
         }
+        // Already being prepared: it starts when its facts come back.
+        if self.preparing.contains_key(&(project.to_string(), card.to_string(), role)) {
+            return Ok(Started::Preparing);
+        }
         // The Planner plans from the code as it is: a card on Planning with no worktree
         // gets one first (from the default source branch), then the Planner starts in it.
         if role == AgentRole::Planner && !replan {
@@ -254,6 +319,64 @@ impl Daemon {
             anyhow::bail!("the {}'s model: {why}; pick another in the Run agent panel (p)", role.name());
         }
         let previous = meta.agent(role).cloned();
+        // Decide first, cheaply (PLAN-34 34.3.3 item 1): an agent that waits builds nothing
+        // until it leaves the queue.
+        // Over the Worker limit, others already waiting, or another card's agent in its
+        // shared worktree (PLAN.md, 23.6): it joins the queue, and the queue starts what it
+        // can (closing an idle Worker if that makes room).
+        let blocked = if role.uses_slot() && !from_queue {
+            self.worktree_block(project, card).or_else(|| self.sharer_waiting(project, card))
+        } else {
+            None
+        };
+        if role.uses_slot() && !from_queue && (blocked.is_some() || self.worker_limit().is_some()) {
+            let full = self.worker_limit().is_some_and(|limit| self.workers_running() >= limit);
+            let others_wait = self.worker_limit().is_some() && !self.queue.is_empty();
+            if blocked.is_some() || full || others_wait {
+                let record = match previous.clone() {
+                    Some(a) => a,
+                    None => AgentRecord { role, provider, model: model.clone(), session_id: String::new(), status: AgentStatus::Queued, started_at: now() },
+                };
+                let waiting = crate::queue::Waiting { project: project.into(), card: card.into(), role, cols, rows, seq: 0, previous: previous.clone() };
+                let why = match &blocked {
+                    Some(b) => b.text(),
+                    None if full => "every slot is taken".to_string(),
+                    None => "others wait for a slot before it".to_string(),
+                };
+                let pos = self.enqueue(waiting, record, &why);
+                if let Some(b) = &blocked {
+                    self.set_waits(project, card, Some(b.text()));
+                }
+                self.pump_queue();
+                return Ok(match self.agent_session(card, role) {
+                    Some(id) => Started::Session(id),
+                    None => Started::Queued(self.queue_position(project, card).unwrap_or(pos)),
+                });
+            }
+        }
+        // Prepare: what the prompt needs from git is read on the git lane, its slot held
+        // meanwhile; it starts when that comes back.
+        let key = (project.to_string(), card.to_string(), role);
+        let prepared = match self.prepared.remove(&key) {
+            Some(p) => p,
+            None => match self.prepare_inputs(project, &meta, role) {
+                Some(job) => {
+                    self.preparing.insert(key.clone(), Preparing { cols, rows, client: None });
+                    let events = self.events.clone();
+                    self.git_lane.run(move || {
+                        let t = tasktrail_core::metrics::start();
+                        // A job that panics still lets the agent start (its slot is held).
+                        let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run())).unwrap_or_default();
+                        if let Some(t) = t {
+                            tasktrail_core::metrics::took("agent_prepare", t, format_args!("role={}", key.2.name()));
+                        }
+                        let _ = events.blocking_send(Event::Prepared { project: key.0, card: key.1, role: key.2, prepared: Box::new(prepared) });
+                    });
+                    return Ok(Started::Preparing);
+                }
+                None => Prepared::default(),
+            },
+        };
         // The Worker's first start carries on the Planner's conversation on the Worker's
         // model (same CLI only): it knows the plan as the Planner worked it out, and gets
         // its own prompt as the next message.
@@ -309,7 +432,7 @@ impl Daemon {
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
                 let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
                 let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
-                let facts = crate::review::ReviewFacts::of(&meta, &ws, &base, command.as_deref());
+                let facts = prepared.facts.clone().unwrap_or_else(|| crate::review::ReviewFacts::of(&meta, &ws, &base, command.as_deref()));
                 let prompt = crate::review::reviewer_prompt(&meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, own.is_some(), &facts);
                 (ws.worktree.clone(), prompt, own)
             }
@@ -326,7 +449,7 @@ impl Daemon {
                 let base = crate::checks::base_of(&ws);
                 let shared: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
                 let board = self.board_name(project, role.board());
-                let facts = crate::review::ReviewFacts::of(&meta, &ws, &base, None);
+                let facts = prepared.facts.clone().unwrap_or_else(|| crate::review::ReviewFacts::of(&meta, &ws, &base, None));
                 let own = own_job(own_raw.as_deref(), &meta, &ws.worktree, &checkout, &dir);
                 let prompt = crate::review::custom_prompt(name, &board, &meta, &ws, &dir, &base, &tracker_part(&meta, false), &shared, &facts, own.is_some());
                 (ws.worktree.clone(), prompt, own)
@@ -337,11 +460,7 @@ impl Daemon {
             Some(from) => {
                 let original = self.projects.get(project).and_then(|p| p.state.cards.get(from)).cloned();
                 // The lock files the original changed stay out of its diff (PLAN-30.md, 30.5).
-                let locks = original.as_ref().and_then(|o| o.workspace.as_ref()).map(|w| {
-                    let range = format!("{}...{}", crate::checks::base_of(w), w.branch);
-                    let names = tasktrail_core::proc::git(std::path::Path::new(&checkout), &["diff", "--name-only", &range]).unwrap_or_default();
-                    crate::review::lock_files(&names)
-                });
+                let locks = prepared.clone_locks.clone().or_else(|| original.as_ref().and_then(|o| o.workspace.as_ref()).map(|w| clone_locks(&checkout, w)));
                 let part = clone_part(from, original.as_ref(), meta.workspace.as_ref(), &store.card_dir(project, from), &store.sessions_dir(project, from), &locks.unwrap_or_default());
                 format!("{prompt}\n\n{part}")
             }
@@ -393,7 +512,7 @@ impl Daemon {
         let sessions_dir = store.sessions_dir(project, card);
         let context_part = match (context_kind(switch.is_some(), resume, finished), &switch) {
             (ContextKind::Handover, Some(sw)) => {
-                let work = meta.workspace.as_ref().map(|w| crate::context::WorkState::read(&w.worktree)).unwrap_or_default();
+                let work = prepared.work.clone().or_else(|| meta.workspace.as_ref().map(|w| crate::context::WorkState::read(&w.worktree))).unwrap_or_default();
                 Some(crate::context::handover(&meta, role, sw, &dir, &sessions_dir, &work, &exe))
             }
             (ContextKind::EarlierWork, _) => crate::context::earlier_work(&meta, &sessions_dir, &exe),
@@ -433,39 +552,6 @@ impl Daemon {
             (Some(a), _, true) => a.session_id.clone(),
             _ => providers::new_session_id(provider),
         };
-        // Over the Worker limit, others already waiting, or another card's agent in its
-        // shared worktree (PLAN.md, 23.6): it joins the queue, and the queue starts what it
-        // can (closing an idle Worker if that makes room).
-        let blocked = if role.uses_slot() && !from_queue {
-            self.worktree_block(project, card).or_else(|| self.sharer_waiting(project, card))
-        } else {
-            None
-        };
-        if role.uses_slot() && !from_queue && (blocked.is_some() || self.worker_limit().is_some()) {
-            let full = self.worker_limit().is_some_and(|limit| self.workers_running() >= limit);
-            let others_wait = self.worker_limit().is_some() && !self.queue.is_empty();
-            if blocked.is_some() || full || others_wait {
-                let record = match previous.clone() {
-                    Some(a) => a,
-                    None => AgentRecord { role, provider, model: model.clone(), session_id: String::new(), status: AgentStatus::Queued, started_at: now() },
-                };
-                let waiting = crate::queue::Waiting { project: project.into(), card: card.into(), role, cols, rows, seq: 0, previous: previous.clone() };
-                let why = match &blocked {
-                    Some(b) => b.text(),
-                    None if full => "every slot is taken".to_string(),
-                    None => "others wait for a slot before it".to_string(),
-                };
-                let pos = self.enqueue(waiting, record, &why);
-                if let Some(b) = &blocked {
-                    self.set_waits(project, card, Some(b.text()));
-                }
-                self.pump_queue();
-                return Ok(match self.agent_session(card, role) {
-                    Some(id) => Started::Session(id),
-                    None => Started::Queued(self.queue_position(project, card).unwrap_or(pos)),
-                });
-            }
-        }
         // What TaskTrail has to tell it this time (the Reviewer's findings, a new review
         // round): in the first prompt of a new session, typed in once a resumed one is idle.
         let followup = self.followups.remove(&(card.to_string(), role));
@@ -550,6 +636,57 @@ impl Daemon {
 
     /// The card's worktree folder is gone: it is made again from `branch`, and the agent
     /// starts when it is there (`started_after_remake`).
+    /// What an agent's prompt will need from git, to read on the git lane; `None` when it
+    /// needs nothing (a Planner, a Worker's first start).
+    fn prepare_inputs(&self, project: &str, meta: &CardMeta, role: AgentRole) -> Option<PrepareJob> {
+        let ws = meta.workspace.clone().filter(|w| std::path::Path::new(&w.worktree).exists());
+        let facts = match (&role, &ws) {
+            (AgentRole::Reviewer, Some(w)) => {
+                let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
+                Some((w.clone(), command))
+            }
+            (AgentRole::Custom(_), Some(w)) => Some((w.clone(), None)),
+            _ => None,
+        };
+        let repo = self.projects.get(project).map(|p| p.state.meta.repo_path.clone()).unwrap_or_default();
+        let clone = meta.cloned_from.as_deref().and_then(|from| self.projects.get(project)?.state.cards.get(from)?.workspace.clone()).map(|w| (repo, w));
+        let work = meta.switches.get(&role).filter(|s| s.pending).and(ws.clone()).map(|w| w.worktree);
+        if facts.is_none() && clone.is_none() && work.is_none() {
+            return None;
+        }
+        Some(PrepareJob { meta: meta.clone(), facts, clone, work })
+    }
+
+    /// An agent's git facts came back from the lane: it starts now, in the slot it held.
+    /// The card may have moved, its agent been stopped or the card gone meanwhile: then the
+    /// start fails its checks, is dropped, and the slot goes to the next in the queue.
+    pub(crate) fn on_prepared(&mut self, project: String, card: String, role: AgentRole, prepared: Prepared) {
+        let key = (project.clone(), card.clone(), role);
+        let Some(wait) = self.preparing.remove(&key) else { return };
+        self.prepared.insert(key.clone(), prepared);
+        let who = role.name();
+        match self.start_agent(&project, &card, role, wait.cols, wait.rows, true) {
+            Ok(Started::Session(id)) => {
+                if let Some(info) = self.sessions.get(&id).map(|s| s.info.clone()) {
+                    let others: Vec<ClientId> = self.ui_clients().into_iter().filter(|c| Some(*c) != wait.client).collect();
+                    if let Some(client) = wait.client {
+                        self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
+                    }
+                    self.send_to(&others, &DaemonMsg::SessionChanged { info });
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                warn!(project, card, "the {who} didn't start after its facts were read: {e:#}");
+                timeline(&self.store.clone(), &project, &card, now(), "agent", &format!("the {who} didn't start: {e:#}"));
+                self.notify(&project, &[DaemonMsg::Notice { text: format!("{card}'s {who} didn't start: {e:#}") }]);
+            }
+        }
+        self.prepared.remove(&key);
+        // The slot it held is free again if it didn't start.
+        self.pump_queue();
+    }
+
     fn remake_then_start(&mut self, project: &str, card: &str, role: AgentRole, cols: u16, rows: u16, branch: &str) -> Result<Started> {
         let key = format!("{project}/{card}");
         let client = self.after_remake.get(&key).and_then(|a| a.client);
@@ -601,7 +738,7 @@ impl Daemon {
                 self.send_to(&others, &DaemonMsg::SessionChanged { info });
                 self.set_waits(project, card, None);
             }
-            Ok(Started::Queued(_)) => self.set_waits(project, card, None),
+            Ok(Started::Queued(_) | Started::Preparing) => self.set_waits(project, card, None),
             // Gone again, already: don't go round in circles.
             Ok(Started::Remaking { .. } | Started::Making) => {
                 self.after_remake.remove(&format!("{project}/{card}"));
@@ -837,6 +974,8 @@ impl Daemon {
 
     /// Stops a card's running agent; its exit then counts as done, not failed.
     pub(crate) fn stop_agent(&mut self, card: &str, role: AgentRole) {
+        // Being prepared: it won't start when its facts come back.
+        self.preparing.retain(|(_, c, r), _| !(c == card && *r == role));
         if let Some(id) = self.agent_session(card, role) {
             if let Some(pty) = self.sessions.get_mut(&id).and_then(|s| s.pty.as_mut()) {
                 info!(card, session = id, role = role.name(), "stopping the agent");
@@ -851,6 +990,10 @@ impl Daemon {
     pub(crate) fn leave_board(&mut self, project: &str, card: &str, role: AgentRole) {
         if self.queue.iter().any(|w| w.project == project && w.card == card && w.role == role) {
             self.dequeue(project, card, true);
+        }
+        // Being prepared: dropped, its slot freed.
+        if self.preparing.remove(&(project.to_string(), card.to_string(), role)).is_some() {
+            self.pump_queue();
         }
         if self.agent_session(card, role).is_some() {
             info!(project, card, role = role.name(), "the card left the agent's board: the agent stops");
@@ -871,10 +1014,15 @@ impl Daemon {
         let Some(link) = self.agent_links.get(session).cloned() else { return };
         // What the agent asked for with `tasktrail agent …` comes first (PLAN.md, 23.4).
         if turn == Turn::Finished && self.carry_out_event(session) {
+            self.no_verdict.remove(session);
             return;
         }
-        // The user answered it: what it waited for is settled, and so is an old request.
+        // The user answered it: what it waited for is settled, and so is an old request. A
+        // verdict from before that arrives now is only a note (PLAN-34 pick 7).
         if turn == Turn::Started {
+            if let Some(nv) = self.no_verdict.get_mut(session) {
+                nv.user_acted = true;
+            }
             if let Some(l) = self.agent_links.get_mut(session) {
                 l.pending = None;
             }
@@ -900,6 +1048,10 @@ impl Daemon {
             };
             self.set_waits(&link.project, &link.card, Some(why));
             self.toast(crate::watch::Toast::NeedsYou, session, &toast);
+            // Its verdict may still be on its way (PLAN-34 34.3.5): one stamped before this
+            // turn's end counts when it comes.
+            let stop = self.stop_stamps.get(session).copied();
+            self.no_verdict.insert(session.clone(), NoVerdict { stop, user_acted: false });
         }
     }
 

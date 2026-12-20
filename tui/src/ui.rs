@@ -2888,6 +2888,38 @@ mod tests {
         ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect(), hits)
     }
 
+    /// PLAN-34 34.5: a 6,000-card column builds only the tiles that fit, and the selection
+    /// stays on screen scrolling to the last card and back.
+    #[test]
+    fn a_long_column_builds_only_what_fits() {
+        let m = tasktrail_client::board::fixtures::sample(6000);
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: m.meta.clone(), boards: m.boards.clone(), cards: m.cards.values().cloned().collect() } });
+        let built = |app: &App| {
+            app.tiles_built.set(0);
+            app.tiles_shown.set(0);
+            let s = screen(app, 160, 40);
+            (s, app.tiles_built.get(), app.tiles_shown.get())
+        };
+        let (_, b, shown) = built(&app);
+        let columns = app.columns().iter().filter(|c| !c.minimized).count();
+        assert!(shown > 0 && b <= shown + 2 * columns, "{b} built for {shown} shown");
+        let cards = app.columns()[0].cards.clone();
+        app.on_key(Key::plain(KeyCode::Char('G')));
+        let (s, b, shown) = built(&app);
+        assert!(s.contains(&cards.last().unwrap().code), "the last card is on screen:\n{s}");
+        assert!(b <= shown + 2 * columns, "{b} built for {shown} shown at the end");
+        for _ in 0..3 {
+            app.on_key(Key::plain(KeyCode::Char('k')));
+        }
+        let (s, b, shown) = built(&app);
+        assert!(s.contains(&cards[cards.len() - 4].code), "{s}");
+        assert!(b <= shown + 2 * columns + 1, "{b} built for {shown} shown moving up");
+        app.on_key(Key::plain(KeyCode::Char('g')));
+        let (s, ..) = built(&app);
+        assert!(s.contains(&cards[0].code), "back at the first card:\n{s}");
+    }
+
     /// Where `text` is drawn: (column, row) of its first character.
     fn find(s: &str, text: &str) -> (u16, u16) {
         for (y, line) in s.lines().enumerate() {

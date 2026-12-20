@@ -185,7 +185,7 @@ fn worker_status_checks_time_and_missing_worktrees() {
 
         // It says it is done and its turn ends: its time is on the card, the checks run on
         // Work in Progress and fail, and the failure goes back to it once.
-        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
         let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
         assert!(ok, "{text}");
         hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);
@@ -226,7 +226,7 @@ fn worker_status_checks_time_and_missing_worktrees() {
         let tree = std::path::PathBuf::from(card.workspace.as_ref().unwrap().worktree.clone());
         std::fs::write(tree.join("feature.txt"), "done\n").unwrap();
         hook(&worker.id, r#"{"hook_event_name":"UserPromptSubmit","prompt":"again"}"#);
-        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        c.link.send(ClientMsg::AgentEvent { session: worker.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
         let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
         assert!(ok, "{text}");
         hook(&worker.id, r#"{"hook_event_name":"Stop"}"#);

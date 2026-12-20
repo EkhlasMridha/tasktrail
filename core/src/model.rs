@@ -1270,6 +1270,13 @@ pub fn same_path(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+/// A process's start on this machine, in nanoseconds (PLAN-34 34.3.5): `tasktrail hook`
+/// and `tasktrail agent` send it, so an agent's messages can be put back in the order the
+/// agent ran them. Every process on the machine reads the same clock.
+pub fn stamp() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+}
+
 pub fn now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

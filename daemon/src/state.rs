@@ -39,7 +39,13 @@ pub enum Event {
     /// The checks after a Worker's turn finished (or ones run by hand).
     Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
-    ProjectFound { client: ClientId, path: String, found: crate::projects::Found },
+    ProjectFound { client: ClientId, path: String, found: crate::projects::Found, light: bool },
+    /// 2 s after a tool ran before its rule check came: still no check, the agent stops.
+    GuardRecheck { session: SessionId },
+    /// A Reviewer's next round's facts were read on the git lane.
+    ReviewFacts { project: String, card: String, facts: Box<crate::review::ReviewFacts> },
+    /// An agent's git facts were read on the git lane: it starts now.
+    Prepared { project: String, card: String, role: tasktrail_core::model::AgentRole, prepared: Box<crate::agents::Prepared> },
     /// Workspace and dev server work finished (or moved on) off the event loop.
     Work(crate::work::WorkEvent),
     /// Merge and placement work finished (or moved on) off the event loop.
@@ -92,6 +98,9 @@ impl Event {
             Event::DeliverInput { .. } => "DeliverInput",
             Event::Checked(_) => "Checked",
             Event::ProjectFound { .. } => "ProjectFound",
+            Event::Prepared { .. } => "Prepared",
+            Event::ReviewFacts { .. } => "ReviewFacts",
+            Event::GuardRecheck { .. } => "GuardRecheck",
             Event::Work(_) => "Work",
             Event::Merge(_) => "Merge",
             Event::Tracker(_) => "Tracker",
@@ -183,7 +192,27 @@ impl Session {
     pub(crate) fn rows(&self) -> u16 {
         self.parser.screen().size().0
     }
+
+    /// An ended session nobody watches lets go of its terminal (PLAN-34 34.3.8, pick 3):
+    /// its 500 rows of scrollback and the copy of what was sent go, and its last screen is
+    /// kept, drawn again in a terminal with no scrollback, for anyone who opens it later.
+    /// The full output is in the card's session log already.
+    pub(crate) fn let_go(&mut self) {
+        if self.pty.is_some() || !self.subscribers.is_empty() {
+            return;
+        }
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let last = screen.contents_formatted();
+        let mut small = vt100::Parser::new(rows, cols, 0);
+        small.process(&last);
+        self.parser = small;
+        self.sent = Vec::new();
+    }
 }
+
+/// Ended sessions per project in the list sent to windows.
+const ENDED_SESSIONS_LISTED: usize = 20;
 
 pub struct Daemon {
     config: Config,
@@ -213,6 +242,21 @@ pub struct Daemon {
     pub(crate) git_pending: HashSet<String>,
     /// When each project was last fetched in the background.
     pub(crate) git_fetched: HashMap<String, std::time::Instant>,
+    /// Each project's branch check while it runs, and the one asked for meanwhile: one runs
+    /// and one waits per project, whatever the number of triggers (PLAN-34 34.3.2 item 4).
+    pub(crate) branch_checks: HashMap<String, crate::merges::CheckFlight>,
+    /// Background git work runs here, on a few threads (PLAN-34 34.3.2 item 6).
+    pub(crate) git_lane: crate::lane::GitLane,
+    /// Each repo's last branch snapshot, and answers that never change (34.3.2).
+    pub(crate) git_facts: crate::merges::GitFacts,
+    /// Agents whose prompt's git facts are being read, their slots held (PLAN-34 34.3.3).
+    pub(crate) preparing: HashMap<(String, String, tasktrail_core::model::AgentRole), crate::agents::Preparing>,
+    /// Each agent's last `Stop` hook stamp, and its turns that ended with no verdict
+    /// (PLAN-34 34.3.5).
+    pub(crate) stop_stamps: HashMap<SessionId, u64>,
+    pub(crate) no_verdict: HashMap<SessionId, crate::agents::NoVerdict>,
+    /// Facts read for an agent, taken by its start.
+    pub(crate) prepared: HashMap<(String, String, tasktrail_core::model::AgentRole), crate::agents::Prepared>,
     /// When each project's shared dependencies were last cleaned (PLAN-31).
     pub(crate) deps_gc_at: HashMap<String, std::time::Instant>,
     /// When every project's were (daily).
@@ -279,7 +323,12 @@ impl Daemon {
             events,
             clients: HashMap::new(),
             projects: HashMap::new(),
-            store: tasktrail_core::store::Store::open_default(),
+            store: {
+                // Cards and boards are written behind the loop (PLAN-34 34.3.3 item 3, pick 2).
+                let mut store = tasktrail_core::store::Store::open_default();
+                store.write_behind();
+                store
+            },
             busy: HashSet::new(),
             agent_links: HashMap::new(),
             auto_notes: HashMap::new(),
@@ -290,6 +339,13 @@ impl Daemon {
             git_watchers: HashMap::new(),
             git_pending: HashSet::new(),
             git_fetched: HashMap::new(),
+            branch_checks: HashMap::new(),
+            git_lane: crate::lane::GitLane::new(),
+            git_facts: Default::default(),
+            preparing: HashMap::new(),
+            stop_stamps: HashMap::new(),
+            no_verdict: HashMap::new(),
+            prepared: HashMap::new(),
             deps_gc_at: HashMap::new(),
             deps_gc_all_at: None,
             editors: HashMap::new(),
@@ -323,7 +379,7 @@ impl Daemon {
     }
 
     /// Runs until the daemon should exit.
-    pub async fn run(mut self, mut rx: mpsc::Receiver<Event>) {
+    pub async fn run(mut self, mut rx: mpsc::Receiver<Event>, mut control: mpsc::Receiver<Event>) {
         self.schedule_idle_check();
         // VivaOS calls go to the vivaos bridge directly when they can (PLAN-30.md, 30.1b).
         tasktrail_vivaos::mcp::set_finder(crate::slim::vivaos_entry);
@@ -356,7 +412,16 @@ impl Daemon {
                 }
             });
         }
-        while let Some(event) = rx.recv().await {
+        loop {
+            // The control lane first: hooks and agents' commands never wait behind output.
+            let event = tokio::select! {
+                biased;
+                Some(e) = control.recv() => e,
+                e = rx.recv() => match e {
+                    Some(e) => e,
+                    None => break,
+                },
+            };
             // The load test's timing lines (PLAN-33): how long each event held the loop,
             // and how many waited behind it.
             let timed = tasktrail_core::metrics::start().map(|t| {
@@ -366,9 +431,13 @@ impl Daemon {
                 };
                 (t, what)
             });
+            // Git started while the loop handles an event holds every window, agent and hook:
+            // debug builds say where (PLAN-34 34.3.3 item 5).
+            tasktrail_core::metrics::mark_loop(true);
             let flow = self.handle(event);
+            tasktrail_core::metrics::mark_loop(false);
             if let Some((t, what)) = timed {
-                tasktrail_core::metrics::took("event", t, format_args!("kind={what} waiting={}", rx.len()));
+                tasktrail_core::metrics::took("event", t, format_args!("kind={what} waiting={} control={}", rx.len(), control.len()));
             }
             if flow.is_break() {
                 break;
@@ -376,6 +445,8 @@ impl Daemon {
         }
         tasktrail_core::metrics::flush();
         self.kill_all();
+        // A clean stop leaves every card and board on disk.
+        self.store.flush();
     }
 
     fn handle(&mut self, event: Event) -> std::ops::ControlFlow<()> {
@@ -459,12 +530,24 @@ impl Daemon {
                         self.on_worker_turn(&session, crate::agents::Turn::Finished);
                     }
                 }
+                // Ended with nobody watching: its terminal goes (34.3.8).
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    s.let_go();
+                }
                 // A Worker slot may have come free.
                 self.pump_queue();
                 self.schedule_idle_check();
             }
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
-            Event::ProjectFound { client, path, found } => self.on_project_found(client, path, found),
+            Event::ProjectFound { client, path, found, light } => self.on_project_found(client, path, found, light),
+            Event::Prepared { project, card, role, prepared } => self.on_prepared(project, card, role, *prepared),
+            Event::ReviewFacts { project, card, facts } => self.on_review_facts(&project, &card, *facts),
+            Event::GuardRecheck { session } => {
+                let unchecked = self.sessions.get(&session).is_some_and(|s| s.pty.is_some() && s.guard.on && !s.guard.checked && s.guard.unchecked_since.is_some());
+                if unchecked {
+                    self.stop_unchecked(&session, crate::guard::UNCHECKED);
+                }
+            }
             Event::Work(event) => self.on_work_event(event),
             Event::Merge(event) => self.on_merge_event(event),
             Event::Tracker(event) => self.on_tracker_event(event),
@@ -553,6 +636,7 @@ impl Daemon {
             ClientMsg::Detach { session } => {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.subscribers.remove(&client);
+                    s.let_go();
                 }
                 if let Some(c) = self.clients.get_mut(&client) {
                     c.attached.remove(&session);
@@ -579,7 +663,7 @@ impl Daemon {
             ClientMsg::HookEvent { session, event, payload } => {
                 self.on_hook(&session, &event, &payload)
             }
-            ClientMsg::AgentEvent { session, action } => self.on_agent_event(client, &session, action),
+            ClientMsg::AgentEvent { session, action, stamp } => self.on_agent_event(client, &session, action, stamp),
             ClientMsg::Ping { id } => self.send(client, &DaemonMsg::Pong { id }),
             ClientMsg::Status => {
                 let status = self.status();
@@ -772,8 +856,24 @@ impl Daemon {
         self.send_to(&subscribers, &msg);
     }
 
+    /// Running sessions and the 20 most recent ended ones per project (PLAN-34 34.3.8
+    /// item 1); older ended ones stay in each card's session history.
     fn session_list(&self) -> Vec<SessionInfo> {
-        self.order.iter().filter_map(|id| self.sessions.get(id)).map(|s| s.info.clone()).collect()
+        let all: Vec<&SessionInfo> = self.order.iter().filter_map(|id| self.sessions.get(id)).map(|s| &s.info).collect();
+        let mut ended: HashMap<Option<&tasktrail_proto::ProjectId>, usize> = HashMap::new();
+        let mut keep = vec![false; all.len()];
+        for (i, info) in all.iter().enumerate().rev() {
+            if info.status.is_running() {
+                keep[i] = true;
+            } else {
+                let n = ended.entry(info.project.as_ref()).or_default();
+                if *n < ENDED_SESSIONS_LISTED {
+                    *n += 1;
+                    keep[i] = true;
+                }
+            }
+        }
+        all.into_iter().zip(keep).filter(|(_, k)| *k).map(|(info, _)| info.clone()).collect()
     }
 
     fn kill_all(&mut self) {
@@ -796,9 +896,19 @@ impl Daemon {
         let old = s.info.status.clone();
         s.last_sign = Instant::now();
         let blocked = payload["tasktrail_blocked"].as_str().map(str::to_string);
+        let waited = s.guard.unchecked_since.is_some();
         if let Err(why) = s.guard.on_hook(event, blocked.is_some()) {
             self.stop_unchecked(session, &why);
             return;
+        }
+        // A tool ran before its check came: look again in 2 s (PLAN-34 34.3.5 item 3).
+        if !waited && s.guard.unchecked_since.is_some() {
+            let events = self.events.clone();
+            let id = session.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(crate::guard::LATE_CHECK).await;
+                let _ = events.send(Event::GuardRecheck { session: id }).await;
+            });
         }
         match event {
             "Notification" => {
@@ -871,6 +981,9 @@ impl Daemon {
         self.on_agent_status(session);
         match event {
             "Stop" => {
+                if let Some(stamp) = payload["tasktrail_stamp"].as_u64() {
+                    self.stop_stamps.insert(session.clone(), stamp);
+                }
                 self.write_context(session);
                 // At the usage limit, the turn isn't finished: no checks, no Commit & log.
                 if !was_limited {
@@ -950,7 +1063,7 @@ impl Daemon {
         tasktrail_core::metrics::line(
             "tick",
             0,
-            format_args!("queued={} slots_used={} sessions={live} clients={} bytes_out={bytes} msgs_out={msgs}", self.queue.len(), self.workers_running(), self.clients.len()),
+            format_args!("queued={} slots_used={} sessions={live} clients={} bytes_out={bytes} msgs_out={msgs} git_total={}", self.queue.len(), self.workers_running(), self.clients.len(), tasktrail_core::metrics::git_total()),
         );
     }
 
@@ -993,6 +1106,7 @@ impl Daemon {
             for session in c.attached {
                 if let Some(s) = self.sessions.get_mut(&session) {
                     s.subscribers.remove(&client);
+                    s.let_go();
                 }
             }
         }

@@ -36,9 +36,19 @@ pub(crate) struct Waiting {
 
 /// The order the queue starts in: highest priority first, then the earliest to join.
 /// `priority` is looked up now, so a changed priority moves a card at once.
+#[cfg(test)]
 pub(crate) fn order(waiting: &[Waiting], priority: impl Fn(&Waiting) -> Priority) -> Vec<usize> {
+    order_lane(waiting, |w| (priority(w), false))
+}
+
+/// The queue's order with the review lane (PLAN-34 34.3.6, pick 1): priority first (a card
+/// marked high still goes first), then tasks already under way before new ones (a Reviewer,
+/// a Worker its Reviewer sent back, the user's own board agent after the Worker), then
+/// first come. Slots stay one pool.
+pub(crate) fn order_lane(waiting: &[Waiting], key: impl Fn(&Waiting) -> (Priority, bool)) -> Vec<usize> {
+    let keys: Vec<(Priority, bool)> = waiting.iter().map(&key).collect();
     let mut idx: Vec<usize> = (0..waiting.len()).collect();
-    idx.sort_by(|&a, &b| priority(&waiting[b]).cmp(&priority(&waiting[a])).then(waiting[a].seq.cmp(&waiting[b].seq)));
+    idx.sort_by(|&a, &b| keys[b].0.cmp(&keys[a].0).then(keys[b].1.cmp(&keys[a].1)).then(waiting[a].seq.cmp(&waiting[b].seq)));
     idx
 }
 
@@ -57,12 +67,15 @@ impl Daemon {
     /// Workers running now. One TaskTrail is stopping already counts as gone, so its slot
     /// is free at once.
     pub(crate) fn workers_running(&self) -> usize {
-        self.agent_links
+        let running = self
+            .agent_links
             .iter()
             .filter(|(id, l)| {
                 l.role.uses_slot() && !self.stopped_agents.contains(*id) && self.sessions.get(*id).is_some_and(|s| s.pty.is_some())
             })
-            .count()
+            .count();
+        // One being prepared off the loop holds its slot (PLAN-34 34.3.3 item 1).
+        running + self.preparing.keys().filter(|(_, _, role)| role.uses_slot()).count()
     }
 
     fn has_free_slot(&self) -> bool {
@@ -75,7 +88,17 @@ impl Daemon {
     }
 
     fn queue_order(&self) -> Vec<usize> {
-        order(&self.queue, |w| self.card_priority(&w.project, &w.card))
+        order_lane(&self.queue, |w| (self.card_priority(&w.project, &w.card), self.under_way(w)))
+    }
+
+    /// A task already under way: its Reviewer, its Worker sent back by the Reviewer, or the
+    /// user's own board agent after the Worker. It goes before Workers that haven't started.
+    fn under_way(&self, w: &Waiting) -> bool {
+        match &w.role {
+            AgentRole::Reviewer | AgentRole::Custom(_) => true,
+            AgentRole::Worker => self.projects.get(&w.project).and_then(|p| p.state.cards.get(&w.card)).is_some_and(|c| c.review_rounds > 0),
+            _ => false,
+        }
     }
 
     fn card_priority(&self, project: &str, card: &str) -> Priority {
@@ -210,10 +233,12 @@ impl Daemon {
         let _timed = tasktrail_core::metrics::timer("pump_queue");
         let mut changed = false;
         let mut skipped: Vec<(ProjectId, CardId)> = Vec::new();
-        loop {
-            let order = self.queue_order();
-            let Some(&next) = order.iter().find(|&&i| !skipped.contains(&(self.queue[i].project.clone(), self.queue[i].card.clone()))) else { break };
-            let (project, card) = (self.queue[next].project.clone(), self.queue[next].card.clone());
+        // Sorted once per call, not once per agent it starts (PLAN-34 34.3.6 item 4).
+        let order: Vec<(ProjectId, CardId)> = self.queue_order().into_iter().map(|i| (self.queue[i].project.clone(), self.queue[i].card.clone())).collect();
+        for (project, card) in order {
+            if !self.queue.iter().any(|w| w.project == project && w.card == card) {
+                continue;
+            }
             // A card waiting for the same shared worktree is ahead of it: it goes first.
             let sharers = self.sharers(&project, &card);
             if let Some(ahead) = skipped.iter().find(|(p, c)| *p == project && sharers.iter().any(|s| s.id == *c)) {
@@ -259,7 +284,7 @@ impl Daemon {
                     self.notify(&w.project, &[DaemonMsg::Notice { text: format!("{}'s {} started: a slot came free", w.card, w.role.name()) }]);
                     self.toast(crate::watch::Toast::Finished, &id, "Started: it was waiting for a free slot");
                 }
-                Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making) => {}
+                Ok(Started::Queued(_) | Started::Remaking { .. } | Started::Making | Started::Preparing) => {}
                 Err(e) => {
                     let who = w.role.name();
                     warn!(card = w.card, "the queued {who} didn't start: {e:#}");
@@ -302,7 +327,44 @@ impl Daemon {
     pub(crate) fn broadcast_queue(&mut self) {
         let list = self.queue_list();
         self.broadcast_ui(&DaemonMsg::Queue { list });
+        self.save_queue_order();
     }
+
+    /// The queue's order on disk, with each waiting agent's place number (PLAN-34 34.3.6
+    /// item 2): after a restart, the agents that waited wait again in the same order.
+    fn save_queue_order(&self) {
+        let file = QueueFile {
+            next: self.queue_seq,
+            waiting: self.queue.iter().map(|w| QueuedEntry { project: w.project.clone(), card: w.card.clone(), role: w.role.clone(), seq: w.seq }).collect(),
+        };
+        let path = tasktrail_core::paths::daemon_dir().join("queue.json");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&file) {
+            if let Err(e) = self.store.write_file_behind(path, bytes) {
+                warn!("the queue's order not saved: {e:#}");
+            }
+        }
+    }
+}
+
+/// `queue.json`: the agents waiting for a slot and their place numbers.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct QueueFile {
+    pub(crate) next: u64,
+    pub(crate) waiting: Vec<QueuedEntry>,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct QueuedEntry {
+    pub(crate) project: ProjectId,
+    pub(crate) card: CardId,
+    pub(crate) role: AgentRole,
+    pub(crate) seq: u64,
+}
+
+/// The queue's order as the last run left it.
+pub(crate) fn read_queue_order() -> QueueFile {
+    let path = tasktrail_core::paths::daemon_dir().join("queue.json");
+    std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -311,6 +373,20 @@ mod tests {
 
     fn w(card: &str, seq: u64) -> Waiting {
         Waiting { project: "p".into(), card: card.into(), role: AgentRole::Worker, cols: 80, rows: 24, seq, previous: None }
+    }
+
+    /// PLAN-34 34.5: at one slot, W1, R1, W2, R2: a Reviewer goes before Workers that
+    /// haven't started; a high Worker still goes before a normal Reviewer.
+    #[test]
+    fn the_review_lane_goes_before_new_workers_after_priority() {
+        let mut q = vec![w("W2", 1), w("W3", 2), w("R1", 3)];
+        q[2].role = AgentRole::Reviewer;
+        let key = |x: &Waiting| (if x.card == "W3" { Priority::High } else { Priority::Normal }, x.role == AgentRole::Reviewer);
+        let names: Vec<&str> = order_lane(&q, key).into_iter().map(|i| q[i].card.as_str()).collect();
+        assert_eq!(names, ["W3", "R1", "W2"]);
+        let same = |x: &Waiting| (Priority::Normal, x.role == AgentRole::Reviewer);
+        let names: Vec<&str> = order_lane(&q, same).into_iter().map(|i| q[i].card.as_str()).collect();
+        assert_eq!(names, ["R1", "W2", "W3"]);
     }
 
     #[test]

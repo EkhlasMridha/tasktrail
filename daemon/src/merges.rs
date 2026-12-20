@@ -4,6 +4,7 @@
 //! threads and its results come back as [`MergeEvent`]s. Placements are checked against
 //! git (local and `origin`) on refresh.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -11,6 +12,7 @@ use tasktrail_core::model::{now, AgentRole, AgentStatus, BoardKind, CardStage, M
 use tasktrail_proto::{CardId, ClientMsg, ConflictSession, DaemonMsg, FixOutcome, MergeProgress, ProjectId, SharingCard};
 use tasktrail_setup::dev;
 use tasktrail_setup::merge::{self, MergeCtx, Outcome, Picking, Presence};
+use tasktrail_setup::snapshot::GitSnapshot;
 use tracing::{info, warn};
 
 use crate::projects::timeline;
@@ -29,7 +31,9 @@ pub enum MergeEvent {
         picked: Option<Picked>,
         result: Result<(Outcome, Vec<String>), String>,
     },
-    Refreshed { client: Option<ClientId>, project: ProjectId, cards: Vec<CardCheck>, notes: Vec<String> },
+    /// `moved`: the task branches whose tip moved since the last check (`None`: no check
+    /// before to compare with).
+    Refreshed { clients: Vec<ClientId>, project: ProjectId, cards: Vec<CardCheck>, notes: Vec<String>, moved: Option<HashSet<String>>, why: &'static str },
     /// The resolver's conflicts were loaded (build step 7).
     Resolver {
         client: ClientId,
@@ -42,6 +46,182 @@ pub enum MergeEvent {
     Fixes { client: ClientId, project: ProjectId, card: CardId, branch: String, result: Result<FixOutcome, String> },
     /// The resolved files could not be written: the merge stays open.
     ResolveFailed { client: ClientId, project: ProjectId, card: CardId, message: String },
+}
+
+/// A project's branch check in flight, and what was asked while it ran: it runs once more
+/// when it ends, with a fetch if any of them wanted one, answering every window that asked.
+#[derive(Debug, Default)]
+pub(crate) struct CheckFlight {
+    pub(crate) again: Option<Again>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Again {
+    pub(crate) fetch: bool,
+    pub(crate) clients: Vec<ClientId>,
+    pub(crate) why: &'static str,
+}
+
+/// What a branch check reads of a card: its branches, fork points and the placements that
+/// need git (open merges, merges not on origin yet), and the same for its linked repos.
+pub(crate) struct CardGit {
+    id: CardId,
+    branch: String,
+    fork: Option<String>,
+    conflicts: Vec<(String, String)>,
+    merged: Vec<(String, String)>,
+    linked: Vec<LinkedGit>,
+}
+
+pub(crate) struct LinkedGit {
+    project: String,
+    repo: PathBuf,
+    branch: String,
+    fork: Option<String>,
+    merged: Vec<(String, String)>,
+}
+
+fn merged_of(placements: &[Placement]) -> Vec<(String, String)> {
+    placements
+        .iter()
+        .filter_map(|p| match &p.state {
+            PlacementState::Merged { commit } => Some((p.branch.clone(), commit.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+impl CardGit {
+    fn of(c: &tasktrail_core::model::CardMeta) -> Option<CardGit> {
+        let ws = c.workspace.as_ref()?;
+        Some(CardGit {
+            id: c.id.clone(),
+            branch: ws.branch.clone(),
+            fork: ws.fork_point.as_ref().map(|f| f.commit.clone()),
+            conflicts: c
+                .placements
+                .iter()
+                .filter(|p| matches!(p.state, PlacementState::Conflicts { .. }))
+                .filter_map(|p| Some((p.branch.clone(), p.merge_worktree.clone()?)))
+                .collect(),
+            merged: merged_of(&c.placements),
+            linked: c
+                .linked
+                .iter()
+                .map(|l| LinkedGit {
+                    project: l.project.clone(),
+                    repo: PathBuf::from(&l.repo),
+                    branch: l.workspace.branch.clone(),
+                    fork: l.workspace.fork_point.as_ref().map(|f| f.commit.clone()),
+                    merged: merged_of(&l.placements),
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Each repo's last branch snapshot, and whether a merge commit is on `origin/<branch>` by
+/// (repo, commit, origin's tip): an answer that never changes (34.3.2 item 2).
+#[derive(Clone, Default)]
+pub(crate) struct GitFacts {
+    snapshots: std::sync::Arc<std::sync::Mutex<HashMap<PathBuf, GitSnapshot>>>,
+    on_origin: std::sync::Arc<std::sync::Mutex<HashMap<(PathBuf, String, String), bool>>>,
+}
+
+impl GitFacts {
+    /// The repo's snapshot now, made from its last one; with the branches that moved.
+    fn snapshot(&self, dir: &Path, destinations: &[String]) -> (Option<GitSnapshot>, Option<HashSet<String>>) {
+        let last = self.snapshots.lock().unwrap_or_else(|e| e.into_inner()).get(dir).cloned();
+        match GitSnapshot::take(dir, destinations, last.as_ref()) {
+            Ok(snap) => {
+                let moved = last.as_ref().map(|l| snap.moved_since(l));
+                self.snapshots.lock().unwrap_or_else(|e| e.into_inner()).insert(dir.to_path_buf(), snap.clone());
+                (Some(snap), moved)
+            }
+            Err(e) => {
+                warn!(repo = %dir.display(), "branch snapshot failed, asking per card: {e:#}");
+                (None, None)
+            }
+        }
+    }
+
+    /// Whether `commit` is in `origin/<branch>`: asked of git only when origin's tip is new.
+    fn on_origin(&self, dir: &Path, snap: Option<&GitSnapshot>, commit: &str, branch: &str) -> bool {
+        let Some(snap) = snap else { return merge::on_origin(dir, commit, branch) };
+        let Some(tip) = snap.origin_tip(branch) else { return false };
+        let key = (dir.to_path_buf(), commit.to_string(), tip.to_string());
+        if let Some(known) = self.on_origin.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return *known;
+        }
+        let known = merge::on_origin(dir, commit, branch);
+        let mut seen = self.on_origin.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.len() > 50_000 {
+            seen.clear();
+        }
+        seen.insert(key, known);
+        known
+    }
+}
+
+/// The old check runs beside the snapshot and differences are logged, while the snapshot
+/// is new (PLAN-34 pick 6): `TASKTRAIL_GIT_SHADOW=1`.
+fn shadow_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TASKTRAIL_GIT_SHADOW").is_ok_and(|v| v == "1"))
+}
+
+/// Where a task branch's commits are, from the snapshot, else (no snapshot, or a branch it
+/// doesn't list) from git as before. With the shadow on, both, and any difference logged.
+fn presence_of(snap: Option<&GitSnapshot>, dir: &Path, card: &str, branch: &str, fork: Option<&str>, destinations: &[String]) -> Vec<(String, Presence)> {
+    let fast = snap.and_then(|s| s.presence(branch, fork, destinations));
+    let answer = match &fast {
+        Some(p) => p.clone(),
+        None => merge::presence(dir, branch, fork, destinations),
+    };
+    if shadow_on() && fast.is_some() {
+        let old = merge::presence(dir, branch, fork, destinations);
+        if old != answer {
+            warn!(card, branch, ?old, new = ?answer, "branch snapshot differs from the per-card check");
+            tasktrail_core::metrics::line("shadow_diff", 0, format_args!("card={card} branch={branch}"));
+        }
+    }
+    answer.unwrap_or_default()
+}
+
+/// A whole branch check (on the git lane): a snapshot per repo, then every card from it.
+#[allow(clippy::type_complexity)]
+fn check_branches(facts: &GitFacts, dir: &Path, destinations: &[String], cards: &[CardGit], fetch: bool) -> (Vec<CardCheck>, Vec<String>, Option<HashSet<String>>) {
+    let mut notes = Vec::new();
+    if fetch {
+        notes.extend(merge::fetch(dir));
+    }
+    let (snap, moved) = facts.snapshot(dir, destinations);
+    // Linked repos: one snapshot each, made when a card first needs it.
+    let mut linked_snaps: HashMap<PathBuf, Option<GitSnapshot>> = HashMap::new();
+    let checks = cards
+        .iter()
+        .map(|c| {
+            let presence = presence_of(snap.as_ref(), dir, &c.id, &c.branch, c.fork.as_deref(), destinations);
+            let conflicts = c.conflicts.iter().map(|(b, tree)| (b.clone(), merge::conflicted(Path::new(tree)).len() as u32)).collect();
+            let pushed = c.merged.iter().filter(|(b, commit)| facts.on_origin(dir, snap.as_ref(), commit, b)).map(|(b, _)| b.clone()).collect();
+            let tip = match snap.as_ref().and_then(|s| s.tip(&c.branch)) {
+                Some(t) => Some(t.to_string()),
+                None => tasktrail_core::proc::git(dir, &["rev-parse", "--verify", "-q", &c.branch]).ok().map(|t| t.trim().to_string()),
+            };
+            let linked = c
+                .linked
+                .iter()
+                .map(|l| {
+                    let ls = linked_snaps.entry(l.repo.clone()).or_insert_with(|| facts.snapshot(&l.repo, destinations).0);
+                    let presence = presence_of(ls.as_ref(), &l.repo, &c.id, &l.branch, l.fork.as_deref(), destinations);
+                    let pushed = l.merged.iter().filter(|(b, commit)| facts.on_origin(&l.repo, ls.as_ref(), commit, b)).map(|(b, _)| b.clone()).collect();
+                    crate::linked::LinkedCheck { project: l.project.clone(), presence, pushed }
+                })
+                .collect();
+            CardCheck { card: c.id.clone(), presence, conflicts, pushed, tip, linked }
+        })
+        .collect();
+    (checks, notes, moved)
 }
 
 /// What git says about one card's branches.
@@ -405,16 +585,32 @@ impl Daemon {
                     self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
                 }
             }
-            MergeEvent::Refreshed { client, project, cards, notes } => {
+            MergeEvent::Refreshed { clients, project, cards, notes, moved, why } => {
                 if let Err(e) = self.apply_checks(&project, cards) {
                     warn!(project, "placements not updated: {e:#}");
                 }
-                if let Some(c) = client {
+                // A commit, checkout or merge may have changed a worktree's lockfile
+                // (PLAN-31): the worktrees whose branch moved get their dependencies again
+                // (34.3.2 item 7), all of them only when there was nothing to compare with.
+                match moved {
+                    Some(moved) if !moved.is_empty() => self.deps_after_refs(&project, Some(&moved)),
+                    None if why == "refs" => self.deps_after_refs(&project, None),
+                    _ => {}
+                }
+                for c in clients {
                     let text = match notes.first() {
                         Some(n) => format!("Branches checked ({n})"),
                         None => "Branches checked".into(),
                     };
                     self.send(c, &DaemonMsg::Notice { text });
+                }
+                // Asked again while it ran: once more, now.
+                if let Some(again) = self.branch_checks.remove(&project).and_then(|f| f.again) {
+                    if self.projects.contains_key(&project) {
+                        if let Err(e) = self.start_branch_check(again.clients, &project, again.fetch, again.why) {
+                            warn!(project, "branches not checked: {e:#}");
+                        }
+                    }
                 }
             }
             MergeEvent::Resolver { client, project, card, branch, result } => self.on_resolver_loaded(client, project, card, branch, result),
@@ -585,6 +781,24 @@ impl Daemon {
     /// Checks every card's branches against git (Step 7): `fetch` first on the refresh
     /// key; without it on open and after merges.
     pub(crate) fn refresh_placements(&mut self, client: Option<ClientId>, project: &str, fetch: bool) -> Result<()> {
+        self.refresh_placements_for(client, project, fetch, if fetch { "fetch" } else { "merge" })
+    }
+
+    /// As [`Daemon::refresh_placements`], saying why for the timing lines: `refs` (a settled
+    /// ref change), `open`, `merge` or `fetch`.
+    pub(crate) fn refresh_placements_for(&mut self, client: Option<ClientId>, project: &str, fetch: bool, why: &'static str) -> Result<()> {
+        // One check per project at a time (PLAN-34 34.3.2 item 4): a trigger while one runs
+        // marks it to run again once, and returns.
+        if let Some(flight) = self.branch_checks.get_mut(project) {
+            let again = flight.again.get_or_insert_with(|| Again { why, ..Default::default() });
+            again.fetch |= fetch;
+            again.clients.extend(client);
+            return Ok(());
+        }
+        self.start_branch_check(client.into_iter().collect(), project, fetch, why)
+    }
+
+    fn start_branch_check(&mut self, clients: Vec<ClientId>, project: &str, fetch: bool, why: &'static str) -> Result<()> {
         let _timed = tasktrail_core::metrics::timer("refresh_placements");
         let p = self.project_mut(project)?;
         let dir = PathBuf::from(&p.state.meta.repo_path);
@@ -597,40 +811,23 @@ impl Daemon {
                 _ => None,
             })
             .collect();
-        let cards: Vec<_> = p.state.cards.values().filter(|c| c.workspace.is_some()).cloned().collect();
+        // Only what the check needs of each card, not the whole card (finding 6).
+        let cards: Vec<CardGit> = p.state.cards.values().filter_map(CardGit::of).collect();
         let events = self.events.clone();
         let project = project.to_string();
-        tokio::task::spawn_blocking(move || {
-            let mut notes = Vec::new();
-            if fetch {
-                notes.extend(merge::fetch(&dir));
+        let facts = self.git_facts.clone();
+        self.branch_checks.insert(project.clone(), CheckFlight::default());
+        self.git_lane.run(move || {
+            // The whole check, start to end, and the git processes it started (PLAN-34 34.3.9).
+            let (started, git0) = (tasktrail_core::metrics::start(), tasktrail_core::metrics::git_here());
+            // A check that panics still ends its flight, or the project is never checked again.
+            let work = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_branches(&facts, &dir, &destinations, &cards, fetch)));
+            let (checks, notes, moved) = work.unwrap_or_else(|_| (Vec::new(), vec!["the check failed".to_string()], Some(HashSet::new())));
+            if let Some(t) = started {
+                let git = tasktrail_core::metrics::git_here() - git0;
+                tasktrail_core::metrics::took("branch_check", t, format_args!("why={why} cards={} dests={} git={git}", cards.len(), destinations.len()));
             }
-            let checks = cards
-                .iter()
-                .map(|c| {
-                    let ws = c.workspace.as_ref().expect("workspace");
-                    let fork = ws.fork_point.as_ref().map(|f| f.commit.as_str());
-                    let presence = merge::presence(&dir, &ws.branch, fork, &destinations).unwrap_or_default();
-                    let conflicts = c
-                        .placements
-                        .iter()
-                        .filter(|p| matches!(p.state, PlacementState::Conflicts { .. }))
-                        .filter_map(|p| Some((p.branch.clone(), merge::conflicted(Path::new(p.merge_worktree.as_ref()?)).len() as u32)))
-                        .collect();
-                    let pushed = c
-                        .placements
-                        .iter()
-                        .filter_map(|p| match &p.state {
-                            PlacementState::Merged { commit } if merge::on_origin(&dir, commit, &p.branch) => Some(p.branch.clone()),
-                            _ => None,
-                        })
-                        .collect();
-                    let tip = tasktrail_core::proc::git(&dir, &["rev-parse", "--verify", "-q", &ws.branch]).ok().map(|t| t.trim().to_string());
-                    let linked = Daemon::check_linked(c, &destinations);
-                    CardCheck { card: c.id.clone(), presence, conflicts, pushed, tip, linked }
-                })
-                .collect();
-            let _ = events.blocking_send(Event::Merge(MergeEvent::Refreshed { client, project, cards: checks, notes }));
+            let _ = events.blocking_send(Event::Merge(MergeEvent::Refreshed { clients, project, cards: checks, notes, moved, why }));
         });
         Ok(())
     }

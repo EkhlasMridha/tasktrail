@@ -51,6 +51,16 @@ impl Check {
         Check { key: key.into(), what: what.into(), value, unit: unit.into(), mark: format!("under {} {unit}", fmt(limit)), verdict, spread: None, lower_is_better: true, note: String::new() }
     }
 
+    /// Passes at or below `limit` (a count that must stay 0, builds that may be 1).
+    pub fn at_most(key: &str, what: &str, value: Option<f64>, unit: &str, limit: f64) -> Check {
+        let verdict = match value {
+            Some(v) if v <= limit => Verdict::Pass,
+            Some(_) => Verdict::Fail,
+            None => Verdict::Recorded,
+        };
+        Check { key: key.into(), what: what.into(), value, unit: unit.into(), mark: format!("at most {} {unit}", fmt(limit)).trim_end().to_string(), verdict, spread: None, lower_is_better: true, note: String::new() }
+    }
+
     pub fn at_least(key: &str, what: &str, value: Option<f64>, unit: &str, limit: f64) -> Check {
         let verdict = match value {
             Some(v) if v >= limit => Verdict::Pass,

@@ -199,7 +199,7 @@ fn a_worker_switches_cli_and_carries_its_work_over() {
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
         let DaemonMsg::SessionStarted { info: planner } = next(&mut c, "Planner", |m| matches!(m, DaemonMsg::SessionStarted { info } if info.role == Some(AgentRole::Planner))).await else { unreachable!() };
         std::fs::write(card_dir.join("plan.md"), "1. Add the export\n").unwrap();
-        c.link.send(ClientMsg::AgentEvent { session: planner.id.clone(), action: tasktrail_proto::AgentAction::Done });
+        c.link.send(ClientMsg::AgentEvent { session: planner.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
         next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await;
         hook(&planner.id, r#"{"hook_event_name":"Stop"}"#);
         tokio::time::sleep(Duration::from_millis(500)).await;

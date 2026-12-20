@@ -178,6 +178,7 @@ fn create(ctx: &Ctx, branch: &str, base: Option<&str>) -> Result<()> {
         }
         SetupProvider::Script => {
             if let Some(base) = base {
+                let _turn = crate::repo_lane::turn(dir);
                 git(dir, &["branch", branch, base])?;
             }
             let path = worktree_path(ctx, branch);
@@ -200,11 +201,17 @@ fn create(ctx: &Ctx, branch: &str, base: Option<&str>) -> Result<()> {
                 bail!("{} already exists; move it away or pick another branch name", path.display());
             }
             let p = path.display().to_string();
-            match base {
-                Some(base) => git(dir, &["worktree", "add", "--quiet", "-b", branch, &p, base])?,
-                // A remote-only branch gets a local branch tracking it.
-                None => git(dir, &["worktree", "add", "--quiet", &p, branch])?,
-            };
+            {
+                // Git's own records, one at a time per repo; the files come after, in
+                // parallel (PLAN-34 34.3.7, pick 8).
+                let _turn = crate::repo_lane::turn(dir);
+                match base {
+                    Some(base) => git(dir, &["worktree", "add", "--quiet", "--no-checkout", "-b", branch, &p, base])?,
+                    // A remote-only branch gets a local branch tracking it.
+                    None => git(dir, &["worktree", "add", "--quiet", "--no-checkout", &p, branch])?,
+                };
+            }
+            git(&path, &["reset", "--hard", "--quiet"])?;
         }
     }
     Ok(())

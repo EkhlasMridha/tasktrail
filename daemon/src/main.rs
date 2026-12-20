@@ -45,6 +45,7 @@ mod trash;
 mod jobs;
 mod cli_history;
 mod deleting;
+mod lane;
 
 use std::time::Duration;
 
@@ -116,8 +117,10 @@ fn run(config: state::Config) -> Result<()> {
         // Large enough for bursts, small enough that a flood of pty output waits
         // instead of growing memory.
         let (tx, rx) = tokio::sync::mpsc::channel(1024);
-        tokio::spawn(server::accept_loop(listener, tx.clone()));
-        state::Daemon::new(config, tx).run(rx).await;
+        // What agents wait on comes in on its own small lane, read first (PLAN-34 34.3.5).
+        let (control_tx, control_rx) = tokio::sync::mpsc::channel(256);
+        tokio::spawn(server::accept_loop(listener, server::Lanes { events: tx.clone(), control: control_tx }));
+        state::Daemon::new(config, tx).run(rx, control_rx).await;
         Ok::<_, anyhow::Error>(())
     })?;
     remove_pid_file();

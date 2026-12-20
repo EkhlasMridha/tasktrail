@@ -100,6 +100,66 @@ pub fn take_sent() -> (u64, u64) {
     (BYTES_OUT.swap(0, Ordering::Relaxed), MSGS_OUT.swap(0, Ordering::Relaxed))
 }
 
+/// Git processes started by this process since it began (PLAN-34 34.3.9), and by this
+/// thread: a job that runs on one thread reads its own count before and after.
+static GIT_TOTAL: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static GIT_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread is the daemon's event loop (PLAN-34 34.3.3 item 5).
+    static ON_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A git process starts (counted always: one add, no clock read).
+#[inline]
+#[track_caller]
+pub fn git_started() {
+    GIT_TOTAL.fetch_add(1, Ordering::Relaxed);
+    GIT_HERE.with(|g| g.set(g.get() + 1));
+    // In debug builds, git started on the daemon's loop is a slow call in the wrong place:
+    // it says where, so the tests catch it before the PC does.
+    // Release builds say it too while the load test's timing lines are on.
+    if (cfg!(debug_assertions) || on()) && ON_LOOP.with(|l| l.get()) {
+        let at = std::panic::Location::caller();
+        // The daemon's own frames that led here: the helper the git ran in says little.
+        // With line tables, their files and lines; without (release), their names.
+        let trace = std::backtrace::Backtrace::force_capture().to_string();
+        let mut from: Vec<String> = trace.lines().map(str::trim).filter(|l| l.starts_with("at ") && l.contains("daemon/src/")).take(3).map(String::from).collect();
+        if from.is_empty() {
+            from = trace
+                .lines()
+                .map(str::trim)
+                .filter_map(|l| l.split_once(": ").map(|(_, f)| f))
+                .filter(|f| f.starts_with("tasktraild::") && !f.contains("::state::Daemon::run"))
+                .take(3)
+                .map(|f| f.rsplit_once("::h").map_or(f, |(name, _)| name).to_string())
+                .collect();
+        }
+        eprintln!("tasktraild: warning: git started on the event loop ({at}) from {}", from.join(" < "));
+        tracing::warn!("git started on the event loop ({at}) from {}", from.join(" < "));
+        line("git_on_loop", 0, format_args!("at={at} from={}", from.join("<").replace(' ', "")));
+    }
+}
+
+/// Git processes started so far by the whole process.
+pub fn git_total() -> u64 {
+    GIT_TOTAL.load(Ordering::Relaxed)
+}
+
+/// Git processes started so far on this thread.
+pub fn git_here() -> u64 {
+    GIT_HERE.with(|g| g.get())
+}
+
+/// Marks this thread as the daemon's event loop (or not).
+pub fn mark_loop(on: bool) {
+    ON_LOOP.with(|l| l.set(on));
+}
+
+/// This thread is the daemon's event loop.
+pub fn on_loop() -> bool {
+    ON_LOOP.with(|l| l.get())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
