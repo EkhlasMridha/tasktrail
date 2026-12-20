@@ -51,7 +51,7 @@ Then open a new terminal and run `tasktrail --version`.
 
 - **Update:** run `git pull`, then the installer again. Your projects and settings are kept.
 - **Version:** the installer numbers each build `major.minor.<commits since the last bump>`. Run it with `minor` or `major` (`.\install.cmd minor`, `./install.sh major`) to start a new version: it commits and tags the bump here and never pushes. See [Version numbers](docs/reference.md#version-numbers).
-- **Remove:** run `.\install.cmd -Uninstall` (Windows) or `./install.sh --uninstall` (Linux). It asks before deleting your data.
+- **Remove:** run `tasktrail uninstall` (or `.\install.cmd -Uninstall`, `./install.sh --uninstall`, which run it). It lists what it found and asks before deleting your data. See [Removing TaskTrail](#removing-tasktrail).
 
 ## Your first task
 
@@ -285,6 +285,33 @@ These are for projects that share one stored copy of their `node_modules` betwee
 | `tasktrail daemon status` | Whether the background service runs, its memory use, and what it is running now in every project: agent sessions, dev servers, queued Workers, checks, merges and more. |
 | `tasktrail daemon stop` | Stop the background service and every agent session it runs. |
 | `tasktrail editor install [--vsix <file>]` | Install [TaskTrail for VS Code](editors/vscode/README.md) into the editor chosen in Settings (VS Code, Cursor or VSCodium). `--vsix` installs another `.vsix` file. |
+
+### Removing TaskTrail
+
+| Command | What it does |
+|---|---|
+| `tasktrail uninstall` | Remove TaskTrail from this computer. It lists what it found, asks whether to remove all TaskTrail data too, and, if so, what to do with the task worktrees and branches it made. Nothing changes before your last answer. |
+| `tasktrail uninstall --dry-run` | Only list what it would remove. |
+| `tasktrail uninstall --yes [--delete-data] [--worktrees keep\|safe\|all]` | Ask nothing: the programs go and the data stays, unless you add `--delete-data`. `--worktrees` says what goes with the data (`keep` when you don't say). |
+
+What goes in any case:
+
+- the programs (`tasktrail`, `tasktraild` and the VS Code extension file) and their folder once it is empty;
+- the folder on your PATH and the `tasktrail://` links (Windows), or the links in `~/.local/bin` and the desktop file (Linux);
+- TaskTrail's git hooks in your repos (only hooks TaskTrail wrote: commit tagging and the agents' push stop);
+- the TaskTrail extension in your editor.
+
+The background service is stopped first, and agents that are working stop with it. Open TaskTrail windows close.
+
+What goes when you say yes to the data:
+
+- the data folder (also one you chose in Settings): projects, tasks, stories, plans, agent sessions and history, settings, logs, and merges in progress;
+- the shared dependency stores, and `data-folder.json`;
+- the task worktrees and branches TaskTrail made, as you choose: **safe** (the default) removes only those that lose nothing (no uncommitted changes, and the work is merged or pushed), **all** removes every one with its work and the backups of deleted work, **keep** leaves them. The ones that hold work are listed by name before you choose.
+
+What always stays: your repos and your own work, worktrees and branches TaskTrail didn't make (a branch you picked loses only its worktree), `origin`, the port registry (Worktrunk uses it too), and the folders Claude Code and Codex were told to trust. Backups of deleted work stay unless you pick **all**: `git for-each-ref refs/tasktrail` lists them.
+
+On Windows `tasktrail.exe` can't delete itself while it runs: a hidden PowerShell deletes it and the install folder once the command ends, and writes how it went to `%TEMP%\tasktrail-uninstall.log`. Open a new terminal afterwards. Agents can't run this command.
 
 ## Settings worth knowing
 

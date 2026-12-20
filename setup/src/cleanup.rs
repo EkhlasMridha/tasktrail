@@ -157,6 +157,20 @@ pub(crate) fn pushed(t: &Target) -> bool {
     g::exists(&t.repo, &remote) && git(&t.repo, &["merge-base", "--is-ancestor", &tip, &remote]).is_ok()
 }
 
+/// What removing the task's worktree and branch would lose (for `tasktrail uninstall`):
+/// uncommitted changes in a worktree TaskTrail made, and a branch whose work is in no
+/// destination and not on origin. Empty when nothing would be lost.
+pub fn work_at_risk(t: &Target) -> Vec<String> {
+    let mut risks = Vec::new();
+    if t.created && !t.in_primary && t.worktree.as_ref().is_some_and(|w| w.exists() && has_changes(w)) {
+        risks.push("uncommitted changes".to_string());
+    }
+    if !t.in_primary && g::exists(&t.repo, &format!("refs/heads/{}", t.branch)) && landed_in(t).is_none() && !t.landed_as_copies && !pushed(t) {
+        risks.push("commits in no destination branch and not pushed".to_string());
+    }
+    risks
+}
+
 /// A board event (PLAN.md 26): removes the task's worktree, and its local branch too when
 /// `branch` is set (with no worktree, only the branch). Nothing that would lose work goes:
 /// a worktree with uncommitted changes, one TaskTrail didn't make, the primary checkout, a

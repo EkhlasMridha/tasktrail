@@ -31,7 +31,7 @@ Usage: ./install.sh [major | minor | patch] [options]
   --bin-dir <path>      where the symlinks go (default: $BIN_DIR)
   --from <folder>       install the programs found in that folder
   --from-source         build from source even if prebuilt programs are present
-  --uninstall           remove the programs and symlinks (asks before deleting data/)
+  --uninstall           run `tasktrail uninstall`: remove TaskTrail (asks before deleting its data)
   --delete-data         with --uninstall: delete data/ without asking
   -y, --yes             never ask: data/ is kept unless --delete-data is given
   --print-version       work out the version (and bump it, with major/minor), print it,
@@ -120,6 +120,14 @@ stop_daemon() {
 
 # ------------------------------------------------------------ uninstall
 if [ "$UNINSTALL" = 1 ]; then
+  # `tasktrail uninstall` does it all: it asks about the data and the task worktrees too.
+  if [ -x "$INSTALL_DIR/tasktrail" ] && "$INSTALL_DIR/tasktrail" uninstall --help >/dev/null 2>&1; then
+    set -- uninstall
+    if [ "$YES" = 1 ]; then set -- "$@" --yes; fi
+    if [ "$DELETE_DATA" = 1 ]; then set -- "$@" --delete-data; fi
+    TASKTRAIL_BIN_DIR="$BIN_DIR" exec "$INSTALL_DIR/tasktrail" "$@"
+  fi
+  # An older install, without that command.
   step "Uninstalling TaskTrail from $INSTALL_DIR"
   stop_daemon
   for p in "${PROGRAMS[@]}"; do

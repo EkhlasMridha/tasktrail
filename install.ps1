@@ -43,8 +43,9 @@
     Don't register (or on uninstall, remove) tasktrail:// links.
 
 .PARAMETER Uninstall
-    Remove the programs, the PATH entry and the tasktrail:// registration. Asks before
-    deleting data\ (your projects, cards and settings).
+    Runs `tasktrail uninstall`: removes the programs, the PATH entry, the tasktrail://
+    registration, TaskTrail's git hooks and its VS Code extension, then asks whether to
+    delete all TaskTrail data too (and the task worktrees it made).
 
 .PARAMETER DeleteData
     With -Uninstall: delete data\ without asking.
@@ -346,6 +347,23 @@ function Confirm-Yes([string]$Question) {
 
 # ---------------------------------------------------------------- uninstall
 if ($Uninstall) {
+    # `tasktrail uninstall` does it all: it also asks about the task worktrees, removes the git
+    # hooks, the VS Code extension and the shared dependencies, and deletes tasktrail.exe once
+    # it has ended. -NoPath / -NoProtocol keep this script's own way.
+    $exe = Join-Path $InstallDir 'tasktrail.exe'
+    $hasCommand = $false
+    if ((Test-Path $exe) -and -not $NoPath -and -not $NoProtocol) {
+        Invoke-Tool { & $exe uninstall --help } -Quiet
+        $hasCommand = ($LASTEXITCODE -eq 0)
+    }
+    if ($hasCommand) {
+        $commandArgs = @('uninstall')
+        if ($Yes) { $commandArgs += '--yes' }
+        if ($DeleteData) { $commandArgs += '--delete-data' }
+        Invoke-Tool { & $exe @commandArgs }
+        exit $LASTEXITCODE
+    }
+    # An older install, without that command.
     Write-Step "Uninstalling TaskTrail from $InstallDir"
     Stop-InstalledDaemon
     foreach ($p in $Programs) {

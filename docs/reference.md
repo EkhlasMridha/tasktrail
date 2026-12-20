@@ -136,7 +136,7 @@ If you have `tasktrail.exe` and `tasktraild.exe` (for example from a shared zip)
 | `-FromSource` | Build from source even when prebuilt programs are present. |
 | `-NoPath` | Leave your user `PATH` unchanged. |
 | `-NoProtocol` | Don't register `tasktrail://` links. |
-| `-Uninstall` | Remove TaskTrail (see below). |
+| `-Uninstall` | Run `tasktrail uninstall` (see below). |
 | `-DeleteData` | With `-Uninstall`, also delete your projects, cards and settings without asking. |
 | `-Yes` | Never ask. Data is kept unless `-DeleteData` is given. |
 | `-PrintVersion` | Print the version (after a bump, if one was asked for) and stop before building. |
@@ -155,10 +155,10 @@ Your data is kept. The running daemon is stopped before the files are replaced, 
 ### Uninstalling
 
 ```powershell
-.\install.cmd -Uninstall
+tasktrail uninstall
 ```
 
-This removes the programs, the `PATH` entry and the `tasktrail://` registration. It asks before deleting the `data\` folder.
+`.\install.cmd -Uninstall` runs the same command. It removes the programs, the `PATH` entry, the `tasktrail://` registration, TaskTrail's git hooks in your repos and its VS Code extension, then asks whether to delete all TaskTrail data too, and if so which task worktrees and branches to remove. `--dry-run` only lists what it would remove. See [Removing TaskTrail](../README.md#removing-tasktrail) for the options and exactly what goes and what stays.
 
 ## Command line for scripts and AI agents
 
@@ -812,7 +812,7 @@ The folder holds:
 | `projects\<id>\cards\<card>\` | A card's details, `story.md`, `plan.md`, each agent's last progress notes (`worker.state.md`, its own, and `worker.auto-state.md`, TaskTrail's), the last check failure's short report (`checks-failure.md`) and timeline. `sessions\` holds each agent session's output as text (`<n>.log`) and its context without tool calls (`<n>.context.md`). While a session runs, its raw terminal output is kept in `<n>.raw`; once the session has ended and its `<n>.log` is written, the raw file is deleted (one that couldn't be deleted then goes at the next start). The CLI's own transcript keeps the whole conversation. |
 | `daemon\` | The daemon's process id, session files and log (`daemon.log`; when it is over 5 MB as the daemon starts, it becomes `daemon.log.1`, replacing the older one). |
 
-Updating TaskTrail keeps this folder. Uninstalling asks before deleting it. In your repositories, TaskTrail creates only the branches and worktrees for tasks, plus a `prepare-commit-msg` git hook that adds the task id to commit messages (see `commit.tag`) and a `pre-push` hook that stops agents from pushing. It doesn't add tracked files.
+Updating TaskTrail keeps this folder. `tasktrail uninstall` asks before deleting it, and removes TaskTrail's git hooks from your repos. In your repositories, TaskTrail creates only the branches and worktrees for tasks, plus a `prepare-commit-msg` git hook that adds the task id to commit messages (see `commit.tag`) and a `pre-push` hook that stops agents from pushing. It doesn't add tracked files.
 
 ## Troubleshooting
 

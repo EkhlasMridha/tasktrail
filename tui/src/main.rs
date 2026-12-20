@@ -19,6 +19,7 @@ mod agent_panel;
 mod tiles;
 mod tui;
 mod ui;
+mod uninstall;
 
 use anyhow::Result;
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
@@ -197,6 +198,34 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
     },
     /// Show the version and build (the same as --version).
     Version,
+    /// Remove TaskTrail from this computer. It lists what it found, then asks whether to
+    /// remove all TaskTrail data too, and what to do with the task worktrees and branches
+    /// it made in your repos. Nothing changes before the last answer.
+    #[command(after_help = "Examples:\n  \
+tasktrail uninstall                        asks about the data\n  \
+tasktrail uninstall --dry-run              only lists what it would remove\n  \
+tasktrail uninstall --yes                  no questions: the programs go, the data stays\n  \
+tasktrail uninstall --yes --delete-data --worktrees safe")]
+    Uninstall {
+        /// Ask nothing: the data is kept unless --delete-data is given.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Remove all TaskTrail data without asking.
+        #[arg(long, conflicts_with = "keep_data")]
+        delete_data: bool,
+        /// Keep the data without asking.
+        #[arg(long)]
+        keep_data: bool,
+        /// With the data: the task worktrees and branches TaskTrail made. safe: those that
+        /// lose nothing (no uncommitted changes, work merged or pushed); all: every one, with
+        /// its work, and the backups of deleted work; keep: none. Asked when not given
+        /// (with --yes: keep).
+        #[arg(long, value_enum)]
+        worktrees: Option<uninstall::Trees>,
+        /// Only list what would be removed.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Open TaskTrail on a link (what notification clicks run).
     Open { link: String },
     /// The background daemon.
@@ -527,6 +556,9 @@ fn main() {
             _ => tools::hook(),
         },
         Some(Command::Bench { lines }) => bench::run(lines),
+        Some(Command::Uninstall { yes, delete_data, keep_data, worktrees, dry_run }) => {
+            uninstall::run(uninstall::Options { yes, delete_data, keep_data, worktrees, dry_run })
+        }
     };
     if let Err(e) = result {
         eprintln!("tasktrail: {e:#}");
