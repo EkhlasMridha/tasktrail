@@ -166,11 +166,11 @@ This removes the programs, the `PATH` entry and the `tasktrail://` registration.
 
 | Command | What it does |
 |---|---|
-| `task list [--board B]` | The tasks, board by board. |
+| `task list [--board B]` | The tasks, board by board. Also `task ls`. |
 | `task show <task>` | Board, story, plan, branch, agents, checks, merges and history. |
-| `task add <title> [--story S \| --story-file F] [--plan]` | A new task on To do; `--plan` also starts its Planner. |
+| `task add <title> [--story S \| --story-file F] [--plan] [--id N]` | A new task on To do; `--plan` also starts its Planner. `--story-file -` reads standard input. `--id` gives a task that isn't in VivaOS its own number (`45` is `TT-45`). |
 | `task import <codes> [--vivaos-project NAME]` | Bring VivaOS cards onto To do by their codes (`TK-0084,TK-0091`), from that VivaOS project (left out: VivaOS's first match for each code). Each says imported, already on the board, or not found; exit 3 when some were not found. |
-| `task find <tasks>` | Where tasks are across every project: project, board, branch and the branches they were merged into. `--project` keeps it to those projects. Exit 3 when some were not found. The same as `tasktrail -f`. |
+| `task find <tasks>` | Where tasks are across every project: project, board, branch and the branches they were merged into. `--project` keeps it to those projects. Exit 3 when some were not found, 2 for an unknown project. The same as `tasktrail -f`. |
 | `task time <task>` | The task's time: start, end, span (waits taken out), size, buffer, total, logged and what is left to log. |
 | `task logged <task> <minutes>` | Count time the tracker took as logged, so it isn't logged again. The Commit & log skill runs it. |
 | `task edit <task> [--title T] [--story S \| --story-file F]` | Change the title or story. |
@@ -686,14 +686,14 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail board remove <branch>` | Remove an empty destination column. |
 | `tasktrail config show` | Print the project's and the global settings. |
 | `tasktrail config set <key> <value> [--global]` | Change a setting (see [Configuration](#configuration)). |
-| `tasktrail config group …` | Manage linked groups (`list`, `add`, `add-project`, `link`, `ports`, `import`, …). |
+| `tasktrail config group …` | Manage linked groups: `list`, `add`, `remove`, `mother`, `add-project`, `remove-project`, `link`, `unlink`, `ports`, `import`. |
 | `tasktrail rules show` | Check the agent rules files and show each agent's rules. |
 | `tasktrail rules path` | Show where the agent rules files are. |
 | `tasktrail rules test [--role planner\|worker\|reviewer] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
 | `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, its allowed moves, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
 | `tasktrail context [<card>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | The card's session context files in order: what each session was asked, said and changed, without its tool calls. In an agent's session, its own card is the default. `--kept`: a deleted card's kept session history. |
 | `tasktrail jobs [--json]` / `jobs retry <id>` / `jobs dismiss <id>` | The Background jobs screen on its own (for a window of its own); `--json` prints the list once; retry a failed job, or take one off the list. |
-| `tasktrail deleted list` / `restore <card> [--as <branch>]` / `forget <card>` | Backups of work a delete removed: a branch with commits only here and uncommitted changes, kept `delete.backup_days` days. `restore` makes the branch again (kept changes become a stash entry). |
+| `tasktrail deleted list` / `restore <card> [--as <branch>]` / `forget <card>` | Backups of work a delete removed: a branch with commits only here and uncommitted changes, kept `delete.backup_days` days. `restore` makes the branch again (kept changes become a stash entry). Takes `--project <id>` and `--json`. |
 | `tasktrail agent done` | In an agent's session: the work is finished, move the card on when the turn ends (if the rules allow it). |
 | `tasktrail agent approve` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (needs a written `review.md`). |
 | `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
@@ -706,10 +706,11 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail deps move` | After the store folder changed: move the old folder's copies into the new one when it's the same drive. |
 | `tasktrail deps run -- <command>` | In a shared worktree: change dependencies (`yarn add zod`) without touching files other worktrees share; the result is stored for them. |
 | `tasktrail deps ensure [path] [--fresh]` | Give a worktree its `node_modules`: from a stored copy, or an install that is then stored. `--fresh` reinstalls. |
-| `tasktrail dev url` / `tasktrail dev start` | In an agent's session: where the task's app runs and whether its dev server is running; start it (not for the Planner). |
+| `tasktrail dev url [<card>] [--json]` / `tasktrail dev start [<card>]` | In an agent's session (or with a card and `--project <id>`): where the task's app runs and whether its dev server is running; start it (not for the Planner). |
 | `tasktrail -f <tasks> [-p <project>] [--json]` | Find tasks across every project (see [Command line for scripts and AI agents](#command-line-for-scripts-and-ai-agents)). |
 | `tasktrail editor install [--vsix <file>]` | Install TaskTrail for VS Code into the editor from Settings → Editor (VS Code, Cursor or VSCodium). |
 | `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, to trust them with `/hooks`. |
+| `tasktrail open <link>` | Open TaskTrail on a `tasktrail://` link: a card (`tasktrail://card/<project>/<id>`), an agent session or `tasktrail://jobs`. Notification clicks run it. |
 | `tasktrail daemon status` | Show the daemon, its memory use, and what it is running now across every project, one line each with its state: open agent sessions (Planner, Worker, Reviewer, your own agents), Commit & log runs, dev servers, queued Workers, check runs, workspaces being made, merges, Resolve with Claude runs and Reviewers waiting for Commit & log. Finished work is left out. |
 | `tasktrail daemon stop` | Stop the daemon and every session it runs. |
 | `tasktrail --version` | Show the version and build (also `-v`, `-V` or `tasktrail version`). |

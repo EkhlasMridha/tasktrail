@@ -130,12 +130,67 @@ The mouse works too: click to select, double-click to open, and drag cards betwe
 
 To find a task in any project, run `tasktrail -f TK-0084,TT-3`: it shows each one's project, board and branch. With [TaskTrail for VS Code](editors/vscode/README.md) installed (the installer adds it when Node is there), the editor's status bar shows the task of the worktree you have open.
 
-## Use it from scripts and AI agents
+## Commands
 
-Everything on the board also works from the command line, with no window. An AI agent (or a script) can add tasks, move them, approve plans and run checks:
+`tasktrail` on its own opens the board for the git project you are in. Everything else is a command after it. Run `tasktrail --help`, or `tasktrail <command> --help` (for example `tasktrail task move --help`), to see the same list in your terminal.
+
+### The project and the board
+
+| Command | What it does |
+|---|---|
+| `tasktrail` | Open the board for the current git project. |
+| `tasktrail init` | Make the current git repository a TaskTrail project. |
+| `tasktrail rename <name>` | Change the project's shown name (its id stays the same). |
+| `tasktrail board list` | List the board's columns. |
+| `tasktrail board add <branch> [--stage dev\|staging\|production\|other]` | Add a column for a branch you merge into. The stage sets the order of the columns; left out, it is guessed from the branch name. |
+| `tasktrail board remove <branch>` | Remove a branch column. It must be empty. |
+| `tasktrail -f <tasks> [-p <project>] [--json]` | Find tasks in every project: each one's project, column, branch and the branches it was merged into. Separate tasks with commas (`-f TK-0084,TT-3`); a bare number is a TaskTrail task (`-f 84` finds `TT-84`). `-p` keeps the search to some projects. In a terminal you get a table, and **Enter** opens the card. Exits 3 when a task isn't found, 2 for an unknown project. |
+| `tasktrail open <link>` | Open TaskTrail on a `tasktrail://` link: a card (`tasktrail://card/<project>/<id>`), an agent session, or `tasktrail://jobs`. Notification clicks run this. |
+| `tasktrail version` | Show the version and build (the same as `--version`, `-V` or `-v`). |
 
 ```powershell
-tasktrail task list                                  # every task, board by board
+tasktrail init
+tasktrail board add develop
+tasktrail board add main --stage production
+tasktrail -f TK-0084,TT-3 -p shop-app
+```
+
+### Tasks (for scripts and AI agents)
+
+`tasktrail task` does what the board does, with no window, so a script or an AI agent can add tasks, move them, approve plans and run checks. (`tasks` and `card` work in its place.)
+
+- **Which project:** run it in the project's folder, or add `--project <id|name|path>`, or set `TASKTRAIL_PROJECT`.
+- **Naming things:** a task is its id (`TT-4`) or just its number (`4`). A column is its name or id (`review`, `wip`) or, for a branch column, the branch (`develop`).
+- **No questions:** if a step needs a decision, the command says what to add (`--yes`, `--merge whole`) and stops.
+- **Output:** add `--json` for output a program can read. Errors go to stderr with exit code 1, and `wait` exits 2 on a timeout.
+
+| Command | What it does |
+|---|---|
+| `task list [--board <board>]` | Every task, column by column, or only one column. Also `task ls`. |
+| `task show <task>` | Everything about a task: column, story, plan, branch, agents, checks, merges and history. |
+| `task add <title> [--story <text> \| --story-file <file>] [--plan] [--id <number>]` | Add a task to To do. `--story-file -` reads the story from standard input. `--plan` also starts its Planner. `--id` gives it your own number (`45` becomes `TT-45`). |
+| `task import <codes> [--vivaos-project <name>]` | Bring VivaOS cards onto To do by their codes (`TK-0084,TK-0091`). Each one says imported, already on the board, or not found. Exits 3 when some were not found. |
+| `task find <tasks>` | The same as `tasktrail -f`, always as text. `--project` keeps the search to those projects. |
+| `task edit <task> [--title <text>] [--story <text> \| --story-file <file>]` | Change the title or the story. |
+| `task plan <task> [--from <branch>] [--branch <name>] [--prefix <prefix>] [--existing <branch>]` | Start the Planner. A task with no branch gets its branch and folder first: from `--from`, else the project's default source branch, else the one used last time, else the checked-out branch. `--branch` names the new branch, `--prefix` changes its prefix (for example `fix`), `--existing` uses a branch that is already there (not with `--branch` or `--prefix`). |
+| `task approve <task> [--from <branch>] [--branch <name>] [--prefix <prefix>] [--existing <branch>]` | Approve the plan: the task goes to Work in Progress and the Worker starts. A task planned without a branch gets one now, with the same options as `plan`. |
+| `task agent <task> planner\|worker\|reviewer` | Start or resume one of the task's agents (like **`c`** on the board). |
+| `task switch <task> claude\|opencode\|codex [--role <agent> \| --all] [--model <model>] [--now]` | Move one of the task's agents (the running one, else its next one) to another AI tool and carry its work over, like **`O`** on the board. `--all` switches every agent of the task. A running agent switches when its turn ends; `--now` switches at once. |
+| `task move <task> <board> [--index <n>] [--merge whole\|own] [--with <task>] [--yes]` | Move a task to another column. Moving it into a branch column merges it into that branch on your computer (nothing is pushed). `--index` sets its place (0 is the top). `--merge` says whether to bring the whole branch or only the task's own commits, and `--with` adds other tasks' commits to `own`. `--yes` lets it stop an agent that is working. A task with no branch can't go to Work in Progress or Review: approve it first. |
+| `task checks <task>` | Run the project's checks (tests, lint) in the task's folder and wait. Exits 1 if they fail. |
+| `task dev <task> start\|stop` | Start or stop the task's dev server. |
+| `task priority <task> low\|normal\|high` | How soon the task's Worker gets a free slot. |
+| `task target <task> <branch\|none>` | Set the branch the task is heading to, or clear it. |
+| `task log <task> [<n>]` | Print an agent session's output: the latest, or session `n` as `task show` lists them. |
+| `task wait <task> [--until <state>] [--timeout <seconds>]` | Wait until the task is `plan-ready`, `idle` (no agent working, the default), `waiting` (it needs you) or on a column (for example `review`). The timeout is 600 seconds unless you give one. |
+| `task time <task>` | The task's time: start, end, span (waits taken out), size, buffer, total, logged and what is left to log. |
+| `task logged <task> <minutes>` | Count minutes your time tracker already took, so they aren't logged again. The Commit & log skill runs it. |
+| `task delete <task> --yes [--worktree] [--branch] [--sessions] [--all] [--force] [--wait]` | Delete a task, with the parts you name: its folder, its branch (which also removes the folder) and its session history. `--all` names every part; with none named, the project's delete settings apply. Work that would be lost (uncommitted changes, commits only here) is kept and the output says why, unless `--force`, which keeps a backup first (see `tasktrail deleted`). The rest runs as a background job; `--wait` waits for it and exits 1 if a step failed. |
+
+A typical run, from adding a task to merging it:
+
+```powershell
+tasktrail task list                                  # every task, column by column
 tasktrail task add "Export orders to CSV" --story "Add a Download button" --plan
 tasktrail task wait 4 --until plan-ready             # wait for the Planner
 tasktrail task show 4                                # read the plan
@@ -145,7 +200,91 @@ tasktrail task checks 4                              # run tests and lint
 tasktrail task move 4 develop                        # merge into the develop column
 ```
 
-A task is its id (`TT-4`) or just its number (`4`). A board is its name or id (`review`, `wip`, `develop`). Nothing is ever asked: if a step needs a decision, the command says what to add (`--yes`, `--merge whole`) and stops. Add `--json` for output a program can read; errors go to stderr with exit code 1, and `wait` exits 2 on a timeout. Run `tasktrail --help` and `tasktrail task --help` for all commands.
+Merge conflicts are solved in the app (open the card and press **`C`**). The command reports them and exits 1.
+
+### Settings
+
+| Command | What it does |
+|---|---|
+| `tasktrail config show` | Print this project's settings and the settings for all projects. |
+| `tasktrail config set <key> <value> [--global]` | Change a setting. The key is the dotted name `config show` prints. The value is text, or JSON (`true`, `["a","b"]`, `null` to clear). `--global` changes the setting for all projects. |
+| `tasktrail config group list` | List the linked groups: apps that call each other while you develop them. |
+| `tasktrail config group add <group>` / `remove <group>` | Make or remove a group. |
+| `tasktrail config group add-project <group> <project> [--path <folder>] [--remote <repo>] [--self-keys <KEY,KEY>] [--dev <command>] [--slot <n>]` | Put a project in a group: its checkout, its origin repo name, the env keys that hold its own URL, its dev command (the port is added) and its port slot. |
+| `tasktrail config group remove-project <group> <project>` | Take a project out of a group. |
+| `tasktrail config group mother <group> <project>` | Make a project the group's mother (it points at every other project's port). |
+| `tasktrail config group link <group> <from> <to> <keys>` / `unlink <group> <from> <to>` | Set (or stop) the env keys in `from` that hold `to`'s URL. |
+| `tasktrail config group ports <group> [--base <port>] [--blocks <n>] [--size <n>]` | Set the group's port layout. |
+| `tasktrail config group import [--force]` | Copy the groups from vivasync's settings. |
+
+```powershell
+tasktrail config set dev.command "npm run dev -- --port {port}"
+tasktrail config set deps.shared true --global
+```
+
+### Agents and their rules
+
+| Command | What it does |
+|---|---|
+| `tasktrail agents` | Where your agents' instruction files are (`planner.md`, `worker.md`, …) and which ones are in use. |
+| `tasktrail rules path` | Where the agent rules files are (for all projects, and for this project). |
+| `tasktrail rules show` | Check the rules files and show each agent's rules. |
+| `tasktrail rules test [--role <agent>] <call>` | Whether an agent may make a call, for example `git push origin main`, `write src/a.rs`, `read .env` or `tool WebFetch`. The role is `worker` unless you give one. |
+| `tasktrail team [<task>] [--project <id>]` | The agents on a task: each one's column, job and rules, the moves it may make, and its sessions, plan and commits there. |
+| `tasktrail context [<task>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | What each of the task's agent sessions was asked, said and changed, in order, without its tool calls. `--kept` reads a deleted task's kept history. |
+| `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, so you can trust them with `/hooks`. Once is enough: after that, Codex agents on the board are checked against your rules. |
+
+```powershell
+tasktrail rules test --role worker git push origin main
+tasktrail context 4 --role planner
+```
+
+### Run by the agents themselves
+
+TaskTrail's agents run these inside their own session to tell TaskTrail what they did. In an agent's session, its own task is the default, so they need no task. You won't usually type them, but they are useful to know when you write your own agent instructions.
+
+| Command | What it does |
+|---|---|
+| `tasktrail agent done` | The work is finished: the card moves on when the turn ends (if your rules allow it). |
+| `tasktrail agent approve` | The Reviewer approves the work: the card moves to Ready to merge when the turn ends. It needs a written `review.md`. |
+| `tasktrail agent stay --reason <why>` | The agent needs you: the card stays where it is and waits. |
+| `tasktrail agent send-back --to <board> [--findings <file>]` | Send the card back to an earlier column your rules allow, with a file that says what needs doing. |
+| `tasktrail agent size s\|m\|l\|xl [<why>]` | Rate the task's size, for the buffer on its logged time. |
+| `tasktrail agent state <text>` | Note where it is (done, doing, next). TaskTrail gives the note back if it has to start the agent again after a crash or restart. |
+| `tasktrail dev url [<task>] [--project <id>] [--json]` | Where the task's app runs, and whether its dev server is running. |
+| `tasktrail dev start [<task>] [--project <id>]` | Start the task's dev server, as **`r`** does on the board (not for the Planner). |
+
+### Background jobs and deleted work
+
+| Command | What it does |
+|---|---|
+| `tasktrail jobs` | Open the Background jobs screen (deletes and cleanups the service runs) in a window of its own. `--json` prints the list once instead. |
+| `tasktrail jobs retry <id>` / `jobs dismiss <id>` | Run a failed job again, or take a job off the list. |
+| `tasktrail deleted list` | Backups of work a delete removed: branches with commits only here, and uncommitted changes. They are kept 30 days (the `delete.backup_days` setting). |
+| `tasktrail deleted restore <task> [--as <branch>]` | Make the branch again (as `<branch>-restored` if the name is taken). Kept changes come back as a stash entry. |
+| `tasktrail deleted forget <task>` | Remove a backup now. |
+
+`deleted` also takes `--project <id>` and `--json`.
+
+### Shared dependencies
+
+These are for projects that share one stored copy of their `node_modules` between task folders. Turn it on with `tasktrail config set deps.shared true`.
+
+| Command | What it does |
+|---|---|
+| `tasktrail deps status [<path>]` | The store folder, whether it passes the drive check, the Node projects found and the stored copies. |
+| `tasktrail deps ensure [<path>] [--fresh]` | Give a task folder its `node_modules`, from a stored copy or a fresh install that is then stored. `--fresh` installs again. |
+| `tasktrail deps run -- <command>` | Change dependencies in a shared folder (`tasktrail deps run -- yarn add zod`) without touching what other folders share. The result is stored for them. |
+| `tasktrail deps gc [<path>] [--dry-run]` | Delete stored copies nothing uses (after `deps.keep_days`, keeping the `deps.keep_unused` most recent). `--dry-run` only says what would go. |
+| `tasktrail deps move` | After you change the store folder: move the old copies into the new one, when it is on the same drive. |
+
+### The background service and the editor
+
+| Command | What it does |
+|---|---|
+| `tasktrail daemon status` | Whether the background service runs, its memory use, and what it is running now in every project: agent sessions, dev servers, queued Workers, checks, merges and more. |
+| `tasktrail daemon stop` | Stop the background service and every agent session it runs. |
+| `tasktrail editor install [--vsix <file>]` | Install [TaskTrail for VS Code](editors/vscode/README.md) into the editor chosen in Settings (VS Code, Cursor or VSCodium). `--vsix` installs another `.vsix` file. |
 
 ## Settings worth knowing
 
