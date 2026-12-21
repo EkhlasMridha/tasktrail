@@ -36,6 +36,21 @@ pub enum Found {
     Failed(String),
 }
 
+/// How long one loop event moves cards of a batch before it leaves the rest for later.
+const MOVE_SLICE: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// Cards moved together (PLAN-37 37.2), and how far it has got.
+pub(crate) struct MoveBatch {
+    client: ClientId,
+    project: String,
+    board: String,
+    rest: std::collections::VecDeque<CardId>,
+    /// Moved so far: the next one goes in below them.
+    placed: usize,
+    total: usize,
+    failed: Vec<String>,
+}
+
 impl Daemon {
     pub(crate) fn on_project_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
@@ -510,19 +525,43 @@ impl Daemon {
     /// [`Self::move_one`] does it, at the top of `board` in that order. A card that can't go
     /// stays where it is; one notice says how many went and why the others didn't.
     fn move_many(&mut self, client: ClientId, project: &str, cards: &[CardId], board: &str) {
-        let name = self.projects.get(project).and_then(|p| p.state.board(board)).map(|b| b.name.clone()).unwrap_or_else(|| board.to_string());
-        let code = |s: &Self, c: &str| s.projects.get(project).and_then(|p| p.state.cards.get(c)).map(|m| m.code().to_string()).unwrap_or_else(|| c.to_string());
-        let mut placed = 0usize;
-        let mut failed: Vec<String> = Vec::new();
-        for card in cards {
-            let label = code(self, card);
-            match self.move_one(client, project, card, board, Some(placed), false) {
-                Ok(()) => placed += 1,
-                Err(e) => failed.push(format!("{label}: {e:#}")),
+        let batch = MoveBatch { client, project: project.to_string(), board: board.to_string(), rest: cards.iter().cloned().collect(), placed: 0, total: cards.len(), failed: Vec::new() };
+        self.move_batch(batch);
+    }
+
+    /// Moves the batch's next cards for up to [`MOVE_SLICE`] of the loop's time, then leaves
+    /// the rest to a later event, so 6,000 cards never hold the loop for seconds.
+    pub(crate) fn move_batch(&mut self, mut b: MoveBatch) {
+        let start = std::time::Instant::now();
+        while let Some(card) = b.rest.pop_front() {
+            let label = self.projects.get(&b.project).and_then(|p| p.state.cards.get(&card)).map(|m| m.code().to_string()).unwrap_or_else(|| card.clone());
+            match self.move_one(b.client, &b.project, &card, &b.board, Some(b.placed), false) {
+                Ok(()) => b.placed += 1,
+                Err(e) => b.failed.push(format!("{label}: {e:#}")),
+            }
+            if start.elapsed() >= MOVE_SLICE && !b.rest.is_empty() {
+                self.boards_after_batch(&b.project);
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let _ = events.send(Event::MoveMore(Box::new(b))).await;
+                });
+                return;
             }
         }
-        // The boards saved and sent once for the whole batch, not once per card (each is
-        // every card's id).
+        self.boards_after_batch(&b.project);
+        let name = self.projects.get(&b.project).and_then(|p| p.state.board(&b.board)).map(|x| x.name.clone()).unwrap_or_else(|| b.board.clone());
+        let text = if b.failed.is_empty() {
+            format!("Moved {} to {name}", b.placed)
+        } else {
+            format!("Moved {} of {} to {name} · {}", b.placed, b.total, b.failed.join(" · "))
+        };
+        info!(project = b.project, board = b.board, moved = b.placed, failed = b.failed.len(), "cards moved together");
+        self.send(b.client, &DaemonMsg::Notice { text });
+    }
+
+    /// The boards saved and sent once per slice of a batch, not once per card (each is
+    /// every card's id).
+    fn boards_after_batch(&mut self, project: &str) {
         if let Some(p) = self.projects.get(project) {
             if let Err(e) = self.store.save_boards(&p.state) {
                 warn!(project, "saving the boards after a batch move: {e:#}");
@@ -530,13 +569,6 @@ impl Daemon {
             let boards = p.state.boards.clone();
             self.notify(project, &[DaemonMsg::BoardsChanged { project: project.into(), boards }]);
         }
-        let text = if failed.is_empty() {
-            format!("Moved {placed} to {name}")
-        } else {
-            format!("Moved {placed} of {} to {name} · {}", cards.len(), failed.join(" · "))
-        };
-        info!(project, board, moved = placed, failed = failed.len(), "cards moved together");
-        self.send(client, &DaemonMsg::Notice { text });
     }
 
     pub(crate) fn move_card(&mut self, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
