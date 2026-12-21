@@ -116,7 +116,7 @@ Press **`?`** inside TaskTrail for the full list. The bar at the bottom always s
 | `n` | New task |
 | `c` | Run the agent for this task (plan it, or open the running agent) |
 | `W` | Approve the plan and start the work |
-| `m` | Move the task to another column |
+| `m` | Move the task to another column (then `Space` picks more cards of the same column to move with it) |
 | `Enter` | Open the task |
 | `Ctrl+]` | Leave an agent's terminal and go back |
 | `/` | Filter tasks |

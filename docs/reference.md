@@ -227,8 +227,8 @@ The bar at the bottom of the screen always shows the keys that fit where you are
 ┏ 1. To do ━━━━━━━━━━┓╭ 2. Planning ─────────╮╭ 3. Work in Progress ─╮╭ 4. Review ───────────╮╭ develop ──────╮
 ┃▌ TT-0DE1F5 ● ready ┃│ TT-5C80E2  ⟳ Planner ││ TT-7A21C4  ⟳ Worker  ││ TT-3B9F02 ○ Worker   ││ TT-118AD0     │
 ┃▌ Login page        ┃│ Invoice export       ││ Profile settings     ││ Password reset       ││ Sign-up form  │
-┃                    ┃│                      ││ ⎇ feature/profile    ││ ⎇ feature/reset      ││               │
-┃                    ┃│                      ││   ← develop          ││   ← develop          ││               │
+┃                    ┃│                      ││ S: develop           ││ S: develop           ││               │
+┃                    ┃│                      ││ B: feature/profile   ││ B: feature/reset     ││               │
 ```
 
 - **To do:** new tasks, made by hand or imported. Nothing runs here; it is your list of what is waiting.
@@ -238,6 +238,7 @@ The bar at the bottom of the screen always shows the keys that fit where you are
 - **Ready to merge:** tasks the Reviewer approved, waiting for you to merge them.
 - **Your agents' boards:** one for each agent you added, after Work in Progress or after Review (see [Your own agent boards](#your-own-agent-boards)).
 - **Destination columns:** one for each branch that tasks are merged into (`b` adds one). They are ordered by stage (dev, staging, production).
+- **Branch lines:** a card with a worktree shows **`S:`**, the branch it was made from, and **`B:`**, its worktree's branch, on lines of their own under the title, also while an agent works. With no known source (an existing branch whose fork point wasn't found) only **`B:`** shows. On Work in Progress and Review a click on **`B:`** opens the worktree in your editor.
 - **Regular columns:** your own columns, such as *QA* (`b`, then choose *regular*).
 
 Each tile shows the task id, its title, the agent's status (`⟳ working`, `? waiting for you`, `○ idle`, `✓ done`), and, once it has a branch, the branch and the branch it was made from.
@@ -446,7 +447,7 @@ TaskTrail's built-in setup prepares each task's worktree:
 - **Branch names** follow the project's `branch_pattern` (default `{prefix}/{env}@{feature}`, for example `feature/dev@login-page`).
 - **Env files** are copied from your main checkout. The task's environment file (`.env.local.{env}`) is used, falling back to `.env.local`.
 - **Ports:** each task gets its own port block, and localhost URLs in its env files are rewritten to use it. Two tasks can run their dev servers side by side.
-- **Dev server:** **`r`** starts it and **`x`** stops it. **`l`** shows its output and **`o`** opens it in the browser.
+- **Dev server:** **`r`** starts it and **`x`** stops it; the board stays in front while it starts. **`r`** on a running server, or **`l`** in the card view, shows its output, and **`o`** opens it in the browser.
 - **Editor:** **`v`** opens the task's worktree in your editor. If the editor command fails (for example, it isn't on `PATH`), TaskTrail says so.
 - **TaskTrail for VS Code:** an extension in `editors/vscode`. The installer builds it when Node and npm are installed and runs `tasktrail editor install` (VS Code, Cursor or VSCodium, from Settings → Editor). When a window opens a task's worktree, its status bar shows the card (**⎇ TT-12 · Work in Progress**; a click opens it in TaskTrail), the tile shows **⌨ VS Code**, the card's history says when it was opened and closed, and the Time panel counts how long the window had focus. Other folders are left alone.
 - **Missing worktrees:** if a task's worktree folder is deleted, its card shows **⚠ worktree folder gone** (shorter on a narrow card, such as **⚠ folder gone · w**). **`w`** makes it again from the task's branch, keeping where the task started.
@@ -593,6 +594,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `n` | New task |
 | `e` | Edit the card's title and story |
 | `m`, then `← →` and `Enter` | Move the card to another column (or `m` then `1`-`9`) |
+| `m`, then `↑ ↓` and `Space` | On the board: pick more cards of the same column to move with it (**`a`** picks them all, **`Esc`** cancels). They move together and keep their order; cards that can't go (no branch for Work in Progress, a branch for Planning) stay and are named, and one question covers agents that stop, merges and Planners |
 | `Shift+← →` / `H L` | Move the card to the previous / next column |
 | `Shift+↑ ↓` / `K J` | Reorder the card within its column |
 | `d` | Delete the card, with boxes for its worktree folder, its branch and its session history (see [Deleting a card](#deleting-a-card)). **Space** or **1**–**3** tick, **Enter** deletes, **Esc** cancels |
