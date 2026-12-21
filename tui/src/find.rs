@@ -15,7 +15,10 @@ use ratatui::text::Line;
 use ratatui::widgets::{Cell, Paragraph, Row, Table, TableState};
 use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 use tasktrail_client::conn::{self, Connected};
+use tasktrail_client::width as tw;
 use tasktrail_proto::{ClientKind, ClientMsg, DaemonMsg, FoundCard, ProjectEntry};
+
+use crate::backend::Pinned;
 
 /// A VivaOS import runs Claude: it can take a while.
 const IMPORT_SECS: u64 = 180;
@@ -42,7 +45,7 @@ pub fn run(ids: Vec<String>, projects: Vec<String>, json: bool) -> Result<()> {
     let mut search = rt.block_on(search(&ids, &projects))?;
     let height = (search.hits.len() as u16 + 3).min(crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24).max(4));
     enable_raw_mode()?;
-    let terminal = match Terminal::with_options(CrosstermBackend::new(stdout()), TerminalOptions { viewport: Viewport::Inline(height) }) {
+    let terminal = match Terminal::with_options(Pinned::new(CrosstermBackend::new(stdout())), TerminalOptions { viewport: Viewport::Inline(height) }) {
         Ok(t) => t,
         // A terminal that doesn't say where its cursor is: the plain table instead.
         Err(_) => {
@@ -200,7 +203,7 @@ fn plain_table(hits: &[FoundCard]) -> String {
     let mut widths = HEADERS.map(|h| h.chars().count());
     for r in &rows {
         for (w, c) in widths.iter_mut().zip(r) {
-            *w = (*w).max(c.chars().count());
+            *w = (*w).max(tw::width(c));
         }
     }
     let line = |cells: [&str; 5]| -> String {
@@ -209,8 +212,7 @@ fn plain_table(hits: &[FoundCard]) -> String {
             if i == 4 {
                 s.push_str(c);
             } else {
-                s.push_str(c);
-                s.push_str(&" ".repeat(widths[i] - c.chars().count() + 3));
+                s.push_str(&tw::pad(c, widths[i] + 3));
             }
         }
         s.trim_end().to_string() + "\n"
@@ -272,7 +274,7 @@ fn help_line(hit: Option<&FoundCard>) -> String {
 }
 
 /// The keys of the inline view. `Some((repo, card))`: open the board on that card.
-type Inline = Terminal<CrosstermBackend<std::io::Stdout>>;
+type Inline = Terminal<Pinned<CrosstermBackend<std::io::Stdout>>>;
 
 fn interactive(mut terminal: Inline, rt: &tokio::runtime::Runtime, ids: &[String], projects: &[String], search: &mut Search) -> Result<Option<(String, String)>> {
     let mut selected = 0usize;

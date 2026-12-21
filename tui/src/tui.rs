@@ -14,6 +14,7 @@ use tasktrail_client::conn::{self, Link};
 use tasktrail_proto::{ClientKind, SessionId};
 use tokio::sync::mpsc;
 
+use crate::backend::Pinned;
 use crate::hits::Hits;
 use crate::input::{self, Clicks};
 use crate::ui;
@@ -67,7 +68,7 @@ fn run_app(mut app: App) -> Result<()> {
     })
 }
 
-type Term = Terminal<CrosstermBackend<std::io::Stdout>>;
+type Term = Terminal<Pinned<CrosstermBackend<std::io::Stdout>>>;
 
 fn setup_terminal() -> Result<Term> {
     enable_raw_mode()?;
@@ -83,7 +84,7 @@ fn setup_terminal() -> Result<Term> {
         restore_terminal();
         hook(info);
     }));
-    Ok(Terminal::new(CrosstermBackend::new(stdout()))?)
+    Ok(Terminal::new(Pinned::new(CrosstermBackend::new(stdout())))?)
 }
 
 fn restore_terminal() {

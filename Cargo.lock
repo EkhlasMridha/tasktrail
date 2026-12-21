@@ -1615,6 +1615,8 @@ dependencies = [
  "tasktrail-proto",
  "tasktrail-resolver",
  "tokio",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
@@ -1651,6 +1653,8 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
+ "unicode-width 0.2.0",
  "uuid",
  "vt100",
  "widestring",
@@ -1728,7 +1732,6 @@ dependencies = [
  "tasktrail-resolver",
  "tasktrail-setup",
  "tokio",
- "unicode-width 0.2.0",
 ]
 
 [[package]]

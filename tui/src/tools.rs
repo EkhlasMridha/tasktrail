@@ -473,10 +473,10 @@ fn running_table(ops: &[tasktrail_proto::RunningOp]) -> String {
         })
         .collect();
     let head = ["PROJECT", "CARD", "WHAT", "STATE", "FOR"];
-    let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).chain([head[i].len()]).max().unwrap_or(0);
+    let width = |i: usize| rows.iter().map(|r| tasktrail_client::width::width(&r[i])).chain([head[i].len()]).max().unwrap_or(0);
     let widths: Vec<usize> = (0..5).map(width).collect();
     let line = |cells: [&str; 5]| {
-        let text: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| format!("{c:<w$}")).collect();
+        let text: Vec<String> = cells.iter().zip(&widths).map(|(c, w)| tasktrail_client::width::pad(c, *w)).collect();
         format!("{}\n", text.join("  ").trim_end())
     };
     let mut out = format!("Running now ({}):\n", ops.len());

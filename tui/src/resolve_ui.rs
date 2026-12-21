@@ -13,7 +13,7 @@ use tasktrail_resolver::highlight::Segs;
 use tasktrail_resolver::{Pane, Resolver};
 use tasktrail_client::keys::{Key, KeyCode};
 use tasktrail_client::mouse::{parse_key, Target};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use tasktrail_client::width as tw;
 
 use crate::hits::Hits;
 
@@ -42,31 +42,8 @@ fn dim() -> Style {
     Style::new().fg(DIM)
 }
 
-fn trunc(s: &str, w: usize) -> String {
-    if s.width() <= w {
-        return s.to_string();
-    }
-    if w == 0 {
-        return String::new();
-    }
-    let mut t = String::new();
-    let mut used = 0;
-    for c in s.chars() {
-        let cw = c.width().unwrap_or(0);
-        if used + cw + 1 > w {
-            break;
-        }
-        used += cw;
-        t.push(c);
-    }
-    t.push('…');
-    t
-}
-
 fn pad(s: &str, w: usize) -> String {
-    let t = trunc(s, w);
-    let used = t.width();
-    format!("{t}{}", " ".repeat(w.saturating_sub(used)))
+    tw::pad(&tw::clip(s, w), w)
 }
 
 fn rgb((r, g, b): (u8, u8, u8)) -> Color {
@@ -82,9 +59,10 @@ fn code_spans(text: &str, segs: &Segs, bg: Option<Color>, skip: usize, width: us
     let mut cur = String::new();
     let mut cur_style: Option<Style> = None;
     let (mut col, mut used) = (0usize, 0usize);
+    // By letter (grapheme cluster), so a scrolled or cut line never splits one.
     'outer: for (fg, t) in pieces {
-        for ch in t.chars() {
-            let cw = ch.width().unwrap_or(0);
+        for g in tw::clusters(t) {
+            let cw = if g == "\t" { 1 } else { tw::cluster_width(g) };
             if col < skip {
                 col += cw;
                 continue;
@@ -107,7 +85,7 @@ fn code_spans(text: &str, segs: &Segs, bg: Option<Color>, skip: usize, width: us
                 cur_style = Some(st);
             }
             // A tab would move the terminal's cursor past the panel.
-            cur.push(if ch == '\t' { ' ' } else { ch });
+            cur.push_str(if g == "\t" { " " } else { g });
             used += cw;
         }
     }
@@ -162,7 +140,7 @@ pub fn draw_resolver(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) 
         let name = f.path.rsplit('/').next().unwrap_or(&f.path);
         let label = if n == 0 { format!(" ✓ {name} ") } else { format!(" ● {name} ({n}) ") };
         let st = if i == r.file { Style::new().fg(Color::White).bg(Color::Rgb(44, 48, 70)).bold() } else if n == 0 { Style::new().fg(Color::Green) } else { Style::new().fg(Color::Yellow) };
-        file_hits.extend([(label.width() as u16, Some(Target::ResolverFile(i))), (1, None)]);
+        file_hits.extend([(tw::width(&label) as u16, Some(Target::ResolverFile(i))), (1, None)]);
         files.push(Span::styled(label, st));
         files.push(Span::raw(" "));
     }

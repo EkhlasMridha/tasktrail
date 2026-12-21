@@ -15,6 +15,7 @@ use tasktrail_client::app::App;
 use tasktrail_client::keys::Key;
 use tasktrail_client::mouse::Target;
 use tasktrail_client::text::TextArea;
+use tasktrail_client::width as tw;
 use tasktrail_proto::{AgentRole, Provider, TaskKind};
 
 use crate::hits::Hits;
@@ -77,7 +78,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(format!(" {} ", title.0), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::raw(clip(&title.1, w.saturating_sub(title.0.chars().count() + 3))),
+            Span::raw(clip(&title.1, w.saturating_sub(tw::width(&title.0) + 3))),
         ])),
         head,
     );
@@ -133,7 +134,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
         model_row,
     );
     if focused_model && !model_text.is_empty() {
-        set_cursor(frame, model_row, (LABEL + 2 + f.model.cursor()) as u16, 0);
+        set_cursor(frame, model_row, (LABEL + 2 + f.model.cursor_cells()) as u16, 0);
     }
 
     // What Run will do: can't (not installed), resume, or a new session.
@@ -190,7 +191,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
         t.push(Span::styled("  Ctrl+D make it the default", Style::default().fg(FAINT)));
     }
     frame.render_widget(Paragraph::new(Line::from(t)), template_row);
-    let template_w = format!("‹ {template} ›").chars().count() as u16;
+    let template_w = tw::width(&format!("‹ {template} ›")) as u16;
     let row = Rect { height: 1, ..template_row };
     hits.add(row, Target::Field { index: PANEL_TEMPLATE, step: 0 });
     hits.add(Rect { x: row.x + LABEL as u16, width: 2, ..row }.intersection(row), Target::Field { index: PANEL_TEMPLATE, step: -1 });
@@ -265,8 +266,8 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
             hits,
             rect,
             &[
-                (line_of(provider_row), LABEL as u16, format!("‹ {provider} ›").chars().count() as u16),
-                (line_of(model_row), LABEL as u16, format!("‹ {model} ›").chars().count() as u16),
+                (line_of(provider_row), LABEL as u16, tw::width(&format!("‹ {provider} ›")) as u16),
+                (line_of(model_row), LABEL as u16, tw::width(&format!("‹ {model} ›")) as u16),
             ],
         );
     }
@@ -303,7 +304,7 @@ fn draw_editor(frame: &mut Frame, e: &TemplateEditor, area: Rect, hits: &mut Hit
         name_row,
     );
     if name_focus {
-        set_cursor(frame, name_row, (LABEL + 1 + e.name.cursor()) as u16, 0);
+        set_cursor(frame, name_row, (LABEL + 1 + e.name.cursor_cells()) as u16, 0);
     }
     let kind_focus = e.field == EDIT_KIND;
     let kind_style = if kind_focus { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
