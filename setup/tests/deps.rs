@@ -416,16 +416,29 @@ fn an_edited_shared_file_marks_the_copy_changed() {
     std::fs::write(a.join("node_modules/pkg/lib/a.js"), "module.exports = 43").unwrap();
     assert!(!store.healthy(&copy));
     assert!(store.index().copies[&copy].changed);
-    // It isn't handed to a new worktree (which gets its own install), and the card of the
-    // worktree on it gets the note.
-    let b = f.worktree("feature/b");
-    assert!(matches!(f.ensure(&b), Done::Installed { .. }));
+    // The card of the worktree on it gets the note.
     let r = deps::ensure(&f.ctx, &a, Options::default(), &mut |_| {}).unwrap();
     assert!(r[0].notes.iter().any(|n| n == deps::ensure::EDITED_NOTE), "{r:?}");
-    // `--fresh` reinstalls the worktree.
-    let r = deps::ensure(&f.ctx, &a, Options { fresh: true, adopt: false }, &mut |_| {}).unwrap();
-    assert!(matches!(r[0].done, Done::Installed { .. }), "{r:?}");
+    // It isn't handed to a new worktree, which installs; the edited copy moves aside and
+    // the install is stored under the name, for every later worktree.
+    let b = f.worktree("feature/b");
+    let Done::Installed { copy: again, stored: true, .. } = f.ensure(&b) else { panic!() };
+    assert_eq!(again, copy);
+    let idx = store.index();
+    let retired: Vec<&String> = idx.copies.keys().filter(|k| k.starts_with(&format!("{copy}-edited-"))).collect();
+    assert_eq!(retired.len(), 1, "{idx:?}");
+    assert!(idx.copies[retired[0]].changed && !idx.copies[&copy].changed);
+    assert!(store.healthy(&copy));
+    // The worktree on the edited copy still says so, and its next ensure gives it the
+    // new copy.
+    assert!(Marker::read(&a.join("node_modules")).is_some_and(|m| &m.name == retired[0]));
+    assert!(matches!(f.ensure(&a), Done::Shared { .. }));
     assert_eq!(std::fs::read_to_string(a.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    // A third worktree shares the new copy whole: no install.
+    let runs = f.runs();
+    let c = f.worktree("feature/c");
+    assert!(matches!(f.ensure(&c), Done::Shared { .. }));
+    assert_eq!(f.runs(), runs);
     let _ = std::fs::remove_dir_all(&f.root);
 }
 
@@ -576,13 +589,19 @@ fn cleanup_keeps_what_is_used_and_recent_and_deletes_the_rest() {
         .unwrap();
     let dry = deps::gc::gc(&store, &f.primary, &f.ctx.settings.deps, true).unwrap();
     let gone: Vec<&String> = dry.deleted.iter().map(|(n, _)| n).collect();
-    assert!(gone.contains(&&copies[1]) && gone.contains(&&copies[3]) && !gone.contains(&&copies[0]) && !gone.contains(&&copies[2]), "{dry:?}");
+    // The edited copy is kept for the days (its other packages still serve installs), and
+    // doesn't take the place of the most recent unedited one.
+    assert!(gone.contains(&&copies[1]) && !gone.contains(&&copies[3]) && !gone.contains(&&copies[0]) && !gone.contains(&&copies[2]), "{dry:?}");
     assert!(copies.iter().all(|c| store.copy_dir(c).is_dir()), "a dry run deletes nothing");
     let r = deps::gc::gc(&store, &f.primary, &f.ctx.settings.deps, false).unwrap();
-    assert_eq!(r.deleted.len(), 2, "{r:?}");
-    assert!(store.copy_dir(&copies[0]).is_dir() && store.copy_dir(&copies[2]).is_dir());
-    assert!(!store.copy_dir(&copies[1]).exists() && !store.copy_dir(&copies[3]).exists());
+    assert_eq!(r.deleted.len(), 1, "{r:?}");
+    assert!(store.copy_dir(&copies[0]).is_dir() && store.copy_dir(&copies[2]).is_dir() && store.copy_dir(&copies[3]).is_dir());
+    assert!(!store.copy_dir(&copies[1]).exists());
     assert!(!store.index().copies.contains_key(&copies[1]));
+    // After the days, the edited copy goes too.
+    store.update_index(|i| i.copies.get_mut(&copies[3]).unwrap().last_used = now - 8 * 86_400).unwrap();
+    let r = deps::gc::gc(&store, &f.primary, &f.ctx.settings.deps, false).unwrap();
+    assert!(r.deleted.iter().any(|(n, _)| n == &copies[3]) && !store.copy_dir(&copies[3]).exists(), "{r:?}");
     // The worktree on the kept copy still works.
     assert_eq!(std::fs::read_to_string(trees[0].join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
     // Deleting the copy in use leaves its worktree working too.
@@ -723,10 +742,36 @@ fn a_new_lockfile_installs_only_the_packages_the_store_has_not_got() {
     assert!(cat.packages.contains_key("c@3.1.0") && cat.packages.contains_key("d@4.0.0"));
     assert_eq!(cat.packages["a@1.0.0"].copies.len(), 2);
 
+    // A package edited in place through a worktree (hard links) costs the next worktree
+    // that package only: the copy's other packages are still linked, and the install is
+    // stored under the copy's name again.
+    if store.index().method == Some(share::Method::Hardlink) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(b.join("node_modules/d/index.js"), "edited").unwrap();
+        assert!(!store.healthy(&second_copy));
+        deps::packages::catch_up(&store, &[]).unwrap();
+        let cat = deps::packages::read(&store);
+        assert!(cat.edited.contains(&second_copy), "{cat:?}");
+        assert!(!cat.packages.contains_key("d@4.0.0"), "the edited package isn't offered");
+        assert!(cat.packages["c@3.1.0"].copies.contains_key(&second_copy), "its untouched packages are");
+        let c = f.worktree("feature/c");
+        std::fs::write(c.join("package-lock.json"), npm_lock(&second)).unwrap();
+        let r = deps::ensure(&f.ctx, &c, Options::default(), &mut |_| {}).unwrap();
+        let Done::Installed { copy, stored: true, .. } = r[0].done.clone() else { panic!("{r:?}") };
+        assert_eq!(copy, second_copy);
+        assert!(r[0].notes.iter().any(|n| n == "linked 3 stored packages; the package manager installed 2 more"), "{:?}", r[0].notes);
+        let last = installs(&f).last().cloned().unwrap();
+        let mut run: Vec<&str> = last.split(',').collect();
+        run.sort();
+        assert_eq!(run, ["node_modules/d", "node_modules/native"]);
+        assert!(store.healthy(&second_copy));
+        assert!(store.index().copies.keys().any(|k| k.starts_with(&format!("{second_copy}-edited-"))));
+    }
+
     // --fresh installs everything, as before.
     let r = deps::ensure(&f.ctx, &b, Options { fresh: true, adopt: false }, &mut |_| {}).unwrap();
     assert!(matches!(r[0].done, Done::Installed { .. }));
-    assert_eq!(installs(&f)[2].split(',').count(), 5);
+    assert_eq!(installs(&f).last().unwrap().split(',').count(), 5);
 
     // Cleanup takes deleted copies out of the catalogue.
     deps::packages::forget(&store, &[first_copy.clone()]).unwrap();

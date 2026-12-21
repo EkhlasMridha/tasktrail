@@ -61,8 +61,9 @@ fn still_uses(dir: &str, name: &str, trees: Option<&[String]>) -> bool {
 
 /// Cleans one project's store: copies nothing uses are deleted after `keep_days` since
 /// they were last used, except the `keep_unused` most recently used; `max_gb` deletes the
-/// oldest unused first; changed copies go as soon as nothing uses them. Half-made copies,
-/// trash and stale locks go too.
+/// edited and then the oldest unused first. Edited copies are kept for the days too (their
+/// untouched packages are linked into new installs), never as recent ones. Half-made
+/// copies, trash and stale locks go too.
 pub fn gc(store: &Store, primary: &Path, deps: &DepsSettings, dry_run: bool) -> Result<Gc> {
     let mut report = Gc::default();
     if !store.dir.is_dir() {
@@ -113,11 +114,17 @@ pub fn gc(store: &Store, primary: &Path, deps: &DepsSettings, dry_run: bool) -> 
     let mut delete: Vec<(String, String)> = Vec::new();
     let mut kept_unused = 0;
     for (name, e) in &unused {
+        let days = now.saturating_sub(e.last_used) / 86_400;
+        // An edited copy isn't handed out whole any more, but its untouched packages are
+        // still linked into new installs: kept for the days, never as a recent one.
         if e.changed {
-            delete.push((name.clone(), "a file in it was edited".into()));
+            if days >= deps.keep_days as u64 {
+                delete.push((name.clone(), format!("a file in it was edited; unused for {days} days")));
+            } else {
+                report.kept.push((name.clone(), format!("a file in it was edited; its other packages are still used, unused for {days} of {} days", deps.keep_days)));
+            }
             continue;
         }
-        let days = now.saturating_sub(e.last_used) / 86_400;
         if kept_unused < deps.keep_unused as usize {
             kept_unused += 1;
             report.kept.push((name.clone(), "one of the most recently used".into()));
@@ -130,7 +137,10 @@ pub fn gc(store: &Store, primary: &Path, deps: &DepsSettings, dry_run: bool) -> 
     if let Some(max) = deps.max_gb {
         let limit = max as u64 * 1_073_741_824;
         let mut total: u64 = index.copies.iter().filter(|(n, _)| !delete.iter().any(|(d, _)| d == *n)).map(|(_, e)| e.size).sum();
-        for (name, e) in unused.iter().rev() {
+        // Edited copies first, then the oldest.
+        let mut order: Vec<&(String, Entry)> = unused.iter().rev().collect();
+        order.sort_by_key(|(_, e)| !e.changed);
+        for (name, e) in order {
             if total <= limit {
                 break;
             }

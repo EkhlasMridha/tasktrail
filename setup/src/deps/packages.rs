@@ -35,7 +35,7 @@ use tasktrail_core::share::{self, Method, Mirror};
 use tasktrail_core::store::write_atomic;
 
 use super::detect::{package_json, Detected, Pm};
-use super::store::{now, FileLock, Store};
+use super::store::{changed_files, now, FileLock, Store};
 
 /// The catalogue's file in a project's store.
 pub const FILE: &str = "packages.json";
@@ -68,6 +68,9 @@ pub struct Catalogue {
     pub packages: BTreeMap<String, Package>,
     /// The copies already read into it.
     pub copies: BTreeSet<String>,
+    /// Copies read in after a file in them was edited: only their untouched packages are
+    /// listed.
+    pub edited: BTreeSet<String>,
 }
 
 fn file(store: &Store) -> PathBuf {
@@ -111,12 +114,35 @@ struct Found {
     size: u64,
 }
 
-/// Reads the copy `copy` into the catalogue (its packages, and where they sit).
+/// Reads the copy `copy` into the catalogue (its packages, and where they sit). In a
+/// copy with edited files only the packages whose own files are untouched are listed, so
+/// one edited package never costs the next worktree a full install.
 pub fn record_copy(store: &Store, copy: &str, copy_paths: &[String]) -> Result<usize> {
-    let found = scan_copy(store, copy, copy_paths);
+    let edited = edited_files(store, copy).unwrap_or_default();
+    let found: Vec<Found> = scan_copy(store, copy, copy_paths).into_iter().filter(|f| !touched(&f.path, &edited)).collect();
     let n = found.len();
-    update(store, |cat| add(cat, copy, found))?;
+    update(store, |cat| {
+        add(cat, copy, found);
+        if edited.is_empty() {
+            cat.edited.remove(copy);
+        } else {
+            cat.edited.insert(copy.to_string());
+        }
+    })?;
     Ok(n)
+}
+
+/// The files of a stored copy that differ from its record (paths from the copy's folder);
+/// None when it has no record.
+fn edited_files(store: &Store, copy: &str) -> Option<Vec<String>> {
+    let record = store.record(copy)?;
+    Some(changed_files(&store.copy_dir(copy), &record))
+}
+
+/// One of the package at `path`'s own files (not its nested packages') is in `edited`.
+pub fn touched(path: &str, edited: &[String]) -> bool {
+    let prefix = format!("{path}/");
+    edited.iter().any(|e| e.strip_prefix(&prefix).is_some_and(|rest| !rest.starts_with("node_modules/")))
 }
 
 fn add(cat: &mut Catalogue, copy: &str, found: Vec<Found>) {
@@ -156,18 +182,21 @@ fn remove(cat: &mut Catalogue, gone: &[String]) {
     cat.packages.retain(|_, p| !p.copies.is_empty());
     for g in gone {
         cat.copies.remove(g);
+        cat.edited.remove(g);
     }
 }
 
 /// Brings the catalogue up to date with the store: copies stored before it existed (or by
-/// an older TaskTrail) are read in, deleted or edited ones taken out.
+/// an older TaskTrail) are read in, deleted ones taken out, and a copy found edited since
+/// it was read is read again without its edited packages.
 pub fn catch_up(store: &Store, copy_paths: &[String]) -> Result<()> {
     let index = store.index();
     let cat = read(store);
-    let usable = |name: &str| index.copies.get(name).is_some_and(|e| !e.changed) && store.copy_dir(name).is_dir();
-    let gone: Vec<String> = cat.copies.iter().filter(|c| !usable(c)).cloned().collect();
+    let usable = |name: &str| index.copies.contains_key(name) && store.copy_dir(name).is_dir();
+    let stale = |name: &str| index.copies.get(name).is_some_and(|e| e.changed) && !cat.edited.contains(name);
+    let gone: Vec<String> = cat.copies.iter().filter(|c| !usable(c) || stale(c)).cloned().collect();
     forget(store, &gone)?;
-    for name in index.copies.keys().filter(|c| usable(c) && !cat.copies.contains(*c)) {
+    for name in index.copies.keys().filter(|c| usable(c) && (!cat.copies.contains(*c) || stale(c))) {
         record_copy(store, name, copy_paths)?;
     }
     Ok(())
@@ -523,23 +552,21 @@ pub fn plan(store: &Store, det: &Detected) -> Option<Plan> {
     let wanted = wanted(det)?;
     let cat = read(store);
     let index = store.index();
-    // Newest copies first: the most likely to stay.
-    let mut order: Vec<(&String, u64)> = index.copies.iter().filter(|(_, e)| !e.changed).map(|(n, e)| (n, e.last_used)).collect();
-    order.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    let mut healthy: HashMap<String, bool> = HashMap::new();
+    // Untouched copies first, then the newest: the most likely to stay. An edited copy
+    // still gives the packages whose own files nobody edited.
+    let mut order: Vec<(&String, bool, u64)> = index.copies.iter().map(|(n, e)| (n, e.changed, e.last_used)).collect();
+    order.sort_by(|a, b| a.1.cmp(&b.1).then(b.2.cmp(&a.2)).then(a.0.cmp(b.0)));
+    let mut edited: HashMap<String, Option<Vec<String>>> = HashMap::new();
     let mut link: Vec<(Want, PathBuf)> = Vec::new();
     for w in wanted.certain {
         let Some(p) = cat.packages.get(&key(&w.name, &w.version)) else { continue };
         if !p.linkable || p.id != w.id {
             continue;
         }
-        let source = order.iter().find_map(|(copy, _)| {
+        let source = order.iter().find_map(|(copy, _, _)| {
             let paths = p.copies.get(*copy)?;
-            let ok = *healthy.entry((*copy).clone()).or_insert_with(|| store.healthy(copy));
-            if !ok {
-                return None;
-            }
-            paths.iter().map(|rel| store.copy_dir(copy).join(rel)).find(|d| d.join("package.json").is_file())
+            let changed = edited.entry((*copy).clone()).or_insert_with(|| edited_files(store, copy)).as_ref()?;
+            paths.iter().filter(|rel| !touched(rel, changed)).map(|rel| store.copy_dir(copy).join(rel)).find(|d| d.join("package.json").is_file())
         });
         if let Some(src) = source {
             link.push((w, src));

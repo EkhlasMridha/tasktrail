@@ -218,6 +218,36 @@ impl Store {
         Ok(true)
     }
 
+    /// Moves the edited copy `name` aside (`<name>-edited-<time>`), so a fresh install of
+    /// the same dependencies can be stored under its name and shared whole again. Its
+    /// entry moves with it. The worktrees on it keep their files (their own names) and
+    /// their markers are renamed too, so they still say they are on the edited copy, and
+    /// their next `ensure` gives them the new one. Cleanup deletes it like any copy.
+    /// Returns the new name, None when `name` isn't an edited copy.
+    pub fn retire(&self, name: &str) -> Result<Option<String>> {
+        if !self.copy_dir(name).is_dir() || !self.index().copies.get(name).is_some_and(|e| e.changed) {
+            return Ok(None);
+        }
+        let new = format!("{name}-edited-{}", now());
+        share::rename_retry(&self.copy_dir(name), &self.copy_dir(&new)).with_context(|| format!("moving the edited copy {name} aside"))?;
+        let users = self.update_index(|i| {
+            let e = i.copies.remove(name)?;
+            let users = e.worktrees.clone();
+            i.copies.insert(new.clone(), e);
+            Some(users)
+        })?;
+        for w in users.unwrap_or_default() {
+            let nm = Path::new(&w).join("node_modules");
+            if let Some(mut m) = Marker::read(&nm).filter(|m| m.name == name) {
+                m.name = new.clone();
+                if let Err(e) = m.write(&nm) {
+                    tracing::warn!("{e:#}");
+                }
+            }
+        }
+        Ok(Some(new))
+    }
+
     /// Moves a folder into `.trash` and deletes it there. Removing a worktree's
     /// `node_modules` removes only its own names: stored copies keep their files.
     pub fn trash(&self, path: &Path) {

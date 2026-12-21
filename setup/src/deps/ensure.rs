@@ -239,6 +239,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     if name2 != name {
         drop(lock);
     }
+    retire_edited(ctx, &store, &name2);
     if store.copy_dir(&name2).is_dir() && store.record(&name2).is_some() {
         Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
         return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None, users: 0, adopted, label: String::new(), method: None });
@@ -255,6 +256,22 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     }
     let users = store.users(&name2);
     Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, adopted, label: String::new(), method: Some(method).filter(|_| stored) })
+}
+
+/// A fresh install for the key of an edited copy: the edited copy moves aside so the
+/// install is stored under the name and later worktrees share it whole again. The
+/// catalogue keeps the moved copy's untouched packages.
+fn retire_edited(ctx: &Ctx, store: &Store, name: &str) {
+    match store.retire(name) {
+        Ok(Some(new)) => {
+            let _ = super::packages::forget(store, &[name.to_string()]);
+            if let Err(e) = super::packages::record_copy(store, &new, &ctx.settings.deps.copy_paths) {
+                tracing::warn!("the packages of {new} weren't added to the catalogue: {e:#}");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!("the edited copy {name} stays: {e:#}"),
+    }
 }
 
 /// An old store folder (`old_dirs`) on the worktrees' drive with a healthy copy `name`.
@@ -506,6 +523,7 @@ pub fn run_change(ctx: &Ctx, worktree: &Path, cwd: &Path, run: &mut dyn FnMut(&P
     if !nm.is_dir() {
         return Ok(None);
     }
+    retire_edited(ctx, &store, &name);
     if store.copy_dir(&name).is_dir() && store.record(&name).is_some() {
         Marker { name: name.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
         return Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored: false, secs }, notes: vec![], refused: None, users: 0, adopted: false, label: det.label(), method: None }));
