@@ -123,6 +123,10 @@ pub enum ClientMsg {
     SetCardTarget { project: ProjectId, card: CardId, target: Option<String> },
     /// Move to `board` at `index` (None: the top, or its place if it is there already).
     MoveCard { project: ProjectId, card: CardId, board: BoardId, index: Option<u32> },
+    /// Move several cards of one column to `board` (PLAN-37 37.2), in this order: they
+    /// land at its top in that order (to a destination column each is merged, one after
+    /// another). One `Notice` says how many moved and why any didn't.
+    MoveCards { project: ProjectId, cards: Vec<CardId>, board: BoardId },
     /// `parts`: what goes with it (PLAN-32 32.3.1): its worktree folder, its branch, its
     /// session history. The card leaves the board at once; the rest is a background job.
     DeleteCard {

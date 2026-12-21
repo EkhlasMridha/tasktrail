@@ -407,7 +407,9 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     // The minimize button, on the top border's right end.
     let button = Rect { x: area.right().saturating_sub(4), y: area.y, width: 3, height: 1 }.intersection(area);
     hits.add(button, Target::Minimize(index));
-    let selected = index == app.col && app.moving.is_none();
+    // Picking cards to move (PLAN-37 37.2), their column keeps its cursor.
+    let picking = app.moving.as_ref().filter(|m| m.from.as_deref() == Some(col.board_id.as_str()));
+    let selected = index == app.col && (app.moving.is_none() || picking.is_some());
     let target = app.moving.as_ref().is_some_and(|m| m.target == index);
     let color = column_color(col);
     let mut count = if col.cards.len() == col.total {
@@ -439,6 +441,9 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     title.push(Span::raw(" "));
     if let Some(warn) = &col.warn {
         title.push(Span::styled(format!("⚠ {warn} "), Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)));
+    }
+    if let Some(m) = picking {
+        title.push(Span::styled(format!("✓ {} picked ", m.picked.len()), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
     }
     let border = if target {
         Style::default().fg(Color::Yellow)
@@ -1176,6 +1181,15 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             &format!("Moving {card} to Planning starts the Planner. It reads the code and writes a plan, and changes nothing else. y plans it now, m only moves it."),
             hits,
         ),
+        Dialog::ConfirmBatch { text, note, .. } => {
+            let text = match note {
+                Some(n) => format!("{text} {n}."),
+                None => text.clone(),
+            };
+            // A line per 54 cells of text, plus the border and the buttons.
+            let rows = (tasktrail_client::width::width(&text) / 54 + 1) as u16;
+            confirm_sized(frame, area, "Move cards", &text, (rows + 3).clamp(6, 14), hits)
+        }
         Dialog::LeaveQueue { card, position } => {
             let place = tasktrail_core::model::ordinal(*position);
             confirm(frame, area, "Waiting for a slot", &format!("{card}'s Worker is {place} in the queue. Take it out? It won't start by itself then."), hits)
@@ -2629,7 +2643,12 @@ fn draw_delete(frame: &mut Frame, d: &tasktrail_client::app::delete_dialog::Dele
 }
 
 fn confirm(frame: &mut Frame, area: Rect, title: &str, text: &str, hits: &mut Hits) {
-    let rect = centered(area, 60, 6);
+    confirm_sized(frame, area, title, text, 6, hits)
+}
+
+/// [`confirm`] with room for a longer text: `height` rows in all.
+fn confirm_sized(frame: &mut Frame, area: Rect, title: &str, text: &str, height: u16, hits: &mut Hits) {
+    let rect = centered(area, 60, height);
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let block = dialog_block(title);

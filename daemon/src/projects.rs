@@ -175,30 +175,10 @@ impl Daemon {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
             }
             ClientMsg::SetCardTarget { project, card, target } => self.set_card_target(&project, &card, target.as_deref()),
-            ClientMsg::MoveCard { project, card, board, index } => {
-                // To a destination board: merge there (Step 6); elsewhere, or reordering
-                // on the board the card lives on: a move.
-                let to_destination = self.projects.get(&project).is_some_and(|p| {
-                    let home = p.state.cards.get(&card).map(|c| c.home_board.as_str());
-                    p.state.board(&board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board.as_str())
-                });
-                // Reopen (Step 7): back to Work in Progress (or Review) with the worktree gone.
-                let reopen = self.projects.get(&project).is_some_and(|p| {
-                    p.state.board(&board).is_some_and(|b| b.kind.is_work())
-                        && p.state.cards.get(&card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
-                });
-                if to_destination {
-                    self.request_merge(client, &project, &card, &board, None, Vec::new())
-                } else if reopen {
-                    self.reopen(client, &project, &card)
-                } else {
-                    let from = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).map(|c| c.home_board.clone());
-                    let moved = self.move_card(&project, &card, &board, index.map(|i| i as usize));
-                    if moved.is_ok() && from.as_deref() != Some(board.as_str()) {
-                        self.arrived_by_hand(&project, &card, &board);
-                    }
-                    moved
-                }
+            ClientMsg::MoveCard { project, card, board, index } => self.move_one(client, &project, &card, &board, index.map(|i| i as usize)),
+            ClientMsg::MoveCards { project, cards, board } => {
+                self.move_many(client, &project, &cards, &board);
+                Ok(())
             }
             ClientMsg::MergeCard { project, card, board, mode, with } => self.request_merge(client, &project, &card, &board, Some(mode), with),
             ClientMsg::DeleteCard { project, card, parts } => self.delete_card(&project, &card, parts),
@@ -498,6 +478,55 @@ impl Daemon {
             self.recheck_prompt(project, card);
         }
         Ok(())
+    }
+
+    /// One card to `board`, as a client asks it: to a destination column a merge (Step 6);
+    /// back to a work column whose worktree is gone a reopen (Step 7); else a move.
+    fn move_one(&mut self, client: ClientId, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
+        let to_destination = self.projects.get(project).is_some_and(|p| {
+            let home = p.state.cards.get(card).map(|c| c.home_board.as_str());
+            p.state.board(board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board)
+        });
+        let reopen = self.projects.get(project).is_some_and(|p| {
+            p.state.board(board).is_some_and(|b| b.kind.is_work())
+                && p.state.cards.get(card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
+        });
+        if to_destination {
+            self.request_merge(client, project, card, board, None, Vec::new())
+        } else if reopen {
+            self.reopen(client, project, card)
+        } else {
+            let from = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map(|c| c.home_board.clone());
+            let moved = self.move_card(project, card, board, index);
+            if moved.is_ok() && from.as_deref() != Some(board) {
+                self.arrived_by_hand(project, card, board);
+            }
+            moved
+        }
+    }
+
+    /// Several cards of one column to `board` (PLAN-37 37.2), in the order given: each as
+    /// [`Self::move_one`] does it, at the top of `board` in that order. A card that can't go
+    /// stays where it is; one notice says how many went and why the others didn't.
+    fn move_many(&mut self, client: ClientId, project: &str, cards: &[CardId], board: &str) {
+        let name = self.projects.get(project).and_then(|p| p.state.board(board)).map(|b| b.name.clone()).unwrap_or_else(|| board.to_string());
+        let code = |s: &Self, c: &str| s.projects.get(project).and_then(|p| p.state.cards.get(c)).map(|m| m.code().to_string()).unwrap_or_else(|| c.to_string());
+        let mut placed = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for card in cards {
+            let label = code(self, card);
+            match self.move_one(client, project, card, board, Some(placed)) {
+                Ok(()) => placed += 1,
+                Err(e) => failed.push(format!("{label}: {e:#}")),
+            }
+        }
+        let text = if failed.is_empty() {
+            format!("Moved {placed} to {name}")
+        } else {
+            format!("Moved {placed} of {} to {name} · {}", cards.len(), failed.join(" · "))
+        };
+        info!(project, board, moved = placed, failed = failed.len(), "cards moved together");
+        self.send(client, &DaemonMsg::Notice { text });
     }
 
     pub(crate) fn move_card(&mut self, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {

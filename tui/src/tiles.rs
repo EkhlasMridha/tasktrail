@@ -143,9 +143,15 @@ struct Right {
 const STOP: &str = " ■";
 
 fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Vec<Line<'static>>, Right) {
-    let moving = ctx.app.moving.as_ref().is_some_and(|m| m.card == card.id);
+    let moving = ctx.app.moving.as_ref().is_some_and(|m| m.has(&card.id));
+    // Picked to move with others (PLAN-37 37.2): ✓ in place of the bar.
+    let picked = moving && ctx.app.moving.as_ref().is_some_and(|m| m.from.is_some());
     let bg = if selected { Style::default().bg(SELECTED_BG) } else { Style::default() };
-    let bar = Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color));
+    let bar = if picked {
+        Span::styled("✓", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD))
+    } else {
+        Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color))
+    };
     // The bar and a space on the left, a margin on the right.
     let inner = width.saturating_sub(3);
 
