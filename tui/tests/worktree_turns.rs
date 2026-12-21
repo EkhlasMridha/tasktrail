@@ -167,6 +167,42 @@ fn agents_in_one_worktree_take_turns_unless_the_project_says_together() {
         assert_eq!(card, b);
         assert!(card_json(&b).contains("waits for"), "B's card says what it waits for: {}", card_json(&b));
 
+        assert!(card_json(&b).contains("1st in line for its worktree"), "B's turn: {}", card_json(&b));
+
+        // E has a worktree of its own, made for planning and never worked in. Moved to
+        // Work in Progress, it joins A's worktree instead: its own goes, and its Worker
+        // waits its turn, 2nd in line after B.
+        let e = make(&mut c, "E", None).await;
+        let choice = WorkChoice::New { source: "main".into(), branch: "feature/e".into(), prefix: "feature".into() };
+        // As for a Planner (it can't start on To do here, so the worktree stays unused).
+        c.link.send(ClientMsg::PrepareWork { project: p.clone(), card: e.clone(), choice, cols: 100, rows: 30 });
+        next(&mut c, "E's worktree", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;
+        let own_tree = std::path::PathBuf::from(&serde_json::from_str::<serde_json::Value>(&card_json(&e)).unwrap()["workspace"]["worktree"].as_str().unwrap().to_string());
+        assert!(own_tree.is_dir(), "E's own worktree was made");
+        // Not while it has changes there.
+        std::fs::write(own_tree.join("README.md"), "changed\n").unwrap();
+        c.link.send(ClientMsg::StartWork { project: p.clone(), card: e.clone(), choice: WorkChoice::Share { card: a.clone() } });
+        next(&mut c, "error: uncommitted changes", |m| matches!(m, DaemonMsg::Error { message } if message.contains("uncommitted changes"))).await;
+        git(&own_tree, &["checkout", "--", "README.md"]);
+        c.link.send(ClientMsg::StartWork { project: p.clone(), card: e.clone(), choice: WorkChoice::Share { card: a.clone() } });
+        let DaemonMsg::WorkDone { notes, .. } = next(&mut c, "E joined", |m| matches!(m, DaemonMsg::WorkDone { .. })).await else { unreachable!() };
+        assert!(notes.iter().any(|n| n.contains("joined")), "{notes:?}");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while own_tree.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!own_tree.exists(), "E's unused worktree is removed");
+        let joined = serde_json::from_str::<serde_json::Value>(&card_json(&e)).unwrap();
+        assert_eq!(joined["workspace"]["branch"], "feature/a");
+        c.link.send(start(&e));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !card_json(&e).contains("2nd in line for its worktree") && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(card_json(&e).contains("2nd in line for its worktree"), "E waits behind B: {}", card_json(&e));
+        let out = Command::new("git").arg("-C").arg(&repo).args(["branch", "--list", "feature/e"]).output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "its unused branch goes too");
+
         // In the main checkout too: D waits for C.
         c.link.send(start(&cc));
         let DaemonMsg::SessionStarted { info: worker_c } = next(&mut c, "C's Worker", running(cc.clone())).await else { unreachable!() };
@@ -183,6 +219,7 @@ fn agents_in_one_worktree_take_turns_unless_the_project_says_together() {
         settings.worktree_agents = 0;
         c.link.send(ClientMsg::SetProjectSettings { project: p.clone(), settings: Box::new(settings) });
         let DaemonMsg::SessionChanged { info: worker_b } = next(&mut c, "B's Worker beside A's", running(b.clone())).await else { unreachable!() };
+        let DaemonMsg::SessionChanged { info: worker_e } = next(&mut c, "E's Worker too", running(e.clone())).await else { unreachable!() };
         assert!(!card_json(&b).contains("waits for"), "the wait is taken off: {}", card_json(&b));
         next(&mut c, "queue empty", |m| matches!(m, DaemonMsg::Queue { list } if list.is_empty())).await;
 
@@ -190,7 +227,7 @@ fn agents_in_one_worktree_take_turns_unless_the_project_says_together() {
         c.link.send(start(&cc));
         let DaemonMsg::SessionStarted { info: worker_c } = next(&mut c, "C beside D", running(cc.clone())).await else { unreachable!() };
 
-        for s in [worker_a, worker_b, worker_c, worker_d] {
+        for s in [worker_a, worker_b, worker_c, worker_d, worker_e] {
             c.link.send(ClientMsg::KillSession { session: s.id.clone() });
         }
     });

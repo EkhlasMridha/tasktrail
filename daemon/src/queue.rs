@@ -87,7 +87,7 @@ impl Daemon {
         self.queue_order().iter().position(|&i| self.queue[i].project == project && self.queue[i].card == card).map(|p| p as u32 + 1)
     }
 
-    fn queue_order(&self) -> Vec<usize> {
+    pub(crate) fn queue_order(&self) -> Vec<usize> {
         order_lane(&self.queue, |w| (self.card_priority(&w.project, &w.card), self.under_way(w)))
     }
 
@@ -244,7 +244,8 @@ impl Daemon {
             let sharers = if self.worktree_limit(&project).is_some() { self.mates(&project, &card) } else { Vec::new() };
             if let Some(ahead) = skipped.iter().find(|(p, c)| *p == project && sharers.iter().any(|s| s.id == *c)) {
                 let code = sharers.iter().find(|s| s.id == ahead.1).map(|s| s.code().to_string()).unwrap_or_default();
-                self.set_waits(&project, &card, Some(crate::shared::Block::Ahead { code }.text()));
+                let text = self.worktree_wait(&project, &card, &crate::shared::Block::Ahead { code });
+                self.set_waits(&project, &card, Some(text));
                 skipped.push((project, card));
                 continue;
             }
@@ -267,7 +268,8 @@ impl Daemon {
                 }
                 // Closing it may leave uncommitted changes: look again.
                 if let Some(block) = self.worktree_block(&project, &card) {
-                    self.set_waits(&project, &card, Some(block.text()));
+                    let text = self.worktree_wait(&project, &card, &block);
+                    self.set_waits(&project, &card, Some(text));
                     skipped.push((project, card));
                     continue;
                 }
@@ -326,6 +328,8 @@ impl Daemon {
 
     /// Every window gets the queue (cards from any project wait in the same one).
     pub(crate) fn broadcast_queue(&mut self) {
+        // The cards still waiting for a folder move up in line (PLAN-36).
+        self.refresh_worktree_turns();
         let list = self.queue_list();
         self.broadcast_ui(&DaemonMsg::Queue { list });
         self.save_queue_order();

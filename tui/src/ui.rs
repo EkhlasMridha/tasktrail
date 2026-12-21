@@ -1987,7 +1987,12 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     let share_tab = (!form.shares.is_empty()).then(|| tab(WorkTab::Share, "Share a card's worktree"));
     let mut spans_at = vec![(1, None), (new_tab.width() as u16, Some(Target::Tab(0))), (1, None), (existing_tab.width() as u16, Some(Target::Tab(1)))];
     let mut tab_line = vec![Span::raw(" "), new_tab, Span::raw(" "), existing_tab];
-    if let Some(t) = share_tab {
+    if form.keep.is_some() {
+        // Moving a card with an unused worktree (PLAN-36): keep it, or join another.
+        let t = tab(WorkTab::Share, "Keep its worktree, or join another card's");
+        spans_at = vec![(1, None), (t.width() as u16, Some(Target::Tab(0)))];
+        tab_line = vec![Span::raw(" "), t];
+    } else if let Some(t) = share_tab {
         spans_at.extend([(1, None), (t.width() as u16, Some(Target::Tab(2)))]);
         tab_line.extend([Span::raw(" "), t]);
     }
@@ -1999,26 +2004,30 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::raw(" Work in another card's worktree, on its branch: each card keeps its own commits,"),
-                Line::raw(" and one agent works there at a time (the others wait in the queue)."),
+                Line::raw(if form.keep.is_some() {
+                    " and the agents take turns there (each waits for its turn in line). Joining removes its own unused worktree."
+                } else {
+                    " and the agents take turns there (each waits for its turn in line)."
+                }),
             ])
             .fg(DIM),
             about,
         );
-        let items: Vec<ListItem> = form
-            .shares
-            .iter()
-            .map(|o| {
-                let mut spans = vec![Span::raw(format!(" {} {}", o.code, clip(&o.title, 40))), Span::styled(format!("  {}", o.branch), Style::default().fg(DIM))];
+        let keep = form.keep.as_ref().map(|b| ListItem::new(Line::from(vec![Span::raw(" Keep its own worktree"), Span::styled(format!("  {b}"), Style::default().fg(DIM))])));
+        let items: Vec<ListItem> = keep
+            .into_iter()
+            .chain(form.shares.iter().map(|o| {
+                let mut spans = vec![Span::raw(format!(" Join {} {}", o.code, clip(&o.title, 40))), Span::styled(format!("  {}", o.branch), Style::default().fg(DIM))];
                 if !o.with.is_empty() {
                     spans.push(Span::styled(format!("  also {}", o.with.join(", ")), Style::default().fg(Color::Yellow)));
                 }
                 ListItem::new(Line::from(spans))
-            })
+            }))
             .collect();
         let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
         let mut state = ListState::default().with_selected(Some(form.share));
         frame.render_stateful_widget(l, rows, &mut state);
-        hits.rows(rows, state.offset(), form.shares.len(), Target::Row);
+        hits.rows(rows, state.offset(), form.share_rows(), Target::Row);
         if let Some(p) = &form.problem {
             frame.render_widget(Paragraph::new(Span::styled(format!(" {p}"), Style::default().fg(Color::Red))), foot);
         }

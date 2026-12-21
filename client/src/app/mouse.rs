@@ -283,7 +283,7 @@ impl App {
                 f.source = i.min(f.source_matches().len().saturating_sub(1));
                 f.field = NewField::Source;
             }
-            Some(Dialog::Work(f)) if f.tab == WorkTab::Share => f.share = i.min(f.shares.len().saturating_sub(1)),
+            Some(Dialog::Work(f)) if f.tab == WorkTab::Share => f.share = i.min(f.share_rows().saturating_sub(1)),
             Some(Dialog::Work(f)) => f.selected = i,
             Some(Dialog::Fetch(f)) => {
                 if f.hits.as_ref().is_some_and(|h| i < h.len()) {

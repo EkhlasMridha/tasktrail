@@ -82,6 +82,12 @@ pub struct WorkForm {
     pub feature_typed: bool,
     /// Made for planning: the card stays on Planning and its Planner starts in the worktree.
     pub plan: bool,
+    /// Moving a card that has a worktree of its own it hasn't used yet (PLAN-36): the
+    /// dialog offers only to keep it (this branch, the first row) or to join another
+    /// card's worktree.
+    pub keep: Option<String>,
+    /// Where the card was moving to, for the "keep" row: the board and the place in it.
+    pub keep_move: Option<(String, Option<u32>)>,
 }
 
 /// What a new branch starts from by default: the choices made last time.
@@ -96,6 +102,8 @@ pub enum FormResult {
     Stay,
     Cancel,
     Submit(WorkChoice),
+    /// The card keeps the worktree it has (see `WorkForm::keep`): it just moves.
+    Keep,
 }
 
 impl WorkForm {
@@ -126,6 +134,8 @@ impl WorkForm {
             original_branch: None,
             feature_typed: false,
             plan: false,
+            keep: None,
+            keep_move: None,
         }
     }
 
@@ -298,6 +308,9 @@ impl WorkForm {
 
     /// The tabs shown: Share only when there is a worktree to share.
     pub fn tabs(&self) -> Vec<WorkTab> {
+        if self.keep.is_some() {
+            return vec![WorkTab::Share];
+        }
         let mut t = vec![WorkTab::New, WorkTab::Existing];
         if !self.shares.is_empty() {
             t.push(WorkTab::Share);
@@ -305,12 +318,24 @@ impl WorkForm {
         t
     }
 
+    /// The rows of the Share tab: keeping its own worktree first, when it has one.
+    pub fn share_rows(&self) -> usize {
+        self.shares.len() + usize::from(self.keep.is_some())
+    }
+
+    /// The card whose worktree the selected row joins; `None` on the "keep" row.
+    pub fn share_pick(&self) -> Option<&ShareOption> {
+        let skip = usize::from(self.keep.is_some());
+        self.share.checked_sub(skip).and_then(|i| self.shares.get(i))
+    }
+
     fn on_key_share(&mut self, key: &Key) -> FormResult {
         match key.code {
             KeyCode::Up => self.share = self.share.saturating_sub(1),
-            KeyCode::Down => self.share = (self.share + 1).min(self.shares.len().saturating_sub(1)),
-            KeyCode::Enter => match self.shares.get(self.share) {
+            KeyCode::Down => self.share = (self.share + 1).min(self.share_rows().saturating_sub(1)),
+            KeyCode::Enter => match self.share_pick() {
                 Some(s) => return FormResult::Submit(WorkChoice::Share { card: s.card.clone() }),
+                None if self.keep.is_some() && self.share == 0 => return FormResult::Keep,
                 None => self.problem = Some("no other card has a worktree to share".into()),
             },
             _ => {}
@@ -619,6 +644,21 @@ mod tests {
         f.field = NewField::Env;
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
         assert!(f.problem.as_deref().unwrap().contains("already exists"));
+    }
+
+    #[test]
+    fn a_card_with_its_own_worktree_keeps_it_or_joins_another() {
+        let mut f = WorkForm::new("TT-2".into(), "TT-2", LastChoice::default(), "{prefix}/{feature}");
+        f.shares = vec![ShareOption { card: "TT-1".into(), code: "TT-1".into(), title: "Login".into(), branch: "feature/tt-1".into(), with: vec![] }];
+        f.keep = Some("feature/tt-2".into());
+        f.tab = WorkTab::Share;
+        assert_eq!(f.tabs(), [WorkTab::Share], "only keep or join");
+        assert_eq!(f.share_rows(), 2);
+        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Keep), "the first row keeps its own");
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Down);
+        let FormResult::Submit(WorkChoice::Share { card }) = press(&mut f, KeyCode::Enter) else { panic!() };
+        assert_eq!(card, "TT-1");
     }
 
     #[test]

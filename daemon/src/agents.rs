@@ -345,7 +345,8 @@ impl Daemon {
                 };
                 let pos = self.enqueue(waiting, record, &why);
                 if let Some(b) = &blocked {
-                    self.set_waits(project, card, Some(b.text()));
+                    let text = self.worktree_wait(project, card, b);
+                    self.set_waits(project, card, Some(text));
                 }
                 self.pump_queue();
                 return Ok(match self.agent_session(card, role) {

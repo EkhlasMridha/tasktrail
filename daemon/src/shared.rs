@@ -106,6 +106,19 @@ impl Block {
     }
 }
 
+/// How a turn in line starts a worktree wait.
+const IN_LINE: &str = " in line for its worktree · ";
+
+/// A worktree wait with its turn in line in front (`None`: no turn shown), replacing an
+/// earlier one.
+pub(crate) fn with_turn(text: &str, turn: Option<usize>) -> String {
+    let rest = text.split_once(IN_LINE).map_or(text, |(_, rest)| rest);
+    match turn {
+        Some(n) => format!("{}{IN_LINE}{rest}", tasktrail_core::model::ordinal(n as u32)),
+        None => rest.to_string(),
+    }
+}
+
 impl Daemon {
     /// The project's cards that share `card`'s worktree, not done yet.
     pub(crate) fn sharers(&self, project: &str, card: &str) -> Vec<CardMeta> {
@@ -184,6 +197,42 @@ impl Daemon {
         let w = self.queue.iter().find(|w| w.project == project && mates.iter().any(|s| s.id == w.card))?;
         let code = mates.iter().find(|s| s.id == w.card).map(|s| s.code().to_string())?;
         Some(Block::Ahead { code })
+    }
+
+    /// The card's turn among the cards waiting to work in its folder, from 1 (PLAN-36):
+    /// they start in this order, as the queue lets them.
+    pub(crate) fn worktree_turn(&self, project: &str, card: &str) -> Option<usize> {
+        let mates = self.mates(project, card);
+        if mates.is_empty() {
+            return None;
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for w in self.queue_order().into_iter().map(|i| &self.queue[i]) {
+            if w.project == project && (w.card == card || mates.iter().any(|m| m.id == w.card)) && !seen.contains(&w.card.as_str()) {
+                seen.push(&w.card);
+            }
+        }
+        seen.iter().position(|c| *c == card).map(|i| i + 1)
+    }
+
+    /// The wait a card shows while its folder is taken: its turn there, then why.
+    pub(crate) fn worktree_wait(&self, project: &str, card: &str, block: &Block) -> String {
+        with_turn(&block.text(), self.worktree_turn(project, card))
+    }
+
+    /// Every waiting card's turn shown again, after the queue changed.
+    pub(crate) fn refresh_worktree_turns(&mut self) {
+        let waiting: Vec<(String, String)> = self.queue.iter().map(|w| (w.project.clone(), w.card.clone())).collect();
+        for (project, card) in waiting {
+            let Some(waits) = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).and_then(|c| c.waits.clone()) else { continue };
+            if !is_worktree_wait(&waits) {
+                continue;
+            }
+            let text = with_turn(&waits, self.worktree_turn(&project, &card));
+            if text != waits {
+                self.set_waits(&project, &card, Some(text));
+            }
+        }
     }
 
     /// The session holding a shared worktree, if it may be closed to make room: idle past
@@ -303,5 +352,15 @@ mod tests {
         let both = vec![busy("TT-A"), busy("TT-B")];
         assert_eq!(pick_block(both.clone(), 2, |_| false), Some(busy("TT-A")));
         assert_eq!(pick_block(both, 2, |b| matches!(b, Block::Busy { code, .. } if code == "TT-B")), Some(busy("TT-B")), "an idle one is named first, so it can be closed");
+    }
+
+    #[test]
+    fn a_wait_shows_its_turn_in_line() {
+        let wait = Block::Busy { card: "c".into(), code: "TT-1".into(), role: "Worker", session: None }.text();
+        let first = with_turn(&wait, Some(2));
+        assert_eq!(first, "2nd in line for its worktree · waits for TT-1's Worker (shared worktree)");
+        assert!(is_worktree_wait(&first));
+        assert_eq!(with_turn(&first, Some(1)), "1st in line for its worktree · waits for TT-1's Worker (shared worktree)", "a new turn replaces the old");
+        assert_eq!(with_turn(&first, None), wait);
     }
 }

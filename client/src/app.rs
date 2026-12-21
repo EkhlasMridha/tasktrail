@@ -1230,6 +1230,15 @@ impl App {
     }
 
     fn move_to(&mut self, card: CardId, board: BoardId, index: Option<u32>) -> Vec<Effect> {
+        // Off Planning with a worktree of its own it hasn't used yet: keep it, or join
+        // another card's worktree and take turns there (PLAN-36).
+        if let Some(effects) = self.offer_join(&card, &board, index) {
+            return effects;
+        }
+        self.move_card_to(card, board, index)
+    }
+
+    pub(super) fn move_card_to(&mut self, card: CardId, board: BoardId, index: Option<u32>) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
         // A card with its branch doesn't go back to Planning (PLAN.md, section 21); the
         // daemon refuses it too, this just says so at once.

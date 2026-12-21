@@ -379,9 +379,7 @@ impl Daemon {
         }
         let p = self.project_mut(&project)?;
         let me = p.state.cards.get(&card).with_context(|| format!("no card {card}"))?;
-        if me.workspace.is_some() {
-            bail!("{card} has a branch already");
-        }
+        let own = me.workspace.clone();
         let other = p.state.cards.get(with).with_context(|| format!("no card {with}"))?;
         let code = other.code().to_string();
         let Some(ws) = other.workspace.clone() else { bail!("{code} has no worktree to share yet") };
@@ -394,12 +392,90 @@ impl Daemon {
         if ws.missing || !std::path::Path::new(&ws.worktree).exists() {
             bail!("{code}'s worktree folder {} is gone: w on {code} makes it again first", ws.worktree);
         }
-        let notes = vec![format!("sharing {code}'s worktree: one agent works there at a time")];
+        // A card with a worktree of its own it hasn't used yet (made for its Planner) joins
+        // the other one instead (PLAN-36): its own goes.
+        let old = match own {
+            Some(own) if own.same_worktree(&ws) => bail!("{card} works in {code}'s worktree already"),
+            Some(own) => Some(self.can_leave_workspace(&project, &card, &own)?),
+            None => None,
+        };
+        let mut notes = vec![match self.worktree_limit(&project) {
+            Some(1) => format!("joined {code}'s worktree: its agents take turns there"),
+            _ => format!("joined {code}'s worktree"),
+        }];
         self.adopt_workspace(&project, &card, ws, None, None, None, stay)?;
+        if let Some(old) = old {
+            notes.push(format!("its own worktree {} goes", old.worktree.as_ref().map(|w| w.display().to_string()).unwrap_or_default()));
+            self.leave_workspace(&project, &card, old);
+        }
         timeline(&self.store, &project, &card, now(), "workspace", &format!("shares {code}'s worktree"));
         timeline(&self.store, &project, with, now(), "workspace", &format!("{card} shares this worktree"));
         self.send(client, &DaemonMsg::WorkDone { project, card, notes });
         Ok(())
+    }
+
+    /// Whether `card` may give up its own worktree to join another card's (PLAN-36): only
+    /// one it hasn't worked in. Its branch has no commits of its own, the worktree has no
+    /// uncommitted changes, nothing runs there, no other card works there, and the card
+    /// has no linked repos. What to remove comes back.
+    fn can_leave_workspace(&mut self, project: &str, card: &str, own: &Workspace) -> Result<tasktrail_setup::cleanup::Target> {
+        let c = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned().with_context(|| format!("no card {card}"))?;
+        if !c.linked.is_empty() {
+            bail!("{card} works in linked repos too: it keeps its own worktrees");
+        }
+        if let Some(other) = self.sharers(project, card).first() {
+            bail!("{} works in {card}'s worktree too: it keeps it", other.code());
+        }
+        if self.sessions.values().any(|s| s.info.card.as_deref() == Some(card) && s.pty.is_some()) {
+            bail!("{card} has an agent or dev server running in its own worktree: stop it first");
+        }
+        let repo = std::path::PathBuf::from(&self.project_mut(project)?.state.meta.repo_path);
+        if own.created && !own.in_primary && !own.missing && std::path::Path::new(&own.worktree).is_dir() {
+            let tree = std::path::Path::new(&own.worktree);
+            let changed = tasktrail_core::proc::git(tree, &["status", "--porcelain", "--untracked-files=no"]).map_or(true, |o| !o.trim().is_empty());
+            if changed {
+                bail!("{card}'s own worktree has uncommitted changes: commit or drop them first");
+            }
+        }
+        let made_branch = matches!(own.origin, tasktrail_core::model::WorkspaceOrigin::NewFromSource { .. });
+        if made_branch {
+            let Some(fork) = own.fork_point.as_ref() else { bail!("{card}'s branch {} may have work of its own: it keeps it", own.branch) };
+            let range = format!("{}..refs/heads/{}", fork.commit, own.branch);
+            let count = tasktrail_core::proc::git(&repo, &["rev-list", "--count", &range]).ok().and_then(|o| o.trim().parse::<u32>().ok());
+            if count != Some(0) {
+                bail!("{card} has commits of its own on {}: it keeps its worktree", own.branch);
+            }
+        }
+        let destinations = self.destinations(project)?;
+        self.dequeue(project, card, true);
+        Ok(tasktrail_setup::cleanup::Target {
+            repo,
+            // Only a branch TaskTrail made for it, with nothing on it, goes too.
+            branch: if made_branch { own.branch.clone() } else { String::new() },
+            worktree: (own.created && !own.in_primary).then(|| std::path::PathBuf::from(&own.worktree)),
+            created: own.created,
+            in_primary: own.in_primary,
+            helpers: vec![],
+            destinations,
+            landed_as_copies: false,
+            shared_with: vec![],
+        })
+    }
+
+    /// Removes the worktree (and branch) a card left for another card's (PLAN-36), off the
+    /// event loop: a worktree's files can take a while to go. What happened goes on the
+    /// card's timeline.
+    fn leave_workspace(&mut self, project: &str, card: &str, old: tasktrail_setup::cleanup::Target) {
+        let store = self.store.clone();
+        let registry = store.global_settings().port_registry_path();
+        let (project, card) = (project.to_string(), card.to_string());
+        tokio::task::spawn_blocking(move || {
+            let branch = !old.branch.is_empty();
+            let removed = tasktrail_setup::cleanup::remove(&old, branch, true, registry.as_deref());
+            let text = if removed.notes.is_empty() { "its own worktree was removed".to_string() } else { removed.notes.join("; ") };
+            info!(project, card, "left its own worktree: {text}");
+            timeline(&store, &project, &card, now(), "workspace", &format!("left its own worktree: {text}"));
+        });
     }
 
     /// Reopen: a merged card goes back to Work in Progress. Its worktree, removed after

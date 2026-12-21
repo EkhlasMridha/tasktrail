@@ -138,6 +138,14 @@ impl App {
                 self.dialog = None;
                 vec![]
             }
+            FormResult::Keep => {
+                let (card, to) = (form.card.clone(), form.keep_move.clone());
+                self.dialog = None;
+                match to {
+                    Some((board, index)) => self.move_card_to(card, board, index),
+                    None => vec![],
+                }
+            }
             FormResult::Submit(choice) => {
                 let (card, clone, plan) = (form.card.clone(), form.clone, form.plan);
                 self.dialog = None;
@@ -253,6 +261,33 @@ impl App {
     }
 }
 
+impl App {
+    /// Moving a card off Planning to Work in Progress when it has a worktree of its own
+    /// that nobody else works in and other cards have worktrees: the dialog asks whether it
+    /// keeps its own (the first row, Enter) or joins one of theirs (PLAN-36). The daemon
+    /// checks it hasn't been worked in.
+    pub(super) fn offer_join(&mut self, card: &str, board: &str, index: Option<u32>) -> Option<Vec<Effect>> {
+        use tasktrail_proto::{BoardKind, CardStage};
+        let m = self.model()?;
+        let to_wip = m.boards.iter().any(|b| b.id == board && b.kind == BoardKind::WorkInProgress);
+        let c = m.cards.get(card).filter(|c| to_wip && c.stage == CardStage::Planning)?;
+        let ws = c.workspace.as_ref().filter(|w| !w.missing && !w.in_primary)?;
+        let alone = !m.cards.values().any(|o| o.id != card && o.workspace.as_ref().is_some_and(|w| w.same_worktree(ws)));
+        let shares: Vec<_> = share_options(m, card).into_iter().filter(|o| o.branch != ws.branch).collect();
+        if !alone || shares.is_empty() {
+            return None;
+        }
+        let code = c.code().to_string();
+        let mut form = WorkForm::new(card.to_string(), &code, LastChoice::default(), &m.meta.settings.branch_pattern);
+        form.tab = crate::work::WorkTab::Share;
+        form.shares = shares;
+        form.keep = Some(ws.branch.clone());
+        form.keep_move = Some((board.to_string(), index));
+        self.dialog = Some(Dialog::Work(Box::new(form)));
+        Some(vec![])
+    }
+}
+
 /// The cards whose worktree `card` can share (PLAN.md, 23.6): a worktree of their own,
 /// there, not merged. One shared by several cards is offered once.
 pub(crate) fn share_options(m: &crate::board::ProjectModel, card: &str) -> Vec<crate::work::ShareOption> {
@@ -279,6 +314,50 @@ mod tests {
 
     fn sent(effects: &[Effect]) -> Vec<&ClientMsg> {
         effects.iter().filter_map(|e| if let Effect::Send(m) = e { Some(m) } else { None }).collect()
+    }
+
+    #[test]
+    fn a_card_with_an_unused_worktree_keeps_it_or_joins_another_when_it_moves() {
+        let (mut app, mut p) = open_app(&["Login", "Logout"]);
+        let ws = |branch: &str| tasktrail_proto::Workspace {
+            branch: branch.into(),
+            worktree: format!("/r.{}", branch.replace('/', "-")),
+            origin: tasktrail_proto::WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            host: None,
+            host_unlisted: false,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+            deps: None,
+        };
+        let ids: Vec<CardId> = p.cards.keys().cloned().collect();
+        let (login, logout) = if p.cards[&ids[0]].title == "Login" { (ids[0].clone(), ids[1].clone()) } else { (ids[1].clone(), ids[0].clone()) };
+        p.set_workspace(&login, Some(ws("feature/login")), 1).unwrap();
+        let (card, _) = p.move_card(&login, tasktrail_core::model::WIP, None, 2).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card });
+        // Logout got its own worktree for its Planner, on Planning still.
+        let card = p.set_workspace(&logout, Some(ws("feature/logout")), 3).unwrap();
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card });
+        app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+
+        assert!(app.move_to(logout.clone(), tasktrail_core::model::WIP.into(), None).is_empty(), "nothing is sent yet");
+        let Some(Dialog::Work(form)) = &app.dialog else { panic!("{:?}", app.dialog) };
+        assert_eq!(form.keep.as_deref(), Some("feature/logout"));
+        assert_eq!(form.shares.len(), 1);
+        // Enter on the first row keeps its own: the card just moves.
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::MoveCard { .. }]), "{effects:?}");
+        // Again, and join Login's worktree instead.
+        app.move_to(logout.clone(), tasktrail_core::model::WIP.into(), None);
+        app.on_key(Key::plain(KeyCode::Down));
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::StartWork { choice: WorkChoice::Share { card }, .. }] if *card == login), "{effects:?}");
     }
 
     #[test]
