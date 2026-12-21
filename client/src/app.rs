@@ -23,6 +23,7 @@ pub mod tracker;
 pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
+mod move_many;
 pub mod delete_dialog;
 pub mod jobs_screen;
 mod history;
@@ -200,6 +201,10 @@ pub enum Dialog {
     /// Moving a To do card onto Planning starts the Planner: asked first (y plans it now,
     /// m only moves it).
     ConfirmPlan { card: CardId, board: BoardId, index: Option<u32> },
+    /// Moving several cards together (PLAN-37 37.2) asks once, when agents stop, cards are
+    /// merged or To do cards could start their Planners (`planners`: y starts them, m only
+    /// moves). `text` says what happens; `note` names the cards that stay.
+    ConfirmBatch { cards: Vec<CardId>, board: BoardId, planners: Vec<CardId>, text: String, note: Option<String> },
     /// A board event, new or changed (Settings → Board events, PLAN.md 26).
     MoveEvent(Box<board_events::MoveEventForm>),
     /// Removing a board event: asks first.
@@ -248,11 +253,30 @@ pub struct SettingsView {
     pub advanced: bool,
 }
 
-/// Picking a board for the selected card (`m`).
+/// Picking a board for the selected card (`m`), and on the board the cards that go with
+/// it (PLAN-37 37.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moving {
+    /// The card `m` started on.
     pub card: CardId,
     pub target: usize,
+    /// The cards that move: `card`, then those picked with Space or `a`.
+    pub picked: Vec<CardId>,
+    /// The column the picks come from, when `m` was pressed on the board; `None` for the
+    /// card view's `m` and a drag, which move one card.
+    pub from: Option<BoardId>,
+}
+
+impl Moving {
+    /// One card, with no picking.
+    pub fn one(card: CardId, target: usize) -> Self {
+        Moving { picked: vec![card.clone()], card, target, from: None }
+    }
+
+    /// The card is one of those that move.
+    pub fn has(&self, card: &str) -> bool {
+        self.picked.iter().any(|c| c == card)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -346,8 +370,6 @@ pub struct App {
     pending_open: Option<SessionId>,
     /// Card to open once its project is open (`tasktrail://card/...`, `tasktrail -f`).
     pending_card: Option<CardId>,
-    /// `r` asked for this card's dev server: its terminal opens when it starts.
-    pub(crate) dev_open: Option<CardId>,
 
     /// One line of feedback for the status bar.
     pub message: Option<String>,
@@ -802,19 +824,8 @@ impl App {
                     effects.extend(self.open_session(id));
                 }
             }
-            DaemonMsg::SessionChanged { info } => {
-                // The dev server `r` started here: show its terminal (Ctrl+] comes back).
-                let dev = self.dev_open.as_ref().is_some_and(|c| {
-                    info.card.as_deref() == Some(c.as_str()) && info.title == format!("{}{c}", tasktrail_proto::DEV_TITLE) && info.status.is_running()
-                });
-                let id = info.id.clone();
-                let new = !self.sessions.iter().any(|s| s.id == id);
-                self.upsert(info);
-                if dev && new {
-                    self.dev_open = None;
-                    effects.extend(self.open_session(id));
-                }
-            }
+            // A dev server `r` started here stays in the background (PLAN-37 37.3).
+            DaemonMsg::SessionChanged { info } => self.upsert(info),
             DaemonMsg::SessionGone { session } => {
                 self.sessions.retain(|s| s.id != session);
                 self.clamp_session();
@@ -1152,7 +1163,8 @@ impl App {
             KeyCode::Char('m') => {
                 if let Some(card) = self.selected_card() {
                     let target = self.move_start(&card);
-                    self.moving = Some(Moving { card, target });
+                    let from = Some(cols[self.col].board_id.clone());
+                    self.moving = Some(Moving { from, ..Moving::one(card, target) });
                 }
             }
             KeyCode::Char('/') => self.filtering = true,
@@ -1458,7 +1470,7 @@ impl App {
                 if let Some(view) = self.card.take() {
                     self.screen = Screen::Board;
                     let target = self.move_start(&view.id);
-                    self.moving = Some(Moving { card: view.id, target });
+                    self.moving = Some(Moving::one(view.id, target));
                 }
             }
             // The task's size and buffer (29.8): `z` and `b` mean other things on the board.
@@ -1510,37 +1522,6 @@ impl App {
                 }
             }
             KeyCode::Char('?') => self.dialog = Some(Dialog::Help { scroll: 0 }),
-            _ => {}
-        }
-        vec![]
-    }
-
-    fn on_key_moving(&mut self, key: Key) -> Vec<Effect> {
-        let cols = self.columns();
-        let moving = self.moving.clone().expect("checked by caller");
-        match key.code {
-            KeyCode::Esc => self.moving = None,
-            KeyCode::Left | KeyCode::Char('h') => {
-                self.moving = Some(Moving { target: moving.target.saturating_sub(1), ..moving })
-            }
-            KeyCode::Right | KeyCode::Char('l') => {
-                self.moving = Some(Moving { target: (moving.target + 1).min(cols.len().saturating_sub(1)), ..moving })
-            }
-            KeyCode::Char(c @ '1'..='9') => {
-                let target = c as usize - '1' as usize;
-                if target < cols.len() {
-                    self.moving = None;
-                    self.focus = Some(moving.card.clone());
-                    return self.move_to(moving.card, cols[target].board_id.clone(), None);
-                }
-            }
-            KeyCode::Enter | KeyCode::Char('m') => {
-                self.moving = None;
-                self.focus = Some(moving.card.clone());
-                if let Some(col) = cols.get(moving.target) {
-                    return self.move_to(moving.card, col.board_id.clone(), None);
-                }
-            }
             _ => {}
         }
         vec![]
@@ -1605,6 +1586,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::ConfirmPlan { .. })) {
             return self.on_key_confirm_plan(key);
         }
+        if matches!(self.dialog, Some(Dialog::ConfirmBatch { .. })) {
+            return self.on_key_confirm_batch(key);
+        }
         if matches!(self.dialog, Some(Dialog::MoveEvent(_))) {
             return self.on_key_move_event(key);
         }
@@ -1619,7 +1603,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -2035,6 +2019,8 @@ impl App {
             Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. }) => return "y yes · any other key no",
             Some(Dialog::ConfirmMoveEventRemove { .. }) => return "y remove · any other key keeps it",
             Some(Dialog::ConfirmPlan { .. }) => return "y plan it now · m only move it · any other key cancels",
+            Some(Dialog::ConfirmBatch { planners, .. }) if !planners.is_empty() => return "y move them and start the Planners · m only move them · any other key cancels",
+            Some(Dialog::ConfirmBatch { .. }) => return "y move them · any other key cancels",
             Some(Dialog::MoveEvent(_)) => return "↑↓ field · ←→ choose (Space too) · Enter save · Esc cancel",
             Some(Dialog::SessionLog { n: 0, .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc close",
             Some(Dialog::SessionLog { .. }) => return "↑↓ PgUp PgDn Home End scroll · r reload · Esc back to the sessions",
@@ -2087,7 +2073,10 @@ impl App {
         if self.filtering {
             return "type to filter · Enter keep · Esc clear";
         }
-        if self.moving.is_some() {
+        if let Some(m) = &self.moving {
+            if m.from.is_some() {
+                return "↑↓ cursor · Space pick · a all · ←→ pick a board (or 1-9) · Enter move · Esc cancel";
+            }
             return "←→ pick a board (or 1-9) · Enter move · Esc cancel";
         }
         match self.screen {
@@ -2145,6 +2134,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Tasks  (the selected card, on the board or in its view)", &[
         ("e", "edit the card's title and story"),
         ("m, then ← → and Enter", "pick the column to move the card to (or m then 1-9)"),
+        ("m, then ↑ ↓ and Space", "on the board: pick more cards of the same column to move with it (a picks all, Esc cancels)"),
         ("Shift+← → / H L", "move the card to the previous / next column"),
         ("Shift+↑ ↓ / K J", "move the card up / down in its column"),
         ("t", "the branch the task is heading to (shown as → branch; m starts there once it is ready to merge)"),
@@ -2182,7 +2172,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
         ("r / x", "run / stop the task's dev server"),
         ("o", "open the task's dev server in the browser"),
-        ("r  (running)", "show the dev server's terminal (it opens by itself when r starts it)"),
+        ("r  (running)", "show the dev server's terminal (starting it leaves the board in front)"),
         ("l  (card view)", "show the dev server's output"),
         ("A", "also open the branch in the other linked projects"),
     ]),
@@ -2300,7 +2290,7 @@ pub(crate) mod tests {
         Key::plain(KeyCode::Char(c))
     }
 
-    fn sent(effects: &[Effect]) -> Vec<&ClientMsg> {
+    pub(crate) fn sent(effects: &[Effect]) -> Vec<&ClientMsg> {
         effects.iter().filter_map(|e| if let Effect::Send(m) = e { Some(m) } else { None }).collect()
     }
 
@@ -2387,7 +2377,7 @@ pub(crate) mod tests {
     }
 
     /// Gives a card a workspace, so moving it to Work in Progress doesn't ask for one.
-    fn with_workspace(app: &mut App, p: &mut ProjectState, card: &str) {
+    pub(crate) fn with_workspace(app: &mut App, p: &mut ProjectState, card: &str) {
         let ws = tasktrail_proto::Workspace {
             branch: "feature/dev@x".into(),
             worktree: "D:/x".into(),
@@ -2410,7 +2400,7 @@ pub(crate) mod tests {
     }
 
     /// A project with its To do column, as a new one has: the tasks start there.
-    fn open_app_with_todo(cards: &[&str]) -> (App, ProjectState) {
+    pub(crate) fn open_app_with_todo(cards: &[&str]) -> (App, ProjectState) {
         let mut p = ProjectState::new(ProjectMeta {
             id: "p".into(),
             name: "repo".into(),

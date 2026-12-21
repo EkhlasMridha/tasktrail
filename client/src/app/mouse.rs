@@ -122,6 +122,12 @@ impl App {
                 return self.on_key(key);
             }
             Target::Card { col, row } | Target::CardKey { col, row, .. } => {
+                // Picking cards to move (PLAN-37 37.2): a card of the column they come from
+                // is picked or unpicked; any other column is where they go.
+                if self.moving.as_ref().is_some_and(|m| m.from.is_some()) && col == self.col {
+                    self.set_row(col, row);
+                    return self.press(KeyCode::Char(' '));
+                }
                 if self.moving.is_some() {
                     return self.click_column(col);
                 }
@@ -223,7 +229,7 @@ impl App {
             _ => return,
         };
         // Over another column it shows "move here", as moving with m does.
-        self.moving = (col != drag.col).then(|| Moving { card: drag.card.clone(), target: col });
+        self.moving = (col != drag.col).then(|| Moving::one(drag.card.clone(), col));
     }
 
     fn on_release(&mut self, target: Target) -> Vec<Effect> {
@@ -231,7 +237,7 @@ impl App {
         let dropped_elsewhere = self.moving.take().is_some();
         match target {
             Target::Card { col, .. } | Target::Column(col) | Target::Minimize(col) if dropped_elsewhere && col != drag.col => {
-                self.moving = Some(Moving { card: drag.card, target: col });
+                self.moving = Some(Moving::one(drag.card, col));
                 self.press(KeyCode::Enter)
             }
             // Dropped on another card of its own column: it takes that card's place.

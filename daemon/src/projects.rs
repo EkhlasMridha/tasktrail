@@ -36,6 +36,21 @@ pub enum Found {
     Failed(String),
 }
 
+/// How long one loop event moves cards of a batch before it leaves the rest for later.
+const MOVE_SLICE: std::time::Duration = std::time::Duration::from_millis(60);
+
+/// Cards moved together (PLAN-37 37.2), and how far it has got.
+pub(crate) struct MoveBatch {
+    client: ClientId,
+    project: String,
+    board: String,
+    rest: std::collections::VecDeque<CardId>,
+    /// Moved so far: the next one goes in below them.
+    placed: usize,
+    total: usize,
+    failed: Vec<String>,
+}
+
 impl Daemon {
     pub(crate) fn on_project_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
@@ -175,30 +190,10 @@ impl Daemon {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
             }
             ClientMsg::SetCardTarget { project, card, target } => self.set_card_target(&project, &card, target.as_deref()),
-            ClientMsg::MoveCard { project, card, board, index } => {
-                // To a destination board: merge there (Step 6); elsewhere, or reordering
-                // on the board the card lives on: a move.
-                let to_destination = self.projects.get(&project).is_some_and(|p| {
-                    let home = p.state.cards.get(&card).map(|c| c.home_board.as_str());
-                    p.state.board(&board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board.as_str())
-                });
-                // Reopen (Step 7): back to Work in Progress (or Review) with the worktree gone.
-                let reopen = self.projects.get(&project).is_some_and(|p| {
-                    p.state.board(&board).is_some_and(|b| b.kind.is_work())
-                        && p.state.cards.get(&card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
-                });
-                if to_destination {
-                    self.request_merge(client, &project, &card, &board, None, Vec::new())
-                } else if reopen {
-                    self.reopen(client, &project, &card)
-                } else {
-                    let from = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).map(|c| c.home_board.clone());
-                    let moved = self.move_card(&project, &card, &board, index.map(|i| i as usize));
-                    if moved.is_ok() && from.as_deref() != Some(board.as_str()) {
-                        self.arrived_by_hand(&project, &card, &board);
-                    }
-                    moved
-                }
+            ClientMsg::MoveCard { project, card, board, index } => self.move_one(client, &project, &card, &board, index.map(|i| i as usize), true),
+            ClientMsg::MoveCards { project, cards, board } => {
+                self.move_many(client, &project, &cards, &board);
+                Ok(())
             }
             ClientMsg::MergeCard { project, card, board, mode, with } => self.request_merge(client, &project, &card, &board, Some(mode), with),
             ClientMsg::DeleteCard { project, card, parts } => self.delete_card(&project, &card, parts),
@@ -500,19 +495,103 @@ impl Daemon {
         Ok(())
     }
 
+    /// One card to `board`, as a client asks it: to a destination column a merge (Step 6);
+    /// back to a work column whose worktree is gone a reopen (Step 7); else a move.
+    /// `boards`: send the boards after the move (a batch sends them once at its end).
+    fn move_one(&mut self, client: ClientId, project: &str, card: &str, board: &str, index: Option<usize>, boards: bool) -> Result<()> {
+        let to_destination = self.projects.get(project).is_some_and(|p| {
+            let home = p.state.cards.get(card).map(|c| c.home_board.as_str());
+            p.state.board(board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board)
+        });
+        let reopen = self.projects.get(project).is_some_and(|p| {
+            p.state.board(board).is_some_and(|b| b.kind.is_work())
+                && p.state.cards.get(card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
+        });
+        if to_destination {
+            self.request_merge(client, project, card, board, None, Vec::new())
+        } else if reopen {
+            self.reopen(client, project, card)
+        } else {
+            let from = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map(|c| c.home_board.clone());
+            let moved = self.move_card_with(project, card, board, index, boards);
+            if moved.is_ok() && from.as_deref() != Some(board) {
+                self.arrived_by_hand(project, card, board);
+            }
+            moved
+        }
+    }
+
+    /// Several cards of one column to `board` (PLAN-37 37.2), in the order given: each as
+    /// [`Self::move_one`] does it, at the top of `board` in that order. A card that can't go
+    /// stays where it is; one notice says how many went and why the others didn't.
+    fn move_many(&mut self, client: ClientId, project: &str, cards: &[CardId], board: &str) {
+        let batch = MoveBatch { client, project: project.to_string(), board: board.to_string(), rest: cards.iter().cloned().collect(), placed: 0, total: cards.len(), failed: Vec::new() };
+        self.move_batch(batch);
+    }
+
+    /// Moves the batch's next cards for up to [`MOVE_SLICE`] of the loop's time, then leaves
+    /// the rest to a later event, so 6,000 cards never hold the loop for seconds.
+    pub(crate) fn move_batch(&mut self, mut b: MoveBatch) {
+        let start = std::time::Instant::now();
+        while let Some(card) = b.rest.pop_front() {
+            let label = self.projects.get(&b.project).and_then(|p| p.state.cards.get(&card)).map(|m| m.code().to_string()).unwrap_or_else(|| card.clone());
+            match self.move_one(b.client, &b.project, &card, &b.board, Some(b.placed), false) {
+                Ok(()) => b.placed += 1,
+                Err(e) => b.failed.push(format!("{label}: {e:#}")),
+            }
+            if start.elapsed() >= MOVE_SLICE && !b.rest.is_empty() {
+                self.boards_after_batch(&b.project);
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let _ = events.send(Event::MoveMore(Box::new(b))).await;
+                });
+                return;
+            }
+        }
+        self.boards_after_batch(&b.project);
+        let name = self.projects.get(&b.project).and_then(|p| p.state.board(&b.board)).map(|x| x.name.clone()).unwrap_or_else(|| b.board.clone());
+        let text = if b.failed.is_empty() {
+            format!("Moved {} to {name}", b.placed)
+        } else {
+            format!("Moved {} of {} to {name} · {}", b.placed, b.total, b.failed.join(" · "))
+        };
+        info!(project = b.project, board = b.board, moved = b.placed, failed = b.failed.len(), "cards moved together");
+        self.send(b.client, &DaemonMsg::Notice { text });
+    }
+
+    /// The boards saved and sent once per slice of a batch, not once per card (each is
+    /// every card's id).
+    fn boards_after_batch(&mut self, project: &str) {
+        if let Some(p) = self.projects.get(project) {
+            if let Err(e) = self.store.save_boards(&p.state) {
+                warn!(project, "saving the boards after a batch move: {e:#}");
+            }
+            let boards = p.state.boards.clone();
+            self.notify(project, &[DaemonMsg::BoardsChanged { project: project.into(), boards }]);
+        }
+    }
+
     pub(crate) fn move_card(&mut self, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
+        self.move_card_with(project, card, board, index, true)
+    }
+
+    /// [`Self::move_card`]; `send_boards` false leaves the boards for the caller to send.
+    fn move_card_with(&mut self, project: &str, card: &str, board: &str, index: Option<usize>, send_boards: bool) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
         let was_merged = p.state.cards.get(card).is_some_and(|c| c.stage == tasktrail_core::model::CardStage::Merged);
         let (meta, from) = p.state.move_card(card, board, index, at)?;
         store.save_card(project, &meta)?;
-        store.save_boards(&p.state)?;
+        // A batch saves and sends the boards once at its end.
+        if send_boards {
+            store.save_boards(&p.state)?;
+        }
         if from != meta.home_board {
             let name = |id: &str| p.state.board(id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string());
             timeline(&store, project, card, at, "moved", &format!("{} → {}", name(&from), name(&meta.home_board)));
         }
-        let boards = p.state.boards.clone();
+        let boards = if send_boards { p.state.boards.clone() } else { Vec::new() };
         // The board decides, not the stage: on a regular column a card keeps its stage,
         // and its agents carry on as they were.
         let kind = p.state.board(&meta.home_board).map(|b| b.kind.clone());
@@ -524,10 +603,11 @@ impl Daemon {
         // Every agent works on its own board only (PLAN.md 27): the agent of the board the
         // card leaves stops (c resumes it once the card is back), or stops waiting for a slot.
         let left = (from != home).then(|| p.state.board(&from).and_then(|b| tasktrail_core::model::AgentRole::of_kind(&b.kind))).flatten();
-        self.notify(project, &[
-            DaemonMsg::CardChanged { project: project.into(), card: meta },
-            DaemonMsg::BoardsChanged { project: project.into(), boards },
-        ]);
+        let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta }];
+        if send_boards {
+            msgs.push(DaemonMsg::BoardsChanged { project: project.into(), boards });
+        }
+        self.notify(project, &msgs);
         if let Some(role) = left {
             self.leave_board(project, card, role);
         }
