@@ -6,28 +6,29 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use tasktrail_client::select::{Part, Pos, TextRow, TextSelect};
-use unicode_width::UnicodeWidthChar;
+use tasktrail_client::width as tw;
 
-/// Wraps `lines` at `width` cells on spaces (a word longer than the row is cut), keeping
-/// each character's style. A wrapped row keeps the space it broke at, at its end, and is
-/// marked `soft` on the row after it. `part` says which part each line is in.
+/// Wraps `lines` at `width` cells on spaces (a word longer than the row is cut between
+/// letters, never inside a Bangla letter like `কি`), keeping each letter's style. A
+/// wrapped row keeps the space it broke at, at its end, and is marked `soft` on the row
+/// after it. `part` says which part each line is in.
 pub fn wrap(lines: Vec<Line<'_>>, width: u16, part: impl Fn(usize) -> Part) -> Vec<(Line<'static>, TextRow)> {
     let width = (width as usize).max(1);
     let mut out = Vec::new();
     for (i, line) in lines.into_iter().enumerate() {
         let part = part(i);
         let base = line.style;
-        let chars: Vec<(char, Style)> = line.spans.iter().flat_map(|s| {
+        let letters: Vec<(&str, Style)> = line.spans.iter().flat_map(|s| {
             let style = base.patch(s.style);
-            s.content.chars().filter(|c| *c != '\n').map(move |c| (c, style))
+            tw::clusters(&s.content).filter(|g| *g != "\n").map(move |g| (g, style))
         }).collect();
-        let mut row: Vec<(char, Style)> = Vec::new();
+        let mut row: Vec<(&str, Style)> = Vec::new();
         let mut used = 0;
         let mut soft = false;
         // Where the row may break: just after its last space.
         let mut brk: Option<usize> = None;
-        for (c, style) in chars {
-            let w = c.width().unwrap_or(0);
+        for (g, style) in letters {
+            let w = tw::cluster_width(g);
             if used + w > width && !row.is_empty() {
                 let rest = match brk {
                     Some(b) if b < row.len() => row.split_off(b),
@@ -37,13 +38,13 @@ pub fn wrap(lines: Vec<Line<'_>>, width: u16, part: impl Fn(usize) -> Part) -> V
                 out.push(finish(&row, soft, part));
                 soft = true;
                 row = rest;
-                used = row.iter().map(|(c, _)| c.width().unwrap_or(0)).sum();
+                used = row.iter().map(|(g, _)| tw::cluster_width(g)).sum();
                 brk = None;
             }
-            row.push((c, style));
+            row.push((g, style));
             used += w;
             // Not after the indent alone: a long word there is cut instead.
-            if c == ' ' && row.iter().any(|(c, _)| *c != ' ') {
+            if g == " " && row.iter().any(|(g, _)| *g != " ") {
                 brk = Some(row.len());
             }
         }
@@ -60,32 +61,34 @@ pub fn wrap(lines: Vec<Line<'_>>, width: u16, part: impl Fn(usize) -> Part) -> V
     out
 }
 
-fn finish(row: &[(char, Style)], soft: bool, part: Part) -> (Line<'static>, TextRow) {
+fn finish(row: &[(&str, Style)], soft: bool, part: Part) -> (Line<'static>, TextRow) {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut run = String::new();
     let mut style = None;
-    for (c, s) in row {
+    for (g, s) in row {
         if style.is_some_and(|st| st != *s) {
             spans.push(Span::styled(std::mem::take(&mut run), style.expect("checked")));
         }
         style = Some(*s);
-        run.push(*c);
+        run.push_str(g);
     }
     if let Some(st) = style {
         spans.push(Span::styled(run, st));
     }
-    let text: String = row.iter().map(|(c, _)| *c).collect();
+    let text: String = row.iter().map(|(g, _)| *g).collect();
     (Line::from(spans), TextRow { text, soft, part })
 }
 
-/// The cell column each character of `text` starts at.
+/// The cell column character `col` of `text` is drawn at: where its letter starts.
 fn cell_of(text: &str, col: usize) -> Option<u16> {
-    let mut x = 0usize;
-    for (i, c) in text.chars().enumerate() {
-        if i == col {
+    let (mut x, mut at) = (0usize, 0usize);
+    for g in tw::clusters(text) {
+        let n = g.chars().count();
+        if col < at + n {
             return Some(x as u16);
         }
-        x += c.width().unwrap_or(0);
+        x += tw::cluster_width(g);
+        at += n;
     }
     None
 }
@@ -140,6 +143,19 @@ mod tests {
                 ("lmnop".into(), true),
             ]
         );
+    }
+
+    #[test]
+    fn bangla_wraps_between_letters_by_cells() {
+        // কাজ শেষ করো: 10 cells, 11 characters. At 7 cells it breaks after the space.
+        let rows = wrap(vec![Line::raw("কাজ শেষ করো")], 7, |_| Part::Other);
+        assert_eq!(texts(&rows), [("কাজ শেষ ".into(), false), ("করো".into(), true)]);
+        // A long word is cut between letters: কি stays whole.
+        let rows = wrap(vec![Line::raw("কিকিকি")], 3, |_| Part::Other);
+        assert_eq!(texts(&rows), [("কি".into(), false), ("কি".into(), true), ("কি".into(), true)]);
+        // The vowel sign is drawn with its consonant, on the consonant's cell.
+        assert_eq!(cell_of("আকি", 2), Some(1));
+        assert_eq!(cell_of("আকি", 3), None);
     }
 
     #[test]

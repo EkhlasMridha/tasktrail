@@ -2,8 +2,11 @@
 //!
 //! The front end wraps the card's lines itself and hands over one [`TextRow`] per row it
 //! drew, in order, so a row here is a screen row plus the scroll. Positions are (row,
-//! column) in characters of a row's text. The selection keeps an anchor (where it started)
+//! column) in characters of a row's text, kept at the start of a letter (grapheme
+//! cluster), so a selection never takes half of a Bangla letter like `কি`. The selection keeps an anchor (where it started)
 //! and a head (where it is now); [`TextSelect::range`] grows that to whole words or lines.
+
+use crate::width;
 
 /// One drawn row of the card view.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -70,7 +73,8 @@ impl TextSelect {
     pub fn range(&self, rows: &[TextRow]) -> (Pos, Pos) {
         let (a, b) = if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) };
         match self.unit {
-            Unit::Char => (a, Pos::new(b.row, b.col + 1)),
+            // Whole letters: the end goes past every character of the head's letter.
+            Unit::Char => (snap(rows, a), Pos::new(b.row, next_col(rows, b))),
             Unit::Word => (word_start(rows, a), word_end(rows, b)),
             Unit::Line => (Pos::new(line_start(rows, a.row), 0), Pos::new(line_end(rows, b.row), usize::MAX)),
         }
@@ -192,9 +196,35 @@ pub fn prev_word(rows: &[TextRow], p: Pos) -> Pos {
     Pos::new(p.row, col)
 }
 
-/// The last column of a row, for `$` and the arrows.
+/// The last column of a row, for `$` and the arrows: where its last letter starts.
 pub fn last_col(rows: &[TextRow], row: usize) -> usize {
-    row_len(rows, row).saturating_sub(1)
+    let chars = row_chars(rows, row);
+    width::prev_boundary(&chars, chars.len())
+}
+
+fn row_chars(rows: &[TextRow], row: usize) -> Vec<char> {
+    rows.get(row).map(|r| r.text.chars().collect()).unwrap_or_default()
+}
+
+/// The column (character) of the letter drawn on `cell` of `row`. A letter like Bangla
+/// `কি` is two characters on two cells; either cell gives its first character.
+pub fn col_at_cell(rows: &[TextRow], row: usize, cell: usize) -> usize {
+    rows.get(row).map_or(0, |r| width::char_at_cell(&r.text, cell))
+}
+
+/// `p` moved back to the start of its letter.
+pub fn snap(rows: &[TextRow], p: Pos) -> Pos {
+    Pos::new(p.row, width::snap(&row_chars(rows, p.row), p.col))
+}
+
+/// The column of the letter after the one at `p` (the row's length after the last).
+pub fn next_col(rows: &[TextRow], p: Pos) -> usize {
+    width::next_boundary(&row_chars(rows, p.row), p.col)
+}
+
+/// The column of the letter before the one at `p`.
+pub fn prev_col(rows: &[TextRow], p: Pos) -> usize {
+    width::prev_boundary(&row_chars(rows, p.row), p.col)
 }
 
 /// The rows of one part (the story or the plan), first and last.
@@ -260,6 +290,20 @@ mod tests {
 
     fn rows(lines: &[(&str, bool)]) -> Vec<TextRow> {
         lines.iter().map(|(t, soft)| TextRow { text: t.to_string(), soft: *soft, part: Part::Other }).collect()
+    }
+
+    #[test]
+    fn bangla_is_selected_by_whole_letters() {
+        // আকিছু: আ, কি (two characters, cells 1-2), ছু (two characters, cell 3).
+        let r = rows(&[("আকিছু", false)]);
+        assert_eq!(col_at_cell(&r, 0, 2), 1, "the second cell of কি is still কি");
+        assert_eq!(col_at_cell(&r, 0, 3), 3);
+        // A selection from the vowel sign of কি still takes the whole letter.
+        let s = TextSelect { anchor: Pos::new(0, 2), head: Pos::new(0, 2), extend: true, ..Default::default() };
+        assert_eq!(s.text(&r), "কি");
+        assert_eq!(last_col(&r, 0), 3, "where ছু starts");
+        assert_eq!(next_col(&r, Pos::new(0, 1)), 3);
+        assert_eq!(prev_col(&r, Pos::new(0, 3)), 1);
     }
 
     #[test]

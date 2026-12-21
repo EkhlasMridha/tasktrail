@@ -721,6 +721,12 @@ pub struct Span {
     pub text: String,
     #[serde(default, skip_serializing_if = "is_default")]
     pub style: CellStyle,
+    /// The cells the span takes in the agent's terminal, when that isn't what its text
+    /// measures: one letter that the terminal put in more than one cell (Bangla `কি`, a
+    /// consonant and its vowel sign, one cell each). 0: as wide as its text. Front ends
+    /// draw the next span after this many cells, so the window lines up with the agent's.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cells: u16,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -785,11 +791,12 @@ mod tests {
 
     #[test]
     fn default_styles_are_left_out() {
-        let span = Span { text: "hi".into(), style: CellStyle::default() };
+        let span = Span { text: "hi".into(), ..Span::default() };
         assert_eq!(serde_json::to_string(&span).unwrap(), r#"{"text":"hi"}"#);
         let red = Span {
             text: "x".into(),
             style: CellStyle { fg: Color::Idx(1), bg: Color::Rgb(1, 2, 3), flags: CellStyle::BOLD },
+            cells: 2,
         };
         let json = serde_json::to_string(&red).unwrap();
         assert_eq!(serde_json::from_str::<Span>(&json).unwrap(), red);

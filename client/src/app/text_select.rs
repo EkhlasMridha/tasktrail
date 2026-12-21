@@ -33,7 +33,16 @@ impl App {
     fn clamp_pos(&self, row: usize, col: usize) -> Pos {
         let rows = self.text_rows.borrow();
         let row = row.min(rows.len().saturating_sub(1));
-        Pos::new(row, col.min(select::last_col(&rows, row)))
+        select::snap(&rows, Pos::new(row, col.min(select::last_col(&rows, row))))
+    }
+
+    /// The text position under `cell` of shown row `row` (counted from the top of the text).
+    fn pos_at_cell(&self, row: usize, cell: usize) -> Pos {
+        let col = {
+            let rows = self.text_rows.borrow();
+            select::col_at_cell(&rows, row.min(rows.len().saturating_sub(1)), cell)
+        };
+        self.clamp_pos(row, col)
     }
 
     /// Puts `text` on the clipboard and says so.
@@ -136,8 +145,8 @@ impl App {
         let to = match key.code {
             KeyCode::Up | KeyCode::Char('k') => Some(self.clamp_pos(h.row.saturating_sub(1), h.col)),
             KeyCode::Down | KeyCode::Char('j') => Some(self.clamp_pos(h.row + 1, h.col)),
-            KeyCode::Left | KeyCode::Char('h') => Some(if h.col == 0 && h.row > 0 { Pos::new(h.row - 1, select::last_col(&rows, h.row - 1)) } else { Pos::new(h.row, h.col.saturating_sub(1)) }),
-            KeyCode::Right | KeyCode::Char('l') => Some(if h.col >= select::last_col(&rows, h.row) && h.row + 1 < rows.len() { Pos::new(h.row + 1, 0) } else { self.clamp_pos(h.row, h.col + 1) }),
+            KeyCode::Left | KeyCode::Char('h') => Some(if h.col == 0 && h.row > 0 { Pos::new(h.row - 1, select::last_col(&rows, h.row - 1)) } else { Pos::new(h.row, select::prev_col(&rows, h)) }),
+            KeyCode::Right | KeyCode::Char('l') => Some(if h.col >= select::last_col(&rows, h.row) && h.row + 1 < rows.len() { Pos::new(h.row + 1, 0) } else { self.clamp_pos(h.row, select::next_col(&rows, h)) }),
             KeyCode::Char('w') => Some(select::next_word(&rows, h)),
             KeyCode::Char('b') => Some(select::prev_word(&rows, h)),
             KeyCode::Char('0') => Some(Pos::new(select::line_start(&rows, h.row), 0)),
@@ -185,7 +194,7 @@ impl App {
         let height = self.text_height_rows() as i64;
         match (m.kind, m.target) {
             (MouseKind::Down, Target::Text { row, col }) => {
-                let at = self.clamp_pos(self.text_scroll() + row.max(0) as usize, col as usize);
+                let at = self.pos_at_cell(self.text_scroll() + row.max(0) as usize, col as usize);
                 let unit = if m.triple {
                     Unit::Line
                 } else if m.double {
@@ -211,7 +220,7 @@ impl App {
                     }
                 }
                 let shown = row.clamp(0, height - 1) as usize;
-                let at = self.clamp_pos(self.text_scroll() + shown, col as usize);
+                let at = self.pos_at_cell(self.text_scroll() + shown, col as usize);
                 if let Some(s) = &mut self.select {
                     s.head = at;
                     s.extend = true;

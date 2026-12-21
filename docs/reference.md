@@ -839,6 +839,7 @@ Updating TaskTrail keeps this folder. `tasktrail uninstall` asks before deleting
 | An agent keeps being stopped by a rule | Its card's timeline lists each stopped call. Change the rule, or tell the agent another way to do the job. |
 | A card won't go back to Planning | Once a task has its branch, it can only move between Work in Progress, Review, Ready to merge and the branch columns. |
 | *"isn't a model name"* | Model names contain no spaces, for example `opus` or `openai/gpt-5`. Clear the Model field to use the default. |
+| Bangla (or Hindi, Thai, Arabic…) letters look broken: vowel signs on dotted circles, letters not joined | The terminal draws these letters, not TaskTrail. Use an up-to-date [Windows Terminal](https://aka.ms/terminal) rather than the old console window (conhost), which can't join them at all, and leave its **Text measurement** setting on *Grapheme clusters*. Windows Terminal takes the letters from a font that has them (Nirmala UI comes with Windows). TaskTrail measures such text by letter and puts everything after it back in its own column, so borders and columns stay lined up even when the terminal draws a letter wider or narrower than expected. |
 | The installer can't replace a file | Close TaskTrail and any running agents, then run the installer again. |
 | Something else | Check the daemon's log in `data\daemon\`, and see `tasktrail daemon status`. |
 

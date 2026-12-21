@@ -1,7 +1,11 @@
 //! Text fields for dialogs, independent of the UI library: a single line and a multi-line
-//! area. Cursor positions count characters, not bytes.
+//! area. Cursor positions count characters, not bytes, and sit between grapheme clusters
+//! (see [`crate::width`]): ←→ and Delete step over a whole letter, so the cursor never
+//! lands inside a Bangla letter like `কি`. The cells a cursor is drawn at come from
+//! [`TextInput::view`] and [`TextArea::layout`], never from the character count.
 
 use crate::keys::{Key, KeyCode};
+use crate::width;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TextInput {
@@ -25,6 +29,40 @@ impl TextInput {
 
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
+    }
+
+    /// The cell the cursor is drawn at, counted from the text's start.
+    pub fn cursor_cells(&self) -> usize {
+        width::chars_width(&self.chars[..self.cursor])
+    }
+
+    /// What a one-row box `cells` wide shows, scrolled so the cursor stays in view: the
+    /// text from the first shown letter, and the cell the cursor is at in it.
+    pub fn view(&self, cells: usize) -> (String, usize) {
+        let bounds = width::boundaries(&self.chars);
+        let cursor = width::chars_width(&self.chars[..self.cursor]);
+        let (mut skip, mut skipped) = (0, 0);
+        for pair in bounds.windows(2) {
+            if cursor - skipped <= cells || pair[0] >= self.cursor {
+                break;
+            }
+            skipped += width::chars_width(&self.chars[pair[0]..pair[1]]);
+            skip = pair[1];
+        }
+        (self.chars[skip..].iter().collect(), cursor - skipped)
+    }
+
+    /// Backspace: the letter before the cursor. In a script whose letters are built from
+    /// a consonant and signs (Bangla `কি`), only the last sign goes, as editors do there,
+    /// so a wrong vowel sign can be fixed without typing the consonant again.
+    fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let start = width::prev_boundary(&self.chars, self.cursor);
+        let from = if width::shaped(self.chars[start]) { self.cursor - 1 } else { start };
+        self.chars.drain(from..self.cursor);
+        self.cursor = from;
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -51,21 +89,15 @@ impl TextInput {
                 self.chars.drain(start..self.cursor);
                 self.cursor = start;
             }
-            KeyCode::Backspace => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                    self.chars.remove(self.cursor);
-                }
-            }
+            KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => {
-                if self.cursor < self.chars.len() {
-                    self.chars.remove(self.cursor);
-                }
+                let end = width::next_boundary(&self.chars, self.cursor);
+                self.chars.drain(self.cursor..end);
             }
             KeyCode::Left if key.mods.ctrl => self.cursor = word_start(&self.chars, self.cursor),
             KeyCode::Right if key.mods.ctrl => self.cursor = word_end(&self.chars, self.cursor),
-            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
-            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
+            KeyCode::Left => self.cursor = width::prev_boundary(&self.chars, self.cursor),
+            KeyCode::Right => self.cursor = width::next_boundary(&self.chars, self.cursor),
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.chars.len(),
             _ => return false,
@@ -121,17 +153,31 @@ pub struct VisualRow {
     pub text: String,
 }
 
-/// Where a line breaks to fit `width`: after the last space that fits, else mid-word.
-/// Pieces as (start, end); always at least one.
-pub fn wrap_points(chars: &[char], width: usize) -> Vec<(usize, usize)> {
-    let width = width.max(1);
+/// Where a line breaks to fit `cells`: after the last space that fits, else mid-word
+/// (between two letters, never inside one). Pieces as (start, end) in characters; always
+/// at least one.
+pub fn wrap_points(chars: &[char], cells: usize) -> Vec<(usize, usize)> {
+    let cells = cells.max(1);
+    let bounds = width::boundaries(chars);
     let mut out = Vec::new();
     let mut start = 0;
-    while chars.len() - start > width {
-        let limit = start + width;
-        let end = (start + 1..=limit).rev().find(|&i| chars[i - 1] == ' ').unwrap_or(limit);
-        out.push((start, end));
-        start = end;
+    let mut used = 0;
+    // Just after the last space in the piece so far.
+    let mut brk = None;
+    for pair in bounds.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let w = width::chars_width(&chars[a..b]);
+        if used + w > cells && a > start {
+            let end = brk.filter(|e| *e > start).unwrap_or(a);
+            out.push((start, end));
+            start = end;
+            used = width::chars_width(&chars[start..a]);
+            brk = None;
+        }
+        used += w;
+        if chars[a..b] == [' '] {
+            brk = Some(b);
+        }
     }
     out.push((start, chars.len()));
     out
@@ -149,7 +195,7 @@ impl TextArea {
         self.width.set(width);
     }
 
-    /// The rows on screen at `width`, and the cursor's (row, column) among them.
+    /// The rows on screen at `width`, and the cursor's (row, cell) among them.
     pub fn layout(&self, width: usize) -> (Vec<VisualRow>, (usize, usize)) {
         let mut rows = Vec::new();
         let mut cursor = (0, 0);
@@ -159,7 +205,7 @@ impl TextArea {
             for (k, (start, end)) in pieces.into_iter().enumerate() {
                 // The cursor sits on the piece it is in; at a break, on the next one.
                 if i == self.row && line.cursor >= start && (line.cursor < end || k == last) {
-                    cursor = (rows.len(), line.cursor - start);
+                    cursor = (rows.len(), width::chars_width(&line.chars[start..line.cursor]));
                 }
                 rows.push(VisualRow { line: i, start, text: line.chars[start..end].iter().collect() });
             }
@@ -167,19 +213,21 @@ impl TextArea {
         (rows, cursor)
     }
 
-    /// ↑↓ by rows on screen: the same column on the row above or below. False at the
-    /// first or last row.
-    fn move_visual(&mut self, up: bool, width: usize) -> bool {
-        let (rows, (r, col)) = self.layout(width);
+    /// ↑↓ by rows on screen: the same cell on the row above or below (the letter there).
+    /// False at the first or last row.
+    fn move_visual(&mut self, up: bool, cells: usize) -> bool {
+        let (rows, (r, col)) = self.layout(cells);
         let target = if up { r.checked_sub(1) } else { Some(r + 1).filter(|t| *t < rows.len()) };
         let Some(t) = target else { return false };
         let row = &rows[t];
-        let len = row.text.chars().count();
+        let chars: Vec<char> = row.text.chars().collect();
+        let bounds = width::boundaries(&chars);
         // Not past the piece's end, unless it is the line's last piece.
         let last_piece = rows.get(t + 1).is_none_or(|n| n.line != row.line);
-        let max = if last_piece { len } else { len.saturating_sub(1) };
+        let allowed = if last_piece { &bounds[..] } else { &bounds[..bounds.len().saturating_sub(1).max(1)] };
+        let at = allowed.iter().copied().take_while(|b| width::chars_width(&chars[..*b]) <= col).last().unwrap_or(0);
         self.row = row.line;
-        self.lines[self.row].cursor = row.start + col.min(max);
+        self.lines[self.row].cursor = row.start + at;
         true
     }
 
@@ -234,7 +282,7 @@ impl TextArea {
                     return true;
                 }
                 let line = &mut self.lines[self.row];
-                line.cursor = col.min(line.chars.len());
+                line.cursor = width::snap(&line.chars, col.min(line.chars.len()));
             }
             KeyCode::Backspace if self.lines[self.row].cursor == 0 && !key.mods.ctrl => {
                 if self.row > 0 {
@@ -313,6 +361,61 @@ mod tests {
         let mut a = TextArea::default();
         a.insert_str("hello world");
         assert_eq!(a.layout(8).1, (1, 5), "'hello ' then 'world'");
+    }
+
+    #[test]
+    fn bangla_moves_and_deletes_by_letter() {
+        // কি (ka + vowel sign i) is one letter of two characters, two cells wide.
+        let mut t = TextInput::new("কিছু");
+        assert_eq!(t.cursor(), 4);
+        t.on_key(&k(KeyCode::Left));
+        assert_eq!(t.cursor(), 2, "over ছু, not into it");
+        t.on_key(&k(KeyCode::Left));
+        assert_eq!(t.cursor(), 0);
+        t.on_key(&k(KeyCode::Delete));
+        assert_eq!(t.text(), "ছু", "Delete takes the whole letter");
+        // Backspace takes the last sign, so a wrong vowel sign can be retyped.
+        let mut t = TextInput::new("কি");
+        t.on_key(&k(KeyCode::Backspace));
+        assert_eq!(t.text(), "ক");
+        t.on_key(&k(KeyCode::Char('া')));
+        assert_eq!(t.text(), "কা");
+        // Outside such scripts a letter with an accent goes whole.
+        let mut t = TextInput::new("ne\u{301}");
+        t.on_key(&k(KeyCode::Backspace));
+        assert_eq!(t.text(), "n");
+    }
+
+    #[test]
+    fn the_cursor_cell_counts_cells() {
+        let t = TextInput::new("আমার সোনার বাংলা");
+        assert_eq!(t.view(40), ("আমার সোনার বাংলা".to_string(), 12));
+        // A narrow box scrolls by whole letters and keeps the cursor in it.
+        let (shown, x) = t.view(5);
+        assert!(x <= 5, "{x}");
+        assert_eq!(crate::width::width(&shown), x);
+        assert_eq!(TextInput::new("hello world").view(5), ("world".to_string(), 5));
+    }
+
+    #[test]
+    fn bangla_wraps_by_cells_between_letters() {
+        let chars: Vec<char> = "কাজ শেষ করো".chars().collect();
+        // Cells: কা জ ␠ শে(2) ষ ␠ ক রো(2) = 10 cells in 11 characters.
+        assert_eq!(wrap_points(&chars, 10), [(0, 11)], "fits by cells");
+        let pieces = wrap_points(&chars, 6);
+        let texts: Vec<String> = pieces.iter().map(|(a, b)| chars[*a..*b].iter().collect()).collect();
+        assert_eq!(texts, ["কাজ ", "শেষ ", "করো"]);
+        let word: Vec<char> = "কিকিকি".chars().collect();
+        assert_eq!(wrap_points(&word, 3), [(0, 2), (2, 4), (4, 6)], "never splits কি");
+        let mut a = TextArea::new("কাজ শেষ করো");
+        assert_eq!(a.layout(6).1, (2, 3), "after করো: 3 cells");
+        a.set_width(6);
+        a.on_key(&k(KeyCode::Up));
+        let (row, col) = a.layout(6).1;
+        assert_eq!(row, 1);
+        assert!(col <= 3);
+        let line: Vec<char> = "কাজ শেষ করো".chars().collect();
+        assert!(crate::width::boundaries(&line).contains(&a.cursor().1), "on a letter boundary");
     }
 
     #[test]

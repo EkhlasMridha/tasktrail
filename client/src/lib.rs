@@ -13,5 +13,6 @@ pub mod select;
 pub mod settings;
 pub mod term;
 pub mod text;
+pub mod width;
 pub mod work;
 pub mod worklog;

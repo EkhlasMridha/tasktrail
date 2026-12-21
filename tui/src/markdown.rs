@@ -245,7 +245,7 @@ fn is_divider(row: &[String]) -> bool {
 /// A table with its columns lined up; the row under the header becomes a rule.
 fn draw_table(rows: &[Vec<String>], indent: &str) -> Vec<Line<'static>> {
     let n = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let shown = |c: &str| inline(c, Style::default()).iter().map(|s| unicode_width::UnicodeWidthStr::width(s.content.as_ref())).sum::<usize>();
+    let shown = |c: &str| inline(c, Style::default()).iter().map(|s| tasktrail_client::width::width(&s.content)).sum::<usize>();
     let mut widths = vec![0; n];
     for r in rows.iter().filter(|r| !is_divider(r)) {
         for (k, c) in r.iter().enumerate() {

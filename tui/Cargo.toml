@@ -15,7 +15,6 @@ tasktrail-proto.workspace = true
 tasktrail-core.workspace = true
 tasktrail-setup.workspace = true
 tasktrail-resolver.workspace = true
-unicode-width = "0.2"
 anyhow.workspace = true
 clap.workspace = true
 crossterm.workspace = true

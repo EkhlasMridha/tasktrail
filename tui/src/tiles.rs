@@ -13,6 +13,7 @@ use tasktrail_client::app::App;
 use tasktrail_client::board::{CardRow, Column, ColumnKind, PendingKind, PendingTile};
 use tasktrail_client::keys::{Key, KeyCode};
 use tasktrail_client::mouse::Target;
+use tasktrail_client::width as tw;
 use tasktrail_proto::{AgentRole, AgentStatus, CheckState, Placement, PlacementState, Provider};
 
 use crate::hits::Hits;
@@ -150,8 +151,8 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
 
     // 1: the code (and issue), the status on the right.
     let marker = if card.priority == tasktrail_proto::Priority::Normal { 0 } else { 2 };
-    let stop_w = if card.live { STOP.chars().count() } else { 0 };
-    let (status, status_style) = status_chip(card, inner.saturating_sub(card.code.chars().count() + marker + 2 + stop_w));
+    let stop_w = if card.live { tw::width(STOP) } else { 0 };
+    let (status, status_style) = status_chip(card, inner.saturating_sub(tw::width(&card.code) + marker + 2 + stop_w));
     let code_style = if card.placed_only { bg.fg(DIM) } else { bg.fg(ACCENT).add_modifier(Modifier::BOLD) };
     let mut left = vec![Span::styled(card.code.clone(), code_style)];
     // Priority, when it isn't normal: which waiting Worker starts first.
@@ -170,13 +171,13 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     // Its VivaOS project, on To do and Planning, so a mixed batch can be told apart
     // (PLAN-29, 29.2), when it fits beside the status.
     if let Some(p) = card.tracker_project.as_ref().filter(|_| matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning)) {
-        let used: usize = left.iter().map(|s| s.content.chars().count()).sum::<usize>() + status.chars().count() + stop_w + 2;
+        let used: usize = left.iter().map(|s| tw::width(&s.content)).sum::<usize>() + tw::width(&status) + stop_w + 2;
         let room = inner.saturating_sub(used + 1);
         if room >= 4 {
             left.push(Span::styled(format!(" {}", clip_to(p, room)), bg.fg(DIM)));
         }
     }
-    let right = Right { chip: status.chars().count() as u16, stop: stop_w as u16 };
+    let right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16 };
     let mut chip = vec![Span::styled(status, status_style.patch(bg))];
     if card.live {
         chip.push(Span::styled(STOP, bg.fg(Color::LightRed).add_modifier(Modifier::BOLD)));
@@ -204,14 +205,9 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     (lines, right)
 }
 
-/// `text` cut to `room` characters, with … when cut.
+/// `text` cut to `room` cells, with … when cut.
 fn clip_to(text: &str, room: usize) -> String {
-    if text.chars().count() <= room {
-        return text.to_string();
-    }
-    let mut s: String = text.chars().take(room.saturating_sub(1)).collect();
-    s.push('…');
-    s
+    tw::clip(text, room)
 }
 
 /// The tile's last line: work in flight, the agent's latest step, or the workspace.
@@ -368,7 +364,7 @@ fn context_shows_branch(card: &CardRow) -> bool {
 /// `room` is what the line has left after the code; short forms when the words don't fit.
 fn status_chip(card: &CardRow, room: usize) -> (String, Style) {
     let full = chip(card, false);
-    if full.0.chars().count() <= room {
+    if tw::width(&full.0) <= room {
         full
     } else {
         chip(card, true)
@@ -461,7 +457,7 @@ fn pending_tile(p: &PendingTile, width: usize) -> Vec<Line<'static>> {
 /// One tile line: the bar, the left spans clipped to fit, the right spans, padded so the
 /// highlight spans the whole tile.
 fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Vec<Span<'static>>, inner: usize, bg: Style) -> Line<'static> {
-    let right_w: usize = right.iter().map(|s| s.content.chars().count()).sum();
+    let right_w: usize = right.iter().map(|s| tw::width(&s.content)).sum();
     let mut room = inner.saturating_sub(if right_w > 0 { right_w + 1 } else { 0 });
     let mut spans = vec![bar, Span::styled(" ", bg)];
     let mut used = 0;
@@ -470,7 +466,7 @@ fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Vec<Span<'static>>, 
             break;
         }
         let text = clip(&s.content, room);
-        let n = text.chars().count();
+        let n = tw::width(&text);
         room -= n;
         used += n;
         spans.push(Span::styled(text, s.style));
@@ -482,13 +478,13 @@ fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Vec<Span<'static>>, 
     Line::from(spans)
 }
 
-/// Word-wraps `text` into at most `max` lines of `width`, the last clipped with "…".
+/// Word-wraps `text` into at most `max` lines of `width` cells, the last clipped with "…".
 fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();
     for word in text.split_whitespace() {
-        let need = if cur.is_empty() { word.chars().count() } else { cur.chars().count() + 1 + word.chars().count() };
+        let need = if cur.is_empty() { tw::width(word) } else { tw::width(&cur) + 1 + tw::width(word) };
         if need <= width {
             if !cur.is_empty() {
                 cur.push(' ');
@@ -514,7 +510,18 @@ fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::wrap;
+    use super::{row, wrap};
+    use ratatui::style::Style;
+    use ratatui::text::Span;
+
+    #[test]
+    fn a_bangla_row_fills_the_tile() {
+        // The padding counts cells, so the highlight and the chip end at the tile's edge.
+        for title in ["আমার সোনার বাংলা", "কাজ শেষ করো আজ রাতেই সবটা", "plain"] {
+            let line = row(Span::raw(" "), vec![Span::raw(title.to_string())], vec![Span::raw("● ready")], 30, Style::default());
+            assert_eq!(line.width(), 33, "{title}");
+        }
+    }
 
     #[test]
     fn titles_wrap_on_words_and_clip() {
@@ -522,5 +529,10 @@ mod tests {
         assert_eq!(wrap("short", 12, 2), ["short"]);
         assert_eq!(wrap("", 12, 2), [""]);
         assert_eq!(wrap("averyveryverylongword", 8, 2), ["averyve…"]);
+        // Bangla wraps by the cells it takes (12 for 16 characters), and is cut between
+        // letters: শে is never split from its vowel sign.
+        assert_eq!(wrap("আমার সোনার বাংলা", 12, 2), ["আমার সোনার বাংলা"]);
+        assert_eq!(wrap("কাজ শেষ করো আজ", 7, 2), ["কাজ শেষ", "করো আজ"]);
+        assert_eq!(wrap("কাজ শেষ করো আজ রাতে", 7, 2), ["কাজ শেষ", "করো আজ…"]);
     }
 }

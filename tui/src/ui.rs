@@ -8,6 +8,7 @@ use ratatui::widgets::{
 };
 use ratatui::Frame;
 use tasktrail_client::select;
+use tasktrail_client::width as tw;
 use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP};
 use tasktrail_client::board::{Column, ColumnKind};
 use tasktrail_client::columns::{AddColumnForm, ColumnType};
@@ -552,14 +553,9 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     }
 }
 
-/// Shortens text to `max` characters with an ellipsis.
+/// Shortens text to `max` cells with an ellipsis, cut between letters.
 pub(crate) fn clip(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut s: String = text.chars().take(max.saturating_sub(1)).collect();
-    s.push('…');
-    s
+    tw::clip(text, max)
 }
 
 fn draw_missing(frame: &mut Frame, reason: &str, repo_root: Option<&str>, area: Rect) {
@@ -1072,9 +1068,9 @@ fn draw_card_agents(frame: &mut Frame, app: &App, card: &str, index: usize, area
                     (_, false, t) if t != u64::MAX && a.queued.is_none() => format!(" · {}{}", when(t), if a.resume.is_some() { " · Enter resumes" } else { "" }),
                     _ => String::new(),
                 };
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                let used: usize = spans.iter().map(|s| tw::width(&s.content)).sum();
                 spans.push(Span::styled(clip(&tail, room.saturating_sub(used)), bg.fg(FAINT)));
-                let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+                let used: usize = spans.iter().map(|s| tw::width(&s.content)).sum();
                 spans.push(Span::styled(" ".repeat(room.saturating_sub(used)), bg));
                 Line::from(spans)
             })
@@ -1223,7 +1219,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                 let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
                 let shown = if i == FIELD_FORCE { format!("{} {value}", if e.force { "[x]" } else { "[ ]" }) } else { format!("‹ {value} ›") };
                 if i != FIELD_FORCE {
-                    choices.push((lines.len(), 25, shown.chars().count() as u16));
+                    choices.push((lines.len(), 25, tw::width(&shown) as u16));
                 }
                 lines.push(Line::from(vec![Span::styled(format!(" {label:<24}"), Style::default().fg(DIM)), Span::styled(shown, style)]));
             }
@@ -1259,10 +1255,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(block, rect);
             let [_, line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
             let w = line.width.saturating_sub(2) as usize;
-            let skip = input.cursor().saturating_sub(w);
-            let shown: String = input.text().chars().skip(skip).collect();
+            let (shown, cursor_x) = input.view(w);
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), line);
-            set_cursor(frame, line, 1 + (input.cursor() - skip) as u16, 0);
+            set_cursor(frame, line, 1 + cursor_x as u16, 0);
         }
         Dialog::ModelPick(pick) => draw_model_pick(frame, app, pick, area, hits),
         Dialog::Work(form) => draw_work(frame, form, area, hits),
@@ -1271,7 +1266,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             for (i, o) in options.iter().enumerate() {
                 let mark = if o.open { "[open]" } else if o.ticked { "[x]" } else { "[ ]" };
                 let style = if i == *index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else if o.open { Style::default().fg(DIM) } else { Style::default() };
-                lines.push(Line::styled(format!(" {mark:<7}{:<16}{}", o.name, o.path), style));
+                lines.push(Line::styled(format!(" {mark:<7}{}{}", tw::pad(&o.name, 16), o.path), style));
             }
             let rect = centered(area, 76, lines.len() as u16 + 2);
             hits.add(rect, Target::Dialog);
@@ -1319,7 +1314,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let mut choices = Vec::new();
             for (i, (label, value)) in rows.into_iter().enumerate() {
                 let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
-                choices.push((lines.len(), 19, format!("‹ {value} ›").chars().count() as u16));
+                choices.push((lines.len(), 19, tw::width(&format!("‹ {value} ›")) as u16));
                 lines.push(Line::from(vec![Span::styled(format!(" {label:<18}"), Style::default().fg(DIM)), Span::styled(format!("‹ {value} ›"), style)]));
             }
             lines.push(Line::raw(""));
@@ -1339,7 +1334,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let mut choices = Vec::new();
             for (i, (label, value)) in [("VivaOS project", project), ("Status", status)].into_iter().enumerate() {
                 let style = if i == f.field { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
-                choices.push((lines.len(), 17, format!("‹ {value} ›").chars().count() as u16));
+                choices.push((lines.len(), 17, tw::width(&format!("‹ {value} ›")) as u16));
                 lines.push(Line::from(vec![Span::styled(format!(" {label:<16}"), Style::default().fg(DIM)), Span::styled(format!("‹ {value} ›"), style)]));
             }
             lines.push(Line::raw(""));
@@ -1497,10 +1492,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let [label, input] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(inner);
             frame.render_widget(Paragraph::new(" Name (only the shown name changes)").fg(DIM), label);
             let w = input.width.saturating_sub(2) as usize;
-            let skip = name.cursor().saturating_sub(w);
-            let shown: String = name.text().chars().skip(skip).collect();
+            let (shown, cursor_x) = name.view(w);
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), input);
-            set_cursor(frame, input, 1 + (name.cursor() - skip) as u16, 0);
+            set_cursor(frame, input, 1 + cursor_x as u16, 0);
         }
         Dialog::AddColumn(form) => draw_add_column_dialog(frame, form, area, hits),
         Dialog::Task(form) => {
@@ -1537,9 +1531,8 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             };
             frame.render_widget(label(Field::Title, " Title"), tl);
             // Long titles scroll so the cursor stays visible.
-            let tw = ti.width.saturating_sub(2) as usize;
-            let tskip = form.title.cursor().saturating_sub(tw);
-            let title: String = form.title.text().chars().skip(tskip).collect();
+            let title_w = ti.width.saturating_sub(2) as usize;
+            let (title, title_x) = form.title.view(title_w);
             frame.render_widget(Paragraph::new(format!(" {title}")).bg(SELECTED_BG), ti);
             let mut number_cursor = None;
             if new {
@@ -1547,10 +1540,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                 hits.add(nl.union(ni), Target::Field { index: 2, step: 0 });
                 frame.render_widget(label(Field::Number, " Task number (optional)"), nl);
                 let nw = ni.width.saturating_sub(2) as usize;
-                let nskip = form.number.cursor().saturating_sub(nw);
-                let number: String = form.number.text().chars().skip(nskip).collect();
+                let (number, number_x) = form.number.view(nw);
                 frame.render_widget(Paragraph::new(format!(" {number}")).bg(SELECTED_BG), ni);
-                number_cursor = Some((ni, 1 + (form.number.cursor() - nskip) as u16));
+                number_cursor = Some((ni, 1 + number_x as u16));
                 if form.asking_code {
                     frame.render_widget(Paragraph::new(format!(" {}", tasktrail_client::app::TASK_CODE_QUESTION)).fg(Color::Yellow).wrap(Wrap { trim: false }), nh);
                 } else {
@@ -1569,7 +1561,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let story: Vec<Line> = rows.iter().skip(skip).map(|r| crate::markdown::source_line(&r.text, code[r.line])).collect();
             frame.render_widget(Paragraph::new(Text::from(story)).bg(Color::Indexed(235)), sa);
             match form.focus {
-                Field::Title => set_cursor(frame, ti, 1 + (form.title.cursor() - tskip) as u16, 0),
+                Field::Title => set_cursor(frame, ti, 1 + title_x as u16, 0),
                 Field::Number => {
                     if let Some((ni, x)) = number_cursor {
                         set_cursor(frame, ni, x, 0)
@@ -1632,11 +1624,10 @@ fn draw_add_column_dialog(frame: &mut Frame, form: &AddColumnForm, area: Rect, h
     frame.render_widget(Paragraph::new(field).fg(ACCENT).add_modifier(Modifier::BOLD), label);
     let (value, placeholder) = if branch { (&form.filter, " type to filter the branches") } else { (&form.name, " e.g. Review") };
     let w = input.width.saturating_sub(2) as usize;
-    let skip = value.cursor().saturating_sub(w);
-    let shown: String = value.text().chars().skip(skip).collect();
+    let (shown, cursor_x) = value.view(w);
     let line = if shown.is_empty() { Span::styled(placeholder, Style::default().fg(FAINT)) } else { Span::raw(format!(" {shown}")) };
     frame.render_widget(Paragraph::new(line).bg(SELECTED_BG), input);
-    set_cursor(frame, input, 1 + (value.cursor() - skip) as u16, 0);
+    set_cursor(frame, input, 1 + cursor_x as u16, 0);
 
     if branch {
         match &form.branches {
@@ -1726,7 +1717,7 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
         Paragraph::new(Line::from(vec![Span::styled(" Project  ", Style::default().fg(DIM)), Span::styled(choice.clone(), style), Span::styled(note, Style::default().fg(DIM))])),
         project,
     );
-    let w = choice.chars().count() as u16;
+    let w = tw::width(&choice) as u16;
     hits.add(project, Target::Field { index: 1, step: 0 });
     hits.add(Rect { x: project.x + at, width: 2, ..project }.intersection(project), Target::Field { index: 1, step: -1 });
     hits.add(Rect { x: project.x + at + w.saturating_sub(2), width: 2, ..project }.intersection(project), Target::Field { index: 1, step: 1 });
@@ -1738,15 +1729,14 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
     let [text, _, btn] = Layout::horizontal([Constraint::Min(1), Constraint::Length(1), Constraint::Length(bw)]).areas(line);
     hits.add(text, Target::Field { index: 0, step: 0 });
     let w = text.width.saturating_sub(2) as usize;
-    let skip = f.query.cursor().saturating_sub(w);
-    let shown: String = f.query.text().chars().skip(skip).collect();
+    let (shown, cursor_x) = f.query.view(w);
     let text_bg = if f.in_list || f.on_project { Color::Reset } else { SELECTED_BG };
     frame.render_widget(Paragraph::new(format!(" {shown}")).bg(text_bg), text);
     let btn_style = if f.searching.is_some() { Style::default().fg(DIM).bg(KEY_BG) } else { Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD) };
     frame.render_widget(Paragraph::new(button).style(btn_style), btn);
     hits.add(btn, Target::Key(FetchForm::SEARCH));
     if !f.in_list && !f.on_project {
-        set_cursor(frame, text, 1 + (f.query.cursor() - skip) as u16, 0);
+        set_cursor(frame, text, 1 + cursor_x as u16, 0);
     }
 
     // What the search found: headers only.
@@ -1779,9 +1769,9 @@ fn draw_fetch(frame: &mut Frame, app: &App, f: &tasktrail_client::app::tracker::
                 };
                 let mark = if f.is_ticked(i) && blocked.is_none() { " [x] " } else { " [ ] " };
                 let head = format!("{:<9} ", h.code);
-                let room = width.saturating_sub(mark.chars().count() + head.chars().count() + tail.chars().count() + 2);
+                let room = width.saturating_sub(tw::width(mark) + tw::width(&head) + tw::width(&tail) + 2);
                 let title = clip(&h.title, room);
-                let pad = room.saturating_sub(title.chars().count());
+                let pad = room.saturating_sub(tw::width(&title));
                 Line::from(vec![
                     Span::styled(mark, if blocked.is_some() { base.fg(DIM) } else { base.fg(ACCENT) }),
                     Span::styled(head, base.fg(ACCENT)),
@@ -1866,7 +1856,7 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
         match out.last_mut() {
-            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+            Some(line) if tw::width(line) + 1 + tw::width(word) <= width => {
                 line.push(' ');
                 line.push_str(word);
             }
@@ -1930,19 +1920,18 @@ fn draw_model_pick(frame: &mut Frame, app: &App, pick: &tasktrail_client::app::m
 
     let prompt = " Search ";
     let w = (search.width as usize).saturating_sub(prompt.len() + 2);
-    let skip = pick.query.cursor().saturating_sub(w);
-    let shown: String = pick.query.text().chars().skip(skip).collect();
+    let (shown, cursor_x) = pick.query.view(w);
     frame.render_widget(
         Paragraph::new(Line::from(vec![Span::styled(prompt, Style::default().fg(DIM)), Span::styled(format!("{shown} "), Style::default().bg(SELECTED_BG))])),
         search,
     );
-    set_cursor(frame, search, (prompt.len() + pick.query.cursor() - skip) as u16, 0);
+    set_cursor(frame, search, (prompt.len() + cursor_x) as u16, 0);
     frame.render_widget(Paragraph::new(Line::styled(clip(&status, said.width as usize), Style::default().fg(DIM))), said);
 
     // The rows around the highlighted one.
     let room = list.height as usize;
     let first = pick.cursor.saturating_sub(room.saturating_sub(1));
-    let name_w = rows.iter().map(|r| r.value.as_deref().map_or(9, |v| v.chars().count())).max().unwrap_or(0).min(40);
+    let name_w = rows.iter().map(|r| r.value.as_deref().map_or(9, tw::width)).max().unwrap_or(0).min(40);
     let lines: Vec<Line> = rows
         .iter()
         .enumerate()
@@ -2380,7 +2369,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
     let mut x = head.x;
     let mut spans = vec![];
     for (text, style, target) in pieces {
-        let w = text.chars().count() as u16;
+        let w = tw::width(&text) as u16;
         if let Some(t) = target {
             hits.add(Rect { x, y: head.y, width: w.min(head.right().saturating_sub(x)), height: 1 }, t);
         }
@@ -2490,7 +2479,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                     _ => String::new(),
                 };
                 let x = left + label_w as u16;
-                let width = clip(&value, value_w).chars().count() as u16 + 4;
+                let width = tw::width(&clip(&value, value_w)) as u16 + 4;
                 hits.add(at(x, 1), Target::Field { index: i, step: -1 });
                 hits.add(at(x + width - 1, 1), Target::Field { index: i, step: 1 });
             }
@@ -2511,7 +2500,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 let text = format!(" {}", r.help());
                 // The file, where there is room for it.
                 let with_path = format!("{text} · {path}");
-                (if with_path.chars().count() <= help_area.width as usize { with_path } else { text }, Style::default().fg(DIM))
+                (if tw::width(&with_path) <= help_area.width as usize { with_path } else { text }, Style::default().fg(DIM))
             }
             None => (String::new(), Style::default()),
         }
@@ -2686,7 +2675,7 @@ fn draw_jobs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let width = area.width as usize;
     let mut row_of = Vec::new();
     let with_project = app.jobs.iter().map(|j| j.project_name.as_str()).collect::<std::collections::HashSet<_>>().len() > 1 || true;
-    let name_w = app.jobs.iter().map(|j| j.project_name.chars().count()).max().unwrap_or(0).min(14);
+    let name_w = app.jobs.iter().map(|j| tw::width(&j.project_name)).max().unwrap_or(0).min(14);
     for (i, j) in jobs.iter().enumerate() {
         row_of.push(lines.len());
         let selected = i == app.jobs_screen.selected;
@@ -2705,8 +2694,8 @@ fn draw_jobs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             }
         };
         let project = if with_project { format!("{:<w$}  ", clip(&j.project_name, name_w), w = name_w) } else { String::new() };
-        let left = format!("{}{mark} {project}{}", if selected { "▌" } else { " " }, clip(&j.what, width.saturating_sub(right.chars().count() + name_w + 8).max(10)));
-        let gap = width.saturating_sub(left.chars().count() + right.chars().count() + 1);
+        let left = format!("{}{mark} {project}{}", if selected { "▌" } else { " " }, clip(&j.what, width.saturating_sub(tw::width(&right) + name_w + 8).max(10)));
+        let gap = width.saturating_sub(tw::width(&left) + tw::width(&right) + 1);
         let style = if selected { Style::default().bg(SELECTED_BG) } else { Style::default() };
         lines.push(Line::from(vec![
             Span::styled(left, style.fg(color).add_modifier(Modifier::BOLD)),
@@ -2813,14 +2802,30 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
 fn draw_terminal(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     // The front end turns the pointer into this window's cell.
     hits.add(area, Target::Terminal { col: 0, row: 0 });
-    let lines: Vec<Line> = app
-        .term
-        .lines
-        .iter()
-        .take(area.height as usize)
-        .map(|row| Line::from(row.iter().map(|s| Span::styled(s.text.as_str(), style(&s.style))).collect::<Vec<_>>()))
-        .collect();
-    frame.render_widget(Paragraph::new(lines), area);
+    // Each span at the agent's own column: a letter that took more cells in the agent's
+    // terminal than its text measures (Bangla কি) keeps them, so the row lines up.
+    let buf = frame.buffer_mut();
+    for (y, row) in app.term.lines.iter().take(area.height as usize).enumerate() {
+        let y = area.y + y as u16;
+        let mut x = area.x;
+        for s in row {
+            if x >= area.right() {
+                break;
+            }
+            let room = (area.right() - x) as usize;
+            let st = style(&s.style);
+            if s.cells == 0 {
+                x = buf.set_stringn(x, y, &s.text, room, st).0;
+                continue;
+            }
+            let cells = (s.cells as usize).min(room);
+            let end = buf.set_stringn(x, y, &s.text, cells, st).0;
+            if end < x + cells as u16 {
+                buf.set_stringn(end, y, " ".repeat(x as usize + cells - end as usize), cells, st);
+            }
+            x += cells as u16;
+        }
+    }
     let c = app.term.cursor;
     if c.visible && c.row < area.height && c.col < area.width {
         frame.set_cursor_position(Position { x: area.x + c.col, y: area.y + c.row });
@@ -4287,11 +4292,25 @@ mod tests {
             session: "s1".into(),
             cols: 80,
             rows: 4,
-            lines: vec![vec![proto::Span { text: "hello agent".into(), style: CellStyle::default() }]],
+            lines: vec![vec![proto::Span { text: "hello agent".into(), ..proto::Span::default() }]],
             cursor: proto::Cursor { row: 0, col: 11, visible: true, ..Default::default() },
         });
         let text = screen(&app, 80, 6);
         assert!(text.contains("hello agent") && text.contains("Ctrl+]"));
+
+        // A letter that took three cells in the agent's terminal keeps them: the bar after
+        // it is at the agent's column 3, not where the letter's own width would put it.
+        let span = |text: &str, cells| proto::Span { text: text.into(), cells, ..proto::Span::default() };
+        app.on_daemon(DaemonMsg::TermGrid {
+            session: "s1".into(),
+            cols: 80,
+            rows: 4,
+            lines: vec![vec![span("কি", 3), span("|", 0)], vec![span("কি|", 0)]],
+            cursor: proto::Cursor { row: 0, col: 4, visible: true, ..Default::default() },
+        });
+        let text = screen(&app, 80, 6);
+        assert!(text.contains("কি  |"), "{text}");
+        assert!(text.contains("কি |"), "{text}");
     }
 
     #[test]
