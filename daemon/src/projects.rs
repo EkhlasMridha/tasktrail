@@ -175,7 +175,7 @@ impl Daemon {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
             }
             ClientMsg::SetCardTarget { project, card, target } => self.set_card_target(&project, &card, target.as_deref()),
-            ClientMsg::MoveCard { project, card, board, index } => self.move_one(client, &project, &card, &board, index.map(|i| i as usize)),
+            ClientMsg::MoveCard { project, card, board, index } => self.move_one(client, &project, &card, &board, index.map(|i| i as usize), true),
             ClientMsg::MoveCards { project, cards, board } => {
                 self.move_many(client, &project, &cards, &board);
                 Ok(())
@@ -482,7 +482,8 @@ impl Daemon {
 
     /// One card to `board`, as a client asks it: to a destination column a merge (Step 6);
     /// back to a work column whose worktree is gone a reopen (Step 7); else a move.
-    fn move_one(&mut self, client: ClientId, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
+    /// `boards`: send the boards after the move (a batch sends them once at its end).
+    fn move_one(&mut self, client: ClientId, project: &str, card: &str, board: &str, index: Option<usize>, boards: bool) -> Result<()> {
         let to_destination = self.projects.get(project).is_some_and(|p| {
             let home = p.state.cards.get(card).map(|c| c.home_board.as_str());
             p.state.board(board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board)
@@ -497,7 +498,7 @@ impl Daemon {
             self.reopen(client, project, card)
         } else {
             let from = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map(|c| c.home_board.clone());
-            let moved = self.move_card(project, card, board, index);
+            let moved = self.move_card_with(project, card, board, index, boards);
             if moved.is_ok() && from.as_deref() != Some(board) {
                 self.arrived_by_hand(project, card, board);
             }
@@ -515,10 +516,19 @@ impl Daemon {
         let mut failed: Vec<String> = Vec::new();
         for card in cards {
             let label = code(self, card);
-            match self.move_one(client, project, card, board, Some(placed)) {
+            match self.move_one(client, project, card, board, Some(placed), false) {
                 Ok(()) => placed += 1,
                 Err(e) => failed.push(format!("{label}: {e:#}")),
             }
+        }
+        // The boards saved and sent once for the whole batch, not once per card (each is
+        // every card's id).
+        if let Some(p) = self.projects.get(project) {
+            if let Err(e) = self.store.save_boards(&p.state) {
+                warn!(project, "saving the boards after a batch move: {e:#}");
+            }
+            let boards = p.state.boards.clone();
+            self.notify(project, &[DaemonMsg::BoardsChanged { project: project.into(), boards }]);
         }
         let text = if failed.is_empty() {
             format!("Moved {placed} to {name}")
@@ -530,18 +540,26 @@ impl Daemon {
     }
 
     pub(crate) fn move_card(&mut self, project: &str, card: &str, board: &str, index: Option<usize>) -> Result<()> {
+        self.move_card_with(project, card, board, index, true)
+    }
+
+    /// [`Self::move_card`]; `send_boards` false leaves the boards for the caller to send.
+    fn move_card_with(&mut self, project: &str, card: &str, board: &str, index: Option<usize>, send_boards: bool) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
         let was_merged = p.state.cards.get(card).is_some_and(|c| c.stage == tasktrail_core::model::CardStage::Merged);
         let (meta, from) = p.state.move_card(card, board, index, at)?;
         store.save_card(project, &meta)?;
-        store.save_boards(&p.state)?;
+        // A batch saves and sends the boards once at its end.
+        if send_boards {
+            store.save_boards(&p.state)?;
+        }
         if from != meta.home_board {
             let name = |id: &str| p.state.board(id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string());
             timeline(&store, project, card, at, "moved", &format!("{} → {}", name(&from), name(&meta.home_board)));
         }
-        let boards = p.state.boards.clone();
+        let boards = if send_boards { p.state.boards.clone() } else { Vec::new() };
         // The board decides, not the stage: on a regular column a card keeps its stage,
         // and its agents carry on as they were.
         let kind = p.state.board(&meta.home_board).map(|b| b.kind.clone());
@@ -553,10 +571,11 @@ impl Daemon {
         // Every agent works on its own board only (PLAN.md 27): the agent of the board the
         // card leaves stops (c resumes it once the card is back), or stops waiting for a slot.
         let left = (from != home).then(|| p.state.board(&from).and_then(|b| tasktrail_core::model::AgentRole::of_kind(&b.kind))).flatten();
-        self.notify(project, &[
-            DaemonMsg::CardChanged { project: project.into(), card: meta },
-            DaemonMsg::BoardsChanged { project: project.into(), boards },
-        ]);
+        let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta }];
+        if send_boards {
+            msgs.push(DaemonMsg::BoardsChanged { project: project.into(), boards });
+        }
+        self.notify(project, &msgs);
         if let Some(role) = left {
             self.leave_board(project, card, role);
         }
