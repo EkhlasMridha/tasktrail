@@ -28,6 +28,8 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 /// How long the bridge may take to start and answer `initialize`.
 const START_LIMIT: Duration = Duration::from_secs(20);
 const PROTOCOL: &str = "2025-06-18";
+/// How long (ms) a newly started bridge waits for the browser extension to connect to it.
+const EXTENSION_WAIT_MS: &str = "15000";
 
 /// How a direct call went.
 #[derive(Debug)]
@@ -178,6 +180,10 @@ impl Bridge {
                 Command::new(program)
             };
             cmd.args(&args);
+            // A copy that starts as the hub waits this long for the browser extension to
+            // find it; the bridge's own 5s default is shorter than the extension's reconnect,
+            // so the first call after a start failed with "not connected". The entry's env wins.
+            cmd.env("VIVAOS_EXTENSION_WAIT_MS", EXTENSION_WAIT_MS);
             if let Some(env) = entry["env"].as_object() {
                 for (k, v) in env {
                     if let Some(v) = v.as_str() {
