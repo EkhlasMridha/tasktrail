@@ -792,10 +792,13 @@ impl App {
             DaemonMsg::SessionStarted { info } => {
                 let id = info.id.clone();
                 let card = info.card.clone();
+                let info_role = info.role;
                 self.upsert(info);
-                // A session this front end just asked for: open it, unless it came from a batch.
+                // A session this front end just asked for: open it, unless it came from a batch,
+                // or it is an agent and agents stay on the board (`agents.open_on_start` off).
                 let batch = card.as_ref().is_some_and(|c| self.stay_on_board.remove(c));
-                if !batch {
+                let agent_stays = info_role.is_some() && !self.config.as_ref().is_some_and(|c| c.settings.agents.open_on_start);
+                if !batch && !agent_stays {
                     effects.extend(self.open_session(id));
                 }
             }
@@ -2637,10 +2640,29 @@ pub(crate) mod tests {
         }
     }
 
+    fn open_agents_on_start(app: &mut App) {
+        let mut cfg = app.config.clone().unwrap_or_default();
+        cfg.settings.agents.open_on_start = true;
+        app.config = Some(cfg);
+    }
+
+    #[test]
+    fn a_started_agent_leaves_the_board_in_front_by_default() {
+        let (mut app, _) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s1", &card) });
+        assert!(app.attached.is_none() && app.screen == Screen::Board, "the agent's terminal didn't open");
+        assert!(app.sessions.iter().any(|s| s.id == "s1"), "but its session is known, for Enter or a");
+        open_agents_on_start(&mut app);
+        app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s2", &card) });
+        assert!(app.attached.is_some(), "with open_on_start on it opens");
+    }
+
     #[test]
     fn leaving_an_agents_window_goes_back_to_the_board() {
         let ctrl_close = Key { code: KeyCode::Char(']'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
         let (mut app, _) = open_app(&["a"]);
+        open_agents_on_start(&mut app);
         let card = app.selected_card().unwrap();
         app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s1", &card) });
         assert!(app.attached.is_some() && app.screen == Screen::Sessions);
@@ -2661,6 +2683,7 @@ pub(crate) mod tests {
     fn a_batch_of_planners_leaves_the_board_in_front() {
         let ctrl_p = Key { code: KeyCode::Char('p'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
         let (mut app, _) = open_app_with_todo(&["a", "b"]);
+        open_agents_on_start(&mut app);
         app.on_key(ctrl_p);
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         let cards: Vec<String> = sent(&effects).iter().filter_map(|m| if let ClientMsg::StartAgent { card, .. } = m { Some(card.clone()) } else { None }).collect();

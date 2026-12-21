@@ -574,6 +574,21 @@ impl Daemon {
         self.arrive(project, card, board, followup, start);
     }
 
+    /// You moved a card onto an agent's board (drag, `m`, Shift+→): its agent starts as
+    /// when TaskTrail moves it there, if the board's `on_arrival` says so. Planning asks
+    /// first on the board (`y` starts the Planner), and an agent other than the Planner
+    /// works in the card's worktree, so a card without one only moves.
+    pub(crate) fn arrived_by_hand(&mut self, project: &str, card: &str, board: &str) {
+        let Some(role) = self.role_of_board(project, board) else { return };
+        if role == AgentRole::Planner {
+            return;
+        }
+        let has_ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.workspace.is_some());
+        if has_ws {
+            self.arrived(project, card, board);
+        }
+    }
+
     /// As `arrived_with`; `start`: the board's agent starts by itself.
     pub(crate) fn arrive(&mut self, project: &str, card: &str, board: &str, followup: Option<String>, start: bool) {
         let Some(role) = self.role_of_board(project, board) else { return };

@@ -115,6 +115,7 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Resume agents after a restart", "/agents/resume_after_restart", Kind::Bool, "agents that were running when TaskTrail stopped (a crash, a restart, the PC going down) start again in their own conversation when it starts, and carry on from the progress they recorded"),
     f("Worker carries on the Planner", "/agents/worker_continues_planner", Kind::Bool, "the Worker's first start continues the Planner's conversation on the Worker's model (same provider), so it knows how the plan was worked out"),
     f("At a usage limit", "/agents/at_limit", Kind::Choice(&tasktrail_core::settings::AtLimit::KEYS), "when an agent's CLI hits its usage limit: ask (a banner, and O switches it), switch to another CLI by itself, or wait for the reset"),
+    f("Open an agent when you start it", "/agents/open_on_start", Kind::Bool, "c or W opens the agent's terminal in this window (off: the board stays in front; Enter or a opens it)"),
     f("Back after the reset", "/agents/back_after_reset", Kind::Bool, "agents switched away at a usage limit go back to their CLI by themselves after the reset, between turns (off: TaskTrail offers it)"),
     adv("Fetcher model · Claude", "/models/fetcher", claude_model(), "reads a tracker card (always Claude)"),
     adv("Resolver model · Claude", "/models/resolver", claude_model(), "helps with merge conflicts (always Claude)"),

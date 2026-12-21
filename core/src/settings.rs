@@ -605,6 +605,9 @@ pub struct AgentLimits {
     /// After the reset, agents switched away at the limit go back by themselves, between
     /// turns (decision 19; off: TaskTrail offers it).
     pub back_after_reset: bool,
+    /// Starting an agent from a window (`c`, `W`) opens its terminal there. Off: the board
+    /// stays in front, and Enter or `a` opens the agent when you want it.
+    pub open_on_start: bool,
 }
 
 /// What TaskTrail does when an agent's CLI hits its usage limit.
@@ -623,7 +626,7 @@ impl AtLimit {
 
 impl Default for AgentLimits {
     fn default() -> Self {
-        AgentLimits { max_workers: 3, resume_after_restart: true, worker_continues_planner: true, at_limit: AtLimit::Ask, back_after_reset: false }
+        AgentLimits { max_workers: 3, resume_after_restart: true, worker_continues_planner: true, at_limit: AtLimit::Ask, back_after_reset: false, open_on_start: false }
     }
 }
 

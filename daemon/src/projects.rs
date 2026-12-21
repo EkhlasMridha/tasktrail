@@ -192,7 +192,12 @@ impl Daemon {
                 } else if reopen {
                     self.reopen(client, &project, &card)
                 } else {
-                    self.move_card(&project, &card, &board, index.map(|i| i as usize))
+                    let from = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).map(|c| c.home_board.clone());
+                    let moved = self.move_card(&project, &card, &board, index.map(|i| i as usize));
+                    if moved.is_ok() && from.as_deref() != Some(board.as_str()) {
+                        self.arrived_by_hand(&project, &card, &board);
+                    }
+                    moved
                 }
             }
             ClientMsg::MergeCard { project, card, board, mode, with } => self.request_merge(client, &project, &card, &board, Some(mode), with),
