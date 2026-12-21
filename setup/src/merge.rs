@@ -94,8 +94,9 @@ pub fn start(ctx: &MergeCtx, task: &str, into: &str, task_worktree: Option<&Path
     std::fs::create_dir_all(worktree.parent().expect("parent"))?;
     let wt = worktree.display().to_string();
     git(dir, &["worktree", "add", "--quiet", "--detach", &wt, &base])?;
-    if ctx.settings.link_node_modules {
-        link_node_modules(dir, &worktree);
+    let link_note = ctx.settings.link_node_modules.then(|| link_node_modules(dir, task_worktree, &worktree)).flatten();
+    if let Some(note) = &link_note {
+        progress(note);
     }
 
     progress(&format!("Merging {task} into {into}…"));
@@ -110,7 +111,7 @@ pub fn start(ctx: &MergeCtx, task: &str, into: &str, task_worktree: Option<&Path
         Err(e) => {
             let files = conflicted(&worktree);
             if files.is_empty() {
-                Ok(Outcome::HookFailed { worktree: wt, base, output: e.to_string() })
+                Ok(Outcome::HookFailed { worktree: wt, base, output: with_note(e.to_string(), link_note.as_deref()) })
             } else {
                 Ok(Outcome::Conflicts { worktree: wt, base, files })
             }
@@ -128,12 +129,15 @@ pub fn finish(ctx: &MergeCtx, worktree: &Path, into: &str, base: &str) -> Result
     }
     // Merging: commit it; after a hook fix or a block the commit may already exist.
     if g::exists(worktree, "MERGE_HEAD") || git(worktree, &["rev-parse", "-q", "--verify", "MERGE_HEAD"]).is_ok() {
+        // A merge worktree made without the link (an older TaskTrail, or the link went
+        // missing) gets it now, before the hooks run again.
+        let link_note = (ctx.settings.link_node_modules && ctx.settings.run_hooks).then(|| link_node_modules(&ctx.primary, None, worktree)).flatten();
         let mut args = vec!["commit", "--no-edit"];
         if !ctx.settings.run_hooks {
             args.push("--no-verify");
         }
         if let Err(e) = git(worktree, &args) {
-            return Ok(Outcome::HookFailed { worktree: wt, base: base.into(), output: e.to_string() });
+            return Ok(Outcome::HookFailed { worktree: wt, base: base.into(), output: with_note(e.to_string(), link_note.as_deref()) });
         }
     }
     finish_commit(ctx, worktree, into, base)
@@ -273,21 +277,64 @@ pub fn remove_worktree(dir: &Path, worktree: &Path) {
     let _ = git(dir, &["worktree", "prune"]);
 }
 
-/// So husky's hooks find their tools in the merge worktree (rule 5).
-fn link_node_modules(primary: &Path, worktree: &Path) {
-    let from = primary.join("node_modules");
+/// So husky's hooks find their tools in the merge worktree (rule 5): links its
+/// `node_modules` to the task worktree's (the dependencies set up for the task's branch,
+/// shared ones included), else to the primary checkout's. Returns a note for the user when
+/// no link could be made; a worktree that has a `node_modules` already is left alone.
+fn link_node_modules(primary: &Path, task_worktree: Option<&Path>, worktree: &Path) -> Option<String> {
     let to = worktree.join("node_modules");
-    if !from.exists() || to.exists() {
-        return;
+    if to.exists() || tasktrail_core::share::is_link(&to) {
+        return None;
     }
+    let Some(from) = node_modules_source(primary, task_worktree) else {
+        return Some("no node_modules to link into the merge worktree: git hooks that need it may fail".into());
+    };
+    match make_dir_link(&from, &to) {
+        Ok(()) => None,
+        Err(e) => {
+            tracing::warn!("{e:#}");
+            Some(format!("couldn't link node_modules into the merge worktree, so git hooks that need it may fail: {e:#}"))
+        }
+    }
+}
+
+/// The `node_modules` a merge worktree links to: the task worktree's, else the primary
+/// checkout's (the task worktree may be gone after an earlier merge).
+fn node_modules_source(primary: &Path, task_worktree: Option<&Path>) -> Option<PathBuf> {
+    task_worktree
+        .filter(|t| *t != primary)
+        .map(|t| t.join("node_modules"))
+        .into_iter()
+        .chain([primary.join("node_modules")])
+        .find(|p| p.is_dir())
+}
+
+/// A hook's output with the reason it may have failed (no `node_modules` linked) first.
+fn with_note(output: String, note: Option<&str>) -> String {
+    match note {
+        Some(n) => format!("{n}\n{output}"),
+        None => output,
+    }
+}
+
+/// A folder link `to` → `from`: a junction on Windows (no Developer Mode needed), a
+/// symlink elsewhere. Paths are made absolute with `\` separators first: a stored primary
+/// such as `D:/repo` is a valid path, but tools that parse `/` as a switch reject it.
+fn make_dir_link(from: &Path, to: &Path) -> Result<()> {
+    let abs = |p: &Path| -> Result<PathBuf> {
+        let p = std::path::absolute(p).with_context(|| format!("resolving {}", p.display()))?;
+        #[cfg(windows)]
+        let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
+        Ok(p)
+    };
+    let (from, to) = (abs(from)?, abs(to)?);
     #[cfg(windows)]
-    let _ = tasktrail_core::proc::command("cmd.exe")
-        .args(["/d", "/c", "mklink", "/J"])
-        .arg(&to)
-        .arg(&from)
-        .output();
+    junction::create(&from, &to).with_context(|| format!("making the junction {} to {}", to.display(), from.display()))?;
     #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(&from, &to);
+    std::os::unix::fs::symlink(&from, &to).with_context(|| format!("linking {} to {}", to.display(), from.display()))?;
+    #[cfg(not(any(unix, windows)))]
+    bail!("can't link {} to {} here", to.display(), from.display());
+    Ok(())
 }
 
 /// What a merge of `task` into a destination would bring (PLAN.md, Step 7): the task's own
@@ -685,6 +732,66 @@ mod tests {
         let Outcome::Conflicts { .. } = start(&ctx, "feature/x", "main", None, &mut |_| {}).unwrap() else { panic!() };
         cancel(&ctx, Path::new(&worktree));
         assert_eq!(std::fs::read_to_string(dir.join("node_modules/husky/index.js")).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_merge_worktree_links_the_task_worktrees_node_modules_first() {
+        let root = std::env::temp_dir().join(format!("tt-merge-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = repo(&root);
+        std::fs::write(dir.join(".gitignore"), "node_modules\n").unwrap();
+        git(&dir, &["add", ".gitignore"]).unwrap();
+        git(&dir, &["commit", "-q", "-m", "ignore"]).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/husky")).unwrap();
+        std::fs::write(dir.join("node_modules/husky/index.js"), "primary").unwrap();
+        let task_tree = root.join("app.task");
+        git(&dir, &["worktree", "add", "-q", "-b", "feature/x", &task_tree.display().to_string(), "main"]).unwrap();
+        std::fs::create_dir_all(task_tree.join("node_modules/husky")).unwrap();
+        std::fs::write(task_tree.join("node_modules/husky/index.js"), "task").unwrap();
+        commit(&dir, "a.txt", "main side\n", "main change");
+        commit(&task_tree, "a.txt", "task side\n", "task change");
+        let settings = MergeSettings { link_node_modules: true, ..MergeSettings::default() };
+        let ctx = MergeCtx { primary: dir.clone(), settings, merges_dir: root.join("merges") };
+
+        // The task worktree's dependencies, when it has them.
+        let Outcome::Conflicts { worktree, .. } = start(&ctx, "feature/x", "main", Some(&task_tree), &mut |_| {}).unwrap() else { panic!() };
+        let wt = PathBuf::from(&worktree);
+        assert_eq!(std::fs::read_to_string(wt.join("node_modules/husky/index.js")).unwrap(), "task");
+        cancel(&ctx, &wt);
+        assert_eq!(std::fs::read_to_string(task_tree.join("node_modules/husky/index.js")).unwrap(), "task", "cancel leaves the target alone");
+
+        // The primary checkout's, when the task worktree has none.
+        std::fs::remove_dir_all(task_tree.join("node_modules")).unwrap();
+        let Outcome::Conflicts { worktree, .. } = start(&ctx, "feature/x", "main", Some(&task_tree), &mut |_| {}).unwrap() else { panic!() };
+        let wt = PathBuf::from(&worktree);
+        assert_eq!(std::fs::read_to_string(wt.join("node_modules/husky/index.js")).unwrap(), "primary");
+        cancel(&ctx, &wt);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn links_node_modules_when_the_primary_path_uses_forward_slashes() {
+        // A stored primary like `D:/repo`: `mklink` read `/repo\node_modules` as a switch
+        // and no link was made, so husky's lint failed in every merge worktree.
+        let root = std::env::temp_dir().join(format!("tt-merge-slash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = repo(&root);
+        std::fs::create_dir_all(dir.join("node_modules/husky")).unwrap();
+        std::fs::write(dir.join("node_modules/husky/index.js"), "primary").unwrap();
+        let slashed = PathBuf::from(dir.display().to_string().replace('\\', "/"));
+        let worktree = root.join("merge");
+        std::fs::create_dir_all(&worktree).unwrap();
+        assert_eq!(link_node_modules(&slashed, None, &worktree), None);
+        assert_eq!(std::fs::read_to_string(worktree.join("node_modules/husky/index.js")).unwrap(), "primary");
+        // Already linked: left alone.
+        assert_eq!(link_node_modules(&slashed, None, &worktree), None);
+        crate::deps::unlink(&worktree).unwrap();
+        assert!(dir.join("node_modules/husky/index.js").exists());
+        // Nothing to link: a note says why hooks may fail.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(link_node_modules(&empty, None, &worktree).is_some_and(|n| n.contains("no node_modules")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

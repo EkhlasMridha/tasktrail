@@ -16,6 +16,5 @@ sha2.workspace = true
 # PLAN-32: who holds a folder that can't be removed (the Restart Manager).
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-[target.'cfg(windows)'.dev-dependencies]
+# Merge worktrees' node_modules junction (merge.rs).
 junction.workspace = true
