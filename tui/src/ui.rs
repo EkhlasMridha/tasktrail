@@ -3217,8 +3217,9 @@ mod tests {
             last_env: None,
         });
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
-        let c = p.create_card("Login page", 0).unwrap();
         p.create_card("Report export", 0).unwrap();
+        // The newest card is first in its column: this one is selected.
+        let c = p.create_card("Login page", 0).unwrap();
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },

@@ -263,7 +263,8 @@ impl ProjectModel {
                         .values()
                         .filter(|c| c.placement(branch).is_some() && !own.contains(c.id.as_str()))
                         .collect();
-                    placed.sort_by_key(|c| (c.placement(branch).map(|p| p.at), c.id.clone()));
+                    // Newest placement first, as on every column.
+                    placed.sort_by_key(|c| std::cmp::Reverse((c.placement(branch).map(|p| p.at), c.id.clone())));
                     ids.extend(placed.into_iter().map(|c| &c.id));
                 }
                 let total = ids.len();

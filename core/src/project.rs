@@ -61,7 +61,7 @@ impl ProjectState {
         self.cards.get_mut(id).with_context(|| format!("no card {id}"))
     }
 
-    /// Adds a local task at the bottom of To do, numbered after the last one: `TT-1`,
+    /// Adds a local task at the top of To do, numbered after the last one: `TT-1`,
     /// `TT-2`, … Short enough to say aloud and to find in a commit log.
     pub fn create_card(&mut self, title: &str, at: u64) -> Result<CardMeta> {
         // One pass over the cards for the numbers in use (PLAN-34 34.3.4 item 4), not one
@@ -158,7 +158,8 @@ impl ProjectState {
             target: None,
             ..Default::default()
         };
-        self.boards[i].card_ids.push(id.clone());
+        // The newest card comes first in its column.
+        self.boards[i].card_ids.insert(0, id.clone());
         self.cards.insert(id, card.clone());
         Ok(card)
     }
@@ -179,13 +180,13 @@ impl ProjectState {
         card.priority = original.priority;
         self.cards.insert(card.id.clone(), card.clone());
         // A clone is planned already: it goes on Planning, right below the original when
-        // that is there, so the two are seen together.
+        // that is there, so the two are seen together; else at the top, as the newest.
         for b in &mut self.boards {
             b.card_ids.retain(|c| *c != card.id);
         }
         let i = self.board_index(PLANNING)?;
         let ids = &mut self.boards[i].card_ids;
-        let at = ids.iter().position(|c| *c == original.id).map_or(ids.len(), |at| at + 1);
+        let at = ids.iter().position(|c| *c == original.id).map_or(0, |at| at + 1);
         ids.insert(at, card.id.clone());
         let mut moved = card.clone();
         moved.home_board = PLANNING.into();
@@ -261,8 +262,9 @@ impl ProjectState {
         Ok(card.clone())
     }
 
-    /// Moves a card to a board, at `index` (or the bottom). Cards can move from any board
-    /// to any board (PLAN.md, Step 9). Returns the card and the board it came from.
+    /// Moves a card to a board, at `index`, or else at the top: the card that came last is
+    /// first in its column (a card already on the board keeps its place). Cards can move
+    /// from any board to any board (PLAN.md, Step 9). Returns the card and the board it came from.
     pub fn move_card(&mut self, id: &str, to: &str, index: Option<usize>, at: u64) -> Result<(CardMeta, BoardId)> {
         let to_i = self.board_index(to)?;
         let card = self.cards.get(id).with_context(|| format!("no card {id}"))?;
@@ -272,11 +274,12 @@ impl ProjectState {
         if matches!(self.boards[to_i].kind, BoardKind::Planning | BoardKind::Todo) && from != to && card.workspace.is_some() {
             bail!("{id} has been in Work in Progress (it has its branch): it can't go back to {}; move it to Review instead", self.boards[to_i].name);
         }
+        let stays = self.boards[to_i].card_ids.iter().position(|c| c == id);
         for b in &mut self.boards {
             b.card_ids.retain(|c| c != id);
         }
         let list = &mut self.boards[to_i].card_ids;
-        let index = index.unwrap_or(list.len()).min(list.len());
+        let index = index.or(stays).unwrap_or(0).min(list.len());
         list.insert(index, id.to_string());
         let stage = CardStage::of(&self.boards[to_i].kind);
         let card = self.card_mut(id)?;
@@ -636,13 +639,13 @@ mod tests {
         assert!(c.tracker.is_none() && c.workspace.is_none() && c.agents.is_empty() && c.review_rounds == 0);
         assert_eq!(p.cards[&c.id], c);
         // The original is on To do: the clone is planned already, so it goes on Planning.
-        assert_eq!((p.cards[&c.id].home_board.as_str(), p.board(TODO).unwrap().card_ids.clone()), (PLANNING, vec![a.id.clone(), b.id.clone()]));
+        assert_eq!((p.cards[&c.id].home_board.as_str(), p.board(TODO).unwrap().card_ids.clone()), (PLANNING, vec![b.id.clone(), a.id.clone()]), "newest first");
         assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![c.id.clone()]);
         // Cloning a card that is on Planning puts the clone right below it.
         p.move_card(&a.id, PLANNING, Some(0), 6).unwrap();
         p.move_card(&b.id, PLANNING, None, 6).unwrap();
         let d = p.clone_card(&a.id, 7).unwrap();
-        assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![a.id.clone(), d.id, c.id.clone(), b.id], "right below the original");
+        assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![b.id, a.id.clone(), d.id, c.id.clone()], "right below the original");
         assert!(p.clone_card("TT-NONE", 6).is_err());
     }
 

@@ -121,7 +121,7 @@ pub enum ClientMsg {
     Replan { project: ProjectId, card: CardId, cols: u16, rows: u16 },
     /// The branch the task is heading to (`None` clears it): a destination branch column.
     SetCardTarget { project: ProjectId, card: CardId, target: Option<String> },
-    /// Move to `board` at `index` (None: the bottom).
+    /// Move to `board` at `index` (None: the top, or its place if it is there already).
     MoveCard { project: ProjectId, card: CardId, board: BoardId, index: Option<u32> },
     /// `parts`: what goes with it (PLAN-32 32.3.1): its worktree folder, its branch, its
     /// session history. The card leaves the board at once; the rest is a background job.
