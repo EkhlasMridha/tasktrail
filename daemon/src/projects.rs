@@ -676,6 +676,8 @@ impl Daemon {
             self.mirror_repo(Some(client), meta.repo_path.clone().into());
         }
         self.notify(project, &[DaemonMsg::ProjectChanged { project: meta }]);
+        // More agents at once in one worktree (PLAN-36) starts the ones waiting for it.
+        self.pump_queue();
         Ok(())
     }
 

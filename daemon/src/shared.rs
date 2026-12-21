@@ -1,9 +1,12 @@
-//! Shared worktrees (PLAN.md, 23.6): several cards work on one branch in one worktree.
+//! Shared worktrees (PLAN.md, 23.6; PLAN-36): several cards work in one folder.
 //!
-//! Only one agent works in a shared worktree at a time, across all boards. One that has to
-//! wait joins the same queue as the Worker limit, in the same order; the next starts when
-//! the worktree is free (the agent there done, or closed after a minute idle) and, after
-//! another card's agent, has no uncommitted changes.
+//! Cards work in one folder when one shares another card's worktree (and branch), or when
+//! they work in the main checkout. By default only one agent works there at a time, across
+//! all boards; the project setting `worktree_agents` lets more (or all) run together. One
+//! that has to wait joins the same queue as the Worker limit, in the same order; the next
+//! starts when there is room (an agent there done, or closed after a minute idle) and, when
+//! they run one by one in a shared worktree, after another card's agent, there are no
+//! uncommitted changes.
 
 use std::path::Path;
 
@@ -28,6 +31,34 @@ pub(crate) fn sharers_of(cards: &[&CardMeta], card: &CardMeta) -> Vec<CardMeta> 
         .filter(|c| c.workspace.as_ref().is_some_and(|w| !w.missing && w.same_worktree(ws)))
         .map(|c| (*c).clone())
         .collect()
+}
+
+/// The other cards whose agents work in `card`'s folder, not done yet (PLAN-36): the cards
+/// sharing its worktree, or, for a card in the main checkout, the other cards working
+/// there (whatever branch each was on). Only these take turns; [`sharers_of`] (one branch)
+/// is what merges, cleanup and prompts go by.
+pub(crate) fn mates_of(cards: &[&CardMeta], card: &CardMeta) -> Vec<CardMeta> {
+    let Some(ws) = card.workspace.as_ref().filter(|w| !w.missing) else { return Vec::new() };
+    if !ws.in_primary {
+        return sharers_of(cards, card);
+    }
+    cards
+        .iter()
+        .filter(|c| c.id != card.id && c.stage != CardStage::Merged)
+        .filter(|c| c.workspace.as_ref().is_some_and(|w| !w.missing && w.in_primary && w.same_worktree(ws)))
+        .map(|c| (*c).clone())
+        .collect()
+}
+
+/// Which of the agents working in a folder keeps a new one out, when `limit` may work there
+/// at once: none while there is room; else one that may be closed for it (`closable`)
+/// first, so the queue can make room.
+pub(crate) fn pick_block(busy: Vec<Block>, limit: usize, closable: impl Fn(&Block) -> bool) -> Option<Block> {
+    if busy.len() < limit {
+        return None;
+    }
+    let at = busy.iter().position(closable).unwrap_or(0);
+    busy.into_iter().nth(at)
 }
 
 /// The key of a worktree in [`Daemon::worktree_last`].
@@ -84,26 +115,55 @@ impl Daemon {
         sharers_of(&all, me)
     }
 
+    /// The project's cards whose agents work in `card`'s folder (PLAN-36), not done yet.
+    pub(crate) fn mates(&self, project: &str, card: &str) -> Vec<CardMeta> {
+        let Some(p) = self.projects.get(project) else { return Vec::new() };
+        let Some(me) = p.state.cards.get(card) else { return Vec::new() };
+        let all: Vec<&CardMeta> = p.state.cards.values().collect();
+        mates_of(&all, me)
+    }
+
+    /// How many agents may work in one folder at once in `project`; `None`: no limit.
+    pub(crate) fn worktree_limit(&self, project: &str) -> Option<usize> {
+        self.projects.get(project).map_or(Some(1), |p| p.state.meta.settings.worktree_limit())
+    }
+
     /// Why an agent of `card` can't start in its worktree now, if it can't.
     pub(crate) fn worktree_block(&self, project: &str, card: &str) -> Option<Block> {
-        let sharers = self.sharers(project, card);
-        if sharers.is_empty() {
+        let limit = self.worktree_limit(project)?;
+        let mates = self.mates(project, card);
+        if mates.is_empty() {
             return None;
         }
-        for other in &sharers {
+        // Every agent of another card working there now: running, being prepared (its
+        // start reads git first and holds its place meanwhile), or its Commit & log.
+        let mut busy = Vec::new();
+        for other in &mates {
             for role in other.agent_roles().into_iter().filter(|r| r.uses_slot()) {
                 if let Some(id) = self.agent_session(&other.id, role).filter(|id| !self.stopped_agents.contains(id)) {
-                    return Some(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: Some(id) });
+                    busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: Some(id) });
                 }
+            }
+            for (_, _, role) in self.preparing.keys().filter(|(p, c, r)| p == project && *c == other.id && r.uses_slot()) {
+                busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: None });
             }
             let key = format!("{project}/{}", other.id);
             if self.commit_runs.get(&key).and_then(|c| self.sessions.get(c)).is_some_and(|s| s.pty.is_some()) {
-                return Some(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: "Commit & log", session: None });
+                busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: "Commit & log", session: None });
             }
         }
+        if let Some(block) = pick_block(busy, limit, |b| self.idle_holder(b).is_some()) {
+            return Some(block);
+        }
+        // The hand-over: one by one in a worktree of their own, the next starts on a clean
+        // worktree. Not in the main checkout, where your own edits live too.
         let me = self.projects.get(project)?.state.cards.get(card)?.clone();
-        let worktree = me.workspace.as_ref()?.worktree.clone();
-        let mut all = sharers;
+        let ws = me.workspace.as_ref()?;
+        if limit != 1 || ws.in_primary {
+            return None;
+        }
+        let worktree = ws.worktree.clone();
+        let mut all = mates;
         all.push(me);
         let last = match self.worktree_last.get(&worktree_key(project, &worktree)) {
             Some(last) if all.iter().any(|c| &c.id == last) => last.clone(),
@@ -116,12 +176,13 @@ impl Daemon {
         None
     }
 
-    /// A sharing card already waiting in the queue for the worktree: a new agent of
-    /// `card` lines up behind it (first come, first served).
+    /// A card working in the same folder already waits in the queue: a new agent of
+    /// `card` lines up behind it (first come, first served). Not when they all run at once.
     pub(crate) fn sharer_waiting(&self, project: &str, card: &str) -> Option<Block> {
-        let sharers = self.sharers(project, card);
-        let w = self.queue.iter().find(|w| w.project == project && sharers.iter().any(|s| s.id == w.card))?;
-        let code = sharers.iter().find(|s| s.id == w.card).map(|s| s.code().to_string())?;
+        self.worktree_limit(project)?;
+        let mates = self.mates(project, card);
+        let w = self.queue.iter().find(|w| w.project == project && mates.iter().any(|s| s.id == w.card))?;
+        let code = mates.iter().find(|s| s.id == w.card).map(|s| s.code().to_string())?;
         Some(Block::Ahead { code })
     }
 
@@ -213,5 +274,34 @@ mod tests {
         assert_eq!(last_agent_card(&[a, b]), Some("TT-A"), "a queued agent hasn't started");
         assert_eq!(Block::Dirty { code: "TT-A".into() }.text(), "waits on TT-A's uncommitted changes (shared worktree)");
         assert!(is_worktree_wait(&Block::Busy { card: "c".into(), code: "TT-A".into(), role: "Worker", session: None }.text()));
+    }
+
+    #[test]
+    fn cards_in_the_main_checkout_take_turns_too() {
+        let main = |id: &str| {
+            let mut c = card(id, Some("D:\\code\\app"), CardStage::WorkInProgress);
+            c.workspace.as_mut().unwrap().in_primary = true;
+            c
+        };
+        let a = main("TT-A");
+        let b = main("TT-B");
+        let tree = card("TT-C", Some("D:\\code\\app.x"), CardStage::WorkInProgress);
+        let tree_mate = card("TT-D", Some("D:\\code\\app.x"), CardStage::WorkInProgress);
+        let all = [&a, &b, &tree, &tree_mate];
+        let ids = |v: Vec<CardMeta>| v.into_iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(ids(mates_of(&all, &a)), ["TT-B"], "both work in the main checkout");
+        assert!(sharers_of(&all, &a).is_empty(), "but they don't share a branch to merge together");
+        assert_eq!(ids(mates_of(&all, &tree)), ["TT-D"], "a shared worktree's mates are its sharers");
+    }
+
+    #[test]
+    fn a_block_comes_only_when_the_folder_is_full() {
+        let busy = |code: &str| Block::Busy { card: code.into(), code: code.into(), role: "Worker", session: None };
+        assert_eq!(pick_block(vec![], 1, |_| false), None);
+        assert_eq!(pick_block(vec![busy("TT-A")], 1, |_| false), Some(busy("TT-A")), "one by one");
+        assert_eq!(pick_block(vec![busy("TT-A")], 2, |_| false), None, "two at once: room for one more");
+        let both = vec![busy("TT-A"), busy("TT-B")];
+        assert_eq!(pick_block(both.clone(), 2, |_| false), Some(busy("TT-A")));
+        assert_eq!(pick_block(both, 2, |b| matches!(b, Block::Busy { code, .. } if code == "TT-B")), Some(busy("TT-B")), "an idle one is named first, so it can be closed");
     }
 }

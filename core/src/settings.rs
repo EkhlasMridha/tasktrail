@@ -49,6 +49,11 @@ pub struct ProjectSettings {
     /// How many times the Reviewer may send a card back to the Worker before the card
     /// waits in Review for the user (PLAN.md, 23.1). 0: the Reviewer never sends it back.
     pub review_rounds: u32,
+    /// How many agents (Workers, Reviewers, your own agents) of the cards that work in one
+    /// worktree run there at once (PLAN-36): 1 runs them one by one, 0 lets them all run
+    /// together. Cards share a worktree by sharing a card's worktree, or by working in the
+    /// main checkout.
+    pub worktree_agents: u32,
     /// What TaskTrail does when a card moves from one board to another (PLAN.md 26).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub move_events: Vec<MoveEvent>,
@@ -403,6 +408,7 @@ impl Default for ProjectSettings {
             auto_approve_plan: false,
             planning_limit: 3,
             review_rounds: 3,
+            worktree_agents: 1,
             move_events: vec![],
             worklog: WorklogSettings::default(),
             deps: DepsSettings::default(),
@@ -492,7 +498,16 @@ impl ProjectSettings {
         if !self.commit.tag.contains("{id}") {
             out.push("the commit tag needs {id}".into());
         }
+        if self.worktree_agents > 50 {
+            out.push("agents at once in one worktree: at most 50 (0 means all at once)".into());
+        }
         out
+    }
+
+    /// How many agents of the cards working in one worktree may run there at once; `None`:
+    /// no limit (PLAN-36).
+    pub fn worktree_limit(&self) -> Option<usize> {
+        (self.worktree_agents > 0).then_some(self.worktree_agents as usize)
     }
 }
 
@@ -998,6 +1013,18 @@ mod tests {
         assert_eq!(g.agents.limit(), None, "0: no limit");
         let g: GlobalSettings = serde_json::from_str(r#"{"agents":{"max_workers":80}}"#).unwrap();
         assert_eq!(g.problems().len(), 1);
+    }
+
+    #[test]
+    fn one_agent_at_a_time_per_worktree_unless_set() {
+        let s: ProjectSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!((s.worktree_agents, s.worktree_limit()), (1, Some(1)), "older project.json files run them one by one");
+        let s: ProjectSettings = serde_json::from_str(r#"{"worktree_agents":0}"#).unwrap();
+        assert_eq!(s.worktree_limit(), None, "0: all at once");
+        let s: ProjectSettings = serde_json::from_str(r#"{"worktree_agents":2}"#).unwrap();
+        assert_eq!(s.worktree_limit(), Some(2));
+        let s: ProjectSettings = serde_json::from_str(r#"{"worktree_agents":80}"#).unwrap();
+        assert_eq!(s.problems().len(), 1);
     }
 
     #[test]

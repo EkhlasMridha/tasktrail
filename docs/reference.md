@@ -485,9 +485,11 @@ Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script
 Several cards can work on one branch in one worktree, for example a feature split into smaller tasks.
 
 - **Sharing:** in the branch dialog (**`w`**), the **Share a card's worktree** tab lists the cards that already have a worktree. Pick one, and the new card uses its branch and folder. **Tab** moves between the dialog's tabs.
-- **One agent at a time:** only one Worker, Reviewer or agent of your own works in a shared worktree at a time, across all boards. The others wait in the same queue as the Worker limit, by priority and then first come, first served. The waiting card's tile shows why, for example **⏸ waits for TT-12's Worker**.
+- **One agent at a time:** only one Worker, Reviewer or agent of your own works in a shared worktree at a time, across all boards. The others wait in the same queue as the Worker limit, by priority and then first come, first served. The waiting card's tile shows why, for example **⏸ waits for TT-12's Worker**. An agent that is still starting (reading git first) counts as working there.
+- **Cards in your main checkout** take turns the same way: when several cards work in the main checkout (you picked the branch that is checked out there), their agents work there one at a time too. The hand-over below doesn't apply there, since your own edits live in that folder.
+- **Together instead:** **Settings → This project → Agents at once in one worktree** (`worktree_agents`) sets how many of these agents work in one folder at once: `1` (the default) one by one, `2` or more that many, `0` all at once. Raising it starts the waiting ones at once. The Worker limit still counts each of them.
 - **Making room:** an agent that has been idle for a minute, with nobody looking at it, is closed so the next one can start. **`c`** resumes it later.
-- **Hand-over:** after another card's agent, the next one starts only once the worktree has no uncommitted changes. The tile says **waits on TT-12's uncommitted changes** until then.
+- **Hand-over:** one by one, after another card's agent, the next one starts only once the worktree has no uncommitted changes. The tile says **waits on TT-12's uncommitted changes** until then.
 - **Own commits:** every commit is tagged with the card whose agent made it, so each card keeps its own commit list. Agents are told which cards share the branch and to work only on their own task. The Reviewer reviews only the card's own commits, not the whole branch.
 - **Cleaning up:** **`D`** keeps the worktree and branch until the last card sharing them is done.
 
@@ -756,6 +758,7 @@ tasktrail config show
 | `commit.model` | `sonnet` | The Claude model a skill action runs on, in its own session. |
 | `checks.command` | — | Runs in the worktree when the Worker finishes, e.g. `"npm run lint && npx tsc --noEmit"`. |
 | `checks.retries` | `2` | How many times in a row a failure goes back to the Worker (`0`: never). |
+| `worktree_agents` | `1` | How many agents of the cards working in one folder (a shared worktree, or the main checkout) run there at once: `1` one by one, `0` all at once (see [Shared worktrees](#shared-worktrees)). |
 | `review_rounds` | `3` | How many times the Reviewer may send a card back to the Worker before the card waits for you (`0`: never). |
 | `default_source` | — | The branch a card's branch is made from when the Planner finishes, so the Worker can start without you. |
 | `deps.shared` | `false` | Share one stored copy of each set of dependencies between the worktrees (see [Shared dependencies](#shared-dependencies)). |

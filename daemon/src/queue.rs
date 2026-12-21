@@ -239,8 +239,9 @@ impl Daemon {
             if !self.queue.iter().any(|w| w.project == project && w.card == card) {
                 continue;
             }
-            // A card waiting for the same shared worktree is ahead of it: it goes first.
-            let sharers = self.sharers(&project, &card);
+            // A card waiting for the same worktree is ahead of it: it goes first (unless
+            // the project lets them all work there at once, PLAN-36).
+            let sharers = if self.worktree_limit(&project).is_some() { self.mates(&project, &card) } else { Vec::new() };
             if let Some(ahead) = skipped.iter().find(|(p, c)| *p == project && sharers.iter().any(|s| s.id == *c)) {
                 let code = sharers.iter().find(|s| s.id == ahead.1).map(|s| s.code().to_string()).unwrap_or_default();
                 self.set_waits(&project, &card, Some(crate::shared::Block::Ahead { code }.text()));

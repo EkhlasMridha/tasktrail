@@ -96,6 +96,7 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Commit & log model", "/commit/model", claude_model(), "the Claude model a skill action runs on, in its own session; Enter picks one of the models Claude Code offers"),
     f("Check command", "/checks/command", Kind::OptText, "what must pass before review, e.g. npm run lint && npx tsc --noEmit. Runs when the Worker says it is done"),
     adv("Check retries", "/checks/retries", Kind::Number, "a failure goes back to the Worker this many times in a row (0: never)"),
+    f("Agents at once in one worktree", "/worktree_agents", Kind::Number, "when several cards work in one worktree (a shared card's worktree, or your main checkout): how many of their Workers, Reviewers and own agents work there together; the rest wait their turn. 1: one by one; 0: all at once"),
     f("Review rounds", "/review_rounds", Kind::Number, "how many times the Reviewer may send a task back for fixes before it waits for you (0: never)"),
     f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "none: tasks live only in TaskTrail. vivaos: also load and update VivaOS cards"),
 ];
