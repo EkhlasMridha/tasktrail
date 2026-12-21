@@ -152,12 +152,39 @@ pub fn start(
     progress("Setting up env files and ports…");
     notes.extend(refresh(ctx, &mut ws)?);
     // Shared dependencies: the worktree gets its node_modules now, before the Worker
-    // starts, so checks, lint and type checks always have it (PLAN-31, 31.3.4). Worktrunk's
-    // own hook installs in the background: its result is adopted later.
-    if crate::deps::wanted(ctx, &ws) && provider != SetupProvider::Worktrunk {
-        notes.extend(crate::deps::for_workspace(ctx, &mut ws, provider == SetupProvider::Script, false, progress));
+    // starts, so checks, lint and type checks always have it (PLAN-31, 31.3.4).
+    if crate::deps::wanted(ctx, &ws) {
+        if provider == SetupProvider::Worktrunk {
+            notes.extend(worktrunk_deps(ctx, &mut ws, progress));
+        } else {
+            notes.extend(crate::deps::for_workspace(ctx, &mut ws, provider == SetupProvider::Script, false, progress));
+        }
     }
     Ok((ws, notes))
+}
+
+/// Shared dependencies for a worktree Worktrunk made. Its `post-start` / `post-switch`
+/// hooks run in the background after `wt switch` returns: with a `tasktrail deps ensure`
+/// hook (or none that installs) the worktree is shared now, the worktree lock keeping the
+/// two apart. A hook that installs by itself would race an install here, so the card only
+/// says to change it, and its result is adopted when the dev server or checks start.
+fn worktrunk_deps(ctx: &Ctx, ws: &mut Workspace, progress: &mut dyn FnMut(&str)) -> Vec<String> {
+    use crate::deps::worktrunk::{background_hooks, Hooks};
+    match background_hooks(&ctx.settings.setup.worktrunk, Path::new(&ws.worktree)) {
+        Hooks::Ensure | Hooks::NoInstall => crate::deps::for_workspace(ctx, ws, true, false, progress),
+        Hooks::PlainInstall(hook) => {
+            let text = format!("Worktrunk's hook `{hook}` installs node_modules on its own, so this worktree doesn't share the stored copy: change the command to `tasktrail deps ensure .`");
+            let mut state = ws.deps.clone().unwrap_or_default();
+            // The inputs as they are now, so a git-activity refresh doesn't take this for
+            // a lockfile change and adopt a node_modules the hook is still installing.
+            state.inputs = crate::deps::quick_inputs(Path::new(&ws.worktree), &ctx.settings);
+            state.note = Some(text.clone());
+            state.line = text.clone();
+            ws.deps = Some(state);
+            vec![text]
+        }
+        Hooks::Unknown => vec![],
+    }
 }
 
 /// Makes the worktree for `branch` (new from `base` when given), the provider's way.

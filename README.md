@@ -274,6 +274,8 @@ These are for projects that share one stored copy of their `node_modules` betwee
 |---|---|
 | `tasktrail deps status [<path>]` | The store folder, whether it passes the drive check, the Node projects found and the stored copies. |
 | `tasktrail deps ensure [<path>] [--fresh]` | Give a task folder its `node_modules`, from a stored copy or a fresh install that is then stored. `--fresh` installs again. |
+| `tasktrail deps install [<path>] [--dry-run]` | Install a task folder's dependencies, taking every package the store already has and installing only the missing ones. `--dry-run` shows what it would link and install. |
+| `tasktrail deps packages [<path>] [--list]` | The packages the stored copies hold (the store's `packages.json`). |
 | `tasktrail deps run -- <command>` | Change dependencies in a shared folder (`tasktrail deps run -- yarn add zod`) without touching what other folders share. The result is stored for them. |
 | `tasktrail deps gc [<path>] [--dry-run]` | Delete stored copies nothing uses (after `deps.keep_days`, keeping the `deps.keep_unused` most recent). `--dry-run` only says what would go. |
 | `tasktrail deps move` | After you change the store folder: move the old copies into the new one, when it is on the same drive. |

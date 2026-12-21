@@ -6,15 +6,19 @@
 //! - [`folder`]: where the store is, kept on each project's drive (31.3.2).
 //! - [`store`]: the copies, their records and locks.
 //! - [`ensure()`]: reuse a copy or install and store one (31.3.4, 31.3.5).
+//! - [`packages`]: the package catalogue, so an install for a new lockfile installs only
+//!   the packages the store hasn't got.
 
 pub mod detect;
 pub mod ensure;
 pub mod folder;
 pub mod gc;
 pub mod key;
+pub mod packages;
 pub mod scan;
 pub mod store;
 pub mod usage;
+pub mod worktrunk;
 
 use std::path::Path;
 

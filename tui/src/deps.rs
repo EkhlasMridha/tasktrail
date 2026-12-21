@@ -164,3 +164,70 @@ pub fn move_copies() -> Result<()> {
         Ok(())
     })
 }
+
+/// `tasktrail deps install [path] [--dry-run]`: the worktree's dependencies, taking every
+/// package the store already has (the package catalogue).
+pub fn install(path: Option<PathBuf>, dry_run: bool) -> Result<()> {
+    if !dry_run {
+        return ensure(path, false);
+    }
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    let (data, meta, info) = project_of(&path)?;
+    if tasktrail_core::paths::same_dir(&info.checkout, Path::new(&meta.repo_path)) {
+        bail!("{} is the primary checkout: its node_modules is yours and TaskTrail never changes it. Run this in a task worktree.", info.checkout.display());
+    }
+    let ctx = ctx_for(&data, &meta, &info.checkout);
+    let previews = deps::ensure::preview(&ctx, &info.checkout)?;
+    if previews.is_empty() {
+        println!("No Node project with a lockfile here: nothing to do.");
+    }
+    for (rel, label, what) in previews {
+        let at = if rel.is_empty() { ".".to_string() } else { rel };
+        use deps::ensure::Preview;
+        match what {
+            Preview::Current { copy } => println!("{at} ({label}): current, from {copy}"),
+            Preview::Share { copy } => println!("{at} ({label}): would share the stored copy {copy} (same lockfile)"),
+            Preview::Own { why } => println!("{at} ({label}): own install ({why})"),
+            Preview::Install { copy, plan: None } => println!("{at} ({label}): would install everything and store it as {copy} (this project's packages aren't matched one by one)"),
+            Preview::Install { copy, plan: Some(plan) } => {
+                println!("{at} ({label}): would store the result as {copy}");
+                println!("  {}", plan.summary());
+                let more = plan.install.len().saturating_sub(40);
+                for k in plan.install.iter().take(40) {
+                    println!("  not stored: {k}");
+                }
+                if more > 0 {
+                    println!("  … and {more} more");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `tasktrail deps packages [path] [--list]`: the store's package catalogue.
+pub fn packages(path: Option<PathBuf>, list: bool) -> Result<()> {
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    let (data, meta, info) = project_of(&path)?;
+    let ctx = ctx_for(&data, &meta, &info.checkout);
+    let (dir, _) = folder::choose(&ctx.project(), &ctx.global, &ctx.data_dir, &RealDisks);
+    let store = Store::new(&dir, &meta.id);
+    deps::packages::catch_up(&store, &meta.settings.deps.copy_paths)?;
+    let cat = deps::packages::read(&store);
+    println!("{}", store.dir.join(deps::packages::FILE).display());
+    let linkable = cat.packages.values().filter(|p| p.linkable).count();
+    let size: u64 = cat.packages.values().map(|p| p.size).sum();
+    println!(
+        "{} packages from {} stored copies, {} ({} can be linked into a new install; the rest have install scripts)",
+        cat.packages.len(),
+        cat.copies.len(),
+        deps::usage::size_text(size),
+        linkable
+    );
+    if list {
+        for (k, p) in &cat.packages {
+            println!("  {k}{}  in {}", if p.linkable { "" } else { "  (installed each time: install scripts)" }, p.copies.keys().cloned().collect::<Vec<_>>().join(", "));
+        }
+    }
+    Ok(())
+}

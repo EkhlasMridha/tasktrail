@@ -163,3 +163,80 @@ fn tools_work_the_same_in_a_shared_worktree() {
     }
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Writes a Yarn classic project with these dependencies in `dir` and makes its lockfile.
+fn yarn_project(dir: &Path, deps: &str) -> (String, String) {
+    std::fs::create_dir_all(dir).unwrap();
+    let pkg = format!(r#"{{"name":"fixture","version":"1.0.0","private":true,"dependencies":{{{deps}}}}}"#);
+    std::fs::write(dir.join("package.json"), &pkg).unwrap();
+    let (ok, out) = run(dir, "yarn install --ignore-scripts --non-interactive");
+    assert!(ok, "{out}");
+    (pkg, std::fs::read_to_string(dir.join("yarn.lock")).unwrap())
+}
+
+#[test]
+#[ignore = "needs Yarn classic and the network"]
+fn yarn_installs_only_the_packages_the_store_has_not_got() {
+    let root = std::env::temp_dir().join(format!("tt-deps-yarn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let first = r#""typescript":"5.9.2","chalk":"4.1.2","debug":"4.3.4","ms":"2.0.0","semver":"7.6.0","esbuild":"0.25.10""#;
+    let second = r#""typescript":"5.9.2","chalk":"4.1.2","debug":"4.3.4","ms":"2.0.0","semver":"7.6.3","esbuild":"0.25.10","is-number":"7.0.0""#;
+    let (pkg1, lock1) = yarn_project(&root.join("gen1"), first);
+    let (pkg2, lock2) = yarn_project(&root.join("gen2"), second);
+
+    let primary = root.join("app");
+    std::fs::create_dir_all(&primary).unwrap();
+    std::fs::write(primary.join("package.json"), &pkg1).unwrap();
+    std::fs::write(primary.join("yarn.lock"), &lock1).unwrap();
+    std::fs::write(primary.join(".gitignore"), "node_modules\n").unwrap();
+    git(&primary, &["init", "-q", "-b", "main"]).unwrap();
+    git(&primary, &["config", "user.email", "t@example.com"]).unwrap();
+    git(&primary, &["config", "user.name", "t"]).unwrap();
+    git(&primary, &["add", "."]).unwrap();
+    git(&primary, &["commit", "-qm", "fixture"]).unwrap();
+    let mut settings = ProjectSettings::default();
+    settings.deps.shared = true;
+    let ctx = Ctx { repo_id: "fixture".into(), name: "fixture".into(), primary: primary.clone(), settings, global: GlobalDeps::default(), data_dir: root.join("data"), holder: "TK-1".into(), branch: None };
+    let tree = |b: &str| -> PathBuf {
+        let t = root.join(format!("app.{b}"));
+        git(&primary, &["worktree", "add", "-q", "-b", b, &t.display().to_string()]).unwrap();
+        t
+    };
+
+    let a = tree("a");
+    let r = deps::ensure(&ctx, &a, Options::default(), &mut |l| eprintln!("A: {l}")).unwrap();
+    let Done::Installed { copy: first_copy, stored: true, .. } = r[0].done.clone() else { panic!("{r:?}") };
+    let store = deps::store::Store::new(&root.join("data/deps"), "fixture");
+    assert!(deps::packages::read(&store).packages.contains_key("typescript@5.9.2"));
+
+    let b = tree("b");
+    std::fs::write(b.join("package.json"), &pkg2).unwrap();
+    std::fs::write(b.join("yarn.lock"), &lock2).unwrap();
+    let r = deps::ensure(&ctx, &b, Options::default(), &mut |l| eprintln!("B: {l}")).unwrap();
+    assert!(matches!(r[0].done, Done::Installed { stored: true, .. }), "{r:?}");
+    let summary = r[0].notes.iter().find(|n| n.starts_with("linked ")).unwrap_or_else(|| panic!("{:?}", r[0].notes));
+    eprintln!("B: {summary}");
+
+    // The linked packages are the stored files; what changed was installed.
+    let stored_ts = store.copy_dir(&first_copy).join("node_modules/typescript/package.json");
+    if store.index().method == Some(tasktrail_core::share::Method::Hardlink) {
+        assert_eq!(tasktrail_core::share::file_id(&b.join("node_modules/typescript/package.json")), tasktrail_core::share::file_id(&stored_ts));
+    }
+    // Yarn agrees the tree is what the lockfile asks, and the tools work.
+    for line in [
+        "yarn check --verify-tree",
+        "npx tsc --version",
+        "npx semver 7.6.3",
+        "node -e \"if (require('semver/package.json').version !== '7.6.3') process.exit(1)\"",
+        "node -e \"require('is-number'); require('chalk'); require('debug')('x')\"",
+        "node -e \"require('esbuild').transformSync('let a: number = 1', { loader: 'ts' })\"",
+    ] {
+        let (ok, out) = run(&b, line);
+        assert!(ok, "{line} in B:\n{out}");
+    }
+    // The first copy and worktree A are as they were.
+    assert!(store.healthy(&first_copy), "the stored copy wasn't written to");
+    let (ok, out) = run(&a, "node -e \"if (require('semver/package.json').version !== '7.6.0') process.exit(1)\"");
+    assert!(ok, "{out}");
+    let _ = std::fs::remove_dir_all(&root);
+}

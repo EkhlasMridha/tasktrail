@@ -171,6 +171,10 @@ pub fn gc(store: &Store, primary: &Path, deps: &DepsSettings, dry_run: bool) -> 
     for name in &gone {
         store.trash(&store.copy_dir(name));
     }
+    let gone: Vec<String> = gone.into_iter().collect();
+    if let Err(e) = super::packages::forget(store, &gone) {
+        tracing::warn!("the package catalogue still lists deleted copies: {e:#}");
+    }
     tidy(store);
     Ok(report)
 }

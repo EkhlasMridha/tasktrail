@@ -449,6 +449,24 @@ enum DepsCmd {
         #[arg(long)]
         fresh: bool,
     },
+    /// Install a worktree's dependencies, taking every package the store already has:
+    /// a stored copy for the same lockfile is shared whole; otherwise the packages listed
+    /// in the store's packages.json are linked in and only the missing ones are installed.
+    Install {
+        /// The worktree (default: the current folder).
+        path: Option<std::path::PathBuf>,
+        /// Only say what would be linked and what installed.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// The store's package catalogue (packages.json): the packages stored copies hold.
+    Packages {
+        /// A folder in the project (default: the current one).
+        path: Option<std::path::PathBuf>,
+        /// List every package.
+        #[arg(long)]
+        list: bool,
+    },
     /// Change dependencies in a shared worktree: `tasktrail deps run -- yarn add zod`. Its
     /// node_modules is moved aside (the stored copy stays as it is), the command runs, and
     /// the result is stored for other worktrees.
@@ -527,6 +545,8 @@ fn main() {
         Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),
         Some(Command::Deps { action: DepsCmd::Status { path } }) => deps::status(path),
         Some(Command::Deps { action: DepsCmd::Ensure { path, fresh } }) => deps::ensure(path, fresh),
+        Some(Command::Deps { action: DepsCmd::Install { path, dry_run } }) => deps::install(path, dry_run),
+        Some(Command::Deps { action: DepsCmd::Packages { path, list } }) => deps::packages(path, list),
         Some(Command::Deps { action: DepsCmd::Run { command } }) => deps::run(command),
         Some(Command::Deps { action: DepsCmd::Gc { path, dry_run } }) => deps::gc(path, dry_run),
         Some(Command::Deps { action: DepsCmd::Move }) => deps::move_copies(),

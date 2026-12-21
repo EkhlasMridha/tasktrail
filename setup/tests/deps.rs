@@ -630,3 +630,106 @@ fn a_new_store_folder_hands_out_old_copies_drains_and_moves_them() {
     }
     let _ = std::fs::remove_dir_all(&f.root);
 }
+
+/// A fake npm that, like the real one, installs only the packages not already in place
+/// (by their package.json version), writes its state file, and notes what it installed.
+const FAKE_NPM: &str = r#"
+const fs = require('fs'), path = require('path');
+const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+const hidden = { lockfileVersion: 3, packages: {} };
+const done = [];
+fs.mkdirSync('node_modules', { recursive: true });
+for (const [p, e] of Object.entries(lock.packages)) {
+  if (!p) continue;
+  hidden.packages[p] = e;
+  const pj = path.join(p, 'package.json');
+  if (fs.existsSync(pj) && JSON.parse(fs.readFileSync(pj, 'utf8')).version === e.version) continue;
+  fs.mkdirSync(p, { recursive: true });
+  const name = p.split('node_modules/').pop();
+  const pkg = { name, version: e.version };
+  if (e.hasInstallScript) pkg.scripts = { postinstall: 'node build.js' };
+  fs.writeFileSync(pj, JSON.stringify(pkg));
+  fs.writeFileSync(path.join(p, 'index.js'), 'module.exports = "' + name + '@' + e.version + '"');
+  done.push(p);
+}
+fs.writeFileSync('node_modules/.package-lock.json', JSON.stringify(hidden));
+fs.appendFileSync(path.join(__dirname, '..', 'installs.txt'), done.join(',') + '\n');
+"#;
+
+fn npm_lock(pkgs: &[(&str, &str, bool)]) -> String {
+    let mut entries = vec![r#""": {"name": "app"}"#.to_string()];
+    for (p, v, script) in pkgs {
+        let name = p.rsplit("node_modules/").next().unwrap();
+        let base = name.rsplit('/').next().unwrap();
+        entries.push(format!(
+            r#""{p}": {{"version": "{v}", "resolved": "https://registry.npmjs.org/{name}/-/{base}-{v}.tgz", "integrity": "sha512-{name}-{v}"{}}}"#,
+            if *script { r#", "hasInstallScript": true"# } else { "" }
+        ));
+    }
+    format!("{{\"lockfileVersion\": 3, \"packages\": {{{}}}}}", entries.join(", "))
+}
+
+#[test]
+fn a_new_lockfile_installs_only_the_packages_the_store_has_not_got() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let mut f = Fixture::new("pkgs");
+    std::fs::write(f.primary.join("fake-npm.js"), FAKE_NPM).unwrap();
+    let first = [("node_modules/a", "1.0.0", false), ("node_modules/@s/b", "2.0.0", false), ("node_modules/a/node_modules/c", "3.0.0", false), ("node_modules/native", "1.0.0", true)];
+    std::fs::write(f.primary.join("package-lock.json"), npm_lock(&first)).unwrap();
+    git(&f.primary, &["add", "."]).unwrap();
+    git(&f.primary, &["commit", "-qm", "npm-like"]).unwrap();
+    f.ctx.settings.install = Some("node fake-npm.js".into());
+    let installs = |f: &Fixture| std::fs::read_to_string(f.root.join("installs.txt")).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>();
+
+    // The first install is stored, and its packages go in the catalogue.
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy: first_copy, stored: true, .. } = f.ensure(&a) else { panic!() };
+    let store = f.store();
+    let cat = deps::packages::read(&store);
+    assert_eq!(cat.packages.len(), 4, "{cat:?}");
+    assert!(cat.copies.contains(&first_copy));
+    assert!(!cat.packages["native@1.0.0"].linkable, "install scripts are never linked");
+    assert_eq!(cat.packages["c@3.0.0"].copies[&first_copy], ["node_modules/a/node_modules/c"]);
+
+    // A branch adds a package and moves another: only those, and the scripted one, are
+    // installed. The rest are the stored files.
+    let b = f.worktree("feature/b");
+    let second = [("node_modules/a", "1.0.0", false), ("node_modules/@s/b", "2.0.0", false), ("node_modules/a/node_modules/c", "3.1.0", false), ("node_modules/native", "1.0.0", true), ("node_modules/d", "4.0.0", false)];
+    std::fs::write(b.join("package-lock.json"), npm_lock(&second)).unwrap();
+    let r = deps::ensure(&f.ctx, &b, Options::default(), &mut |_| {}).unwrap();
+    let Done::Installed { copy: second_copy, stored: true, .. } = r[0].done.clone() else { panic!("{r:?}") };
+    assert_ne!(first_copy, second_copy);
+    assert!(r[0].notes.iter().any(|n| n == "linked 2 stored packages; the package manager installed 3 more"), "{:?}", r[0].notes);
+    let runs = installs(&f);
+    assert_eq!(runs.len(), 2);
+    let mut second_run: Vec<&str> = runs[1].split(',').collect();
+    second_run.sort();
+    assert_eq!(second_run, ["node_modules/a/node_modules/c", "node_modules/d", "node_modules/native"]);
+    for p in ["a", "@s/b", "a/node_modules/c", "d", "native"] {
+        assert!(b.join("node_modules").join(p).join("index.js").is_file(), "{p}");
+    }
+    assert_eq!(std::fs::read_to_string(b.join("node_modules/a/node_modules/c/index.js")).unwrap(), "module.exports = \"c@3.1.0\"");
+    if store.index().method == Some(share::Method::Hardlink) {
+        let stored_a = store.copy_dir(&first_copy).join("node_modules/a/index.js");
+        assert_eq!(share::file_id(&b.join("node_modules/a/index.js")), share::file_id(&stored_a), "linked, not installed again");
+    }
+    // The first copy is untouched (its c is still 3.0.0), and the catalogue has both.
+    assert_eq!(std::fs::read_to_string(store.copy_dir(&first_copy).join("node_modules/a/node_modules/c/index.js")).unwrap(), "module.exports = \"c@3.0.0\"");
+    assert!(store.healthy(&first_copy));
+    let cat = deps::packages::read(&store);
+    assert!(cat.packages.contains_key("c@3.1.0") && cat.packages.contains_key("d@4.0.0"));
+    assert_eq!(cat.packages["a@1.0.0"].copies.len(), 2);
+
+    // --fresh installs everything, as before.
+    let r = deps::ensure(&f.ctx, &b, Options { fresh: true, adopt: false }, &mut |_| {}).unwrap();
+    assert!(matches!(r[0].done, Done::Installed { .. }));
+    assert_eq!(installs(&f)[2].split(',').count(), 5);
+
+    // Cleanup takes deleted copies out of the catalogue.
+    deps::packages::forget(&store, &[first_copy.clone()]).unwrap();
+    assert!(!deps::packages::read(&store).copies.contains(&first_copy));
+    let _ = std::fs::remove_dir_all(&f.root);
+}

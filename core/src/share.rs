@@ -282,42 +282,51 @@ fn covers(list: &[String], rel: &str) -> bool {
 }
 
 enum Item {
-    File { rel: String, copy: bool },
-    Link { rel: String },
+    File { part: usize, rel: String, copy: bool },
+    Link { part: usize, rel: String },
 }
 
 /// Rebuilds `src` as `dst` (which must not exist yet): folders made fresh, files shared,
 /// links recreated. On an error the half-made `dst` is left for the caller to remove.
 pub fn mirror(src: &Path, dst: &Path, opts: &Mirror) -> Result<Stats> {
-    if dst.exists() || is_link(dst) {
-        bail!("{} already exists", dst.display());
-    }
+    mirror_parts(&[(src.to_path_buf(), dst.to_path_buf())], opts)
+}
+
+/// [`mirror`] for several folders at once, sharing one set of threads: each `(src, dst)`
+/// pair is rebuilt as `mirror` does (`dst` must not exist yet; `skip` and `copy` are
+/// relative to each pair's folder). Puts many small folders (packages) in one tree fast.
+pub fn mirror_parts(parts: &[(PathBuf, PathBuf)], opts: &Mirror) -> Result<Stats> {
     let mut items = Vec::new();
     let mut stats = Stats::default();
-    std::fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
-    stats.dirs += 1;
-    // Folders first, in order, so every file's folder exists before the threads start.
-    let mut stack = vec![String::new()];
-    while let Some(rel) = stack.pop() {
-        let here = if rel.is_empty() { src.to_path_buf() } else { src.join(&rel) };
-        for entry in std::fs::read_dir(&here).with_context(|| format!("reading {}", here.display()))? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-            if covers(&opts.skip, &child) {
-                stats.skipped += 1;
-                continue;
-            }
-            let kind = entry.file_type()?;
-            if kind.is_symlink() {
-                items.push(Item::Link { rel: child });
-            } else if kind.is_dir() {
-                std::fs::create_dir(dst.join(&child)).with_context(|| format!("creating {}", dst.join(&child).display()))?;
-                stats.dirs += 1;
-                stack.push(child);
-            } else {
-                let copy = covers(&opts.copy, &child);
-                items.push(Item::File { rel: child, copy });
+    for (part, (src, dst)) in parts.iter().enumerate() {
+        if dst.exists() || is_link(dst) {
+            bail!("{} already exists", dst.display());
+        }
+        std::fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+        stats.dirs += 1;
+        // Folders first, in order, so every file's folder exists before the threads start.
+        let mut stack = vec![String::new()];
+        while let Some(rel) = stack.pop() {
+            let here = if rel.is_empty() { src.to_path_buf() } else { src.join(&rel) };
+            for entry in std::fs::read_dir(&here).with_context(|| format!("reading {}", here.display()))? {
+                let entry = entry?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let child = if rel.is_empty() { name } else { format!("{rel}/{name}") };
+                if covers(&opts.skip, &child) {
+                    stats.skipped += 1;
+                    continue;
+                }
+                let kind = entry.file_type()?;
+                if kind.is_symlink() {
+                    items.push(Item::Link { part, rel: child });
+                } else if kind.is_dir() {
+                    std::fs::create_dir(dst.join(&child)).with_context(|| format!("creating {}", dst.join(&child).display()))?;
+                    stats.dirs += 1;
+                    stack.push(child);
+                } else {
+                    let copy = covers(&opts.copy, &child);
+                    items.push(Item::File { part, rel: child, copy });
+                }
             }
         }
     }
@@ -335,7 +344,8 @@ pub fn mirror(src: &Path, dst: &Path, opts: &Mirror) -> Result<Stats> {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(item) = items.get(i) else { return };
                 let result = match item {
-                    Item::File { rel, copy } => {
+                    Item::File { part, rel, copy } => {
+                        let (src, dst) = &parts[*part];
                         let (from, to) = (src.join(rel), dst.join(rel));
                         let want = if *copy { Method::Copy } else { Method::from_code(method.load(Ordering::Relaxed)) };
                         share_file(&from, &to, want).map(|used| {
@@ -350,7 +360,8 @@ pub fn mirror(src: &Path, dst: &Path, opts: &Mirror) -> Result<Stats> {
                         })
                         .with_context(|| format!("sharing {} as {}", from.display(), to.display()))
                     }
-                    Item::Link { rel } => {
+                    Item::Link { part, rel } => {
+                        let (src, dst) = &parts[*part];
                         let r = relink(&src.join(rel), &dst.join(rel), opts.rewrite.as_ref());
                         if r.is_ok() {
                             counts[3].fetch_add(1, Ordering::Relaxed);

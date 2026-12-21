@@ -231,8 +231,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
                 store.trash(&det.dir.join(f));
             }
         }
-        progress("Installing dependencies (first time for this lockfile)…");
-        install(ctx, det)?;
+        install_missing(ctx, &store, det, method, opts, progress, &mut notes)?;
     }
     // The install may have changed the lockfile.
     let name2 = key::copy_name(det, &env, &key::key(det, &env, &inputs)?);
@@ -249,6 +248,10 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: stored && method != Method::Copy }.write(&nm)?;
     if stored {
         store.note_use(&name2, &det.dir)?;
+        // Its packages go in the catalogue, for the next lockfile's install.
+        if let Err(e) = super::packages::record_copy(&store, &name2, &ctx.settings.deps.copy_paths) {
+            tracing::warn!("the packages of {name2} weren't added to the catalogue: {e:#}");
+        }
     }
     let users = store.users(&name2);
     Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, adopted, label: String::new(), method: Some(method).filter(|_| stored) })
@@ -351,6 +354,96 @@ fn after_link(ctx: &Ctx, det: &Detected, progress: &mut dyn FnMut(&str)) -> Resu
     Ok(())
 }
 
+/// The install for a lockfile no stored copy has: the packages the catalogue already
+/// holds are linked in first, so the package manager installs only the missing ones
+/// (it leaves the linked ones as they are). If that install fails, the linked folder
+/// goes and a plain install runs, as before. `--fresh` always installs everything.
+fn install_missing(ctx: &Ctx, store: &Store, det: &Detected, method: Method, opts: Options, progress: &mut dyn FnMut(&str), notes: &mut Vec<String>) -> Result<()> {
+    let nm = det.dir.join("node_modules");
+    let mut linked = 0;
+    if !opts.fresh && !nm.exists() && method != Method::Copy {
+        if let Err(e) = super::packages::catch_up(store, &ctx.settings.deps.copy_paths) {
+            tracing::warn!("the package catalogue wasn't brought up to date: {e:#}");
+        }
+        if let Some(plan) = super::packages::plan(store, det) {
+            match super::packages::link(store, det, &plan, method, progress) {
+                Ok(n) => linked = n,
+                Err(e) => {
+                    notes.push(format!("stored packages weren't linked ({e:#}): installing everything"));
+                    store.trash(&nm);
+                }
+            }
+        }
+    }
+    if linked == 0 {
+        progress("Installing dependencies (first time for this lockfile)…");
+        return install(ctx, det);
+    }
+    progress(&format!("Linked {linked} stored packages; installing the missing ones…"));
+    match install(ctx, det) {
+        Ok(()) => {
+            let new = super::packages::count_installed(&nm).saturating_sub(linked);
+            notes.push(format!("linked {linked} stored packages; the package manager installed {new} more"));
+            Ok(())
+        }
+        Err(e) => {
+            notes.push(format!("the install over {linked} linked packages failed ({e:#}): installed everything instead"));
+            for f in super::scan::module_folders(det).iter().rev() {
+                store.trash(&det.dir.join(f));
+            }
+            progress("Installing dependencies (first time for this lockfile)…");
+            install(ctx, det)
+        }
+    }
+}
+
+/// What [`ensure`] would do for one Node project, without doing it.
+#[derive(Debug, Clone)]
+pub enum Preview {
+    /// Its `node_modules` already came from the copy for its lockfile.
+    Current { copy: String },
+    /// A stored copy has its lockfile: it would be shared as a whole.
+    Share { copy: String },
+    /// No copy has its lockfile: the catalogue's packages linked, the rest installed.
+    Install { copy: String, plan: Option<super::packages::Plan> },
+    /// Not shared (why).
+    Own { why: String },
+}
+
+/// What [`ensure`] would do in `worktree`, for each Node project (`rel`, label, what).
+/// Only the catalogue is brought up to date; nothing in the worktree changes.
+pub fn preview(ctx: &Ctx, worktree: &Path) -> Result<Vec<(String, String, Preview)>> {
+    let mut out = Vec::new();
+    for rel in node_projects(worktree, &ctx.settings) {
+        let dir = if rel.is_empty() { worktree.to_path_buf() } else { worktree.join(&rel) };
+        let Some(det) = detect(&dir) else { continue };
+        let what = if !det.shares() {
+            Preview::Own { why: format!("{} shares files through its own store", det.label()) }
+        } else if !ctx.settings.deps.shared {
+            Preview::Own { why: "sharing is off for this project".into() }
+        } else {
+            match folder::resolve(&ctx.project(), &ctx.global, &ctx.data_dir, &folder::RealDisks) {
+                Err(r) => Preview::Own { why: r.message },
+                Ok((folder_dir, _, _)) => {
+                    let store = Store::new(&folder_dir, &ctx.repo_id);
+                    let env = KeyEnv::detect(&det);
+                    let name = key::copy_name(&det, &env, &key::key(&det, &env, &inputs(ctx, worktree, &det))?);
+                    if Marker::read(&det.dir.join("node_modules")).is_some_and(|m| m.name == name) {
+                        Preview::Current { copy: name }
+                    } else if store.healthy(&name) {
+                        Preview::Share { copy: name }
+                    } else {
+                        let _ = super::packages::catch_up(&store, &ctx.settings.deps.copy_paths);
+                        Preview::Install { copy: name, plan: super::packages::plan(&store, &det) }
+                    }
+                }
+            }
+        };
+        out.push((rel, det.label(), what));
+    }
+    Ok(out)
+}
+
 /// The project's `install` command if set, else the locked install.
 fn install(ctx: &Ctx, det: &Detected) -> Result<()> {
     let line = ctx.settings.install.as_deref().map(str::trim).filter(|l| !l.is_empty()).unwrap_or(det.locked_install()).to_string();
@@ -422,6 +515,9 @@ pub fn run_change(ctx: &Ctx, worktree: &Path, cwd: &Path, run: &mut dyn FnMut(&P
     Marker { name: name.clone(), store: store.dir.display().to_string(), shared: stored && method != Method::Copy }.write(&nm)?;
     if stored {
         store.note_use(&name, &det.dir)?;
+        if let Err(e) = super::packages::record_copy(&store, &name, &ctx.settings.deps.copy_paths) {
+            tracing::warn!("the packages of {name} weren't added to the catalogue: {e:#}");
+        }
     }
     let users = store.users(&name);
     Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored, secs }, notes: vec![], refused: None, users, adopted: false, label: det.label(), method: Some(method).filter(|_| stored) }))
