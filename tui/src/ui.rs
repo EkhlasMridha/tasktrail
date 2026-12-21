@@ -3674,7 +3674,89 @@ mod tests {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
         });
         let s = screen(&app, 170, 14);
-        assert!(s.contains("⎇ feature/login ← financfy-dev"), "{s}");
+        // PLAN-37 37.1: the source, then the worktree's branch, on lines of their own.
+        let rows: Vec<&str> = s.lines().collect();
+        let src = rows.iter().position(|r| r.contains("S: financfy-dev")).unwrap_or_else(|| panic!("no S: line\n{s}"));
+        let br = rows.iter().position(|r| r.contains("B: feature/login")).unwrap_or_else(|| panic!("no B: line\n{s}"));
+        assert_eq!(br, src + 1, "{s}");
+        assert!(!s.contains("⎇ feature/login"), "the branch left the context line: {s}");
+    }
+
+    /// An app with one card on Work in Progress, on `branch`, made from `source`
+    /// (`None`: an existing branch whose fork point wasn't found).
+    fn app_with_branch(branch: &str, source: Option<&str>) -> App {
+        let mut p = project_without_todo(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let c = p.create_card("Login", 0).unwrap();
+        let ws = tasktrail_proto::Workspace {
+            branch: branch.into(),
+            worktree: "D:/x".into(),
+            origin: match source {
+                Some(s) => tasktrail_proto::WorkspaceOrigin::NewFromSource { source: s.into() },
+                None => tasktrail_proto::WorkspaceOrigin::Existing,
+            },
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            host: None,
+            host_unlisted: false,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+            deps: None,
+        };
+        p.set_workspace(&c.id, Some(ws), 0).unwrap();
+        p.move_card(&c.id, "wip", None, 1).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app
+    }
+
+    #[test]
+    fn a_branch_with_no_known_source_shows_only_b() {
+        let app = app_with_branch("feature/login", None);
+        let s = screen(&app, 170, 14);
+        assert!(s.contains("B: feature/login"), "{s}");
+        assert!(!s.contains("S: "), "{s}");
+        // The same name as the branch says nothing either.
+        let app = app_with_branch("develop", Some("develop"));
+        let s = screen(&app, 170, 14);
+        assert!(s.contains("B: develop") && !s.contains("S: "), "{s}");
+    }
+
+    #[test]
+    fn narrow_tiles_cut_the_branch_lines_and_keep_their_labels() {
+        let app = app_with_branch("feature/a-really-long-branch-name-for-the-login-page", Some("release/financfy-dev-2026-q4"));
+        let s = screen(&app, 70, 16);
+        let s_row = s.lines().find(|r| r.contains("S: release")).unwrap_or_else(|| panic!("{s}"));
+        let b_row = s.lines().find(|r| r.contains("B: feature/")).unwrap_or_else(|| panic!("{s}"));
+        assert!(s_row.contains('…') && b_row.contains('…'), "{s}");
+    }
+
+    #[test]
+    fn a_click_on_the_b_line_opens_the_editor_on_work_in_progress() {
+        let app = app_with_branch("feature/login", Some("financfy-dev"));
+        let (s, hits) = drawn(&app, 170, 14);
+        let y = s.lines().position(|r| r.contains("B: feature/login")).unwrap() as u16;
+        let x = s.lines().nth(y as usize).unwrap().chars().position(|c| c == 'B').unwrap() as u16;
+        use tasktrail_client::mouse::Target;
+        assert!(matches!(hits.at(x, y).map(|h| h.1), Some(Target::CardKey { key, .. }) if key == Key::plain(KeyCode::Char('v'))), "{s}");
+        let ys = s.lines().position(|r| r.contains("S: financfy-dev")).unwrap() as u16;
+        assert!(matches!(hits.at(x, ys).map(|h| h.1), Some(Target::Card { .. })), "the S: line only selects the card: {s}");
     }
 
     #[test]

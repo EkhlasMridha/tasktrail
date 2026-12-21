@@ -92,9 +92,6 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
         scroll.insert(ctx.col.board_id.clone(), first);
         first
     };
-    // On Work in Progress and Review, the ⎇ line of a card with a worktree opens it in the
-    // editor; it is the tile's last line.
-    let opens = |i: usize| ctx.col.kind.is_work() && context_shows_branch(&ctx.col.cards[i]);
     let mut y = 0usize;
     let mut last = first;
     let mut shown_tiles = 0usize;
@@ -119,9 +116,10 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
             if r.stop > 0 {
                 hits.add(Rect { x: end - 1, y: rect.y, width: 1, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('Q')) });
             }
-            if opens(i) && shown == len {
+            // On Work in Progress and Review the B: line opens the worktree in the editor.
+            if let Some(b) = r.branch_row.filter(|b| (*b as usize) < shown) {
                 let editor = KeyCode::Char('v');
-                hits.add(Rect { y: rect.bottom() - 1, height: 1, ..rect }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(editor) });
+                hits.add(Rect { y: rect.y + b, height: 1, ..rect }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(editor) });
             }
         }
         y += len + gap(i);
@@ -132,11 +130,13 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
     (first, total - last)
 }
 
-/// How wide a tile's first line is on the right: the agent chip, then the stop button.
+/// How wide a tile's first line is on the right: the agent chip, then the stop button;
+/// and the row of the `B:` line when a click there opens the editor.
 #[derive(Debug, Clone, Copy, Default)]
 struct Right {
     chip: u16,
     stop: u16,
+    branch_row: Option<u16>,
 }
 
 /// The stop button after the agent chip on a tile whose agent runs.
@@ -177,7 +177,7 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
             left.push(Span::styled(format!(" {}", clip_to(p, room)), bg.fg(DIM)));
         }
     }
-    let right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16 };
+    let mut right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16, branch_row: None };
     let mut chip = vec![Span::styled(status, status_style.patch(bg))];
     if card.live {
         chip.push(Span::styled(STOP, bg.fg(Color::LightRed).add_modifier(Modifier::BOLD)));
@@ -198,7 +198,23 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar.clone(), vec![Span::styled(text, title_style)], vec![], inner, bg));
     }
 
-    // 4: what is going on, or where the work is.
+    // 4-5: where the branch came from and the worktree's branch (PLAN-37 37.1), whatever
+    // is in flight.
+    if let Some(b) = &card.branch {
+        let (label, dim) = (bg.fg(FAINT), bg.fg(DIM));
+        if let Some(src) = card.source.as_ref().filter(|s| *s != b) {
+            lines.push(row(bar.clone(), vec![Span::styled("S: ", label), Span::styled(src.clone(), dim)], vec![], inner, bg));
+        }
+        // On Work in Progress and Review a click on it opens the worktree in the editor.
+        let opens = ctx.col.kind.is_work() && !card.missing;
+        if opens {
+            right.branch_row = Some(lines.len() as u16);
+        }
+        let style = if opens { dim.add_modifier(Modifier::UNDERLINED) } else { dim };
+        lines.push(row(bar.clone(), vec![Span::styled("B: ", label), Span::styled(b.clone(), style)], vec![], inner, bg));
+    }
+
+    // Last: what is going on, or where the work is.
     if let Some(context) = context_line(ctx, card, selected, bg, inner) {
         lines.push(row(bar, context, vec![], inner, bg));
     }
@@ -285,18 +301,9 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
         }
         parts.extend(s);
     };
-    // A running dev server first: the branch name is long and would push it off the tile.
+    // A running dev server first. The branch has lines of its own above (PLAN-37 37.1).
     if card.running {
         push_all(vec![Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green))]);
-    }
-    if let Some(b) = &card.branch {
-        let style = if ctx.col.kind.is_work() && context_shows_branch(card) { dim.add_modifier(Modifier::UNDERLINED) } else { dim };
-        let mut spans = vec![Span::styled(format!("⎇ {b}"), style)];
-        // Where it came from, while the task is worked on (PLAN.md, section 21).
-        if let Some(src) = card.source.as_ref().filter(|s| ctx.col.kind.is_work() && *s != b) {
-            spans.push(Span::styled(format!(" ← {src}"), bg.fg(FAINT)));
-        }
-        push_all(spans);
     }
     let mut push = |s: Span<'static>| push_all(vec![s]);
     if let Some(c) = card.checks.as_ref().filter(|_| ctx.col.kind.is_work()) {
@@ -347,17 +354,6 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
         parts.push(Span::styled("no story", dim));
     }
     (!parts.is_empty()).then_some(parts)
-}
-
-/// The tile's last line is the workspace line (it starts with the branch), not work in
-/// flight: mirrors [`context_line`].
-fn context_shows_branch(card: &CardRow) -> bool {
-    let busy_line = card.busy.is_some()
-        || card.committing.is_some()
-        || card.queued.is_some()
-        || matches!(&card.agent, Some((_, AgentStatus::WaitingForInput | AgentStatus::Stalled | AgentStatus::Starting)))
-        || (matches!(&card.agent, Some((_, AgentStatus::Working))) && card.activity.is_some());
-    card.branch.is_some() && !busy_line && !card.missing
 }
 
 /// The status at the right of the first line: a merge, else work in flight, else the agent.
