@@ -476,7 +476,7 @@ enum DepsCmd {
         command: Vec<String>,
     },
     /// Delete stored copies nothing uses: after deps.keep_days, keeping the
-    /// deps.keep_unused most recently used; edited copies once unused.
+    /// deps.keep_unused most recently used (edited copies never count as recent).
     Gc {
         /// A folder in the project (default: the current one).
         path: Option<std::path::PathBuf>,
