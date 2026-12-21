@@ -636,7 +636,7 @@ What you copy is what was drawn: no left margin, wrapped lines joined, tables as
 | `w` | The card's branch and worktree; makes a missing worktree again |
 | `W` | Approve the plan: new branch, worktree and Worker, from the default source branch or last time's choices |
 | `v` | Open the card's worktree in the editor. With TaskTrail for VS Code installed, the card shows **⌨ VS Code** while it is open |
-| `r` / `x` | Run / stop the task's dev server. `r` opens its terminal (Ctrl+] comes back); on a running server it shows the terminal again |
+| `r` / `x` | Run / stop the task's dev server. Starting it leaves the board in front; on a running server `r` shows its terminal (Ctrl+] comes back) |
 | `o` | Open the task's dev server in the browser |
 | `l` (card view) | Show the dev server's output |
 

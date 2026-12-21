@@ -346,8 +346,6 @@ pub struct App {
     pending_open: Option<SessionId>,
     /// Card to open once its project is open (`tasktrail://card/...`, `tasktrail -f`).
     pending_card: Option<CardId>,
-    /// `r` asked for this card's dev server: its terminal opens when it starts.
-    pub(crate) dev_open: Option<CardId>,
 
     /// One line of feedback for the status bar.
     pub message: Option<String>,
@@ -802,19 +800,8 @@ impl App {
                     effects.extend(self.open_session(id));
                 }
             }
-            DaemonMsg::SessionChanged { info } => {
-                // The dev server `r` started here: show its terminal (Ctrl+] comes back).
-                let dev = self.dev_open.as_ref().is_some_and(|c| {
-                    info.card.as_deref() == Some(c.as_str()) && info.title == format!("{}{c}", tasktrail_proto::DEV_TITLE) && info.status.is_running()
-                });
-                let id = info.id.clone();
-                let new = !self.sessions.iter().any(|s| s.id == id);
-                self.upsert(info);
-                if dev && new {
-                    self.dev_open = None;
-                    effects.extend(self.open_session(id));
-                }
-            }
+            // A dev server `r` started here stays in the background (PLAN-37 37.3).
+            DaemonMsg::SessionChanged { info } => self.upsert(info),
             DaemonMsg::SessionGone { session } => {
                 self.sessions.retain(|s| s.id != session);
                 self.clamp_session();
@@ -2182,7 +2169,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
         ("r / x", "run / stop the task's dev server"),
         ("o", "open the task's dev server in the browser"),
-        ("r  (running)", "show the dev server's terminal (it opens by itself when r starts it)"),
+        ("r  (running)", "show the dev server's terminal (starting it leaves the board in front)"),
         ("l  (card view)", "show the dev server's output"),
         ("A", "also open the branch in the other linked projects"),
     ]),
