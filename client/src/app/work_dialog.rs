@@ -228,14 +228,15 @@ impl App {
                 self.message = Some(format!("{card} has no workspace yet: w picks its branch"));
                 return vec![];
             }
-            // Running already: r shows its terminal; else it starts, and the terminal opens.
+            // Running already: r shows its terminal; else it starts and the board stays in
+            // front (PLAN-37 37.3): r again, l in the card view or the sessions list open it.
             KeyCode::Char('r') => match self.dev_session(&card) {
                 Some(s) => {
                     let id = s.id.clone();
                     return self.open_session(id);
                 }
                 None => {
-                    self.dev_open = Some(card.clone());
+                    self.message = Some(format!("Starting {card}'s dev server…"));
                     ClientMsg::RunDev { project, card }
                 }
             },
@@ -513,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn r_starts_the_dev_server_and_shows_its_terminal() {
+    fn r_starts_the_dev_server_and_stays_on_the_board() {
         let (mut app, mut p) = open_app(&["Invoice export"]);
         let card = app.selected_card().unwrap();
         let mut meta = p.cards.get(&card).unwrap().clone();
@@ -539,7 +540,7 @@ mod tests {
         let effects = app.on_key(Key::plain(KeyCode::Char('r')));
         assert!(matches!(sent(&effects)[..], [ClientMsg::RunDev { .. }]), "{effects:?}");
 
-        // The daemon starts it: its terminal opens here.
+        // The daemon starts it: the board stays in front (PLAN-37 37.3).
         let info = tasktrail_proto::SessionInfo {
             id: "s1".into(),
             title: format!("{}{card}", tasktrail_proto::DEV_TITLE),
@@ -552,13 +553,12 @@ mod tests {
             project: Some("p".into()),
         };
         let (effects, _) = app.on_daemon(DaemonMsg::SessionChanged { info: info.clone() });
-        assert!(sent(&effects).iter().any(|m| matches!(m, ClientMsg::Attach { session } if session == "s1")), "{effects:?}");
-        assert_eq!(app.attached.as_deref(), Some("s1"));
-
-        // Back on the board, r again shows the running server instead of starting another.
-        app.on_key(Key { code: KeyCode::Char(']'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } });
+        assert!(sent(&effects).iter().all(|m| !matches!(m, ClientMsg::Attach { .. })), "its terminal stays closed: {effects:?}");
+        assert_eq!(app.attached, None);
         let (effects, _) = app.on_daemon(DaemonMsg::SessionChanged { info });
-        assert!(sent(&effects).is_empty(), "a later change doesn't open it again: {effects:?}");
+        assert!(sent(&effects).is_empty(), "a later change doesn't open it either: {effects:?}");
+
+        // r again shows the running server instead of starting another.
         let effects = app.on_key(Key::plain(KeyCode::Char('r')));
         assert!(sent(&effects).iter().all(|m| !matches!(m, ClientMsg::RunDev { .. })), "{effects:?}");
         assert!(sent(&effects).iter().any(|m| matches!(m, ClientMsg::Attach { .. })), "{effects:?}");

@@ -217,10 +217,11 @@ impl ProjectModel {
             placement: branch.and_then(|br| c.placement(br).cloned()),
             placed_only,
             branch: c.workspace.as_ref().map(|w| w.branch.clone()),
+            // A source the same as the branch says nothing: the tile shows B: only.
             source: c.workspace.as_ref().and_then(|w| match &w.origin {
                 tasktrail_proto::WorkspaceOrigin::NewFromSource { source } => Some(source.clone()),
                 tasktrail_proto::WorkspaceOrigin::Existing => w.fork_point.as_ref().map(|f| f.branch.clone()),
-            }),
+            }.filter(|s| *s != w.branch)),
             issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
             clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
             tracker_project: c.tracker.as_ref().map(|t| t.project.trim().to_string()).filter(|p| !p.is_empty()),

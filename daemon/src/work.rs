@@ -868,8 +868,8 @@ impl Daemon {
         let port = ws.port;
         self.save_workspace(project, card, ws)?;
         self.write_dev_json(project, card);
-        // Shown over the terminal's key hints: the way back goes first.
-        let mut text = format!("Ctrl+] back to the board · starting {card}'s dev server: {command}");
+        // The board stays in front (PLAN-37 37.3): say how to see its output.
+        let mut text = format!("Starting {card}'s dev server ({command}) · r shows its output");
         if !notes.is_empty() {
             text = format!("{text} ({})", notes.join("; "));
         }
@@ -878,12 +878,13 @@ impl Daemon {
         // Open the browser once the port answers.
         if let (Some(port), Some(url)) = (port, url) {
             let events = self.events.clone();
+            let card = card.to_string();
             tokio::task::spawn_blocking(move || {
                 let start = Instant::now();
                 while start.elapsed() < DEV_START_WAIT {
                     if dev::is_listening(port) {
                         let _ = dev::open_url(&url);
-                        let text = format!("Dev server up: {url} · Ctrl+] back to the board");
+                        let text = format!("{card}'s dev server is up: {url}");
                         let _ = events.blocking_send(Event::Work(WorkEvent::Notice { client, text }));
                         return;
                     }

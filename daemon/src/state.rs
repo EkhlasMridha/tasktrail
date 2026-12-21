@@ -64,6 +64,8 @@ pub enum Event {
     CommitTurnDone { session: SessionId, clean: bool },
     /// A project's git refs changed on disk (not yet settled).
     GitRefs { project: tasktrail_proto::ProjectId },
+    /// The rest of a batch of cards moved together (PLAN-37 37.2), a slice per event.
+    MoveMore(Box<crate::projects::MoveBatch>),
     /// A usage limit's reset time came (PLAN-30.md, 30.17b).
     LimitReset { provider: tasktrail_core::model::Provider, at: u64 },
     /// Some time after a reset: an agent that waited, if it hasn't carried on by itself.
@@ -110,6 +112,7 @@ impl Event {
             Event::SessionUsage { .. } => "SessionUsage",
             Event::CommitTurnDone { .. } => "CommitTurnDone",
             Event::GitRefs { .. } => "GitRefs",
+            Event::MoveMore(_) => "MoveMore",
             Event::LimitReset { .. } => "LimitReset",
             Event::LimitNudge { .. } => "LimitNudge",
             Event::GitSettled { .. } => "GitSettled",
@@ -562,6 +565,7 @@ impl Daemon {
             Event::MetricsTick => self.metrics_tick(),
             Event::Watchdog => self.on_watchdog(),
             Event::GitRefs { project } => self.on_git_refs(project),
+            Event::MoveMore(batch) => self.move_batch(*batch),
             Event::GitSettled { project } => self.on_git_settled(&project),
             Event::GitTick => self.on_git_tick(),
             Event::Checked(done) => self.on_checked(done),

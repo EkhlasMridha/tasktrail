@@ -173,6 +173,38 @@ fn s1_once(opts: &Opts, cards: usize) -> Result<(Summary, PathBuf)> {
     let most = tiles.iter().map(|l| field(l, "built")).fold(0.0, f64::max);
     s.checks.push(Check::at_most("s1.tiles_over_screen", "Frames that built more tiles than fit (plus 2 per column)", (!tiles.is_empty()).then_some(over as f64), "", 0.0).note(format!("{} frames, at most {most:.0} tiles built in one", tiles.len())));
 
+    // PLAN-37 37.2: picking cards with m and moving them together, from the column the
+    // keys above end on (To do on the seeded board): 20 picked one by one, then the rest of
+    // the column (a) to the next one, each as one MoveCards. To do → Planning asks about
+    // the Planners: m only moves them; Esc ends a move mode the question didn't need. The
+    // longest loop event (s1.ci_loop_max_ms) covers the batches.
+    crate::say!("Picking cards with m: 20 one by one, then a whole column");
+    let b0 = rig.at();
+    rig.key("pick m", b"m")?;
+    for i in 0..19 {
+        rig.key("pick j", b"j")?;
+        rig.key("pick space", b" ")?;
+        pause(i);
+    }
+    for (way, all) in [("20", false), ("column", true)] {
+        if all {
+            rig.key("pick column", b"h")?;
+            rig.key("pick m", b"m")?;
+            rig.key("pick all", b"a")?;
+        }
+        rig.key("pick target", &key_bytes("Right"))?;
+        rig.key(&format!("pick enter {way}"), &key_bytes("Enter"))?;
+        std::thread::sleep(Duration::from_millis(500));
+        rig.key("pick only move", b"m")?;
+        rig.key("pick end", &key_bytes("Esc"))?;
+        std::thread::sleep(Duration::from_secs(3));
+    }
+    let b1 = rig.at();
+    let picks = rig.key_ms(b0, b1, |k| matches!(k, "pick j" | "pick space" | "pick all" | "pick target"));
+    s.checks.push(Check::record("s1.pick_key_p95_ms", "Picking cards to move (j, Space, a, ←→), p95", pct(&picks, 0.95), "ms"));
+    let enters = rig.key_ms(b0, b1, |k| k.starts_with("pick enter") || k == "pick only move");
+    s.checks.push(Check::record("s1.batch_move_max_ms", "Moving the picked cards (Enter, or m at the question), longest key → frame", max(&enters), "ms"));
+
     // `tasktrail -f` for 20 ids, and cards added through the CLI.
     crate::say!("`tasktrail -f` for 20 cards, then {} cards added through the CLI", opts.adds);
     let mut finds = Vec::new();
