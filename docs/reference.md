@@ -238,10 +238,11 @@ The bar at the bottom of the screen always shows the keys that fit where you are
 - **Ready to merge:** tasks the Reviewer approved, waiting for you to merge them.
 - **Your agents' boards:** one for each agent you added, after Work in Progress or after Review (see [Your own agent boards](#your-own-agent-boards)).
 - **Destination columns:** one for each branch that tasks are merged into (`b` adds one). They are ordered by stage (dev, staging, production).
+- **Project line:** a card from VivaOS shows **`P:`** and its VivaOS project on a line of its own under the title, on every column, so cards from different projects can be told apart.
 - **Branch lines:** a card with a worktree shows **`S:`**, the branch it was made from, and **`B:`**, its worktree's branch, on lines of their own under the title, also while an agent works. With no known source (an existing branch whose fork point wasn't found) only **`B:`** shows. On Work in Progress and Review a click on **`B:`** opens the worktree in your editor.
 - **Regular columns:** your own columns, such as *QA* (`b`, then choose *regular*).
 
-Each tile shows the task id, its title, the agent's status (`⟳ working`, `? waiting for you`, `○ idle`, `✓ done`), and, once it has a branch, the branch and the branch it was made from.
+Each tile shows the task id, its title, the agent's status (`⟳ working`, `? waiting for you`, `○ idle`, `✓ done`), its VivaOS project when it has one, and, once it has a branch, the branch and the branch it was made from.
 
 ### The task workflow
 
