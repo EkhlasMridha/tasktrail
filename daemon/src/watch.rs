@@ -78,6 +78,8 @@ impl Daemon {
         }
         self.check_guards();
         self.flush_raw_logs();
+        // A Reviewer that has waited for the user long enough gives the browser up.
+        self.refresh_browser();
         // Idle Workers past their grace time can make room for waiting ones.
         self.pump_queue();
         // A Reviewer waiting for Commit & log isn't left waiting.

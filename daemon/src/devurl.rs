@@ -27,7 +27,13 @@ impl Daemon {
     pub(crate) fn task_urls(&mut self, project: &str, card: &str) -> Result<TaskUrls, String> {
         let (ctx, _, _) = self.work_ctx(project).map_err(|e| format!("{e:#}"))?;
         let meta = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned().ok_or_else(|| format!("no card {card}"))?;
-        tasktrail_setup::dev::task_urls(&ctx, &meta)
+        let mut urls = tasktrail_setup::dev::task_urls(&ctx, &meta)?;
+        // A child project's app is its mother's, which may run for another task.
+        if urls.running && urls.mother().is_none() {
+            let shared = self.sharers(project, card);
+            urls.foreign = !std::iter::once(card).chain(shared.iter().map(|c| c.id.as_str())).any(|c| self.dev_session(c).is_some());
+        }
+        Ok(urls)
     }
 
     /// `dev.json` in the card's folder: the addresses as `tasktrail dev url --json` gives
@@ -52,11 +58,25 @@ impl Daemon {
     /// address.
     pub(crate) fn address_maybe_changed(&mut self, project: &str, card: &str, old: Option<TaskUrls>) {
         let new = self.write_dev_json(project, card);
+        self.sync_app_hosts(project, card, new.as_ref());
         let Some(note) = change_note(old.as_ref(), new.as_ref()) else { return };
         let sessions: Vec<_> = self.agent_links.iter().filter(|(_, l)| l.project == project && l.card == card).map(|(id, _)| id.clone()).collect();
         for id in sessions {
             if self.sessions.get(&id).is_some_and(|s| s.pty.is_some()) {
                 self.queue_input(&id, note.clone());
+            }
+        }
+    }
+
+    /// What the card's running agents may open follows its address and the test hosts.
+    pub(crate) fn sync_app_hosts(&self, project: &str, card: &str, urls: Option<&TaskUrls>) {
+        let Some(settings) = self.projects.get(project).map(|p| &p.state.meta.settings) else { return };
+        for (id, link) in self.agent_links.iter().filter(|(_, l)| l.project == project && l.card == card) {
+            if self.sessions.get(id).is_some_and(|s| s.pty.is_some()) {
+                self.edit_guard(id, |g| {
+                    g.places.apps = urls.map(TaskUrls::own_hosts).unwrap_or_default();
+                    g.browser.hosts = crate::browser::guard_for(link.role, &Default::default(), urls, settings).hosts;
+                });
             }
         }
     }
@@ -76,7 +96,7 @@ mod tests {
     use super::*;
 
     fn at(url: &str) -> TaskUrls {
-        TaskUrls { url: url.into(), local: url.into(), host: None, port: 1, running: false, linked: vec![] }
+        TaskUrls { url: url.into(), local: url.into(), host: None, port: 1, running: false, foreign: false, linked: vec![] }
     }
 
     #[test]

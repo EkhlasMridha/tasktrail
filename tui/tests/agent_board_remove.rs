@@ -118,6 +118,34 @@ fn removing_an_agents_board_removes_the_agent() {
         let file = rules::read(&rules::project_path(&data, &p)).unwrap().unwrap();
         assert!(file.agents.iter().any(|a| a.name == "Security" && a.off), "{:?}", file.agents);
         assert_eq!(rules::read_global(&data).unwrap().agents.len(), 1, "the global file keeps it");
+
+        // The rules file opens for editing by hand (made first when it isn't there).
+        let path = rules::project_path(&data, &p);
+        std::fs::remove_file(&path).unwrap();
+        c.link.send(ClientMsg::OpenRulesFile { project: Some(p.clone()) });
+        next(&mut c, "opened", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("rules.toml opened"))).await;
+        assert!(std::fs::read_to_string(&path).unwrap().contains("TaskTrail agent rules"), "with the text that explains it");
+
+        // Changed by hand while a window shows it: a save from the window doesn't undo that.
+        c.link.send(ClientMsg::GetRules { project: Some(p.clone()) });
+        let DaemonMsg::Rules(view) = next(&mut c, "the rules", |m| matches!(m, DaemonMsg::Rules(_))).await else { unreachable!() };
+        let by_hand = format!("{}\n[worker]\njob = \"By hand.\"\n", "# mine");
+        std::fs::write(&path, &by_hand).unwrap();
+        let mut stale = view.project_rules.clone();
+        stale.worker.job = "From the window.".into();
+        c.link.send(ClientMsg::SetRules { project: Some(p.clone()), rules: Box::new(stale) });
+        let DaemonMsg::Rules(view) = next(&mut c, "the file as it is", |m| matches!(m, DaemonMsg::Rules(_))).await else { unreachable!() };
+        assert_eq!(view.project_rules.worker.job, "By hand.");
+        next(&mut c, "why", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("changed outside TaskTrail"))).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), by_hand);
+        // Made again on what is shown now, it is saved.
+        let mut again = view.project_rules.clone();
+        for job in ["By hand, and more.", "Twice."] {
+            again.worker.job = job.into();
+            c.link.send(ClientMsg::SetRules { project: Some(p.clone()), rules: Box::new(again.clone()) });
+            next(&mut c, "saved", move |m| matches!(m, DaemonMsg::Rules(v) if v.project_rules.worker.job == job)).await;
+            assert_eq!(rules::read(&path).unwrap().unwrap().worker.job, job);
+        }
     });
     let _ = std::fs::remove_dir_all(&root);
 }

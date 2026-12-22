@@ -1651,6 +1651,7 @@ dependencies = [
  "tasktrail-vivaos",
  "tauri-winrt-notification",
  "tokio",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "unicode-segmentation",

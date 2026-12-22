@@ -47,9 +47,9 @@ pub(crate) fn all_roles(meta: &CardMeta, next: AgentRole) -> Vec<AgentRole> {
 }
 
 impl Daemon {
-    /// The card's agents that are running now.
+    /// The card's agents that are running now, without one that TaskTrail is stopping.
     fn running_roles(&self, meta: &CardMeta) -> Vec<AgentRole> {
-        meta.agent_roles().into_iter().filter(|r| self.agent_session(&meta.id, *r).is_some()).collect()
+        meta.agent_roles().into_iter().filter(|r| self.agent_session(&meta.id, *r).is_some_and(|id| !self.stopped_agents.contains(&id))).collect()
     }
 
     /// Switches one agent of a card (or all of them) to `provider`, carrying its work over.
@@ -271,6 +271,12 @@ mod tests {
             moves: vec![],
             transcript: None,
             usage: None,
+            stats: None,
+            start: None,
+            round: None,
+            instructions: None,
+            start_reason: None,
+            capabilities: None,
         }
     }
 

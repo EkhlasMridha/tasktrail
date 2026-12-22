@@ -402,6 +402,9 @@ pub fn choice_of(rule: &str) -> Option<&'static str> {
         "the project only" => "the Reading choice (the project only)",
         "no secret files" => "the Secret files choice (off)",
         "no web" => "the Web choice (off)",
+        crate::browser::OFF_RULE => "the browser setting (off)",
+        crate::browser::TURN_RULE => "the browser's turns",
+        crate::browser::SITES_RULE => "the test hosts setting",
         _ => return None,
     })
 }
@@ -475,7 +478,7 @@ mod tests {
     #[test]
     fn the_rules_they_make_stop_what_they_say() {
         use crate::rules::{check, test_payload, Places};
-        let places = Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] };
+        let places = Places { curl: false, worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] };
         let p = Resolved { write: WriteLevel::Worktree, read: ReadLevel::Project, secrets: false, shell: ShellLevel::Any, git: GitLevel::Commit, web: false };
         let rules = generated(AgentRole::Worker, &p);
         let stops = |call: &str| check(&rules, &places, "/ws/task", &test_payload(call)).map(|b| b.rule);
@@ -518,7 +521,7 @@ mod tests {
     #[test]
     fn a_fetch_of_the_tasks_own_app_passes_no_web() {
         use crate::rules::{check, Places};
-        let places = Places { worktree: "/ws/task".into(), apps: vec!["localhost:20221".into(), "app.test:20221".into()], ..Default::default() };
+        let places = Places { curl: false, worktree: "/ws/task".into(), apps: vec!["localhost:20221".into(), "app.test:20221".into()], ..Default::default() };
         let p = Resolved { write: WriteLevel::Anywhere, read: ReadLevel::Anywhere, secrets: true, shell: ShellLevel::Any, git: GitLevel::Merge, web: false };
         let rules = generated(AgentRole::Reviewer, &p);
         let fetch = |url: &str| serde_json::json!({ "tool_name": "WebFetch", "tool_input": { "url": url, "prompt": "x" } });

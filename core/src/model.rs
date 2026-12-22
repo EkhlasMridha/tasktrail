@@ -326,6 +326,35 @@ pub struct CardMeta {
     /// panel; not added to the worklog (the task's span covers it).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub editor_secs: u64,
+    /// What an agent asked for with `tasktrail agent …` and is done when its turn ends:
+    /// kept here so a restart in between doesn't lose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<Verdict>,
+    /// What TaskTrail has yet to tell each agent (the Reviewer's findings, a new review
+    /// round), until it is given.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub next_steps: BTreeMap<AgentRole, String>,
+    /// Failed checks sent back to the Worker in a row.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub check_tries: u32,
+    /// A hash of the plan as the Planner last left it: another one was changed by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_seen: Option<String>,
+    /// When it last came to Review: a review written before that is of an earlier round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_since: Option<u64>,
+    /// Where its review stands, since it last came to Review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::review::ReviewState>,
+    /// The ids of its open findings (`findings.rs`), for the card view.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub open_findings: Vec<String>,
+    /// Its own review gate; `None`: the project's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_gate: Option<crate::settings::ReviewGate>,
+    /// Its Commit & log runs by Claude's skill.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub commit_log: Vec<CommitRun>,
 }
 
 /// An editor window on a card's worktree.
@@ -440,6 +469,100 @@ pub struct SessionRecord {
     /// The tokens it spent, read from its transcript when it ended (PLAN-30.md, 30.10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<crate::transcript::TokenUsage>,
+    /// Its calls and context size, read with `usage`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<crate::transcript::RunStats>,
+    /// How it started (not kept for older runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start: Option<RunStart>,
+    /// Why a Worker's first start carried on the Planner's conversation, or didn't.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_reason: Option<String>,
+    /// What it started with, when that was chosen (`None`: as the CLI is set up).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<crate::capabilities::Capabilities>,
+    /// The review round it started in: 1 until the work is first sent back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    /// A hash of the instructions its conversation has: when they change, a resumed
+    /// conversation is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
+/// How an agent's run started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStart {
+    /// A new conversation.
+    Fresh,
+    /// Its own earlier conversation, resumed.
+    Resumed,
+    /// A Worker's first start, on the Planner's conversation.
+    ContinuedPlanner,
+    /// One a newer TaskTrail wrote.
+    #[serde(other)]
+    Other,
+}
+
+impl RunStart {
+    pub fn label(self) -> &'static str {
+        match self {
+            RunStart::Fresh => "fresh",
+            RunStart::Resumed => "resumed",
+            RunStart::ContinuedPlanner => "continued planner",
+            RunStart::Other => "other",
+        }
+    }
+}
+
+/// What an agent asks TaskTrail to do with its card (`tasktrail agent …`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AgentAction {
+    /// Its work is finished: the card moves on to the next board when its turn ends.
+    Done,
+    /// The Reviewer tested the work, before it reads the code. `why`: what blocks it.
+    Tested { result: crate::review::TestResult, why: String },
+    /// The Reviewer approves the work: the card moves on to Ready to merge.
+    Approve,
+    /// It needs the user: the card stays and waits, with the reason.
+    Stay { reason: String },
+    /// The card goes back to an earlier board, with what to fix there.
+    SendBack { to: String, findings: Option<String> },
+    /// The task's size, for the buffer of its logged time (PLAN-29, 29.8).
+    Size { size: String, why: String },
+    /// Where the agent is in its work, in its own words: kept on the card, and given back
+    /// to it if TaskTrail has to start it again.
+    State { text: String },
+}
+
+/// An agent's request that waits for its turn to end.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub role: AgentRole,
+    pub request: AgentAction,
+    /// From a Planner that planned again after the work began.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replan: bool,
+}
+
+/// One Commit & log run by Claude's skill, for its tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRun {
+    #[serde(default)]
+    pub model: String,
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<crate::transcript::TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<crate::transcript::RunStats>,
 }
 
 impl SessionRecord {
@@ -602,7 +725,7 @@ fn is_zero(n: &u64) -> bool {
 }
 
 /// What the checks found, and how big the change is.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Checks {
     pub state: CheckState,
     pub at: u64,
@@ -620,15 +743,22 @@ pub struct Checks {
     /// told to run them again on the same code (PLAN-30.md, 30.3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<String>,
+    /// The command that gave this result, as it ran: another command's result isn't this one's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// They run because the Worker finished: the card moves on when they pass.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckState {
     Running,
     Passed,
     Failed,
     /// No check command: only the size of the change.
+    #[default]
     None,
 }
 

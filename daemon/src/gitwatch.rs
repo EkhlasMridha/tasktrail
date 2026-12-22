@@ -81,6 +81,7 @@ impl Daemon {
         if let Err(e) = self.refresh_placements_for(None, project, false, "refs") {
             warn!(project, "branches not checked: {e:#}");
         }
+        self.look_at_reviews(project);
         // A worktree whose branch moved gets its dependencies again once the check says
         // which moved (merges.rs, `Refreshed`; PLAN-34 34.3.2 item 7).
     }

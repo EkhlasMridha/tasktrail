@@ -17,6 +17,9 @@ pub struct TaskUrls {
     pub port: u32,
     /// The dev server answers on the port now.
     pub running: bool,
+    /// Something answers there that TaskTrail didn't start for this task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked: Vec<LinkedUrl>,
 }
@@ -121,7 +124,9 @@ pub fn prompt_line(urls: Option<&TaskUrls>, why: &str, may_start: bool, exe: &st
         line.push_str(&format!(" Linked: {}.", linked.join(", ")));
     }
     let running = u.mother().map_or(u.running, |m| m.running);
-    if running {
+    if running && u.foreign {
+        line.push_str(" Something answers there, but TaskTrail didn't start it for this task: make sure it serves this worktree's code before you trust what you see.");
+    } else if running {
         line.push_str(" The dev server is running now.");
     } else if may_start {
         line.push_str(&format!(" The dev server is not running now: ask the user to press r, or run `{exe} dev start`."));
@@ -172,6 +177,7 @@ mod tests {
             host: Some("invoice.finstylentdev.com".into()),
             port: 20221,
             running: false,
+            foreign: false,
             linked: vec![LinkedUrl { project: "shop-api".into(), url: "http://localhost:20222".into(), local: "http://localhost:20222".into(), port: 20222, running: true, mother: false }],
         }
     }
@@ -185,6 +191,8 @@ mod tests {
              http://localhost:20222. The dev server is not running now: ask the user to press r, or run `tasktrail dev start`. \
              If the address may have changed, run `tasktrail dev url`."
         );
+        let foreign = prompt_line(Some(&TaskUrls { running: true, foreign: true, ..urls() }), "", true, "tasktrail");
+        assert!(foreign.contains("TaskTrail didn't start it") && !foreign.contains("is running now"), "{foreign}");
         assert!(!prompt_line(Some(&urls()), "", false, "tasktrail").contains("dev start"), "the Planner may not start it");
         assert_eq!(prompt_line(None, "ports are off for this project", true, "t"), "This task has no dev server address (ports are off for this project).");
     }

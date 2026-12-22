@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use tasktrail_core::groups::{remote_name, GroupRepo, Groups};
-use tasktrail_core::settings::{Adapter, DepsLayout, SetupProvider, ShareMethod};
+use tasktrail_core::settings::{Adapter, DepsLayout, ReviewGate, SetupProvider, ShareMethod};
 use tasktrail_proto::{GlobalSettings, ProjectMeta, Provider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +56,8 @@ const fn adv(label: &'static str, path: &'static str, kind: Kind, help: &'static
     FieldDef { label, path, kind, help, advanced: true }
 }
 
+const TOGGLES: [&str; 3] = tasktrail_core::capabilities::Toggle::KEYS;
+
 pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Branch pattern", "/branch_pattern", Kind::Text, "{prefix} ends in /, {env} picks the env file, {feature} is the name"),
     f("Default source branch", "/default_source", Kind::OptText, "the branch new tasks start from. W uses it to approve a plan and start the work; empty: it uses last time's choice or asks"),
@@ -74,6 +76,7 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Approve plans automatically", "/auto_approve_plan", Kind::Bool, "skip the look at the plan: when the Planner is done, the branch is made from the default source and the Worker starts by itself"),
     f("Dev command", "/dev/command", Kind::OptText, "{port} {env} {envfile} are replaced"),
     adv("Dev command when a file exists", "/dev/when_file", Kind::Map, "file = command, used instead of the dev command"),
+    adv("Test hosts", "/dev/test_hosts", Kind::List, "sites the Reviewer's browser may open besides the task's own app, such as a login page: login.example.com, localhost:8080, *.example.com; *: any"),
     f("Install command", "/install", Kind::OptText, "run once in a new worktree"),
     f("Deleting a card: folder ticked", "/delete/worktree", Kind::Bool, "When a card is deleted: start with these ticked. The worktree folder box (a folder with uncommitted changes still starts unticked)"),
     f("Deleting a card: branch ticked", "/delete/branch", Kind::Bool, "the branch box (a branch with work only here still starts unticked)"),
@@ -97,8 +100,23 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Commit & log model", "/commit/model", claude_model(), "the Claude model a skill action runs on, in its own session; Enter picks one of the models Claude Code offers"),
     f("Check command", "/checks/command", Kind::OptText, "what must pass before review, e.g. npm run lint && npx tsc --noEmit. Runs when the Worker says it is done"),
     adv("Check retries", "/checks/retries", Kind::Number, "a failure goes back to the Worker this many times in a row (0: never)"),
+    adv("Check inputs", "/checks/inputs", Kind::List, "files git ignores that the checks depend on, e.g. your env file: a pass counts only while they are the same"),
+    adv("Reuse passed checks", "/checks/reuse", Kind::Bool, "don't run the checks again on exactly the code they passed on. Turn it off if they depend on outside services; V always runs them"),
     f("Agents at once in one worktree", "/worktree_agents", Kind::Number, "when several cards work in one worktree (a shared card's worktree, or your main checkout): how many of their Workers, Reviewers and own agents work there together; the rest wait their turn. 1: one by one; 0: all at once"),
     f("Review rounds", "/review_rounds", Kind::Number, "how many times the Reviewer may send a task back for fixes before it waits for you (0: never)"),
+    adv("Review gate", "/review_gate", Kind::Choice(&ReviewGate::ALL), "enforce: a card is approved only when its tests passed on exactly this code, everything is committed and nothing blocking is open. warn: it moves on anyway and the timeline says what was missing"),
+    adv("Planner: browser", "/capabilities/planner/browser", Kind::Choice(&TOGGLES), "default: as All projects says. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
+    adv("Planner: MCP servers", "/capabilities/planner/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
+    adv("Planner: effort", "/capabilities/planner/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as All projects says"),
+    adv("Planner: skills", "/capabilities/planner/skills", Kind::Choice(&TOGGLES), "default: as All projects says. off: starts without skills and slash commands (Claude and opencode)"),
+    adv("Worker: browser", "/capabilities/worker/browser", Kind::Choice(&TOGGLES), "default: as All projects says. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
+    adv("Worker: MCP servers", "/capabilities/worker/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
+    adv("Worker: effort", "/capabilities/worker/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as All projects says"),
+    adv("Worker: skills", "/capabilities/worker/skills", Kind::Choice(&TOGGLES), "default: as All projects says. off: starts without skills and slash commands (Claude and opencode)"),
+    adv("Reviewer: browser", "/capabilities/reviewer/browser", Kind::Choice(&TOGGLES), "default: as All projects says. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
+    adv("Reviewer: MCP servers", "/capabilities/reviewer/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
+    adv("Reviewer: effort", "/capabilities/reviewer/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as All projects says"),
+    adv("Reviewer: skills", "/capabilities/reviewer/skills", Kind::Choice(&TOGGLES), "default: as All projects says. off: starts without skills and slash commands (Claude and opencode)"),
     f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "none: tasks live only in TaskTrail. vivaos: also load and update VivaOS cards"),
 ];
 
@@ -114,11 +132,26 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     adv("Worker model · Codex", "/codex/worker", codex_model(), "empty: Codex's own default"),
     adv("Reviewer model · Codex", "/codex/reviewer", codex_model(), "empty: Codex's own default"),
     f("Workers at once", "/agents/max_workers", Kind::Number, "how many Workers and Reviewers run together, across all projects; the rest wait their turn (0: no limit)"),
+    f("Reviewers in the browser at once", "/agents/max_browser", Kind::Number, "tasks share the browser's login, so Reviewers of apps with a dev server test one after another; the rest wait their turn (0: no limit)"),
+    adv("Codex's own sandbox", "/agents/codex_sandbox", Kind::Bool, "Codex agents also run in Codex's workspace-write sandbox, which stops writes outside the worktree by scripts too. git's folder is read-only there: they can't commit, so keep Commit & log on. Not tried by TaskTrail yet"),
     f("Resume agents after a restart", "/agents/resume_after_restart", Kind::Bool, "agents that were running when TaskTrail stopped (a crash, a restart, the PC going down) start again in their own conversation when it starts, and carry on from the progress they recorded"),
-    f("Worker carries on the Planner", "/agents/worker_continues_planner", Kind::Bool, "the Worker's first start continues the Planner's conversation on the Worker's model (same provider), so it knows how the plan was worked out"),
+    f("Worker's first start", "/agents/worker_start", Kind::Choice(&tasktrail_core::settings::WorkerStart::KEYS), "always: it carries on the Planner's conversation (same provider), so it knows how the plan was worked out. never: a conversation of its own, with the brief. adaptive: carries on only on the same model, with the plan unchanged and the Planner's context within the limit below"),
+    adv("Largest Planner context to carry on", "/agents/continue_below", Kind::Number, "for adaptive: in tokens. A Planner whose last call read more than this isn't carried on"),
     f("At a usage limit", "/agents/at_limit", Kind::Choice(&tasktrail_core::settings::AtLimit::KEYS), "when an agent's CLI hits its usage limit: ask (a banner, and O switches it), switch to another CLI by itself, or wait for the reset"),
     f("Open an agent when you start it", "/agents/open_on_start", Kind::Bool, "c or W opens the agent's terminal in this window (off: the board stays in front; Enter or a opens it)"),
     f("Back after the reset", "/agents/back_after_reset", Kind::Bool, "agents switched away at a usage limit go back to their CLI by themselves after the reset, between turns (off: TaskTrail offers it)"),
+    adv("Planner: browser", "/capabilities/planner/browser", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
+    adv("Planner: MCP servers", "/capabilities/planner/mcp", Kind::List, "only these servers, by name; none; all; empty: as the CLI is set up. Counts for new sessions"),
+    adv("Planner: effort", "/capabilities/planner/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
+    adv("Planner: skills", "/capabilities/planner/skills", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: starts without skills and slash commands (Claude and opencode)"),
+    adv("Worker: browser", "/capabilities/worker/browser", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
+    adv("Worker: MCP servers", "/capabilities/worker/mcp", Kind::List, "only these servers, by name; none; all; empty: as the CLI is set up. Counts for new sessions"),
+    adv("Worker: effort", "/capabilities/worker/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
+    adv("Worker: skills", "/capabilities/worker/skills", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: starts without skills and slash commands (Claude and opencode)"),
+    adv("Reviewer: browser", "/capabilities/reviewer/browser", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
+    adv("Reviewer: MCP servers", "/capabilities/reviewer/mcp", Kind::List, "only these servers, by name; none; all; empty: as the CLI is set up. Counts for new sessions"),
+    adv("Reviewer: effort", "/capabilities/reviewer/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
+    adv("Reviewer: skills", "/capabilities/reviewer/skills", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: starts without skills and slash commands (Claude and opencode)"),
     adv("Fetcher model · Claude", "/models/fetcher", claude_model(), "reads a tracker card (always Claude)"),
     adv("Resolver model · Claude", "/models/resolver", claude_model(), "helps with merge conflicts (always Claude)"),
     f("Editor", "/editor", Kind::Text, "Open in editor; {path} is replaced. `tasktrail editor install` adds TaskTrail for VS Code"),

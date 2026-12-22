@@ -123,6 +123,12 @@ fn an_agent_can_run_a_task_from_the_command_line() {
 
     // Move, set things, start the Planner.
     ok(&repo, &["task", "priority", "1", "high"]);
+    let gate = |level: &str| ok(&repo, &["task", "gate", "1", level]);
+    assert!(gate("warn").contains("warn (this task's)"));
+    assert_eq!(json(&repo, &["show", "1"])["review_gate"], "warn");
+    assert!(gate("project").contains("enforce (the project's)"));
+    let by_agent = Command::new(exe("tasktrail")).current_dir(&repo).args(["task", "gate", "1", "warn"]).env("TASKTRAIL_CARD", "TT-1").output().unwrap();
+    assert!(!by_agent.status.success() && String::from_utf8_lossy(&by_agent.stderr).contains("only the user"), "{by_agent:?}");
     let moved = ok(&repo, &["task", "move", "1", "plan"]);
     assert!(moved.contains("moved to Planning") && moved.contains("task plan"), "{moved}");
     assert_eq!(json(&repo, &["show", "1"])["priority"], "high");

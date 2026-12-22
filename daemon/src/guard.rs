@@ -72,6 +72,11 @@ impl GuardWatch {
     }
 }
 
+/// A file's text; one that isn't there is empty.
+fn text_of(path: &std::path::Path) -> String {
+    std::fs::read(path).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+}
+
 impl Daemon {
     /// The rules files for the Rules tab.
     pub(crate) fn rules_view(&self, project: Option<ProjectId>) -> RulesView {
@@ -100,15 +105,56 @@ impl Daemon {
         view
     }
 
+    fn rules_file(&self, project: Option<&str>) -> std::path::PathBuf {
+        let data = self.store.data_dir();
+        project.map_or_else(|| rules::global_path(data), |p| rules::project_path(data, p))
+    }
+
+    /// Keeps the files as a window gets to see them now.
+    pub(crate) fn note_rules(&mut self, project: Option<&str>) {
+        for path in [Some(self.rules_file(None)), project.map(|p| self.rules_file(Some(p)))].into_iter().flatten() {
+            let text = text_of(&path);
+            self.rules_shown.insert(path, text);
+        }
+    }
+
+    /// A rules file in the editor. It opens when it doesn't read too: that is when it is
+    /// fixed by hand.
+    pub(crate) fn open_rules_file(&mut self, client: crate::state::ClientId, project: Option<String>) -> anyhow::Result<()> {
+        let path = self.rules_file(project.as_deref());
+        if !path.exists() {
+            match &project {
+                Some(_) => rules::write(&path, &rules::RulesFile::default())?,
+                None => rules::read_global(self.store.data_dir()).map(|_| ())?,
+            }
+            self.note_rules(project.as_deref());
+        }
+        tasktrail_setup::dev::open_editor(&self.store.global_settings().editor, &path.display().to_string())?;
+        let text = format!("{} opened: what you save there counts from each agent's next step", path.display());
+        self.send(client, &DaemonMsg::Notice { text });
+        Ok(())
+    }
+
     /// Saves a rules file from the Rules tab; every window gets the new rules. A running
     /// agent works under them from its next step.
-    pub(crate) fn set_rules(&mut self, project: Option<ProjectId>, file: &RulesFile) -> anyhow::Result<()> {
-        let data = self.store.data_dir().to_path_buf();
-        let path = match &project {
-            Some(p) => rules::project_path(&data, p),
-            None => rules::global_path(&data),
-        };
-        rules::write(&path, file)?;
+    pub(crate) fn set_rules(&mut self, client: crate::state::ClientId, project: Option<ProjectId>, file: &RulesFile) -> anyhow::Result<()> {
+        let path = self.rules_file(project.as_deref());
+        // The window has the file as it was: saving would undo what was changed by hand.
+        let shown = self.rules_shown.get(&path);
+        if shown.is_some_and(|shown| *shown != text_of(&path)) {
+            self.note_rules(project.as_deref());
+            let view = self.rules_view(project);
+            self.broadcast_ui(&DaemonMsg::Rules(Box::new(view)));
+            self.send(client, &DaemonMsg::Notice { text: format!("Not saved: {} was changed outside TaskTrail. It is shown as it is now; make your change again.", path.display()) });
+            return Ok(());
+        }
+        self.save_rules(project, file)
+    }
+
+    /// Writes a rules file made from the one on disk.
+    pub(crate) fn save_rules(&mut self, project: Option<ProjectId>, file: &RulesFile) -> anyhow::Result<()> {
+        rules::write(&self.rules_file(project.as_deref()), file)?;
+        self.note_rules(project.as_deref());
         let view = self.rules_view(project.clone());
         self.broadcast_ui(&DaemonMsg::Rules(Box::new(view)));
         // The user's agents may have come or gone: their boards follow.
@@ -126,6 +172,9 @@ impl Daemon {
     /// an agent that keeps running into its rules.
     pub(crate) fn on_blocked(&mut self, session: &SessionId, what: &str) {
         let Some(link) = self.agent_links.get(session).cloned() else { return };
+        if self.browser_asked(session, what) {
+            return;
+        }
         self.count_block(session);
         timeline(&self.store, &link.project, &link.card, now(), "rule", &format!("{} stopped: {what}", link.role.name()));
         let blocks = self.sessions.get(session).map(|s| s.guard.blocks).unwrap_or(0);

@@ -2,7 +2,11 @@
 
 pub mod agent_cli;
 pub mod agent_files;
+pub mod browser;
+pub mod capabilities;
+pub mod commands;
 pub mod context;
+pub mod findings;
 pub mod groups;
 pub mod jobs;
 pub mod metrics;
@@ -13,11 +17,13 @@ pub mod permissions;
 pub mod proc;
 pub mod project;
 pub mod repo;
+pub mod review;
 pub mod rules;
 pub mod tasktime;
 pub mod team;
 pub mod transcript;
 pub mod urls;
+pub mod usage;
 pub mod settings;
 pub mod share;
 pub mod volume;

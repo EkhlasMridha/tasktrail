@@ -151,6 +151,12 @@ mod tests {
             moves: vec![],
             transcript: None,
             usage: None,
+            stats: None,
+            start: None,
+            round: None,
+            instructions: None,
+            start_reason: None,
+            capabilities: None,
         }
     }
 

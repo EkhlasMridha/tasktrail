@@ -479,7 +479,8 @@ impl Store {
             }
         }
         let stamp = file_stamp(&path);
-        let settings = read_json::<GlobalConfig>(&path).map(|c| c.settings).unwrap_or_default();
+        let mut settings = read_json::<GlobalConfig>(&path).map(|c| c.settings).unwrap_or_default();
+        settings.agents.settle();
         *cached = Some(CachedSettings { settings: settings.clone(), stamp, checked: std::time::Instant::now() });
         settings
     }
@@ -491,6 +492,7 @@ impl Store {
         }
         self.update_config(|c| {
             c.settings = settings.clone();
+            c.settings.agents.settle();
             Ok(())
         })
     }
@@ -575,6 +577,22 @@ mod tests {
         s.models.worker = "opus".into();
         store.save_global_settings(&s).unwrap();
         assert_eq!(store.global_settings().models.worker, "opus");
+
+        // How the Worker starts: a file from before the setting, then both forms together.
+        use crate::settings::WorkerStart;
+        let config = dir.join("config.json");
+        let agents = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(&config).unwrap()).unwrap()["settings"]["agents"].clone();
+        for (old, start) in [(false, WorkerStart::Never), (true, WorkerStart::Always)] {
+            let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+            json["settings"]["agents"] = serde_json::json!({ "worker_continues_planner": old });
+            std::fs::write(&config, json.to_string()).unwrap();
+            assert_eq!(Store::new(&dir).global_settings().agents.worker_start, Some(start));
+        }
+        for (start, old) in [(WorkerStart::Adaptive, true), (WorkerStart::Never, false)] {
+            s.agents.worker_start = Some(start);
+            store.save_global_settings(&s).unwrap();
+            assert_eq!((agents()["worker_continues_planner"].as_bool(), Store::new(&dir).global_settings().agents.worker_start), (Some(old), Some(start)));
+        }
 
         // First read imports from vivasync; later ones use TaskTrail's own copy.
         let mut g = store.groups().unwrap();

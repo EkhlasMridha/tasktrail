@@ -1480,6 +1480,12 @@ impl App {
                     return self.cycle_size(id);
                 }
             }
+            KeyCode::Char('g') if !key.mods.ctrl && !key.mods.alt => {
+                if let Some(view) = &self.card {
+                    let id = view.id.clone();
+                    return self.cycle_gate(id);
+                }
+            }
             KeyCode::Char('b') if !key.mods.ctrl && !key.mods.alt => {
                 if let Some(view) = &self.card {
                     let id = view.id.clone();
@@ -2160,6 +2166,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("s  (task view)", "select text with the keys: arrows move, Shift+arrows or v select, w/b words, 0/$ line start and end; y, Enter or Ctrl+C copies, Y copies the story's or plan's Markdown, Ctrl+A selects the story (or the plan), Esc stops"),
         ("drag  (task view)", "select text with the mouse (double-click a word, triple-click a line; past the edge it scrolls); right-click, y, Enter or Ctrl+C copies. Settings: Copy on select copies when you let go"),
         ("z  (task view)", "the task's size: S → M → L → XL; yours, so agents leave it alone"),
+        ("g  (task view)", "the task's review gate: the project's → enforce (approved only when everything is tested and in order) → warn (it moves on, and the timeline says what was missing)"),
         ("b  (task view)", "the task's buffer in minutes (empty: from the size's table in Settings, worklog.buffer)"),
         ("U", "log time on the VivaOS task: the agents' unlogged working time is suggested"),
         ("L  (task view)", "save the Worker's changes as a commit (also done by itself when the Worker is done)"),

@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
-use tasktrail_core::model::{now, AgentRole, AgentStatus, CardStage};
+use tasktrail_core::model::{now, AgentAction, AgentRole, AgentStatus, CardStage, CheckState};
 use tracing::{info, warn};
 
 use crate::agents::Started;
@@ -52,7 +52,12 @@ pub(crate) fn read_auto_state(card_dir: &Path, role: AgentRole) -> Option<String
 pub(crate) struct AutoNote {
     todos: Option<String>,
     steps: std::collections::VecDeque<String>,
+    /// The commands and tools it used, for the source of a review's evidence.
+    used: std::collections::VecDeque<String>,
 }
+
+/// Commands and tools remembered per session.
+const USED_KEPT: usize = 400;
 
 impl AutoNote {
     /// One tool call (a `PreToolUse` payload).
@@ -60,10 +65,23 @@ impl AutoNote {
         if let Some(todos) = todo_list(payload) {
             self.todos = Some(todos);
         }
+        let input = &payload["tool_input"];
+        let used = input["command"].as_str().or_else(|| payload["tool_name"].as_str()).unwrap_or_default();
+        if !used.is_empty() && !self.used.iter().any(|u| u == used) {
+            if self.used.len() == USED_KEPT {
+                self.used.pop_front();
+            }
+            self.used.push_back(used.to_string());
+        }
         if self.steps.len() == STEPS_KEPT {
             self.steps.pop_front();
         }
         self.steps.push_back(crate::hooks::describe_tool(payload));
+    }
+
+    /// The commands and tools the session used.
+    pub(crate) fn used(&self) -> Vec<String> {
+        self.used.iter().cloned().collect()
     }
 
     /// The note as written to `<role>.auto-state.md`.
@@ -194,6 +212,10 @@ impl Daemon {
         let mut running: Vec<(u64, String, String, AgentRole, bool)> = Vec::new();
         let mut queued: Vec<(u64, u64, String, String, AgentRole)> = Vec::new();
         let mut reviews: Vec<(String, String)> = Vec::new();
+        // What the workflow was in the middle of, with no agent running for it.
+        let mut verdicts: Vec<(String, String)> = Vec::new();
+        let mut checks: Vec<(String, String)> = Vec::new();
+        let mut steps: Vec<(String, String)> = Vec::new();
         for entry in self.store.projects() {
             if self.projects.contains_key(&entry.id) {
                 continue;
@@ -209,7 +231,10 @@ impl Daemon {
             let mut runs = 0;
             if resume {
                 for c in state.cards.values() {
-                    for a in c.agents.iter().filter(|a| was_running(&a.status)) {
+                    // One whose verdict is carried out below is done. A Worker still gets the
+                    // checks' failures, if it has its conversation (a new one would start over).
+                    let done = |a: &tasktrail_core::model::AgentRecord| c.verdict.as_ref().is_some_and(|v| v.role == a.role && !matches!(v.request, AgentAction::Stay { .. }));
+                    for a in c.agents.iter().filter(|a| was_running(&a.status) && (!done(a) || (a.role == AgentRole::Worker && crate::agents::resumable(c, a.provider, &a.session_id)))) {
                         runs += 1;
                         if a.status == AgentStatus::Queued {
                             // Not in the saved order (an older daemon's): after those that are,
@@ -217,17 +242,27 @@ impl Daemon {
                             let seq = seq_of(&entry.id, &c.id, a.role).unwrap_or(u64::MAX);
                             queued.push((seq, a.started_at, entry.id.clone(), c.id.clone(), a.role));
                         } else {
-                            running.push((a.started_at, entry.id.clone(), c.id.clone(), a.role, was_working(&a.status)));
+                            running.push((a.started_at, entry.id.clone(), c.id.clone(), a.role, was_working(&a.status) && c.verdict.as_ref().is_none_or(|v| v.role != a.role)));
                         }
                     }
                 }
             }
             let waiting: Vec<String> = state.cards.values().filter(|c| c.waits.as_deref().is_some_and(crate::review::waits_for_commit)).map(|c| c.id.clone()).collect();
-            if runs == 0 && waiting.is_empty() {
+            let on_board = |c: &tasktrail_core::model::CardMeta, role: AgentRole| c.home_board == role.board();
+            // The checks of an approved card run again when its approval is carried out.
+            let approving = |c: &tasktrail_core::model::CardMeta| c.verdict.as_ref().is_some_and(|v| v.request == AgentAction::Approve);
+            let pending: Vec<String> = state.cards.values().filter(|c| c.verdict.is_some()).map(|c| c.id.clone()).collect();
+            let checking: Vec<String> = state.cards.values().filter(|c| c.checks.as_ref().is_some_and(|k| k.state == CheckState::Running) && !approving(c)).map(|c| c.id.clone()).collect();
+            let untold: Vec<String> = state.cards.values().filter(|c| c.waits.is_none() && c.next_steps.keys().any(|r| on_board(c, *r))).map(|c| c.id.clone()).collect();
+            if runs == 0 && waiting.is_empty() && pending.is_empty() && checking.is_empty() && untold.is_empty() {
                 continue;
             }
             let id = self.adopt(state).state.meta.id.clone();
-            reviews.extend(waiting.into_iter().map(|c| (id.clone(), c)));
+            let with = |cards: Vec<String>| cards.into_iter().map(|c| (id.clone(), c)).collect::<Vec<_>>();
+            reviews.extend(with(waiting));
+            verdicts.extend(with(pending));
+            checks.extend(with(checking));
+            steps.extend(with(untold));
         }
         running.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.cmp(&b.2)));
         queued.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)));
@@ -236,6 +271,24 @@ impl Daemon {
         }
         for (_, _, project, card, role) in queued {
             self.restart_agent(&project, &card, role, false);
+        }
+        for (project, card) in verdicts {
+            self.carry_out_after_restart(&project, &card);
+        }
+        for (project, card) in checks {
+            self.rerun_checks(&project, &card);
+        }
+        // An agent that was to be told something and isn't back by now.
+        for (project, card) in steps {
+            let Some(c) = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)) else { continue };
+            let Some((role, text)) = c.next_steps.iter().find(|(r, _)| c.home_board == r.board()).map(|(r, t)| (*r, t.clone())) else { continue };
+            let queued = self.queue.iter().any(|w| w.project == project && w.card == card);
+            if queued || c.waits.is_some() || self.agent_session(&card, role).is_some() {
+                continue;
+            }
+            timeline(&self.store.clone(), &project, &card, now(), "agent", &format!("TaskTrail stopped before it could give the {} its next step", role.name()));
+            let board = role.board().to_string();
+            self.arrive(&project, &card, &board, Some(text), resume);
         }
         for (project, card) in reviews {
             if self.agent_session(&card, AgentRole::Reviewer).is_none() {
@@ -259,7 +312,13 @@ impl Daemon {
         }
         let dir = self.store.card_dir(project, card);
         if working {
-            self.followups.insert((card.to_string(), role), carry_on_prompt(read_state(&dir, role).as_deref(), read_auto_state(&dir, role).as_deref()));
+            let carry_on = carry_on_prompt(read_state(&dir, role).as_deref(), read_auto_state(&dir, role).as_deref());
+            // What it hadn't been told yet comes with it.
+            let text = match c.next_steps.get(&role) {
+                Some(step) => format!("{carry_on}\n\n{step}"),
+                None => carry_on,
+            };
+            self.followups.insert((card.to_string(), role), text);
         }
         match self.start_agent(project, card, role, COLS, ROWS, false) {
             Ok(started) => {

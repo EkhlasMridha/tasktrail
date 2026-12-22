@@ -31,7 +31,12 @@ impl TokenUsage {
         format!("{} in · {} out · {} cached", short(self.input + self.cache_write), short(self.output), short(self.cache_read))
     }
 
-    fn add(&mut self, o: &TokenUsage) {
+    /// What the model read for one call.
+    fn context(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    pub fn add(&mut self, o: &TokenUsage) {
         self.input += o.input;
         self.output += o.output;
         self.cache_read += o.cache_read;
@@ -95,7 +100,11 @@ struct ClaudeLine {
     #[serde(default, rename = "type")]
     kind: String,
     #[serde(default)]
+    subtype: String,
+    #[serde(default)]
     timestamp: String,
+    #[serde(default, rename = "isSidechain")]
+    is_sidechain: bool,
     #[serde(default)]
     message: Option<ClaudeMessage>,
 }
@@ -104,6 +113,10 @@ struct ClaudeLine {
 struct ClaudeMessage {
     #[serde(default)]
     id: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    content: serde_json::Value,
     #[serde(default)]
     usage: Option<ClaudeUsage>,
 }
@@ -120,41 +133,133 @@ struct ClaudeUsage {
     cache_creation_input_tokens: u64,
 }
 
-/// The tokens a Claude session spent, from its `.jsonl`: every assistant message's
-/// `usage`, counted once per message (Claude Code writes one line per content block, all
-/// with the same message id), from `since` on (a resumed session shares its transcript
-/// with the earlier runs). `None` when the file can't be read or holds no usage.
-pub fn claude_usage(path: &Path, since: u64) -> Option<TokenUsage> {
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(claude_usage_of(&text, since)).filter(|u| !u.is_empty())
+/// One run's model calls, as far as its transcript tells: how large its context was, and
+/// what it did. The context of a call is everything the model read for it: new input, cache
+/// reads and cache writes together.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStats {
+    /// Model calls, subagents' too.
+    #[serde(default)]
+    pub calls: u64,
+    #[serde(default)]
+    pub tool_calls: u64,
+    /// The main conversation's context at the run's first call, its largest and its last.
+    #[serde(default)]
+    pub first_context: u64,
+    #[serde(default)]
+    pub peak_context: u64,
+    #[serde(default)]
+    pub last_context: u64,
+    /// Times the conversation was compacted.
+    #[serde(default)]
+    pub compactions: u64,
 }
 
-fn claude_usage_of(text: &str, since: u64) -> TokenUsage {
-    let mut order: Vec<String> = Vec::new();
-    let mut by_id: std::collections::HashMap<String, TokenUsage> = std::collections::HashMap::new();
-    for (i, line) in text.lines().enumerate() {
-        let Ok(l) = serde_json::from_str::<ClaudeLine>(line) else { continue };
-        if l.kind != "assistant" {
-            continue;
+/// What one run spent: its tokens (its subagents' too) and its calls.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RunUsage {
+    pub tokens: TokenUsage,
+    pub stats: RunStats,
+}
+
+/// What a Claude run spent, from its `.jsonl` and its subagents': every assistant
+/// message's `usage`, counted once per message (Claude Code writes one line per content
+/// block, all with the same message id), between `since` and `until` (a resumed session
+/// shares its transcript with the other runs). `None` when the file can't be read or holds
+/// no usage.
+pub fn claude_run(path: &Path, since: u64, until: Option<u64>) -> Option<RunUsage> {
+    let mut calls = Calls::default();
+    calls.read(&std::fs::read_to_string(path).ok()?, since, until, false);
+    for sub in subagent_files(path) {
+        if let Ok(text) = std::fs::read_to_string(sub) {
+            calls.read(&text, since, until, true);
         }
-        if parse_time(&l.timestamp).is_some_and(|t| t < since) {
-            continue;
-        }
-        let Some(m) = l.message else { continue };
-        let Some(u) = m.usage else { continue };
-        let usage = TokenUsage { input: u.input_tokens, output: u.output_tokens, cache_read: u.cache_read_input_tokens, cache_write: u.cache_creation_input_tokens };
-        let id = if m.id.is_empty() { format!("line-{i}") } else { m.id };
-        if !by_id.contains_key(&id) {
-            order.push(id.clone());
-        }
-        // The last line of a message has its final output count.
-        by_id.insert(id, usage);
     }
-    let mut total = TokenUsage::default();
-    for id in order {
-        total.add(&by_id[&id]);
+    Some(calls.total()).filter(|u| !u.tokens.is_empty())
+}
+
+/// The transcripts of a session's subagents: `<session>/subagents/**/*.jsonl` next to its
+/// own (Claude Code also keeps compaction's own calls there, as `calls.jsonl.record`).
+fn subagent_files(path: &Path) -> Vec<std::path::PathBuf> {
+    let mut dirs = vec![path.with_extension("").join("subagents")];
+    let mut files = vec![];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(e.path()),
+                Ok(t) if t.is_file() && e.file_name().to_string_lossy().contains(".jsonl") => files.push(e.path()),
+                _ => {}
+            }
+        }
     }
-    total
+    files.sort();
+    files
+}
+
+/// The model calls and tool calls found so far, once each.
+#[derive(Default)]
+struct Calls {
+    order: Vec<String>,
+    by_id: std::collections::HashMap<String, TokenUsage>,
+    /// The main conversation's calls, in order.
+    main: Vec<String>,
+    tools: std::collections::HashSet<String>,
+    compactions: u64,
+}
+
+impl Calls {
+    fn read(&mut self, text: &str, since: u64, until: Option<u64>, subagent: bool) {
+        for line in text.lines() {
+            let Ok(l) = serde_json::from_str::<ClaudeLine>(line) else { continue };
+            if parse_time(&l.timestamp).is_some_and(|t| t < since || until.is_some_and(|u| t > u)) {
+                continue;
+            }
+            if l.kind == "system" && l.subtype == "compact_boundary" && !subagent {
+                self.compactions += 1;
+            }
+            if l.kind != "assistant" {
+                continue;
+            }
+            let Some(m) = l.message else { continue };
+            // The CLI's own messages (an error, a limit): no model was called.
+            if m.model == "<synthetic>" {
+                continue;
+            }
+            for block in m.content.as_array().into_iter().flatten().filter(|b| b["type"] == "tool_use") {
+                let id = block["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("tool-{}", self.tools.len()));
+                self.tools.insert(id);
+            }
+            let Some(u) = m.usage else { continue };
+            let usage = TokenUsage { input: u.input_tokens, output: u.output_tokens, cache_read: u.cache_read_input_tokens, cache_write: u.cache_creation_input_tokens };
+            let id = if m.id.is_empty() { format!("line-{}", self.order.len()) } else { m.id };
+            // The last line of a message has its final output count.
+            if self.by_id.insert(id.clone(), usage).is_none() {
+                self.order.push(id.clone());
+                if !subagent && !l.is_sidechain {
+                    self.main.push(id);
+                }
+            }
+        }
+    }
+
+    fn total(&self) -> RunUsage {
+        let mut tokens = TokenUsage::default();
+        for id in &self.order {
+            tokens.add(&self.by_id[id]);
+        }
+        let context: Vec<u64> = self.main.iter().map(|id| self.by_id[id].context()).collect();
+        RunUsage {
+            tokens,
+            stats: RunStats {
+                calls: self.order.len() as u64,
+                tool_calls: self.tools.len() as u64,
+                first_context: context.first().copied().unwrap_or(0),
+                peak_context: context.iter().copied().max().unwrap_or(0),
+                last_context: context.last().copied().unwrap_or(0),
+                compactions: self.compactions,
+            },
+        }
+    }
 }
 
 // --- the conversation (PLAN-30.md, 30.15a) ---------------------------------------------
@@ -427,16 +532,57 @@ mod tests {
             "not json".to_string(),
         ]
         .join("\n");
-        let u = claude_usage_of(&text, 0);
-        assert_eq!(u, TokenUsage { input: 13, output: 27, cache_read: 3000, cache_write: 500 });
+        let of = |text: &str, since, until| {
+            let mut c = Calls::default();
+            c.read(text, since, until, false);
+            c.total()
+        };
+        let u = of(&text, 0, None);
+        assert_eq!(u.tokens, TokenUsage { input: 13, output: 27, cache_read: 3000, cache_write: 500 });
+        // The context is one call's, never the running total.
+        assert_eq!(u.stats, RunStats { calls: 2, tool_calls: 0, first_context: 1510, peak_context: 2003, last_context: 2003, compactions: 0 });
         // From a later start, only the later message counts.
         let since = parse_time("2026-12-18T10:00:03Z").unwrap();
-        assert_eq!(claude_usage_of(&text, since), TokenUsage { input: 3, output: 20, cache_read: 2000, cache_write: 0 });
+        assert_eq!(of(&text, since, None).tokens, TokenUsage { input: 3, output: 20, cache_read: 2000, cache_write: 0 });
+        // Up to the run's end, a later run of the same conversation doesn't.
+        assert_eq!(of(&text, 0, Some(since - 1)).tokens, TokenUsage { input: 10, output: 7, cache_read: 1000, cache_write: 500 });
+    }
+
+    #[test]
+    fn a_run_counts_tools_compactions_and_subagents() {
+        let dir = std::env::temp_dir().join(format!("tt-run-usage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let subs = dir.join("s1").join("subagents").join("deep");
+        std::fs::create_dir_all(&subs).unwrap();
+        let tool = |id: &str, tool: &str, read: u64| {
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-18T10:00:00Z", "message": {"id": id, "model": "opus",
+                "content": [{"type": "tool_use", "id": tool, "name": "Read"}],
+                "usage": {"input_tokens": 1, "output_tokens": 2, "cache_read_input_tokens": read, "cache_creation_input_tokens": 0}}})
+            .to_string()
+        };
+        let main = [
+            tool("m1", "t1", 90),
+            tool("m1", "t2", 90),
+            serde_json::json!({"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-18T10:00:00Z"}).to_string(),
+            tool("m2", "t3", 20),
+            serde_json::json!({"type": "assistant", "timestamp": "2026-12-18T10:00:00Z", "message": {"id": "e", "model": "<synthetic>",
+                "content": [{"type": "text", "text": "limit"}], "usage": {"input_tokens": 0, "output_tokens": 0}}})
+            .to_string(),
+        ];
+        let path = dir.join("s1.jsonl");
+        std::fs::write(&path, main.join("\n")).unwrap();
+        std::fs::write(subs.join("agent-1.jsonl"), tool("x1", "t9", 5000)).unwrap();
+        std::fs::write(subs.join("notes.txt"), tool("x2", "t10", 7)).unwrap();
+        let u = claude_run(&path, 0, None).unwrap();
+        assert_eq!(u.tokens, TokenUsage { input: 3, output: 6, cache_read: 5110, cache_write: 0 });
+        // The subagent's calls count; its context isn't the conversation's.
+        assert_eq!(u.stats, RunStats { calls: 3, tool_calls: 4, first_context: 91, peak_context: 91, last_context: 21, compactions: 1 });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_missing_transcript_has_no_usage() {
-        assert_eq!(claude_usage(Path::new("/nowhere/at/all.jsonl"), 0), None);
+        assert_eq!(claude_run(Path::new("/nowhere/at/all.jsonl"), 0, None), None);
     }
 
     #[test]

@@ -6,10 +6,13 @@
 //! Also here: what TaskTrail tells an agent that is already running or resumed (a resumed
 //! CLI takes no first prompt), typed into its session once it is idle.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
-use tasktrail_core::model::{now, AgentRole, AgentStatus, CardMeta, CheckState, Workspace};
+use tasktrail_core::findings::{self, FindingState, Ledger};
+use tasktrail_core::model::{now, AgentRole, AgentStatus, CardMeta, CheckState, Workspace, WorkspaceOrigin};
+use tasktrail_core::settings::CheckSettings;
 use tasktrail_proto::SessionId;
 use tracing::{info, warn};
 
@@ -37,7 +40,7 @@ pub(crate) fn waits_for_commit(waits: &str) -> bool {
 /// Tries before a waiting text is dropped (the agent stayed busy).
 const INPUT_TRIES: u32 = 30;
 
-fn slashes(p: &Path) -> String {
+pub(crate) fn slashes(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
@@ -66,18 +69,145 @@ pub(crate) struct ReviewFacts {
     pub(crate) locks: Vec<String>,
     /// The head the Reviewer last sent back: its next round looks at the commits after it.
     pub(crate) since: Option<String>,
+    /// Files with changes that aren't committed, which no `..HEAD` diff shows.
+    pub(crate) uncommitted: Vec<String>,
+    /// The files the change touches: all of them, or the ones since `since`.
+    pub(crate) names: Vec<String>,
+    /// The last reviewed commit isn't in the branch any more (a rebase): the whole change
+    /// is reviewed again, from this commit.
+    pub(crate) whole_from: Option<String>,
+    /// The Reviewer's open findings, by id.
+    pub(crate) open: Vec<String>,
+    /// Others (the user's agents) found something that is open.
+    pub(crate) others: bool,
+    /// Findings the user takes as they are.
+    pub(crate) accepted: Vec<String>,
+    /// Test results that still hold, with their round; and the ones to test again.
+    pub(crate) carried: Vec<(String, u32)>,
+    pub(crate) retest: Vec<String>,
+}
+
+/// The test results of earlier rounds that hold for the code in the worktree: none of
+/// the files they name changed since the commit they were tested on.
+pub(crate) fn carried(tree: &Path, ledger: &Ledger, uncommitted: &[String]) -> Vec<(String, u32)> {
+    let mut since: HashMap<&str, Option<Vec<String>>> = HashMap::new();
+    let mut out = Vec::new();
+    for p in ledger.may_carry() {
+        let Some(head) = p.head.as_deref() else { continue };
+        let changed = since.entry(head).or_insert_with(|| {
+            // Rebased away: what changed since isn't known.
+            in_history(tree, head).then(|| changed_files(tree, &format!("{head}..HEAD"))).flatten().map(|mut c| {
+                c.extend(uncommitted.iter().cloned());
+                c
+            })
+        });
+        let Some(changed) = changed else { continue };
+        // A file that isn't there was named wrongly, or is gone: nothing is known of it.
+        let there = p.criterion.files.iter().all(|f| tree.join(f.trim()).exists());
+        if changed.is_empty() || (there && findings::untouched(&p.criterion.files, changed)) {
+            out.push((p.criterion.text.clone(), p.round));
+        }
+    }
+    out
+}
+
+fn in_history(tree: &Path, commit: &str) -> bool {
+    tasktrail_core::proc::git(tree, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok()
+}
+
+/// Both names of a renamed file. `None`: git can't say.
+fn changed_files(tree: &Path, range: &str) -> Option<Vec<String>> {
+    let out = tasktrail_core::proc::git(tree, &["diff", "--name-only", "--no-renames", "-z", range]).ok()?;
+    Some(out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect())
+}
+
+/// Where a rebased task's own commits start now: the fork point it was made at may be
+/// far behind, and then others' commits would count as its change.
+fn rebased_base(ws: &Workspace, base: &str) -> String {
+    let tree = Path::new(&ws.worktree);
+    let branch = match (&ws.fork_point, &ws.origin) {
+        (Some(f), _) => f.branch.clone(),
+        (None, WorkspaceOrigin::NewFromSource { source }) => source.clone(),
+        _ => return base.to_string(),
+    };
+    let git = |args: &[&str]| tasktrail_core::proc::git(tree, args).ok().map(|o| o.trim().to_string());
+    let nearest = [branch.clone(), format!("{branch}@{{upstream}}")]
+        .iter()
+        .filter_map(|b| git(&["merge-base", b, "HEAD"]))
+        .filter_map(|c| Some((git(&["rev-list", "--count", &format!("{c}..HEAD")])?.parse::<u32>().ok()?, c)))
+        .filter(|(n, _)| *n > 0)
+        .min();
+    nearest.map_or(base.to_string(), |(_, c)| c)
+}
+
+/// Names of uncommitted files an agent is given; the rest are counted.
+const UNCOMMITTED_SHOWN: usize = 10;
+/// The same for the files of the change.
+const NAMES_SHOWN: usize = 40;
+
+/// `a, b and 3 more`.
+fn some_names(list: &[String], most: usize) -> String {
+    let more = list.len().saturating_sub(most);
+    let names = list.iter().take(most).cloned().collect::<Vec<_>>().join(", ");
+    if more > 0 { format!("{names} and {more} more") } else { names }
+}
+
+pub(crate) fn names(list: &[String]) -> String {
+    some_names(list, UNCOMMITTED_SHOWN)
+}
+
+/// What a review says on its `Verdict:` line, in lower case.
+fn verdict_of(review: &str) -> Option<String> {
+    let plain = |l: &str| l.trim().trim_matches(|c: char| "#*_>-` ".contains(c)).to_lowercase();
+    review.lines().map(plain).find_map(|l| l.strip_prefix("verdict").and_then(|r| r.trim_start_matches(['*', '_', ' ']).strip_prefix(':').map(|v| v.trim_matches(|c: char| "*_`. ".contains(c)).to_string())))
+}
+
+/// Why this `review.md` can't approve the card, in words for the Reviewer; `None` when it
+/// can. `written`: when the file was last written; `since`: when the card came to Review.
+pub(crate) fn approve_problem(review: Option<&str>, written: Option<u64>, since: Option<u64>, path: &str) -> Option<String> {
+    let Some(text) = review.filter(|t| !t.trim().is_empty()) else {
+        return Some(format!("There is no review yet: write it to {path} first, then run approve again."));
+    };
+    if let (Some(written), Some(since)) = (written, since) {
+        if written < since {
+            return Some(format!("{path} is from an earlier round: the card came back to Review after it was written. Review the work as it is now, write the whole file again, then run approve again."));
+        }
+    }
+    match verdict_of(text) {
+        Some(v) if v == "approve" || v == "approved" => None,
+        Some(v) => Some(format!(
+            "{path} says `Verdict: {v}`, not `Verdict: approve`. If the work is right, correct the review and run approve again; if it needs \
+             changes, run `tasktrail agent send-back --to wip --findings {path}`."
+        )),
+        None => Some(format!("{path} has no verdict: start it with a line `Verdict: approve`, then run approve again.")),
+    }
 }
 
 impl ReviewFacts {
     /// Works the facts out from the worktree (a few quick git calls).
-    pub(crate) fn of(card: &CardMeta, ws: &Workspace, base: &str, command: Option<&str>) -> ReviewFacts {
+    /// `dir`: the card's folder, for what earlier rounds found (a later round needs it).
+    pub(crate) fn of(card: &CardMeta, ws: &Workspace, base: &str, checks: Option<&CheckSettings>, dir: Option<&Path>) -> ReviewFacts {
         let tree = Path::new(&ws.worktree);
-        let checked = match (&card.checks, command.map(str::trim).filter(|c| !c.is_empty())) {
-            (Some(c), Some(cmd)) if c.state == CheckState::Passed && c.fingerprint.is_some() && crate::checks::fingerprint(tree, base) == c.fingerprint => Some(cmd.replace("{base}", base)),
-            _ => None,
+        let checked = checks.and_then(|s| crate::checks::passed_here(card.checks.as_ref(), tree, base, s));
+        let uncommitted: Vec<String> = crate::checks::uncommitted(tree).unwrap_or_default().into_iter().collect();
+        let changed = |range: String| -> Vec<String> {
+            let out = tasktrail_core::proc::git(tree, &["diff", "--name-only", "-z", &range]).unwrap_or_default();
+            out.split('\0').filter(|p| !p.is_empty()).map(str::to_string).collect()
         };
-        let names = tasktrail_core::proc::git(tree, &["diff", "--name-only", &format!("{base}...HEAD")]).unwrap_or_default();
-        ReviewFacts { checked, locks: lock_files(&names), since: card.reviewed_head.clone() }
+        let since = card.reviewed_head.clone().filter(|h| in_history(tree, h));
+        let whole_from = (since.is_none() && card.reviewed_head.is_some()).then(|| rebased_base(ws, base));
+        let all = changed(format!("{}...HEAD", whole_from.as_deref().unwrap_or(base)));
+        let names = since.as_ref().map(|h| changed(format!("{h}..HEAD"))).filter(|n| !n.is_empty()).unwrap_or_else(|| all.clone());
+        let mut out = ReviewFacts { checked, locks: lock_files(&all.join("\n")), since, uncommitted, names, whole_from, ..Default::default() };
+        if let Some(ledger) = dir.and_then(|d| Ledger::read(d, card.review_rounds > 0).ok()) {
+            out.open = ledger.for_reviewer().map(|t| t.finding.id.clone()).collect();
+            out.others = ledger.open().any(|t| t.by != findings::REVIEWER);
+            let accepted = ledger.findings.iter().filter(|t| t.state == FindingState::Accepted && t.by == findings::REVIEWER);
+            out.accepted = accepted.map(|t| format!("{} ({})", t.finding.id, findings::short(&t.finding.problem))).collect();
+            out.carried = carried(tree, &ledger, &out.uncommitted);
+            out.retest = ledger.criteria.iter().map(|p| p.criterion.text.clone()).filter(|t| !out.carried.iter().any(|(c, _)| c == t)).collect();
+        }
+        out
     }
 
     /// The diff command for the task's change, lock files left out.
@@ -95,6 +225,54 @@ impl ReviewFacts {
             return String::new();
         }
         format!(" Lock files changed too ({0}): `git diff {range} -- {0}` shows them.", self.locks.join(" "))
+    }
+
+    /// The line that says what the diffs above leave out because it isn't committed.
+    fn uncommitted_line(&self) -> String {
+        if self.uncommitted.is_empty() {
+            return String::new();
+        }
+        format!(
+            " {} file(s) have changes that aren't committed, so no diff up to HEAD shows them: {}. They are part of the work: `git diff HEAD` \
+             shows them, and `git status --short` lists the new files, to be read whole.",
+            self.uncommitted.len(),
+            names(&self.uncommitted)
+        )
+    }
+
+    /// What there is to test, by name only: the diff comes after testing.
+    fn names_line(&self) -> String {
+        let mut out = String::new();
+        if !self.names.is_empty() {
+            out.push_str(&format!(" It changes {} file(s): {}.", self.names.len(), some_names(&self.names, NAMES_SHOWN)));
+        }
+        if !self.uncommitted.is_empty() {
+            out.push_str(&format!(" {} file(s) have changes that aren't committed; they are part of the work: {}.", self.uncommitted.len(), names(&self.uncommitted)));
+        }
+        out
+    }
+
+    /// Why this round has the whole change again.
+    fn whole_line(&self) -> &'static str {
+        if self.whole_from.is_some() { " The branch was rebased since your last review, so this round covers the whole change." } else { "" }
+    }
+
+    /// What earlier rounds leave to test, and what they don't.
+    fn earlier_line(&self) -> String {
+        let quoted = |t: &str| format!("\"{}\"", t.split_whitespace().collect::<Vec<_>>().join(" "));
+        let mut out = String::new();
+        if !self.carried.is_empty() {
+            let list: Vec<String> = self.carried.iter().map(|(t, n)| format!("{} (round {n})", quoted(t))).collect();
+            out.push_str(&format!(" These results still hold, as none of their files changed; TaskTrail keeps them, so don't test or list them again: {}.", list.join(", ")));
+        }
+        if !self.retest.is_empty() {
+            let list: Vec<String> = self.retest.iter().map(|t| quoted(t)).collect();
+            out.push_str(&format!(" Test these again, and list each in your review with the same text: {}.", list.join(", ")));
+        }
+        if !self.accepted.is_empty() {
+            out.push_str(&format!(" The user accepts these as they are, so leave them out: {}.", self.accepted.join(", ")));
+        }
+        out
     }
 
     /// What the agent is told about the checks that already ran on this code.
@@ -116,11 +294,10 @@ pub(crate) fn lock_files(names: &str) -> Vec<String> {
         .collect()
 }
 
-/// What the Reviewer is told at the start of its session.
+/// The task's changes as commands to read them.
 /// `shared`: the other cards on the same branch (PLAN.md, 23.6), whose commits aren't
 /// this review's.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], own: bool, facts: &ReviewFacts) -> String {
+fn task_changes(card: &CardMeta, base: &str, shared: &[String], facts: &ReviewFacts) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
     let range = format!("{base}...HEAD");
     let changes = if shared.is_empty() {
@@ -135,8 +312,46 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
             commits.join(", ")
         )
     };
+    format!("{changes}{}", facts.uncommitted_line())
+}
+
+/// What the Reviewer is told when its testing passed: the code to read, and the form of
+/// its review.
+pub(crate) fn code_review_text(card: &CardMeta, base: &str, shared: &[String], facts: &ReviewFacts, open: &[String], review: &str, exe: &str) -> String {
+    let new = match &facts.since {
+        Some(_) => new_commits(facts),
+        None => String::new(),
+    };
+    let base = facts.whole_from.as_deref().unwrap_or(base);
+    let new = format!("{}{new}", facts.whole_line());
+    let warn = if facts.uncommitted.is_empty() { "" } else { " The card can't be approved while they aren't committed." };
+    format!(
+        "Recorded: testing passed on this code. Now review the code.{new}{}{warn}\n\nWrite {review}, replacing the whole file: first a line `Verdict: approve` or \
+         `Verdict: changes needed`, then what you checked, and at its end this block, filled in:\n\n{}\n\nThen run `{exe} agent approve`, or \
+         `{exe} agent send-back --to wip --findings {review}`, and end your turn. If the code changes before that, test it again first.",
+        if facts.since.is_none() { task_changes(card, base, shared, facts) } else { String::new() },
+        tasktrail_core::review::form(open)
+    )
+}
+
+/// The two steps of a review, and how the first one ends.
+fn steps(exe: &str) -> String {
+    format!(
+        "Work in this order:\n1. Test the work: try each thing the story asks for. TaskTrail holds `git diff` and `git show` back until this is done. Then run \
+         `{exe} agent tested --result passed`, `--result failed`, or `--result blocked --why \"<what stops you>\"`.\n\
+         2. Review the code, only when testing passed: TaskTrail's answer gives you the diff and the form of your review."
+    )
+}
+
+/// What the Reviewer is told at the start of its session: what to test. The diff comes
+/// with the answer to `tested`. `shared`: the other cards on the same branch.
+pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, tracker: &str, shared: &[String], own: bool, facts: &ReviewFacts) -> String {
+    let exe = slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
+    let steps = steps(&exe);
+    let changes = if shared.is_empty() { facts.names_line() } else { format!(" {} share this branch: review only this task's own work.", shared.join(", ")) };
     let mut checks = match &card.checks {
-        Some(c) if c.state == CheckState::Passed => format!(" TaskTrail's checks passed after the Worker's turn ({} files, +{} −{}).", c.files, c.added, c.removed),
+        Some(c) if c.state == CheckState::Passed && facts.checked.is_some() => format!(" TaskTrail's checks passed after the Worker's turn ({} files, +{} −{}).", c.files, c.added, c.removed),
+        Some(c) if c.state == CheckState::Passed => " TaskTrail's checks passed earlier, but that result isn't known to hold for the code as it is now.".to_string(),
         Some(c) if c.state == CheckState::None => " No check command is set for this project, so nothing has been run yet.".to_string(),
         _ => String::new(),
     };
@@ -147,7 +362,7 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
     if own {
         return format!(
             "{this}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's Reviewer. The Worker's work is in \
-             this worktree (branch {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes}{checks} Write your \
+             this worktree (branch {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes}{checks}\n\n{steps}\n\nWrite your \
              review as Markdown to {review}, replacing the whole file: first a line `Verdict: approve` or `Verdict: changes \
              needed`, then the rest.",
             this = crate::agents::THIS_TASK,
@@ -161,7 +376,7 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, base:
     }
     format!(
         "You are the Reviewer for task {id} \"{title}\". Review the Worker's work in this worktree (branch {branch}) against \
-         the plan in {plan} and the story in {story}.{tracker}{changes}{checks} {run}Don't change code. Write your review as Markdown to {review}, replacing the whole file: first a line \
+         the plan in {plan} and the story in {story}.{tracker}{changes}{checks} {run}Don't change code.\n\n{steps}\n\nWrite your review as Markdown to {review}, replacing the whole file: first a line \
          `Verdict: approve` or `Verdict: changes needed`, then what you checked, and for changes, each problem with where it \
          is and what to do.",
         id = card.code(),
@@ -191,6 +406,7 @@ pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Worksp
     } else {
         format!(" {} share this branch: look only at this task's own commits, {} (`git show <hash>` for each).", shared.join(", "), commits.join(", "))
     };
+    let changes = format!("{changes}{}", facts.uncommitted_line());
     if own {
         return format!(
             "{this}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's {who}, on the {board} board. The \
@@ -217,18 +433,28 @@ pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Worksp
 /// "Its new commits: `git log --oneline <head>..HEAD` and `git diff <head>..HEAD`.",
 /// when the head the agent last looked at is known.
 fn new_commits(facts: &ReviewFacts) -> String {
-    match &facts.since {
+    let commits = match &facts.since {
         Some(h) => {
             let head: String = h.chars().take(12).collect();
             let range = format!("{head}..HEAD");
             format!(" Its new commits: `git log --oneline {range}` and `{}`.{}", facts.diff(&range), facts.locks_line(&range))
         }
         None => String::new(),
-    }
+    };
+    format!("{commits}{}", facts.uncommitted_line())
 }
 
 /// One of the user's agents gets the card again after the Worker changed it (one line).
 pub(crate) fn again_prompt(round: u32, facts: &ReviewFacts) -> String {
+    if let Some(from) = &facts.whole_from {
+        let range = format!("{from}...HEAD");
+        return format!(
+            "The Worker has changed the work since your last look (round {round}) and the branch was rebased, so look at the whole change: `{}`.{}{} Do your job again.",
+            facts.diff(&range),
+            facts.locks_line(&range),
+            facts.uncommitted_line()
+        );
+    }
     format!("The Worker has changed the work since your last look (round {round}).{} Look at its new commits and do your job again.", new_commits(facts))
 }
 
@@ -238,10 +464,20 @@ pub(crate) fn next_round_prompt(dir: &Path, round: u32, facts: &ReviewFacts) -> 
         Some(line) => (String::new(), line),
         None => (" run the tests again,".to_string(), String::new()),
     };
+    let exe = slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
+    let list = slashes(&dir.join(findings::LIST));
+    let start = match (facts.open.is_empty(), facts.others) {
+        (false, _) => format!("The Worker has worked on your findings (review round {round}; the open ones are in {list}: {}).", facts.open.join(", ")),
+        (true, true) => format!("The Worker has worked on what others found (review round {round}; that is in {list})."),
+        (true, false) => format!("The work has changed since your last review (review round {round})."),
+    };
+    let first = if facts.open.is_empty() { "what the changes touch" } else { "the open findings and what the changes touch" };
     format!(
-        "The Worker has worked on your findings (review round {round}).{}{checked} Review its new commits,{tests} \
-         rewrite {}, then approve the card or send it back.",
-        new_commits(facts),
+        "{start}{}{}{checked}{} First test {first},{tests} and record it with `{exe} agent tested --result passed` (or failed, or blocked --why \"<why>\"): when it passed, TaskTrail's answer \
+         gives you the new commits to review. Then rewrite {}, and approve the card or send it back.",
+        facts.whole_line(),
+        facts.names_line(),
+        facts.earlier_line(),
         slashes(&dir.join("review.md"))
     )
 }
@@ -256,10 +492,9 @@ pub(crate) fn findings_prompt(who: &str, code: &str, dir: &Path, round: u32, max
         );
     }
     format!(
-        "The Reviewer sent {code} back to you (review round {round} of {max}). Its findings are in {} (the whole review is \
-         in {}). Fix them in this worktree, commit, and run `{exe} agent done` when you are finished.",
+        "The Reviewer sent {code} back to you (review round {round} of {max}). Its open findings are in {}. Fix them in this worktree, \
+         commit, and run `{exe} agent done` when you are finished.",
         slashes(&dir.join("findings.md")),
-        slashes(&dir.join("review.md")),
     )
 }
 
@@ -281,11 +516,12 @@ impl Daemon {
         let again = meta.review_rounds > 0 || meta.agent(role).is_some();
         match meta.workspace.clone().filter(|_| again) {
             Some(ws) => {
-                let command = self.projects.get(project).and_then(|p| p.state.meta.settings.checks.command.clone());
+                let checks = self.projects.get(project).map(|p| p.state.meta.settings.checks.clone());
                 let events = self.events.clone();
+                let dir = self.store.card_dir(project, card);
                 let (project, card) = (project.to_string(), card.to_string());
                 self.git_lane.run(move || {
-                    let facts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ReviewFacts::of(&meta, &ws, &crate::checks::base_of(&ws), command.as_deref()))).unwrap_or_default();
+                    let facts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| ReviewFacts::of(&meta, &ws, &crate::checks::base_of(&ws), checks.as_ref(), Some(&dir)))).unwrap_or_default();
                     let _ = events.blocking_send(Event::ReviewFacts { project, card, facts: Box::new(facts) });
                 });
             }
@@ -453,19 +689,59 @@ impl Daemon {
             self.schedule_input(session);
             return;
         }
-        self.pending_input.remove(session);
-        self.note_typed(session, &p.text);
-        if let Some(pty) = self.sessions.get(session).and_then(|s| s.pty.as_ref()) {
-            let _ = pty.input.send(p.text.into_bytes());
-            let _ = pty.input.send(b"\r".to_vec());
-            info!(session, "typed the agent's next step into its session");
+        // A Reviewer whose next step is testing again takes its turn in the browser.
+        if p.keep && !self.browser_turn(session) {
+            self.schedule_input(session);
+            return;
         }
+        self.pending_input.remove(session);
+        self.type_in(session, p.text);
+        info!(session, "typed the agent's next step into its session");
+        if let (Some(l), true) = (self.agent_links.get(session).cloned(), p.keep) {
+            self.step_given(&l.project, &l.card, l.role);
+        }
+    }
+
+    /// Types a message into an agent's session, after the note that its instructions
+    /// changed, when it hasn't had that yet.
+    pub(crate) fn type_in(&mut self, session: &SessionId, text: String) {
+        let text = match self.new_instructions.remove(session) {
+            Some(new) => {
+                if let Some(l) = self.agent_links.get(session).cloned() {
+                    self.edit_card(&l.project, &l.card, |c| c.session_mut(l.run).map(|r| r.instructions = Some(new.key)).is_some());
+                }
+                format!("{} {text}", new.note)
+            }
+            None => text,
+        };
+        self.note_typed(session, &text);
+        if let Some(pty) = self.sessions.get(session).and_then(|s| s.pty.as_ref()) {
+            let _ = pty.input.send(text.into_bytes());
+            let _ = pty.input.send(b"\r".to_vec());
+        }
+    }
+
+    /// Keeps what an agent has yet to be told, on the card too: a restart doesn't lose it.
+    pub(crate) fn keep_step(&mut self, project: &str, card: &str, role: AgentRole, text: &str) {
+        self.edit_card(project, card, |c| c.next_steps.insert(role, text.to_string()).as_deref() != Some(text));
+    }
+
+    /// The agent was told its next step.
+    pub(crate) fn step_given(&mut self, project: &str, card: &str, role: AgentRole) {
+        self.edit_card(project, card, |c| c.next_steps.remove(&role).is_some());
+    }
+
+    /// What the agent is told at its start: kept in memory, else on the card (from before
+    /// a restart).
+    pub(crate) fn take_followup(&mut self, project: &str, card: &str, role: AgentRole) -> Option<String> {
+        self.followups.remove(&(card.to_string(), role)).or_else(|| self.projects.get(project)?.state.cards.get(card)?.next_steps.get(&role).cloned())
     }
 
     /// The agent's session ended before its next step could be typed in: the step waits
     /// for its next start, which comes now while the card is still on its board.
     fn followup_after_exit(&mut self, session: &SessionId, text: String) {
         let Some(l) = self.agent_links.get(session).cloned() else { return };
+        self.keep_step(&l.project, &l.card, l.role, &text);
         self.followups.insert((l.card.clone(), l.role), text);
         let home = self.projects.get(&l.project).and_then(|p| p.state.cards.get(&l.card)).map(|c| c.home_board.clone());
         if home.as_deref() != Some(l.role.board()) || self.agent_session(&l.card, l.role).is_some() {
@@ -476,6 +752,15 @@ impl Daemon {
         let board = l.role.board().to_string();
         self.arrive(&l.project, &l.card, &board, None, true);
     }
+}
+
+/// Instructions that changed since a resumed conversation began, until it is told.
+#[derive(Debug, Clone)]
+pub(crate) struct NewInstructions {
+    /// One line naming the file they are in.
+    pub(crate) note: String,
+    /// Their hash, for the run's record once they were given.
+    pub(crate) key: String,
 }
 
 /// Text waiting to be typed into an agent's session.
@@ -507,6 +792,33 @@ mod tests {
     }
 
     #[test]
+    fn only_this_rounds_approving_review_approves() {
+        let why = |text: Option<&str>, written, since| approve_problem(text, written, since, "/r/review.md");
+        for ok in ["Verdict: approve\n\nfine", "# Review\n\n**Verdict:** Approve.", "**Verdict: approved**", "## verdict : approve"] {
+            assert_eq!(why(Some(ok), Some(20), Some(10)), None, "{ok}");
+        }
+        assert!(why(None, None, None).unwrap().contains("no review yet"));
+        assert!(why(Some(" \n"), Some(20), Some(10)).unwrap().contains("no review yet"));
+        assert!(why(Some("Looks fine."), Some(20), Some(10)).unwrap().contains("has no verdict"));
+        assert!(why(Some("Verdict: changes needed\n- approve later"), Some(20), Some(10)).unwrap().contains("Verdict: changes needed"));
+        assert!(why(Some("Verdict: approve once fixed"), Some(20), Some(10)).is_some(), "not a plain approval");
+        // Written before the card came back to Review; the same second counts as now.
+        assert!(why(Some("Verdict: approve"), Some(9), Some(10)).unwrap().contains("earlier round"));
+        assert_eq!(why(Some("Verdict: approve"), Some(10), Some(10)), None);
+        assert_eq!(why(Some("Verdict: approve"), Some(9), None), None, "a card from before the time was kept");
+    }
+
+    #[test]
+    fn uncommitted_work_is_named() {
+        let long: Vec<String> = (0..50).map(|i| format!("n{i}")).collect();
+        assert!(ReviewFacts { names: long, ..Default::default() }.names_line().contains("n39 and 10 more"));
+        let facts = ReviewFacts { uncommitted: (0..12).map(|i| format!("f{i}.rs")).collect(), since: Some("abc".into()), ..Default::default() };
+        let line = next_round_prompt(Path::new("/c"), 2, &facts);
+        assert!(line.contains("12 file(s)") && line.contains("f9.rs and 2 more") && !line.contains("f10.rs") && !line.contains('\n'), "{line}");
+        assert_eq!(ReviewFacts::default().uncommitted_line(), "");
+    }
+
+    #[test]
     fn lock_files_stay_out_of_the_diffs() {
         let names = "src/main.rs\nCargo.lock\nweb/package-lock.json\nlocks/Cargo.lock.md\n";
         let locks = lock_files(names);
@@ -524,15 +836,90 @@ mod tests {
     #[test]
     fn a_second_round_gets_the_range_and_the_checks_that_ran() {
         let dir = Path::new("/data/cards/TT-1");
-        let facts = ReviewFacts { since: Some("0123456789abcdef".into()), checked: Some("cargo test".into()), locks: vec![] };
+        let facts = ReviewFacts { since: Some("0123456789abcdef".into()), checked: Some("cargo test".into()), ..Default::default() };
         let r = next_round_prompt(dir, 2, &facts);
-        assert!(r.contains("Its new commits: `git log --oneline 0123456789ab..HEAD` and `git diff 0123456789ab..HEAD`."), "{r}");
+        assert!(r.contains("agent tested --result passed") && !r.contains("git diff"), "the diff comes after testing: {r}");
+        let code = code_review_text(&CardMeta::default(), "main", &[], &facts, &[], "/r/review.md", "tasktrail");
+        assert!(code.contains("Its new commits: `git log --oneline 0123456789ab..HEAD` and `git diff 0123456789ab..HEAD`."), "{code}");
+        assert!(code.contains("```tasktrail-review") && !code.contains("main...HEAD"), "{code}");
+        let first = code_review_text(&CardMeta::default(), "main", &[], &ReviewFacts::default(), &[], "/r/review.md", "tasktrail");
+        assert!(first.contains("`git diff main...HEAD`"), "{first}");
         assert!(r.contains("TaskTrail ran `cargo test` on exactly this code and it passed"), "{r}");
         assert!(!r.contains("run the tests again"), "{r}");
         assert!(!r.contains('\n'));
         let a = again_prompt(3, &facts);
         assert!(a.contains("0123456789ab..HEAD") && !a.contains('\n'), "{a}");
         assert_eq!(again_prompt(3, &ReviewFacts::default()), "The Worker has changed the work since your last look (round 3). Look at its new commits and do your job again.");
+    }
+
+    #[test]
+    fn a_later_round_keeps_what_no_change_touched_and_a_rebase_starts_over() {
+        let dir = std::env::temp_dir().join(format!("tt-later-{}", uuid::Uuid::new_v4().simple()));
+        let (tree, card_dir) = (dir.join("tree"), dir.join("card"));
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::create_dir_all(&card_dir).unwrap();
+        let git = |args: &[&str]| tasktrail_core::proc::git(&tree, args).unwrap().trim().to_string();
+        let commit = |file: &str, text: &str| {
+            std::fs::write(tree.join(file), text).unwrap();
+            git(&["add", "."]);
+            git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", file]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-q", "-b", "main"]);
+        let fork = commit("README.md", "app");
+        git(&["checkout", "-q", "-b", "task"]);
+        commit("src/a.ts", "1");
+        let reviewed = commit("src/b.ts", "1");
+        let block = r#"{"criteria":[{"text":"A","result":"passed","files":["src/a.ts"]},{"text":"B","result":"passed","files":["src/b.ts"]},{"text":"Gone","result":"passed","files":["src/c.ts"]},{"text":"Unknown","result":"passed"}],
+            "findings":[{"severity":"blocking","problem":"x"}]}"#;
+        let mut l = Ledger::default();
+        l.apply(&serde_json::from_str(block).unwrap(), 1, Some(&reviewed));
+        l.write(&card_dir, "TT-1").unwrap();
+        let ws = Workspace {
+            worktree: tree.display().to_string(),
+            branch: "task".into(),
+            origin: WorkspaceOrigin::NewFromSource { source: "main".into() },
+            fork_point: Some(tasktrail_core::model::ForkPoint { branch: "main".into(), commit: fork.clone() }),
+            env: None,
+            port: None,
+            domain: None,
+            host: None,
+            host_unlisted: false,
+            provider: tasktrail_core::settings::SetupProvider::Builtin,
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+            deps: None,
+        };
+        let card = CardMeta { reviewed_head: Some(reviewed.clone()), review_rounds: 1, ..Default::default() };
+        let facts = || ReviewFacts::of(&card, &ws, &fork, None, Some(&card_dir));
+        assert_eq!(facts().carried.len(), 4, "nothing changed: everything holds");
+
+        commit("src/b.ts", "2");
+        let f = facts();
+        assert_eq!((f.carried.clone(), f.whole_from.clone(), f.names.clone()), (vec![("A".to_string(), 1)], None, vec!["src/b.ts".to_string()]));
+        let text = next_round_prompt(&card_dir, 2, &f);
+        assert!(text.contains("findings.md: F1") && text.contains("don't test or list them again: \"A\" (round 1)") && text.contains("same text: \"B\", \"Gone\", \"Unknown\"") && !text.contains('\n'), "{text}");
+        std::fs::write(tree.join("src/a.ts"), "not committed").unwrap();
+        assert!(facts().carried.is_empty(), "an uncommitted change counts");
+        git(&["checkout", "-q", "src/a.ts"]);
+
+        // Rebased onto a newer main: nothing is kept, and the whole change is only the
+        // task's own, not what main got meanwhile.
+        git(&["checkout", "-q", "main"]);
+        let main = commit("other.txt", "theirs");
+        git(&["checkout", "-q", "task"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@t", "rebase", "-q", "main"]);
+        let f = facts();
+        assert_eq!((f.carried.len(), f.since.clone(), f.whole_from.clone()), (0, None, Some(main.clone())));
+        assert_eq!(f.names, ["src/a.ts", "src/b.ts"]);
+        assert!(next_round_prompt(&card_dir, 2, &f).contains("The branch was rebased"));
+        let code = code_review_text(&card, &fork, &[], &f, &f.open, "/r/review.md", "tasktrail");
+        assert!(code.contains(&format!("`git diff {main}...HEAD`")) && code.contains("rebased") && code.contains("\"id\": \"F1\""), "{code}");
+        let own = again_prompt(2, &f);
+        assert!(own.contains(&format!("{main}...HEAD")) && !own.contains('\n'), "{own}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

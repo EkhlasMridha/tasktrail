@@ -161,7 +161,7 @@ impl Daemon {
             ClientMsg::OpenWorkspace { project, card, target } => self.open_workspace(client, &project, &card, target),
             ClientMsg::RecreateWorktree { project, card } => self.remake(Some(client), &project, &card, Remade::Missing),
             ClientMsg::RunChecks { project, card } => {
-                self.check_retries.remove(&format!("{project}/{card}"));
+                self.set_check_tries(&project, &card, 0);
                 self.run_checks(Some(client), &project, &card, false)
             }
             _ => Ok(()),

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tracing::{info, warn};
 
 /// The flags this uses, as `claude --help` lists them.
-const FLAGS: [&str; 6] = ["--strict-mcp-config", "--mcp-config", "--tools", "--system-prompt", "--setting-sources", "--disable-slash-commands"];
+const FLAGS: [&str; 9] = ["--chrome", "--no-chrome", "--effort", "--strict-mcp-config", "--mcp-config", "--tools", "--system-prompt", "--setting-sources", "--disable-slash-commands"];
 
 const VIVAOS_PROMPT: &str = "You call VivaOS tools and answer in the given JSON.";
 const RESOLVER_PROMPT: &str = "You help resolve merge conflicts: read the code and its history, change no files, and answer in the given JSON.";
@@ -28,7 +28,8 @@ pub(crate) struct Slim {
 
 static SLIM: OnceLock<Slim> = OnceLock::new();
 
-fn slim() -> &'static Slim {
+/// Slow the first time: it asks the CLI.
+pub(crate) fn slim() -> &'static Slim {
     SLIM.get_or_init(|| {
         let mut help = crate::resolve::claude_process();
         help.arg("--help").stdin(Stdio::null()).env_remove("CLAUDECODE");
@@ -46,6 +47,11 @@ fn slim() -> &'static Slim {
     })
 }
 
+/// Whether the flags are known, so asking for them doesn't wait for the CLI.
+pub(crate) fn known() -> bool {
+    SLIM.get().is_some()
+}
+
 static VERSION: OnceLock<Option<(u32, u32, u32)>> = OnceLock::new();
 
 /// The installed Claude Code's version (`claude --version`), once per daemon start.
@@ -60,12 +66,7 @@ pub(crate) fn claude_version() -> Option<(u32, u32, u32)> {
     })
 }
 
-/// "2.1.353 (Claude Code)" → (2, 1, 353).
-pub(crate) fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
-    let word = text.split_whitespace().find(|w| w.chars().next().is_some_and(|c| c.is_ascii_digit()) && w.contains('.'))?;
-    let mut parts = word.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u32>().ok());
-    Some((parts.next()??, parts.next()??, parts.next().flatten().unwrap_or(0)))
-}
+pub(crate) use tasktrail_core::rules::parse_version;
 
 /// The first version known here to have the `StopFailure` hook event (PLAN-30.md, 30.17b;
 /// 2.1.352 had it). An older one doesn't get it in its settings file, so it doesn't stop
@@ -91,7 +92,7 @@ impl Slim {
         Slim { flags: FLAGS.into_iter().filter(|f| lists(help, f)).collect(), config }
     }
 
-    fn has(&self, flag: &str) -> bool {
+    pub(crate) fn has(&self, flag: &str) -> bool {
         self.flags.contains(&flag)
     }
 
@@ -175,7 +176,7 @@ pub(crate) fn resolver_claude() -> Command {
 mod tests {
     use super::*;
 
-    const HELP: &str = "Options:\n  --strict-mcp-config   Only use MCP servers from --mcp-config,\n  --mcp-config <configs...>  Load MCP servers\n  \
+    const HELP: &str = "Options:\n  --chrome  x\n  --no-chrome  x\n  --effort <level>  x\n  --strict-mcp-config   Only use MCP servers from --mcp-config,\n  --mcp-config <configs...>  Load MCP servers\n  \
         --tools <tools...>   Built-in tools\n  --system-prompt <prompt>  System prompt\n  --system-prompt[-file] x\n  \
         --setting-sources <sources>  Comma-separated\n  --disable-slash-commands  Disable all skills";
 

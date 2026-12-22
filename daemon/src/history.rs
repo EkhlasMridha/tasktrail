@@ -5,8 +5,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CommitRecord, Provider, SessionRecord};
-use tasktrail_core::transcript::TokenUsage;
+use tasktrail_core::model::{now, AgentRecord, AgentRole, AgentStatus, CardMeta, CommitRecord, CommitRun, RunStart, SessionRecord};
+use tasktrail_core::transcript::RunUsage;
+use tasktrail_core::usage;
 use tasktrail_proto::{CardId, DaemonMsg, ProjectId, SessionId};
 use tracing::{info, warn};
 
@@ -19,6 +20,22 @@ const RAW_LIMIT: u64 = 64 * 1024 * 1024;
 const LOG_ROWS: usize = 4000;
 /// The width an old session is read at when its own width is unknown.
 const DEFAULT_COLS: u16 = 120;
+
+/// A run whose tokens were read: an agent's, by its number, or Commit & log's, by when it
+/// started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunRef {
+    Agent(u32),
+    Commit(u64),
+}
+
+/// Reads a run's tokens from its transcript. Not on the event loop.
+fn read_usage(card: &CardMeta, run: RunRef) -> Option<RunUsage> {
+    match run {
+        RunRef::Agent(n) => usage::read_session(card, card.session(n)?),
+        RunRef::Commit(at) => usage::read_commit_run(card.commit_log.iter().find(|r| r.started_at == at)?),
+    }
+}
 
 /// A session's terminal output as it came, kept to read it back as text later.
 pub(crate) struct RawLog {
@@ -116,6 +133,14 @@ fn ended_raws(dir: &Path, ended: &[u32]) -> Vec<PathBuf> {
         .collect()
 }
 
+/// How an agent's run starts, for its record.
+pub(crate) struct Began {
+    pub(crate) start: RunStart,
+    pub(crate) start_reason: Option<String>,
+    pub(crate) instructions: Option<String>,
+    pub(crate) capabilities: Option<tasktrail_core::capabilities::Capabilities>,
+}
+
 impl Daemon {
     /// Changes a card and, when `f` says it changed, saves it and tells the windows.
     pub(crate) fn edit_card(&mut self, project: &str, card: &str, f: impl FnOnce(&mut CardMeta) -> bool) -> Option<CardMeta> {
@@ -134,10 +159,12 @@ impl Daemon {
 
     /// A new agent run on the card: its record, and where its output goes. Returns its
     /// number.
-    pub(crate) fn begin_run(&mut self, project: &str, card: &str, session: &SessionId, record: &AgentRecord, resumed: bool) -> u32 {
+    pub(crate) fn begin_run(&mut self, project: &str, card: &str, session: &SessionId, record: &AgentRecord, began: Began) -> u32 {
+        let Began { start, start_reason, instructions, capabilities } = began;
         let mut n = 0;
         self.edit_card(project, card, |c| {
             n = c.next_session();
+            let round = Some(c.review_rounds + 1);
             c.sessions.push(SessionRecord {
                 n,
                 role: record.role,
@@ -148,11 +175,17 @@ impl Daemon {
                 ended_at: None,
                 outcome: None,
                 last: None,
-                resumed,
+                resumed: start != RunStart::Fresh,
                 blocked: 0,
                 moves: Vec::new(),
                 transcript: None,
                 usage: None,
+                stats: None,
+                start: Some(start),
+                start_reason,
+                capabilities,
+                round,
+                instructions,
             });
             true
         });
@@ -203,15 +236,14 @@ impl Daemon {
         if let Some(meta) = ended {
             let dir = self.store.sessions_dir(&link.project, &link.card);
             let (raw, log) = (dir.join(format!("{}.raw", link.run)), dir.join(format!("{}.log", link.run)));
-            let record = meta.session(link.run).cloned();
             let events = self.events.clone();
             let (project, card, n) = (link.project.clone(), link.card.clone(), link.run);
             tokio::task::spawn_blocking(move || {
                 if let Err(e) = finish_log(&raw, &log, cols) {
                     warn!(log = %log.display(), "session log not written: {e:#}");
                 }
-                if let Some(usage) = record.as_ref().and_then(session_usage) {
-                    let _ = events.blocking_send(Event::SessionUsage { project, card, n, usage });
+                if let Some(usage) = read_usage(&meta, RunRef::Agent(n)) {
+                    let _ = events.blocking_send(Event::SessionUsage { project, card, run: RunRef::Agent(n), usage, ended: true });
                 }
             });
         }
@@ -220,22 +252,115 @@ impl Daemon {
         self.contexts.remove(session);
     }
 
-    /// The tokens a session spent, once its transcript was read: kept on its record and
-    /// written on the card's timeline (PLAN-30.md, 30.10).
-    pub(crate) fn on_session_usage(&mut self, project: &str, card: &str, n: u32, usage: TokenUsage) {
-        let mut role = None;
-        let changed = self.edit_card(project, card, |c| match c.session_mut(n) {
-            Some(r) if r.usage != Some(usage) => {
-                r.usage = Some(usage);
-                role = Some(r.role);
-                true
+    /// What a run spent so far, once its transcript was read: kept on its record and, when
+    /// the run ended, written on the card's timeline (PLAN-30.md, 30.10).
+    pub(crate) fn on_session_usage(&mut self, project: &str, card: &str, run: RunRef, read: RunUsage, ended: bool) {
+        let mut who = None;
+        self.edit_card(project, card, |c| {
+            let (usage, stats) = match run {
+                RunRef::Agent(n) => {
+                    let Some(r) = c.session_mut(n) else { return false };
+                    who = Some(format!("{} session {n}", r.role.name()));
+                    (&mut r.usage, &mut r.stats)
+                }
+                RunRef::Commit(at) => {
+                    let Some(r) = c.commit_log.iter_mut().find(|r| r.started_at == at) else { return false };
+                    who = Some(usage::COMMIT_LOG.to_string());
+                    (&mut r.usage, &mut r.stats)
+                }
+            };
+            // A turn's figures can come after the run's own, which has more calls.
+            if stats.is_some_and(|s| s.calls > read.stats.calls) {
+                return false;
             }
-            _ => false,
+            let changed = *usage != Some(read.tokens) || *stats != Some(read.stats);
+            (*usage, *stats) = (Some(read.tokens), Some(read.stats));
+            changed
         });
-        if changed.is_some() {
-            let who = role.map(|r| r.name()).unwrap_or("Agent");
-            timeline(&self.store, project, card, now(), "tokens", &format!("{who} session {n}: {}", usage.text()));
+        if let (Some(who), true) = (who, ended) {
+            timeline(&self.store, project, card, now(), "tokens", &format!("{who}: {}", read.tokens.text()));
         }
+    }
+
+    /// A turn ended: the running agent's tokens so far, so a run cut short has them too.
+    pub(crate) fn read_turn_usage(&mut self, session: &SessionId) {
+        let Some(link) = self.agent_links.get(session).cloned() else { return };
+        let Some(meta) = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).cloned() else { return };
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let run = RunRef::Agent(link.run);
+            if let Some(usage) = read_usage(&meta, run) {
+                let _ = events.blocking_send(Event::SessionUsage { project: link.project, card: link.card, run, usage, ended: false });
+            }
+        });
+    }
+
+    /// A Commit & log run by Claude's skill started: its record.
+    pub(crate) fn begin_commit_run(&mut self, project: &str, card: &str, model: &str) {
+        self.edit_card(project, card, |c| {
+            let round = Some(c.review_rounds + 1);
+            c.commit_log.push(CommitRun { model: model.to_string(), started_at: now(), ended_at: None, transcript: None, round, usage: None, stats: None });
+            true
+        });
+    }
+
+    /// The card whose Commit & log this session is.
+    fn commit_card(&self, session: &SessionId) -> Option<(ProjectId, CardId)> {
+        let key = self.commit_runs.iter().find(|(_, id)| *id == session).map(|(k, _)| k)?;
+        key.split_once('/').map(|(p, c)| (p.to_string(), c.to_string()))
+    }
+
+    /// A Commit & log session ended: its tokens are read. (One run by a command has no
+    /// open record.)
+    pub(crate) fn end_commit_run(&mut self, session: &SessionId) {
+        let Some((project, card)) = self.commit_card(session) else { return };
+        let mut at = None;
+        let ended = self.edit_card(&project, &card, |c| {
+            let Some(r) = c.commit_log.last_mut().filter(|r| r.ended_at.is_none()) else { return false };
+            r.ended_at = Some(now());
+            at = Some(r.started_at);
+            true
+        });
+        let (Some(meta), Some(at)) = (ended, at) else { return };
+        let events = self.events.clone();
+        tokio::task::spawn_blocking(move || {
+            let run = RunRef::Commit(at);
+            if let Some(usage) = read_usage(&meta, run) {
+                let _ = events.blocking_send(Event::SessionUsage { project, card, run, usage, ended: true });
+            }
+        });
+    }
+
+    /// Ended runs with no figures yet (from before they were kept, or cut short): read
+    /// from their transcripts while the CLI still has them. Nothing goes on the timeline.
+    fn read_missing_usage(&mut self, project: &str, cut_short: &[(CardId, u32)]) {
+        let Some(p) = self.projects.get(project) else { return };
+        let missing: Vec<(CardMeta, Vec<RunRef>)> = p
+            .state
+            .cards
+            .values()
+            .filter_map(|c| {
+                let cut = |n: u32| cut_short.iter().any(|(card, m)| *card == c.id && *m == n);
+                let agents = c.sessions.iter().filter(|r| !r.running() && (r.stats.is_none() || cut(r.n))).map(|r| RunRef::Agent(r.n));
+                let commits = c.commit_log.iter().filter(|r| r.ended_at.is_some() && r.stats.is_none()).map(|r| RunRef::Commit(r.started_at));
+                let runs: Vec<RunRef> = agents.chain(commits).collect();
+                (!runs.is_empty()).then(|| (c.clone(), runs))
+            })
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let events = self.events.clone();
+        let project = project.to_string();
+        tokio::task::spawn_blocking(move || {
+            for (meta, runs) in missing {
+                for run in runs {
+                    if let Some(usage) = read_usage(&meta, run) {
+                        let _ = events.blocking_send(Event::SessionUsage { project: project.clone(), card: meta.id.clone(), run, usage, ended: false });
+                    }
+                }
+            }
+        });
     }
 
     /// Flushes the output kept for running agents (the watchdog's tick, and on exit).
@@ -261,7 +386,18 @@ impl Daemon {
 
     /// The CLI told where its own transcript is.
     pub(crate) fn note_transcript(&mut self, session: &SessionId, path: &str) {
-        let Some(link) = self.agent_links.get(session).cloned() else { return };
+        let Some(link) = self.agent_links.get(session).cloned() else {
+            if let Some((project, card)) = self.commit_card(session) {
+                self.edit_card(&project, &card, |c| match c.commit_log.last_mut().filter(|r| r.ended_at.is_none()) {
+                    Some(r) if r.transcript.as_deref() != Some(path) => {
+                        r.transcript = Some(path.to_string());
+                        true
+                    }
+                    _ => false,
+                });
+            }
+            return;
+        };
         self.edit_card(&link.project, &link.card, |c| match c.session_mut(link.run) {
             Some(r) if r.transcript.as_deref() != Some(path) => {
                 r.transcript = Some(path.to_string());
@@ -300,7 +436,20 @@ impl Daemon {
             .flat_map(|c| c.sessions.iter().filter(|r| r.running()).map(|r| (c.id.clone(), r.n)))
             .filter(|k| !live.contains(k))
             .collect();
-        for (card, n) in open {
+        let commits_open: Vec<CardId> = p.state.cards.values().filter(|c| c.commit_log.iter().any(|r| r.ended_at.is_none())).map(|c| c.id.clone()).collect();
+        for card in commits_open {
+            let key = format!("{project}/{card}");
+            if self.commit_runs.get(&key).is_some_and(|id| self.sessions.get(id).is_some_and(|s| s.pty.is_some())) {
+                continue;
+            }
+            self.edit_card(project, &card, |c| {
+                for r in c.commit_log.iter_mut().filter(|r| r.ended_at.is_none()) {
+                    r.ended_at = Some(now());
+                }
+                true
+            });
+        }
+        for (card, n) in open.clone() {
             let dir = self.store.sessions_dir(project, &card);
             let raw = dir.join(format!("{n}.raw"));
             let at = std::fs::metadata(&raw)
@@ -324,6 +473,7 @@ impl Daemon {
                 });
             }
         }
+        self.read_missing_usage(project, &open);
         // The raws an earlier start couldn't delete: ended runs that have their log.
         let ended: Vec<(PathBuf, Vec<u32>)> = self.projects.get(project).map_or_else(Vec::new, |p| {
             p.state.cards.values().map(|c| (self.store.sessions_dir(project, &c.id), c.sessions.iter().filter(|r| !r.running()).map(|r| r.n).collect())).collect()
@@ -475,6 +625,7 @@ impl Daemon {
                 };
                 timeline(&self.store, &project, &card, now(), "commits", &text);
             }
+            self.look_at_review(&project, &card);
         }
     }
 
@@ -486,15 +637,6 @@ impl Daemon {
             self.refresh_commits(&project, &card);
         }
     }
-}
-
-/// What a finished session spent, from its CLI's transcript: Claude's only, for now.
-pub(crate) fn session_usage(r: &SessionRecord) -> Option<TokenUsage> {
-    if r.provider != Provider::Claude {
-        return None;
-    }
-    let path = r.transcript.as_ref()?;
-    tasktrail_core::transcript::claude_usage(Path::new(path), r.started_at)
 }
 
 fn read_log(raw: &Path, log: &Path, cols: u16, running: bool) -> Result<String> {
@@ -565,7 +707,9 @@ mod tests {
 
     #[test]
     fn a_claude_sessions_tokens_come_from_its_transcript() {
-        use tasktrail_core::model::{AgentRole, Provider, SessionRecord};
+        use tasktrail_core::model::{AgentRole, CardMeta, Provider, SessionRecord};
+        use tasktrail_core::project::ProjectState;
+        use tasktrail_core::usage::read_session;
         let dir = std::env::temp_dir().join(format!("tt-usage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("abc.jsonl");
@@ -590,16 +734,31 @@ mod tests {
             moves: vec![],
             transcript: Some(path.display().to_string()),
             usage: None,
+            stats: None,
+            start: None,
+            round: None,
+            instructions: None,
+            start_reason: None,
+            capabilities: None,
         };
-        let u = super::session_usage(&r).expect("usage read");
+        // Dates in the transcript are after 0 and before the run's end.
+        r.ended_at = Some(u64::MAX);
+        let mut card = ProjectState::new(serde_json::from_value(serde_json::json!({"id": "p", "name": "p", "repo_path": "/r", "created_at": 0})).unwrap()).create_card_with_id("TT-1", "t", 1, None).unwrap();
+        let read = |c: &CardMeta, r: &SessionRecord| read_session(c, r).map(|u| u.tokens);
+        let u = read(&card, &r).expect("usage read");
         assert_eq!((u.input, u.output, u.cache_read, u.cache_write), (10, 10, 200, 40));
-        // No transcript: nothing shown.
+        // Its hooks told no transcript: the conversation's earlier run has it.
+        card.sessions.push(r.clone());
+        r.n = 2;
         r.transcript = None;
-        assert_eq!(super::session_usage(&r), None);
+        assert_eq!(read(&card, &r), Some(u));
+        // No run has it: nothing shown.
+        card.sessions.clear();
+        assert_eq!(read(&card, &r), None);
         // Codex and opencode: not read yet.
         r.transcript = Some(path.display().to_string());
         r.provider = Provider::Codex;
-        assert_eq!(super::session_usage(&r), None);
+        assert_eq!(read(&card, &r), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

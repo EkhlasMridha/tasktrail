@@ -178,6 +178,7 @@ impl ProjectState {
         card.models = original.models.clone();
         card.providers = original.providers.clone();
         card.priority = original.priority;
+        card.review_gate = original.review_gate;
         self.cards.insert(card.id.clone(), card.clone());
         // A clone is planned already: it goes on Planning, right below the original when
         // that is there, so the two are seen together; else at the top, as the newest.
@@ -285,6 +286,15 @@ impl ProjectState {
         let card = self.card_mut(id)?;
         if card.home_board != to {
             card.waits = None;
+            // A request from its old board isn't for this one.
+            card.verdict = None;
+            if to == REVIEW {
+                card.review_since = Some(at);
+                card.review = Some(Default::default());
+            }
+            if to == READY {
+                card.next_steps.clear();
+            }
         }
         card.home_board = to.to_string();
         if let Some(stage) = stage {

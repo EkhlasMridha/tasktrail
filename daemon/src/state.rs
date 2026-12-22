@@ -42,6 +42,8 @@ pub enum Event {
     ProjectFound { client: ClientId, path: String, found: crate::projects::Found, light: bool },
     /// 2 s after a tool ran before its rule check came: still no check, the agent stops.
     GuardRecheck { session: SessionId },
+    /// A worktree was read for the review gate; no facts: git took too long.
+    Gate { project: String, card: String, why: crate::gate::GateFor, facts: Option<Box<crate::gate::GateFacts>> },
     /// A Reviewer's next round's facts were read on the git lane.
     ReviewFacts { project: String, card: String, facts: Box<crate::review::ReviewFacts> },
     /// An agent's git facts were read on the git lane: it starts now.
@@ -59,7 +61,7 @@ pub enum Event {
     /// A card's commits, read off the event loop (PLAN.md, 23.5).
     CardCommits { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, found: Result<Vec<tasktrail_core::model::CommitRecord>, String> },
     /// The tokens a session spent, read from its transcript after it ended (PLAN-30.md, 30.10).
-    SessionUsage { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, n: u32, usage: tasktrail_core::transcript::TokenUsage },
+    SessionUsage { project: tasktrail_proto::ProjectId, card: tasktrail_proto::CardId, run: crate::history::RunRef, usage: tasktrail_core::transcript::RunUsage, ended: bool },
     /// A Commit & log run finished its turn: whether its worktree has nothing left to commit.
     CommitTurnDone { session: SessionId, clean: bool },
     /// A project's git refs changed on disk (not yet settled).
@@ -76,6 +78,8 @@ pub enum Event {
     GitTick,
     /// An answer made off the event loop, for one window.
     Send { client: ClientId, msg: Box<DaemonMsg> },
+    /// What git says as an agent's turn begins or ends (after_turn.rs).
+    TurnSeen { session: SessionId, turn: u64, ended: bool, seen: Box<crate::after_turn::Seen> },
     /// A background job's step moved on (PLAN-32 32.3.8).
     Job(crate::jobs::JobEvent),
     /// A failed job's notification was clicked: show the Background jobs screen.
@@ -102,6 +106,8 @@ impl Event {
             Event::ProjectFound { .. } => "ProjectFound",
             Event::Prepared { .. } => "Prepared",
             Event::ReviewFacts { .. } => "ReviewFacts",
+            Event::Gate { .. } => "Gate",
+            Event::TurnSeen { .. } => "TurnSeen",
             Event::GuardRecheck { .. } => "GuardRecheck",
             Event::Work(_) => "Work",
             Event::Merge(_) => "Merge",
@@ -227,13 +233,25 @@ pub struct Daemon {
     pub(crate) busy: HashSet<String>,
     /// Sessions that are card agents.
     pub(crate) agent_links: HashMap<SessionId, crate::agents::AgentLink>,
+    /// Cards on their way past the review gate (`project`, `card`).
+    pub(crate) passing: HashMap<(String, String), crate::gate::Passing>,
+    /// The Reviewers whose turn in the browser it is, those whose guard says it isn't, and
+    /// those that wanted it meanwhile, with whether they were told since (browser.rs).
+    pub(crate) browser: Vec<SessionId>,
+    pub(crate) browser_busy: HashSet<SessionId>,
+    pub(crate) browser_asked: HashMap<SessionId, bool>,
+    /// The rules files as the windows were last shown them, by path.
+    pub(crate) rules_shown: HashMap<std::path::PathBuf, String>,
+    /// Each agent's turns, and the ones git is being read for (after_turn.rs).
+    pub(crate) turn_numbers: HashMap<SessionId, u64>,
+    pub(crate) turns: HashMap<(SessionId, u64), crate::after_turn::Turn>,
     /// The daemon's own progress note per agent session (PLAN-30, 30.2).
     pub(crate) auto_notes: HashMap<SessionId, crate::restart::AutoNote>,
     /// Cards whose Planner is about to start as a re-plan (`project`, `card`): it may run
     /// past Planning, once.
     pub(crate) replans: HashSet<(String, String)>,
-    /// The last plan seen per card (`project/card`), to announce only new ones.
-    pub(crate) plans_seen: HashMap<String, String>,
+    /// Resumed agents whose instructions changed, until TaskTrail's next message to them.
+    pub(crate) new_instructions: HashMap<SessionId, crate::review::NewInstructions>,
     /// Agent sessions TaskTrail stopped itself (their exit is not a failure).
     pub(crate) stopped_agents: HashSet<SessionId>,
     /// The card whose agent started last in each shared worktree (`project/worktree`),
@@ -282,8 +300,6 @@ pub struct Daemon {
     idle_generation: u64,
     started: Instant,
     pub(crate) watch_ticks: u64,
-    /// Checks failures sent back to the Worker in a row, per `project/card`.
-    pub(crate) check_retries: HashMap<String, u32>,
     /// The Commit & log session per `project/card`, so one runs at a time.
     pub(crate) commit_runs: HashMap<String, SessionId>,
     /// What to tell an agent when it next starts: the Reviewer's findings for the Worker,
@@ -334,9 +350,16 @@ impl Daemon {
             },
             busy: HashSet::new(),
             agent_links: HashMap::new(),
+            passing: HashMap::new(),
+            browser: Vec::new(),
+            browser_busy: HashSet::new(),
+            browser_asked: HashMap::new(),
+            rules_shown: HashMap::new(),
+            turn_numbers: HashMap::new(),
+            turns: HashMap::new(),
             auto_notes: HashMap::new(),
             replans: HashSet::new(),
-            plans_seen: HashMap::new(),
+            new_instructions: HashMap::new(),
             stopped_agents: HashSet::new(),
             worktree_last: HashMap::new(),
             git_watchers: HashMap::new(),
@@ -362,7 +385,6 @@ impl Daemon {
             idle_generation: 0,
             started: Instant::now(),
             watch_ticks: 0,
-            check_retries: HashMap::new(),
             commit_runs: HashMap::new(),
             followups: HashMap::new(),
             contexts: HashMap::new(),
@@ -396,6 +418,7 @@ impl Daemon {
         // the last run left in the trash go, except those of jobs still to finish (32.3.5).
         let open = self.load_jobs();
         let store = self.store.clone();
+        crate::capabilities::sweep();
         tokio::task::spawn_blocking(move || crate::trash::sweep(&store, &open));
         // The agents' instruction files have their folder (and its README).
         if let Err(e) = tasktrail_core::agent_files::ensure(self.store.data_dir()) {
@@ -522,6 +545,9 @@ impl Daemon {
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
                     self.on_agent_status(&session);
                     self.end_run(&session);
+                    crate::capabilities::session_ended(&session);
+                    self.browser_ended(&session);
+                    self.end_commit_run(&session);
                     self.refresh_commits_of(&session);
                     self.commit_run_ended(&session);
                     // Stopped for a switch: it starts again on its new CLI (PLAN-30.md, 30.17a).
@@ -544,7 +570,9 @@ impl Daemon {
             Event::NotificationClicked { session } => self.open_session_somewhere(session),
             Event::ProjectFound { client, path, found, light } => self.on_project_found(client, path, found, light),
             Event::Prepared { project, card, role, prepared } => self.on_prepared(project, card, role, *prepared),
+            Event::Gate { project, card, why, facts } => self.on_gate(&project, &card, why, facts.map(|f| *f)),
             Event::ReviewFacts { project, card, facts } => self.on_review_facts(&project, &card, *facts),
+            Event::TurnSeen { session, turn, ended, seen } => self.on_turn_seen(&session, turn, ended, *seen),
             Event::GuardRecheck { session } => {
                 let unchecked = self.sessions.get(&session).is_some_and(|s| s.pty.is_some() && s.guard.on && !s.guard.checked && s.guard.unchecked_since.is_some());
                 if unchecked {
@@ -557,7 +585,7 @@ impl Daemon {
             Event::Linked(event) => self.on_linked_event(event),
             Event::Providers(list) => self.on_providers(list),
             Event::CardCommits { project, card, found } => self.on_card_commits(project, card, found),
-            Event::SessionUsage { project, card, n, usage } => self.on_session_usage(&project, &card, n, usage),
+            Event::SessionUsage { project, card, run, usage, ended } => self.on_session_usage(&project, &card, run, usage, ended),
             Event::CommitTurnDone { session, clean } => self.on_commit_turn_done(&session, clean),
             Event::Send { client, msg } => self.send(client, &msg),
             Event::Job(event) => self.on_job_event(event),
@@ -731,6 +759,8 @@ impl Daemon {
                     add_dir: None,
                     prompt: None,
                     prompt_on_resume: false,
+                    capabilities: Default::default(),
+                    sandbox: false,
                     guard: None,
                     workdir: None,
                 };
@@ -989,6 +1019,7 @@ impl Daemon {
                     self.stop_stamps.insert(session.clone(), stamp);
                 }
                 self.write_context(session);
+                self.read_turn_usage(session);
                 // At the usage limit, the turn isn't finished: no checks, no Commit & log.
                 if !was_limited {
                     self.on_worker_turn(session, crate::agents::Turn::Finished);

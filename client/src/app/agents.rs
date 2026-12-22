@@ -134,6 +134,16 @@ impl App {
         vec![Effect::Send(ClientMsg::SetCardPriority { project, card, priority })]
     }
 
+    /// `g` on a card: its review gate, from the project's to enforce, warn and back.
+    pub(super) fn cycle_gate(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(m) = self.model() else { return Vec::new() };
+        let Some(c) = m.cards.get(&card) else { return Vec::new() };
+        let (project, default) = (m.meta.id.clone(), m.meta.settings.review_gate);
+        let gate = tasktrail_core::review::next_gate(c.review_gate);
+        self.message = Some(format!("{card}: review gate {}", tasktrail_core::review::gate_label(gate, default)));
+        vec![Effect::Send(ClientMsg::SetCardGate { project, card, gate })]
+    }
+
     /// `z` on a card: the next size (29.8), from the current one or M.
     pub(super) fn cycle_size(&mut self, card: CardId) -> Vec<Effect> {
         let Some(m) = self.model() else { return Vec::new() };
@@ -617,6 +627,18 @@ impl App {
         self.config.as_ref()?.settings.default_model(provider, role)
     }
 
+    /// An installed Claude Code whose rule check can be skipped, for the Run agent panel.
+    pub fn old_cli(&self, provider: Provider) -> Option<String> {
+        let version = self.provider_info(provider).filter(|_| provider == Provider::Claude)?.version.as_deref()?;
+        tasktrail_core::rules::old_claude(tasktrail_core::rules::parse_version(version))
+    }
+
+    /// The agent settings the CLI can't follow, for the Run agent panel.
+    pub fn unmet_capabilities(&self, provider: Provider, role: AgentRole) -> Vec<&'static str> {
+        let (Some(config), Some(model)) = (&self.config, self.model()) else { return vec![] };
+        model.meta.settings.capabilities.of(role).over(&config.settings.capabilities.of(role)).unsupported(provider)
+    }
+
 }
 
 #[cfg(test)]
@@ -963,6 +985,21 @@ mod tests {
         assert!(app.card_agents(&card).is_empty(), "out of the queue: no agent left");
         app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(&app.dialog, Some(Dialog::Agent(_))), "Enter on the empty list opens the Run agent panel");
+    }
+
+    #[test]
+    fn g_in_the_task_view_cycles_its_review_gate() {
+        use tasktrail_core::settings::ReviewGate;
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        app.on_key(Key::plain(KeyCode::Enter));
+        for (gate, says) in [(Some(ReviewGate::Enforce), "enforce (this task's)"), (Some(ReviewGate::Warn), "warn (this task's)"), (None, "enforce (the project's)")] {
+            let effects = app.on_key(Key::plain(KeyCode::Char('g')));
+            assert!(matches!(sent(&effects)[..], [ClientMsg::SetCardGate { gate: g, .. }] if *g == gate), "{effects:?}");
+            assert_eq!(app.message.as_deref(), Some(format!("{card}: review gate {says}").as_str()));
+            p.cards.get_mut(&card).unwrap().review_gate = gate;
+            app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        }
     }
 
     #[test]

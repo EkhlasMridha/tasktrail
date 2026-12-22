@@ -47,6 +47,11 @@ pub fn hook() -> Result<()> {
             }
         }
     }
+    if event == "SessionStart" && payload["source"] == "compact" {
+        if let Some(text) = after_compaction(&session) {
+            println!("{}", serde_json::json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}));
+        }
+    }
     // The opencode plugin checks its subagents' calls too, but only the agent's own are news.
     if payload["tasktrail_forward"] == serde_json::Value::Bool(false) {
         return Ok(());
@@ -66,6 +71,16 @@ pub fn hook() -> Result<()> {
         eprintln!("tasktrail hook: {e:#}");
     }
     Ok(())
+}
+
+/// What a card's agent is told after its conversation was compacted. Read from the data
+/// folder, so it doesn't wait for the daemon.
+fn after_compaction(session: &str) -> Option<String> {
+    let guard = tasktrail_core::rules::GuardSession::read(&tasktrail_core::paths::daemon_dir(), session).ok()??;
+    let state = tasktrail_core::store::Store::open_default().load(&guard.project).ok()?;
+    let card = state.cards.get(&guard.card)?;
+    let exe = guard.places.tasktrail.replace('\\', "/");
+    Some(tasktrail_core::team::after_compaction(&exe, guard.role, card, std::path::Path::new(&guard.places.card)))
 }
 
 /// Checks a tool call against the agent's rules: `None` when it may run, else what the
@@ -194,6 +209,54 @@ pub fn context_kept(card: Option<String>, role: Option<String>, session: Option<
                 Err(_) => println!("(no context file; its output is in {})\n", sessions.join(format!("{}.log", r.n)).display()),
             }
         }
+    }
+    Ok(())
+}
+
+/// `tasktrail usage`: the tokens of a task's agents, or of all the project's.
+pub fn usage(card: Option<String>, by: &str, compare: bool, project: Option<String>, json: bool) -> Result<()> {
+    use tasktrail_core::usage;
+    let store = tasktrail_core::store::Store::open_default();
+    let by = usage::By::from_key(by).with_context(|| format!("no --by {by}: {}", usage::By::KEYS.join(", ")))?;
+    // Only the project is worked out here: no card means all of them.
+    let (project, _) = agent_card(&store, Some(String::new()), project, "usage")?;
+    let state = store.load(&project).with_context(|| format!("reading project {project}"))?;
+    let cards: Vec<&tasktrail_core::model::CardMeta> = match &card {
+        None => state.cards.values().collect(),
+        Some(input) => {
+            let number = |id: &str| id.rsplit('-').next().and_then(|n| n.parse::<u32>().ok());
+            let exact: Vec<_> = state.cards.values().filter(|c| c.id.eq_ignore_ascii_case(input)).collect();
+            let found = if exact.is_empty() {
+                let wanted = input.parse::<u32>().ok();
+                state.cards.values().filter(|c| wanted.is_some() && number(&c.id) == wanted).collect()
+            } else {
+                exact
+            };
+            match found.len() {
+                0 => anyhow::bail!("no card {input} in project {project}"),
+                1 => found,
+                _ => anyhow::bail!("{input} is more than one card: {}", found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")),
+            }
+        }
+    };
+    if compare {
+        let groups = usage::compare(&cards);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&groups)?);
+        } else {
+            print!("{}", usage::print_compare(&state.meta.name, &groups));
+        }
+        return Ok(());
+    }
+    let rows: Vec<usage::Row> = cards.iter().flat_map(|c| usage::rows(c, true)).collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rows)?);
+    } else {
+        let title = match (&card, cards.first()) {
+            (Some(_), Some(c)) => c.id.clone(),
+            _ => format!("{project} · {} task(s)", cards.iter().filter(|c| !c.sessions.is_empty()).count()),
+        };
+        print!("{}", usage::print(&title, &rows, by));
     }
     Ok(())
 }
@@ -334,9 +397,11 @@ pub fn rules_test(role: &str, call: &str) -> Result<()> {
     use tasktrail_core::rules::{self, RulesRole};
     let role = RulesRole::from_key(role).with_context(|| format!("no agent {role}: planner, worker or reviewer"))?;
     let (global, project) = rules_files()?;
-    let merged = rules::load(&global, project.as_ref().map(|(_, p)| p.as_path()), role)?;
+    let mut merged = rules::load(&global, project.as_ref().map(|(_, p)| p.as_path()), role)?;
     let here = std::env::current_dir()?.display().to_string();
     let store = tasktrail_core::store::Store::open_default();
+    let own = project.as_ref().map(|(_, p)| rules::read(p)).transpose()?.flatten();
+    merged.rules.extend(rules::always_on(store.data_dir(), &tasktrail_core::paths::daemon_dir(), &rules::read_global(store.data_dir())?, own.as_ref(), role));
     let card = match &project {
         Some((id, _)) => store.card_dir(id, "CARD").display().to_string(),
         None => "CARD".into(),

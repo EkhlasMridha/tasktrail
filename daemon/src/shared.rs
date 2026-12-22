@@ -259,7 +259,7 @@ impl Daemon {
 
     pub(crate) fn clear_worktree_wait(&mut self, project: &str, card: &str) {
         let waits = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.waits.clone());
-        if waits.as_deref().is_some_and(is_worktree_wait) {
+        if waits.as_deref().is_some_and(|w| is_worktree_wait(w) || crate::browser::is_browser_wait(w)) {
             self.set_waits(project, card, None);
         }
     }

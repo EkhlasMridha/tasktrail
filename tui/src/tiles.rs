@@ -326,6 +326,9 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     if let Some((round, max)) = card.round.filter(|_| ctx.col.kind.is_work()) {
         push(Span::styled(format!("↻ round {round}/{max}"), bg.fg(Color::Indexed(180))));
     }
+    if let Some(w) = card.unreviewed {
+        push(Span::styled(format!("⚠ {w}"), bg.fg(Color::Yellow)));
+    }
     // Its worktree is open in VS Code (PLAN-29, 29.7 C).
     if let Some(e) = &card.editor {
         push(Span::styled(format!("⌨ {e}"), bg.fg(Color::Indexed(75))));

@@ -44,6 +44,10 @@ fn settings(command: &str, guarded: bool, auto: bool, stop_failure: bool) -> Val
         }
         hooks.insert(event.to_string(), json!([entry]));
     }
+    if guarded {
+        // An agent whose conversation was compacted is told who it is again.
+        hooks.insert("SessionStart".into(), json!([{ "matcher": "compact", "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }]));
+    }
     let mut v = json!({ "hooks": hooks });
     if auto {
         // Auto-approve runs without questions; the guard's deny still holds in this mode.
@@ -88,6 +92,8 @@ mod tests {
         assert_eq!(g["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
         assert!(g["hooks"]["PostToolUse"][0]["hooks"][0].get("onFailure").is_none());
         assert_eq!(g["permissions"]["defaultMode"], "bypassPermissions");
+        assert_eq!(g["hooks"]["SessionStart"][0]["matcher"], "compact");
+        assert!(s["hooks"].get("SessionStart").is_none(), "only for agents");
         assert!(settings("x", true, false, false).get("permissions").is_none());
         // StopFailure only for a Claude Code that has it (PLAN-30.md, 30.17b).
         assert!(s["hooks"].get("StopFailure").is_none());

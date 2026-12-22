@@ -142,6 +142,26 @@ pub fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(stdout)
 }
 
+/// As [`git`], with `input` on its standard input.
+pub fn git_input(dir: &Path, args: &[&str], input: &str) -> Result<String> {
+    use std::io::Write;
+    let start = Instant::now();
+    let mut child = command("git").arg("-C").arg(dir).args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().context("running git")?;
+    let mut stdin = child.stdin.take().context("git's input")?;
+    let input = input.to_string();
+    // On its own thread: git answers while it still reads.
+    let writer = std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+    let out = child.wait_with_output().context("running git")?;
+    let _ = writer.join();
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    record(&format!("git -C {} {}", dir.display(), args.join(" ")), &format!("exit {}", out.status.code().unwrap_or(-1)), start.elapsed(), &format!("{stdout}{stderr}"));
+    if !out.status.success() {
+        bail!("git {}: {}", args.join(" "), stderr.trim());
+    }
+    Ok(stdout)
+}
+
 /// Runs a command to the end, at most `limit`; returns its combined output, or fails with it.
 pub fn run(cmd: Command, limit: Duration) -> Result<String> {
     let (code, text) = run_code(cmd, limit)?;

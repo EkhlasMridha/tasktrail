@@ -389,7 +389,9 @@ impl Fake {
             self.fail(f);
         }
         let review = self.card_dir().join("review.md");
-        let _ = std::fs::write(&review, format!("# Review of {}\n\nThe fake Reviewer read the diff: it does what the plan says.\n", self.c.card));
+        self.agent(&["tested", "--result", "passed"]);
+        let block = r#"{"criteria":[{"text":"The module changed","result":"passed","evidence":"read it"}],"findings":[],"verdict":"approve"}"#;
+        let _ = std::fs::write(&review, format!("Verdict: approve\n\n# Review of {}\n\nThe fake Reviewer read the diff: it does what the plan says.\n\n```tasktrail-review\n{block}\n```\n", self.c.card));
         self.agent(&["approve"]);
     }
 

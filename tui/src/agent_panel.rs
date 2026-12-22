@@ -155,6 +155,13 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
                 let tip = "first time: type /hooks in Codex and trust TaskTrail's, so the card can follow it";
                 t = if t.is_empty() { tip.to_string() } else { format!("{t} · {tip}") };
             }
+            if let Some(old) = app.old_cli(f.provider) {
+                t = format!("⚠ {old}{}{t}", if t.is_empty() { "" } else { " · " });
+            }
+            let unmet = app.unmet_capabilities(f.provider, f.role);
+            if !unmet.is_empty() {
+                t = format!("⚠ {} {}{}{t}", f.provider.name(), unmet.join(", "), if t.is_empty() { "" } else { " · " });
+            }
             Line::styled(format!("{:LABEL$}{}", "", clip(&t, w.saturating_sub(LABEL + 1))), Style::default().fg(DIM))
         }
     };

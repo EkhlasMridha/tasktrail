@@ -78,16 +78,19 @@ impl Daemon {
                     .and_then(|()| self.store.save_global_settings(&settings))
                     .map(|()| tasktrail_vivaos::mcp::set_enabled(settings.integrations.vivaos_bridge))
                     .and_then(|()| self.send_config(None))
-                    // A higher Worker limit starts waiting Workers at once.
+                    // A higher Worker or browser limit starts waiting agents at once.
+                    .map(|()| self.refresh_browser())
                     .map(|()| self.pump_queue())
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
             ClientMsg::GetRules { project } => {
+                self.note_rules(project.as_deref());
                 let view = self.rules_view(project);
                 self.send(client, &DaemonMsg::Rules(Box::new(view)));
                 Ok(())
             }
-            ClientMsg::SetRules { project, rules } => self.set_rules(project, &rules),
+            ClientMsg::SetRules { project, rules } => self.set_rules(client, project, &rules),
+            ClientMsg::OpenRulesFile { project } => self.open_rules_file(client, project),
             ClientMsg::GetDepsStatus { project } => self.send_deps_status(client, &project),
             ClientMsg::MoveDepsCopies => {
                 self.move_deps_copies(client);
@@ -131,6 +134,8 @@ impl Daemon {
             | ClientMsg::OpenAgentFile { .. }
             | ClientMsg::SetCardPrompt { .. }
             | ClientMsg::SetCardPriority { .. }
+            | ClientMsg::SetCardGate { .. }
+            | ClientMsg::AcceptFinding { .. }
             | ClientMsg::Replan { .. }
             | ClientMsg::LeaveQueue { .. }) => {
                 self.on_agent_message(client, msg);
@@ -613,6 +618,10 @@ impl Daemon {
         }
         if from != home {
             self.on_moved(project, card, &from, &home);
+            self.look_at_review(project, card);
+            if home == tasktrail_core::model::REVIEW {
+                self.sync_testing_rule(project, card);
+            }
             if to_wip {
                 self.sync_tracker_status(project, card, crate::tracker::StatusMove::Working);
             }
@@ -756,6 +765,11 @@ impl Daemon {
             self.mirror_repo(Some(client), meta.repo_path.clone().into());
         }
         self.notify(project, &[DaemonMsg::ProjectChanged { project: meta }]);
+        let running: Vec<String> = self.agent_links.values().filter(|l| l.project == project).map(|l| l.card.clone()).collect();
+        for card in running {
+            let urls = self.task_urls(project, &card).ok();
+            self.sync_app_hosts(project, &card, urls.as_ref());
+        }
         // More agents at once in one worktree (PLAN-36) starts the ones waiting for it.
         self.pump_queue();
         Ok(())
@@ -851,7 +865,7 @@ impl Daemon {
         if global.agent(role).is_some() {
             own.agents.push(CustomAgent { name: name.clone(), off: true, after: "review".into(), ..Default::default() });
         }
-        self.set_rules(Some(project.to_string()), &own)?;
+        self.save_rules(Some(project.to_string()), &own)?;
         // Its board is a regular column now; an empty one goes.
         let empty = self.project_mut(project)?.state.boards.iter().any(|b| b.id == board && b.card_ids.is_empty());
         if empty {

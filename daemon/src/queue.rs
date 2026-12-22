@@ -274,6 +274,12 @@ impl Daemon {
                     continue;
                 }
             }
+            // Another Reviewer tests in the browser: it starts when that is done.
+            if let Some(why) = role.and_then(|r| self.browser_wait(&project, &card, r)) {
+                self.set_waits(&project, &card, Some(why));
+                skipped.push((project, card));
+                continue;
+            }
             if !self.has_free_slot() && !self.close_idle_worker(&card) {
                 break;
             }

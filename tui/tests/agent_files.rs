@@ -127,7 +127,8 @@ fn own_instructions_progress_and_a_restart() {
     let log = root.join("claude-calls.txt");
     let fake = root.join("fake-claude.cmd");
     // `--version` and `--help` (the daemon asks once) answer at once and aren't agent runs.
-    std::fs::write(&fake, "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"--help\" exit /b 0\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\nping -n 30 127.0.0.1 >nul\r\nexit /b 0\r\n:version\r\necho 2.1.353 (Claude Code)\r\n").unwrap();
+    // What is typed into it goes to `typed.txt`.
+    std::fs::write(&fake, "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"--help\" exit /b 0\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\npowershell -NoProfile -Command \"while ($null -ne ($l = [Console]::In.ReadLine())) { Add-Content -Encoding UTF8 -Path $env:TASKTRAIL_FAKE_TYPED -Value $l }\"\r\nexit /b 0\r\n:version\r\necho 2.1.353 (Claude Code)\r\n").unwrap();
     let data = root.join("data");
     std::env::set_var("TASKTRAIL_PIPE", format!("tasktrail-agentfiles-{tag}.sock"));
     std::env::set_var("TASKTRAIL_DATA", &data);
@@ -135,6 +136,8 @@ fn own_instructions_progress_and_a_restart() {
     std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", root.join("vivasync.json"));
     std::env::set_var("TASKTRAIL_CLAUDE", &fake);
     std::env::set_var("TASKTRAIL_FAKE_LOG", &log);
+    let typed = root.join("typed.txt");
+    std::env::set_var("TASKTRAIL_FAKE_TYPED", &typed);
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");
     std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");
@@ -203,6 +206,7 @@ fn own_instructions_progress_and_a_restart() {
         let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&worker.id).join("prompt.md")).unwrap();
         // The user's file is who the agent is: the role is named in TaskTrail's task part.
         assert!(prompt.contains("this card's Worker") && !prompt.contains("You are the Worker") && prompt.contains("step by step, on feature/plan-me."), "{prompt}");
+        assert!(prompt.starts_with("Your work as this card's Planner is over."), "{prompt}");
         assert!(timeline(&card_dir).contains("carries on the Planner's conversation"), "{}", timeline(&card_dir));
 
         // It records where it is.
@@ -222,7 +226,20 @@ fn own_instructions_progress_and_a_restart() {
     // The daemon dies mid-work; started again, it starts the Worker again in its own
     // conversation, with no window open and without the project being opened.
     let before = calls(&log).len();
+    // What is written behind the daemon's loop is on disk before the kill (as in step2.rs).
+    std::thread::sleep(Duration::from_millis(300));
     drop(daemon);
+    // While it is gone: the user changes the Worker's instructions, and the card has a
+    // step the Worker wasn't given yet.
+    std::fs::write(agents.join("worker.md"), "Follow {brief} and keep a log.\n").unwrap();
+    let card_file = card_dir.join("card.json");
+    let card = || serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&card_file).unwrap()).unwrap();
+    let told = |c: &serde_json::Value| c["sessions"].as_array().unwrap().iter().rev().find(|s| s["role"] == "worker").unwrap()["instructions"].clone();
+    let mut kept = card();
+    let old = told(&kept);
+    assert!(old.is_string(), "{kept}");
+    kept["next_steps"] = serde_json::json!({ "worker": "Fix the header row." });
+    std::fs::write(&card_file, kept.to_string()).unwrap();
     let _daemon = start_daemon();
     let again = rt.block_on(wait_calls(&log, before + 1)).remove(before);
     assert!(again.contains(&format!("--resume {planner_uuid}")) && again.contains("--model haiku") && !again.contains("prompt.md"), "{again}");
@@ -231,6 +248,28 @@ fn own_instructions_progress_and_a_restart() {
         assert!(Instant::now() < deadline, "{}", timeline(&card_dir));
         std::thread::sleep(Duration::from_millis(100));
     }
+
+    // Both reach the resumed conversation with TaskTrail's next message.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let c = card();
+        if c["next_steps"].as_object().is_none_or(|n| n.is_empty()) && told(&c).is_string() && told(&c) != old {
+            break;
+        }
+        assert!(Instant::now() < deadline, "not told: {c}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let t = std::fs::read_to_string(&typed).unwrap_or_default();
+        if t.contains("worker.instructions.md first") && t.contains("Fix the header row.") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "typed: {t}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let new = std::fs::read_to_string(card_dir.join("worker.instructions.md")).unwrap();
+    assert!(new.contains("keep a log.") && !new.contains("This card's instruction"), "{new}");
 
     drop(rt);
     drop(_daemon);

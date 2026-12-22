@@ -49,6 +49,9 @@ pub struct ProjectSettings {
     /// How many times the Reviewer may send a card back to the Worker before the card
     /// waits in Review for the user (PLAN.md, 23.1). 0: the Reviewer never sends it back.
     pub review_rounds: u32,
+    /// What an approval that misses something does: `enforce` refuses it and says what is
+    /// missing, `warn` lets it through and says so on the timeline.
+    pub review_gate: ReviewGate,
     /// How many agents (Workers, Reviewers, your own agents) of the cards that work in one
     /// worktree run there at once (PLAN-36): 1 runs them one by one, 0 lets them all run
     /// together. Cards share a worktree by sharing a card's worktree, or by working in the
@@ -63,6 +66,8 @@ pub struct ProjectSettings {
     pub deps: DepsSettings,
     /// Which boxes of the delete dialog start ticked (PLAN-32 32.3.10).
     pub delete: DeleteDefaults,
+    /// What each agent starts with, over the global settings.
+    pub capabilities: crate::capabilities::RoleCapabilities,
 }
 
 /// "When a card is deleted: start with these ticked" (PLAN-32 32.3.10). A part with a
@@ -252,11 +257,17 @@ pub struct CheckSettings {
     /// A failure goes back to the Worker as its next prompt, at most this many times in a
     /// row (0: never; the card then waits in Review with the failure on it).
     pub retries: u32,
+    /// Files git ignores that the result depends on (an env file), from the worktree: a
+    /// pass counts only while they are the same. Only a hash of them is kept.
+    pub inputs: Vec<String>,
+    /// A pass on exactly the same code, command and inputs isn't run again. Off: for tests
+    /// that depend on outside services.
+    pub reuse: bool,
 }
 
 impl Default for CheckSettings {
     fn default() -> Self {
-        CheckSettings { command: None, retries: 2 }
+        CheckSettings { command: None, retries: 2, inputs: Vec::new(), reuse: true }
     }
 }
 
@@ -347,6 +358,9 @@ pub struct DevSettings {
     pub command: Option<String>,
     /// Used instead of `command` when the file exists in the worktree.
     pub when_file: BTreeMap<String, String>,
+    /// Hosts the Reviewer's browser may open besides the task's own app, such as a login
+    /// page's: `login.example.com`, `localhost:8080`, `*.example.com`; `*`: any.
+    pub test_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -406,6 +420,25 @@ pub enum Adapter {
     Vivaos,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ReviewGate {
+    #[default]
+    Enforce,
+    Warn,
+}
+
+impl ReviewGate {
+    pub const ALL: [&'static str; 2] = ["enforce", "warn"];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReviewGate::Enforce => "enforce",
+            ReviewGate::Warn => "warn",
+        }
+    }
+}
+
 impl Adapter {
     pub const ALL: [&'static str; 2] = ["none", "vivaos"];
 }
@@ -413,6 +446,7 @@ impl Adapter {
 impl Default for ProjectSettings {
     fn default() -> Self {
         ProjectSettings {
+            capabilities: Default::default(),
             branch_pattern: "{prefix}/{env}@{feature}".into(),
             env: EnvSettings::default(),
             setup: SetupSettings::default(),
@@ -429,6 +463,7 @@ impl Default for ProjectSettings {
             auto_approve_plan: false,
             planning_limit: 3,
             review_rounds: 3,
+            review_gate: ReviewGate::default(),
             worktree_agents: 1,
             move_events: vec![],
             worklog: WorklogSettings::default(),
@@ -481,6 +516,12 @@ impl ProjectSettings {
         if self.env.file.trim().is_empty() {
             out.push("the env file can't be empty".into());
         }
+        for f in &self.checks.inputs {
+            let p = std::path::Path::new(f.trim());
+            if p.is_absolute() || p.components().any(|c| !matches!(c, std::path::Component::Normal(_) | std::path::Component::CurDir)) {
+                out.push(format!("the check input {f} must be a path inside the worktree"));
+            }
+        }
         if self.setup.provider != SetupProvider::Worktrunk && !self.setup.worktree_path.contains("{branch}") {
             out.push("the worktree path needs {branch}".into());
         }
@@ -498,6 +539,10 @@ impl ProjectSettings {
                 out.push("the subdomain takes letters, digits, - and . only, like invoice".into())
             }
             _ => {}
+        }
+        out.extend(self.capabilities.problems());
+        for h in self.dev.test_hosts.iter().filter(|h| !crate::browser::is_host(h)) {
+            out.push(format!("the test host {h} must be only a host, like login.example.com or localhost:8080"));
         }
         if let Some(c) = &self.dev.command {
             if !c.trim().is_empty() && !c.contains("{port}") {
@@ -583,6 +628,8 @@ pub struct GlobalSettings {
     pub deps: GlobalDeps,
     /// How long backups of deleted work are kept (PLAN-32).
     pub delete: GlobalDelete,
+    /// What each agent starts with: the browser, MCP servers, effort, skills.
+    pub capabilities: crate::capabilities::RoleCapabilities,
 }
 
 /// The store folders for shared dependencies (PLAN-31, 31.3.2, 31.3.15).
@@ -629,12 +676,23 @@ pub struct AgentLimits {
     /// Workers open at once, across all projects; 0: no limit. More wait in a queue on
     /// their cards, by the card's priority, then first come, first served.
     pub max_workers: u32,
+    /// Reviewers that test in the browser at once; 0: no limit. They share its login.
+    pub max_browser: u32,
+    /// Codex agents also run in Codex's own `workspace-write` sandbox. It keeps git's
+    /// folder read-only, so they can't commit in it.
+    pub codex_sandbox: bool,
     /// Agents that were running when the daemon stopped (a crash, a restart, the machine
     /// going down) start again when it starts, in their own conversation.
     pub resume_after_restart: bool,
-    /// The Worker's first start carries on the Planner's conversation (same provider), on
-    /// the Worker's model, instead of a new one.
+    /// Whether the Worker's first start carries on the Planner's conversation (same
+    /// provider), on the Worker's model, instead of a new one. `None`: a file from before
+    /// this setting, which `worker_continues_planner` speaks for.
+    #[serde(default)]
+    pub worker_start: Option<WorkerStart>,
+    /// The same as older versions read it: always, or never. Saved with `worker_start`.
     pub worker_continues_planner: bool,
+    /// `adaptive`: the largest Planner context, in tokens, that the Worker carries on.
+    pub continue_below: u32,
     /// What happens when an agent's CLI hits its usage limit (PLAN-30.md, 30.17b,
     /// decision 17): ask (a banner and `O`), switch to another CLI by itself, or wait.
     pub at_limit: AtLimit,
@@ -660,13 +718,41 @@ impl AtLimit {
     pub const KEYS: [&'static str; 3] = ["ask", "switch", "wait"];
 }
 
+/// How the Worker's first start on a card begins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerStart {
+    /// On the Planner's conversation, when it can.
+    Always,
+    /// In a conversation of its own, with the brief.
+    Never,
+    /// On the Planner's when that is worth it: same model, the plan as it was written, and
+    /// a context within `continue_below`.
+    Adaptive,
+}
+
+impl WorkerStart {
+    pub const KEYS: [&'static str; 3] = ["always", "never", "adaptive"];
+}
+
 impl Default for AgentLimits {
     fn default() -> Self {
-        AgentLimits { max_workers: 3, resume_after_restart: true, worker_continues_planner: true, at_limit: AtLimit::Ask, back_after_reset: false, open_on_start: false }
+        AgentLimits { max_workers: 3, max_browser: 1, codex_sandbox: false, resume_after_restart: true, worker_start: Some(WorkerStart::Always), worker_continues_planner: true, continue_below: 100_000, at_limit: AtLimit::Ask, back_after_reset: false, open_on_start: false }
     }
 }
 
 impl AgentLimits {
+    pub fn worker_start(&self) -> WorkerStart {
+        self.worker_start.unwrap_or(if self.worker_continues_planner { WorkerStart::Always } else { WorkerStart::Never })
+    }
+
+    /// Both forms of the Worker's start say the same, for this version and older ones.
+    pub fn settle(&mut self) {
+        let start = self.worker_start();
+        self.worker_start = Some(start);
+        self.worker_continues_planner = start != WorkerStart::Never;
+    }
+
     /// The limit, if there is one.
     pub fn limit(&self) -> Option<usize> {
         (self.max_workers > 0).then_some(self.max_workers as usize)
@@ -799,6 +885,7 @@ impl Default for Integrations {
 impl Default for GlobalSettings {
     fn default() -> Self {
         GlobalSettings {
+            capabilities: Default::default(),
             provider: Provider::default(),
             models: Models::default(),
             opencode: ProviderModels::default(),
@@ -923,6 +1010,7 @@ impl GlobalSettings {
         if self.ports.base < 1024 || self.ports.base as u64 + self.ports.span as u64 > 65_536 || self.ports.span < 10 {
             out.push("default ports must stay between 1024 and 65535, spanning at least 10".into());
         }
+        out.extend(self.capabilities.problems());
         if self.agents.max_workers > 50 {
             out.push("at most 50 Workers at once (0 means no limit)".into());
         }

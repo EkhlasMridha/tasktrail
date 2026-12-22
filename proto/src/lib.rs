@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentAction, AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::tasktime::{self, SizeSet, TaskSize, TaskTime};
@@ -21,7 +21,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -236,8 +236,15 @@ pub enum ClientMsg {
     /// Open an agent's own instructions file (`agents\<agent>.md` in the data folder) in
     /// the editor, made empty first when it isn't there.
     OpenAgentFile { role: AgentRole },
+    /// Open a rules file (`rules.toml`) in the editor: a project's own, else the one for all
+    /// projects; made first when it isn't there.
+    OpenRulesFile { project: Option<ProjectId> },
     /// The card's priority in the Worker queue (PLAN.md, section 22).
     SetCardPriority { project: ProjectId, card: CardId, priority: Priority },
+    /// The user takes an open finding (`F3`) as it is.
+    AcceptFinding { project: ProjectId, card: CardId, id: String },
+    /// The card's own review gate; `None`: the project's.
+    SetCardGate { project: ProjectId, card: CardId, gate: Option<tasktrail_core::settings::ReviewGate> },
     /// Take the card's waiting Worker out of the queue.
     LeaveQueue { project: ProjectId, card: CardId },
 
@@ -342,25 +349,6 @@ pub enum DeletedAction {
     List,
     Restore,
     Forget,
-}
-
-/// What an agent asks TaskTrail to do with its card (`tasktrail agent …`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum AgentAction {
-    /// Its work is finished: the card moves on to the next board when its turn ends.
-    Done,
-    /// The Reviewer approves the work: the card moves on to Ready to merge.
-    Approve,
-    /// It needs the user: the card stays and waits, with the reason.
-    Stay { reason: String },
-    /// The card goes back to an earlier board, with what to fix there.
-    SendBack { to: String, findings: Option<String> },
-    /// The task's size, for the buffer of its logged time (PLAN-29, 29.8).
-    Size { size: String, why: String },
-    /// Where the agent is in its work, in its own words: kept on the card, and given back
-    /// to it if TaskTrail has to start it again.
-    State { text: String },
 }
 
 /// Daemon → client.

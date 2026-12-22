@@ -256,6 +256,9 @@ fn planner_and_worker_run_as_card_agents() {
     let transcripts = claude_home.join("projects").join("app");
     std::fs::create_dir_all(&transcripts).unwrap();
     std::fs::write(transcripts.join(format!("{worker_uuid}.jsonl")), "{}\n").unwrap();
+    // Cards are written behind the daemon's loop: a hard kill right after a change can lose
+    // the last ~100 ms (as in step2.rs), and the Worker's stop was only just seen.
+    std::thread::sleep(Duration::from_millis(300));
     drop(daemon);
     let _daemon = start_daemon();
     rt.block_on(async {
@@ -272,7 +275,15 @@ fn planner_and_worker_run_as_card_agents() {
         let back = id.clone();
         next(&mut c, "card back in WiP", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == back && card.home_board == "wip")).await;
         next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await;
-        let resumed = wait_calls(&log, before + 1).await.remove(before);
+        // The Reviewer may have run when the daemon stopped, and then starts again too.
+        let mut n = before + 1;
+        let resumed = loop {
+            let call = wait_calls(&log, n).await.remove(n - 1);
+            if !call.contains("--model sonnet") {
+                break call;
+            }
+            n += 1;
+        };
         assert!(resumed.contains(&format!("--resume {worker_uuid}")) && !resumed.contains("brief.md"), "{resumed}");
     });
 

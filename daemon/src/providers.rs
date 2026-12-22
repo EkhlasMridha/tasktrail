@@ -37,6 +37,10 @@ pub(crate) struct AgentLaunch {
     pub prompt: Option<String>,
     /// A resumed conversation gets the prompt too (the Worker carrying on the Planner's).
     pub prompt_on_resume: bool,
+    /// The browser, MCP servers, effort and skills it starts with.
+    pub capabilities: tasktrail_core::capabilities::Capabilities,
+    /// Codex's own sandbox besides the guard (`agents.codex_sandbox`).
+    pub sandbox: bool,
     /// The user's rules this agent works under (PLAN.md, 23.3): every tool call is checked.
     pub guard: Option<tasktrail_core::rules::GuardSession>,
     /// The folder the agent runs in (the card's worktree): trusted for the CLI up front, so
@@ -275,6 +279,8 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
             if let Some(m) = &launch.model {
                 a.extend(["--model".into(), m.into()]);
             }
+            let dir = launch.workdir.as_deref().unwrap_or(Path::new("."));
+            a.extend(crate::capabilities::claude_args(&launch.capabilities, dir, session)?.into_iter().map(OsString::from));
             if let Some(d) = &launch.add_dir {
                 a.extend(["--add-dir".into(), d.into()]);
             }
@@ -300,6 +306,12 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
             }
             if let Some(d) = &launch.workdir {
                 a.extend(["-c".into(), codex_trust(d).into()]);
+            }
+            if launch.sandbox {
+                a.extend(["-c".into(), "sandbox_mode=\"workspace-write\"".into()]);
+            }
+            for c in crate::capabilities::codex_settings(&launch.capabilities) {
+                a.extend(["-c".into(), c.into()]);
             }
             if let Some(m) = &launch.model {
                 a.extend(["-m".into(), m.into()]);
@@ -333,6 +345,10 @@ fn opencode_config(launch: &AgentLaunch) -> Result<serde_json::Value> {
     if let Some(guard) = &launch.guard {
         let rules = guard.rules()?;
         permissions.extend(tasktrail_core::rules::opencode_permissions(&rules.rules, &guard.places));
+    }
+    permissions.extend(crate::capabilities::opencode_denied(&launch.capabilities, launch.workdir.as_deref()));
+    if let Some(mcp) = crate::capabilities::opencode_mcp(&launch.capabilities, launch.workdir.as_deref()) {
+        c["mcp"] = mcp;
     }
     if !permissions.is_empty() {
         c["permissions"] = json!(permissions);
@@ -454,6 +470,8 @@ mod tests {
             add_dir: Some(PathBuf::from("C:/cards/TT-1")),
             prompt: Some("do it & more".into()),
             prompt_on_resume: false,
+            capabilities: Default::default(),
+            sandbox: false,
             guard: None,
             workdir: Some(PathBuf::from("C:/work/TT-1")),
         }

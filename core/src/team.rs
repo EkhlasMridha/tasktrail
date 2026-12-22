@@ -25,7 +25,8 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
              something, write your findings to a file and run `{exe} agent send-back --to wip --findings <that file>`. Then end your turn."
         ),
         AgentRole::Reviewer => format!(
-            "When your review is written: if the work is right, run `{exe} agent approve`; if it needs changes, run \
+            "When you have tested the work, and before you read its code, run `{exe} agent tested --result passed` (or `--result failed`, or \
+             `--result blocked --why \"<what stops you>\"`); the answer says what comes next. When your review is written: if the work is right, run `{exe} agent approve`; if it needs changes, run \
              `{exe} agent send-back --to wip --findings <your review file>`. Then end your turn."
         ),
         _ => format!("When your work on this card is finished, run `{exe} agent done`, then end your turn."),
@@ -37,6 +38,49 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
          TaskTrail also keeps a note of your last steps. If TaskTrail has to start you again (after a crash or a restart), it gives you both back so you can carry on.\n\
          To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`."
     )
+}
+
+/// Where an agent's whole first prompt is kept, as of its last start: `worker.prompt.md` in
+/// the card's folder.
+pub fn prompt_path(card_dir: &Path, role: AgentRole) -> std::path::PathBuf {
+    card_dir.join(crate::agent_files::file_name(role).replace(".md", ".prompt.md"))
+}
+
+/// What an agent is told after its CLI compacted the conversation: who it is, where its
+/// instructions are, how far it is and how it finishes. Short: the rest is in the file.
+pub fn after_compaction(exe: &str, role: AgentRole, card: &CardMeta, dir: &Path) -> String {
+    use crate::review::Phase;
+    let slash = |p: &Path| p.display().to_string().replace('\\', "/");
+    let mut out = format!(
+        "From TaskTrail: this conversation was compacted. You are still the {} for {} \"{}\", whatever the summary says. ",
+        role.name(),
+        card.code(),
+        card.title.replace('"', "'")
+    );
+    let file = prompt_path(dir, role);
+    if file.exists() {
+        let _ = write!(out, "Read {} again before you go on: it is what you were told at the start. Then carry on where you were; don't start over. ", slash(&file));
+    }
+    let state = dir.join(crate::agent_files::file_name(role).replace(".md", ".state.md"));
+    if state.exists() {
+        let _ = write!(out, "Your last progress note is in {}. ", slash(&state));
+    }
+    match (role, card.review.as_ref()) {
+        (AgentRole::Reviewer, review) => out.push_str(match review.map_or(Phase::Testing, |r| r.phase) {
+            Phase::Testing => "You haven't recorded a test result in this round yet: testing comes first. ",
+            Phase::Blocked => "You recorded your testing as blocked: test the rest once that is solved. ",
+            Phase::Failed => "You recorded your testing as failed: write the review and send the card back, without reviewing the code. ",
+            Phase::CodeReview => "You recorded your testing as passed: don't record it again, review the code next. ",
+            Phase::Approved => "You have approved this card. ",
+        }),
+        (AgentRole::Worker, _) if crate::findings::Ledger::read(dir, false).is_ok_and(|l| l.open().next().is_some()) => {
+            let _ = write!(out, "The Reviewer's open findings are in {}. ", slash(&dir.join("findings.md")));
+        }
+        _ => {}
+    }
+    out.push('\n');
+    out.push_str(&prompt_line(exe, role));
+    out
 }
 
 /// The directory for one card, from what the store holds.
@@ -103,7 +147,7 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
             }
         }
         if role == RulesRole::Reviewer {
-            for (what, file) in [("Review", "review.md"), ("Findings sent back", "findings.md")] {
+            for (what, file) in [("Review", "review.md"), ("Open findings", "findings.md")] {
                 let path = dir.join(file);
                 if path.is_file() {
                     let _ = writeln!(out, "  {what}: {}", path.display());
@@ -230,6 +274,12 @@ mod tests {
             moves: vec![],
             transcript: None,
             usage: Some(crate::transcript::TokenUsage { input: 40_000, output: 3_000, cache_read: 1_200_000, cache_write: 600 }),
+            stats: None,
+            start: None,
+            round: None,
+            instructions: None,
+            start_reason: None,
+            capabilities: None,
         });
         card.commits.push(CommitRecord { hash: "0123456789abcdef".into(), subject: "#TT-1: first".into(), at: now(), gone: false });
         card.commits.push(CommitRecord { hash: "fedcba9876543210".into(), subject: "#TT-1: amended away".into(), at: now(), gone: true });
@@ -257,6 +307,24 @@ mod tests {
         let line = prompt_line("tasktrail", AgentRole::Reviewer);
         assert!(line.contains("tasktrail agent approve") && line.contains("send-back --to wip"), "{line}");
         assert!(prompt_line("tasktrail", AgentRole::Worker).contains("tasktrail agent done"));
+
+        // After a compaction: who it is, how far, and how it finishes.
+        let dir = root.join("card");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(prompt_path(&dir, AgentRole::Reviewer), "all of it").unwrap();
+        let mut card: CardMeta = serde_json::from_str(r#"{"id":"TK-1","title":"Export","stage":"work_in_progress","home_board":"review","created_at":1,"updated_at":1}"#).unwrap();
+        let told = |card: &CardMeta, role| after_compaction("tasktrail", role, card, &dir);
+        let text = told(&card, AgentRole::Reviewer);
+        assert!(text.contains("still the Reviewer for TK-1") && text.contains("reviewer.prompt.md") && text.contains("testing comes first") && text.contains("agent approve"), "{text}");
+        card.review = Some(crate::review::ReviewState { phase: crate::review::Phase::CodeReview, ..Default::default() });
+        assert!(told(&card, AgentRole::Reviewer).contains("review the code next"));
+        let text = told(&card, AgentRole::Worker);
+        assert!(text.contains("still the Worker") && !text.contains("prompt.md") && !text.contains("findings are in") && text.contains("agent done"), "{text}");
+        let mut ledger = crate::findings::Ledger::default();
+        ledger.add_text("Reviewer", "It crashes", 1);
+        ledger.write(&dir, "TK-1").unwrap();
+        assert!(told(&card, AgentRole::Worker).contains("findings.md"));
+        assert!(text.len() < 5000, "the CLIs cap what a hook may say");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

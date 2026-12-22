@@ -700,6 +700,12 @@ mod tests {
             moves: vec!["Review".into()],
             transcript: Some(path.display().to_string()),
             usage: None,
+            stats: None,
+            start: None,
+            round: None,
+            instructions: None,
+            start_reason: None,
+            capabilities: None,
         }
     }
 

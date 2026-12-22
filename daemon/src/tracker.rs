@@ -404,13 +404,17 @@ impl Daemon {
                     add_dir: None,
                     prompt: Some(prompt.clone()),
                     prompt_on_resume: false,
+                    capabilities: Default::default(),
+                    sandbox: false,
                     guard: None,
                     workdir: Some(std::path::PathBuf::from(&ws.worktree)),
                 }),
             };
+            let commit_model = model.clone();
             let id = self.start_session(None, Some(ws.worktree.clone()), format!("{code}{} · {}", tasktrail_proto::COMMIT_TITLE, meta.title), cols, rows, extra)?;
             let on = if model.is_empty() { "Claude's default model".to_string() } else { model };
             timeline(&store, project, card, now(), "commit-log", &format!("Commit & log ({why}): {prompt} on {on}"));
+            self.begin_commit_run(project, card, &commit_model);
             id
         } else {
             let argv = vec!["cmd.exe".to_string(), "/d".into(), "/k".into(), action.clone()];

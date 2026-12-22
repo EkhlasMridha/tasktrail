@@ -303,7 +303,7 @@ pub fn task_urls_with(
             Some(LinkedUrl { project: l.project.clone(), url, local, port: p, running: listening(p), mother: mother == Some(l.project.as_str()) })
         })
         .collect();
-    Ok(TaskUrls { url, local, host, port, running: listening(port), linked })
+    Ok(TaskUrls { url, local, host, port, running: listening(port), foreign: false, linked })
 }
 
 #[cfg(test)]

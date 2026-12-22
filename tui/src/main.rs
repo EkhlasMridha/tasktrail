@@ -150,6 +150,29 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long)]
         kept: bool,
     },
+    /// The tokens agents spent: new input, cache writes, cache reads and output, their model
+    /// calls and context size. For one task, or all of the project's.
+    #[command(after_help = "Examples:\n  \
+tasktrail usage                            the project, by agent\n  \
+tasktrail usage 4 --by strategy            one task, by how its sessions started\n  \
+tasktrail usage --json                     every run")]
+    Usage {
+        /// The card, by its id or number (default: every card of the project).
+        card: Option<String>,
+        /// Add up by: role, model, round (of review) or strategy (how the session started).
+        #[arg(long, default_value = "role", value_parser = tasktrail_core::usage::By::KEYS)]
+        by: String,
+        /// Compare finished tasks by how their Worker first started: on the Planner's
+        /// conversation or in one of its own.
+        #[arg(long, conflicts_with = "card")]
+        compare: bool,
+        /// The project id (default: the agent's, else the current folder's).
+        #[arg(long)]
+        project: Option<String>,
+        /// Print every run as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Backups of work a delete removed (PLAN-32): a branch with commits only here, and
     /// uncommitted changes, kept 30 days in hidden refs. `u` in the Background jobs window
     /// restores one too.
@@ -299,6 +322,16 @@ enum ConfigAction {
 enum AgentCmd {
     /// Your work on the card is finished: it moves on to the next board when your turn ends.
     Done,
+    /// The Reviewer tested the work, before it reads the code. TaskTrail answers with what
+    /// comes next: the diff to read when it passed.
+    Tested {
+        /// passed, failed or blocked.
+        #[arg(long, value_parser = ["passed", "failed", "blocked"])]
+        result: String,
+        /// What keeps you from testing, when it is blocked.
+        #[arg(long, default_value = "")]
+        why: String,
+    },
     /// The Reviewer approves the work: the card moves on to Ready to merge when your turn ends.
     Approve,
     /// You need the user: the card stays where it is and waits for them.
@@ -539,6 +572,7 @@ fn main() {
         Some(Command::Team { card, project }) => tools::team(card, project),
         Some(Command::Context { card, role, session, project, kept: false }) => tools::context(card, role, session, project),
         Some(Command::Context { card, role, session, project, kept: true }) => tools::context_kept(card, role, session, project),
+        Some(Command::Usage { card, by, compare, project, json }) => tools::usage(card, &by, compare, project, json),
         Some(Command::Jobs { action: None, json: false }) => tui::run_jobs(),
         Some(Command::Jobs { action: None, json: true }) => tools::jobs_json(),
         Some(Command::Jobs { action: Some(JobsCmd::Retry { id }), .. }) => tools::job_action(&id, tasktrail_proto::JobAction::Retry),
@@ -564,6 +598,15 @@ fn main() {
         Some(Command::Agent { action }) => (|| {
             let action = match action {
                 AgentCmd::Done => tasktrail_proto::AgentAction::Done,
+                AgentCmd::Tested { result, why } => {
+                    use tasktrail_core::review::TestResult;
+                    let result = match result.as_str() {
+                        "passed" => TestResult::Passed,
+                        "failed" => TestResult::Failed,
+                        _ => TestResult::Blocked,
+                    };
+                    tasktrail_proto::AgentAction::Tested { result, why }
+                }
                 AgentCmd::Approve => tasktrail_proto::AgentAction::Approve,
                 AgentCmd::Stay { reason } => tasktrail_proto::AgentAction::Stay { reason },
                 AgentCmd::Size { size, why } => tasktrail_proto::AgentAction::Size { size, why },
@@ -597,6 +640,10 @@ fn main() {
 
 fn run_config(action: ConfigAction) -> Result<()> {
     use config::group_change as change;
+    // Agents work under these settings.
+    if !matches!(action, ConfigAction::Show) && std::env::var_os("TASKTRAIL_GUARD").is_some() {
+        anyhow::bail!("only the user changes TaskTrail's settings");
+    }
     match action {
         ConfigAction::Show => config::show(),
         ConfigAction::Set { key, value, global } => config::set(&key, &value, global),

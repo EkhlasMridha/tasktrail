@@ -3,12 +3,14 @@
 //! with the size of the change. A failure goes back to the Worker as its next prompt, a
 //! few times at most, so work reaches Review already checked.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tasktrail_core::model::{now, AgentRole, AgentStatus, CheckState, Checks, Workspace, WorkspaceOrigin};
 use tasktrail_core::proc;
+use tasktrail_core::settings::CheckSettings;
 use tasktrail_proto::{CardId, DaemonMsg, ProjectId};
 use tracing::{info, warn};
 
@@ -31,6 +33,8 @@ pub struct CheckDone {
     pub command: Option<String>,
     pub log: PathBuf,
     pub checks: Checks,
+    /// They passed on exactly this code before, so they didn't run again.
+    pub reused: bool,
     /// The worktree has changes not committed yet.
     pub dirty: bool,
     /// The workspace, when its shared dependencies changed before the checks (PLAN-31).
@@ -82,12 +86,17 @@ pub(crate) fn summary_of(output: &str) -> String {
 
 /// Runs the check command (if any) and measures the change. Blocking. A failure also
 /// gets its short report next to the log (`checks-failure.md`, PLAN-30.md 30.4); a pass,
-/// the fingerprint of the code it ran on (30.3).
-fn run(worktree: &Path, base: &str, command: Option<&str>, log: &Path) -> Checks {
+/// the fingerprint of the code it ran on (30.3). `previous`: the last result, which counts
+/// again when it is a pass on exactly this (then `true` comes back with it).
+fn run(worktree: &Path, base: &str, settings: &CheckSettings, log: &Path, previous: Option<&Checks>) -> (Checks, bool) {
     let (files, added, removed) = change_size(worktree, base);
-    let mut checks = Checks { state: CheckState::None, at: now(), files, added, removed, summary: String::new(), fingerprint: None };
-    let Some(command) = command else { return checks };
-    let line = command.replace("{base}", base);
+    let mut checks = Checks { at: now(), files, added, removed, ..Default::default() };
+    let Some(line) = command_line(settings, base) else { return (checks, false) };
+    let before = fingerprint(worktree, base, &settings.inputs);
+    if let Some(p) = previous.filter(|p| settings.reuse && holds(p, &line, before.as_deref())) {
+        return (Checks { files, added, removed, auto: false, ..p.clone() }, true);
+    }
+    checks.command = Some(line.clone());
     let mut cmd = proc::shell(&line);
     cmd.current_dir(worktree);
     let (state, code, output) = match proc::run_code(cmd, CHECK_LIMIT) {
@@ -104,9 +113,39 @@ fn run(worktree: &Path, base: &str, command: Option<&str>, log: &Path) -> Checks
         let _ = std::fs::write(&failure, failure_report(&line, code, &output));
     } else {
         let _ = std::fs::remove_file(&failure);
-        checks.fingerprint = fingerprint(worktree, base);
+        // Changed while they ran: no one code passed, so nothing is kept of it.
+        checks.fingerprint = before.filter(|b| fingerprint(worktree, base, &settings.inputs).as_ref() == Some(b));
     }
-    checks
+    (checks, false)
+}
+
+/// The project's check command as it runs, `{base}` filled in; `None` without one.
+fn command_line(settings: &CheckSettings, base: &str) -> Option<String> {
+    settings.command.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(|c| c.replace("{base}", base))
+}
+
+/// The result is a pass of this command on this code.
+fn holds(checks: &Checks, line: &str, code: Option<&str>) -> bool {
+    checks.state == CheckState::Passed && checks.command.as_deref() == Some(line) && code.is_some() && checks.fingerprint.as_deref() == code
+}
+
+/// For the review gate, whatever the reuse setting: whether the project's checks are known
+/// to pass on the code in the worktree (true without a command), and the command that did.
+pub(crate) fn passed_for_gate(checks: Option<&Checks>, worktree: &Path, base: &str, settings: &CheckSettings) -> (bool, Option<String>) {
+    if command_line(settings, base).is_none() {
+        return (true, None);
+    }
+    let line = passed_here(checks, worktree, base, &CheckSettings { reuse: true, ..settings.clone() });
+    (line.is_some(), line)
+}
+
+/// The check command, when the card's last result is a pass of it on exactly the code in
+/// the worktree now.
+pub(crate) fn passed_here(checks: Option<&Checks>, worktree: &Path, base: &str, settings: &CheckSettings) -> Option<String> {
+    let line = command_line(settings, base).filter(|_| settings.reuse)?;
+    // The cheap part first: no git when the result can't count anyway.
+    let c = checks.filter(|c| holds(c, &line, c.fingerprint.as_deref()))?;
+    (fingerprint(worktree, base, &settings.inputs) == c.fingerprint).then_some(line)
 }
 
 /// The short failure report, next to the whole log.
@@ -200,27 +239,72 @@ pub(crate) fn failure_report(command: &str, code: Option<i32>, output: &str) -> 
     out
 }
 
-/// A fingerprint of the task's code as it stands in the worktree (PLAN-30.md 30.3): every
-/// file that differs from `base`, tracked or not, with its contents. Committing that same
-/// code leaves it the same. `None` when git can't say.
-pub(crate) fn fingerprint(worktree: &Path, base: &str) -> Option<String> {
-    let changed = proc::git(worktree, &["diff", "--name-only", "--no-renames", base]).ok()?;
-    let untracked = proc::git(worktree, &["ls-files", "--others", "--exclude-standard"]).ok()?;
-    let mut paths: Vec<&str> = changed.lines().chain(untracked.lines()).map(str::trim).filter(|l| !l.is_empty()).collect();
-    paths.sort_unstable();
-    paths.dedup();
+/// Paths git lists with `-z`, as they are: without it, it quotes the ones that aren't ASCII.
+fn paths(list: &str) -> impl Iterator<Item = &str> {
+    list.split('\0').filter(|p| !p.is_empty())
+}
+
+/// The files of the worktree that aren't as in its last commit, new ones included.
+pub(crate) fn uncommitted(worktree: &Path) -> Option<BTreeSet<String>> {
+    let changed = proc::git(worktree, &["diff", "--name-only", "--no-renames", "-z", "HEAD"]).ok()?;
+    let new = proc::git(worktree, &["ls-files", "--others", "--exclude-standard", "-z"]).ok()?;
+    Some(paths(&changed).chain(paths(&new)).map(str::to_string).collect())
+}
+
+/// A fingerprint of the code as it stands in the worktree (PLAN-30.md 30.3): every file
+/// with its content, where the task starts (`base`), and the `inputs` git ignores.
+/// Committing that same code leaves it the same. `None` when git can't say.
+pub(crate) fn fingerprint(worktree: &Path, base: &str, inputs: &[String]) -> Option<String> {
+    // The last commit's files, by git's own hash of each, then the ones changed since.
+    let tree = proc::git(worktree, &["ls-tree", "-r", "-z", "HEAD"]).ok()?;
+    let mut files: BTreeMap<String, String> = paths(&tree)
+        .filter_map(|l| {
+            let (info, path) = l.split_once('\t')?;
+            Some((path.to_string(), info.rsplit(' ').next()?.to_string()))
+        })
+        .collect();
+    let changed = uncommitted(worktree)?;
+    let (there, gone): (Vec<&String>, Vec<&String>) = changed.iter().partition(|p| std::fs::symlink_metadata(worktree.join(p)).is_ok());
+    for p in gone {
+        files.remove(p);
+    }
+    if !there.is_empty() {
+        // One path per line: one that can't be written so isn't known.
+        if there.iter().any(|p| p.contains('\n') || p.starts_with('"')) {
+            return None;
+        }
+        let list: String = there.iter().map(|p| format!("{p}\n")).collect();
+        let hashes = proc::git_input(worktree, &["hash-object", "--stdin-paths"], &list).ok()?;
+        let hashes: Vec<&str> = hashes.lines().collect();
+        if hashes.len() != there.len() {
+            return None;
+        }
+        files.extend(there.into_iter().cloned().zip(hashes.into_iter().map(str::to_string)));
+    }
     let mut h = Fnv::new();
-    h.write(base.as_bytes());
-    for p in paths {
-        h.write(b"\0");
-        h.write(p.as_bytes());
-        h.write(b"\0");
-        match std::fs::read(worktree.join(p)) {
-            Ok(bytes) => h.write(&bytes),
-            Err(_) => h.write(b"(gone)"),
+    // With no known start there is only the name `HEAD`, which every commit moves.
+    if base != "HEAD" {
+        h.write(proc::git(worktree, &["rev-parse", "--verify", &format!("{base}^{{commit}}")]).ok()?.trim().as_bytes());
+    }
+    for (path, hash) in &files {
+        h.part(path.as_bytes());
+        h.part(hash.as_bytes());
+    }
+    for i in inputs {
+        h.part(i.as_bytes());
+        match std::fs::read(worktree.join(i.trim())) {
+            Ok(bytes) => h.part(&bytes),
+            Err(_) => h.write(b"(none)"),
         }
     }
     Some(format!("{:016x}", h.0))
+}
+
+/// A short hash of a text, the same on every build and machine.
+pub(crate) fn text_hash(text: &str) -> String {
+    let mut h = Fnv::new();
+    h.write(text.as_bytes());
+    format!("{:016x}", h.0)
 }
 
 /// FNV-1a, 64 bits: the same on every build and machine.
@@ -235,6 +319,11 @@ impl Fnv {
             self.0 ^= u64::from(*b);
             self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
         }
+    }
+    /// One of several, with its length: two parts never read as another two.
+    fn part(&mut self, bytes: &[u8]) {
+        self.write(&(bytes.len() as u64).to_le_bytes());
+        self.write(bytes);
     }
 }
 
@@ -255,6 +344,7 @@ fn slashes(p: &Path) -> String {
 
 impl Daemon {
     /// Runs the checks for a card in its worktree, off the event loop.
+    /// `auto`: the Worker finished, so the card moves on when they pass.
     pub(crate) fn run_checks(&mut self, client: Option<ClientId>, project: &str, card: &str, auto: bool) -> Result<()> {
         let store = self.store.clone();
         // Shared dependencies: a lockfile that changed gets its copy first (PLAN-31).
@@ -264,7 +354,8 @@ impl Daemon {
         });
         let dev_running = self.dev_session(card).is_some();
         let p = self.project_mut(project)?;
-        let command = p.state.meta.settings.checks.command.clone().filter(|c| !c.trim().is_empty());
+        let settings = p.state.meta.settings.checks.clone();
+        let command = settings.command.clone().filter(|c| !c.trim().is_empty());
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
         let ws = c.workspace.clone().with_context(|| format!("{card} has no worktree yet"))?;
         if ws.missing || !Path::new(&ws.worktree).exists() {
@@ -277,7 +368,9 @@ impl Daemon {
             state: if command.is_some() { CheckState::Running } else { CheckState::None },
             at: now(),
             fingerprint: None,
-            ..previous.unwrap_or(Checks { state: CheckState::None, at: 0, files: 0, added: 0, removed: 0, summary: String::new(), fingerprint: None })
+            command: None,
+            auto,
+            ..previous.clone().unwrap_or_default()
         });
         if command.is_some() {
             c.checks.as_mut().expect("set").summary.clear();
@@ -294,15 +387,33 @@ impl Daemon {
         tokio::task::spawn_blocking(move || {
             let _shell = tasktrail_core::proc::log_to(shell);
             let changed = deps_ctx.as_ref().and_then(|ctx| crate::deps::refresh_one(ctx, &ws, dev_running)).map(Box::new);
-            let checks = run(Path::new(&ws.worktree), &base, command.as_deref(), &log);
+            // By hand (V) they always run.
+            let (checks, reused) = run(Path::new(&ws.worktree), &base, &settings, &log, previous.as_ref().filter(|_| auto));
             let dirty = proc::git(Path::new(&ws.worktree), &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
-            let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks, dirty, ws: changed }));
+            let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks, reused, dirty, ws: changed }));
         });
         Ok(())
     }
 
+    /// Failed checks sent back to the Worker in a row, on the card.
+    pub(crate) fn set_check_tries(&mut self, project: &str, card: &str, tries: u32) {
+        self.edit_card(project, card, |c| std::mem::replace(&mut c.check_tries, tries) != tries);
+    }
+
+    /// The daemon stopped while the card's checks ran: they run again, or the card says
+    /// why not.
+    pub(crate) fn rerun_checks(&mut self, project: &str, card: &str) {
+        let Some(auto) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.checks.as_ref()).filter(|c| c.state == CheckState::Running).map(|c| c.auto) else { return };
+        timeline(&self.store.clone(), project, card, now(), "checks", "TaskTrail stopped while the checks ran: they run again");
+        if let Err(e) = self.run_checks(None, project, card, auto) {
+            warn!(card, "the checks don't run again: {e:#}");
+            self.edit_card(project, card, |c| c.checks.take().is_some());
+            self.set_waits(project, card, Some(format!("the checks didn't run again after a restart: {e:#} (V runs them)")));
+        }
+    }
+
     pub(crate) fn on_checked(&mut self, done: CheckDone) {
-        let CheckDone { client, project, card, auto, command, log, checks, dirty, ws } = done;
+        let CheckDone { client, project, card, auto, command, log, checks, reused, dirty, ws } = done;
         if let Some(ws) = ws {
             self.on_deps_done(&project, &card, *ws);
         }
@@ -318,13 +429,18 @@ impl Daemon {
         }
         let size = format!("{} files, +{} −{}", checks.files, checks.added, checks.removed);
         let what = match checks.state {
+            CheckState::Passed if reused => format!("the checks passed on exactly this code before: not run again · {size}"),
             CheckState::Passed => format!("checks passed · {size}"),
             CheckState::Failed => format!("checks failed · {size}"),
             _ => size.clone(),
         };
-        timeline(&store, &project, &card, checks.at, "checks", &what);
+        timeline(&store, &project, &card, if reused { now() } else { checks.at }, "checks", &what);
         self.notify(&project, &[DaemonMsg::CardChanged { project: project.clone(), card: meta }]);
 
+        // They ran for an approved card on its way to Ready to merge.
+        if auto && self.approval_checked(&project, &card, &checks) {
+            return;
+        }
         let worker = self.agent_session(&card, AgentRole::Worker);
         let key = format!("{project}/{card}");
         let mut text = match checks.state {
@@ -335,7 +451,7 @@ impl Daemon {
         };
         let mut kind = if checks.state == CheckState::Failed { Toast::Problem } else { Toast::Finished };
         if checks.state != CheckState::Failed {
-            self.check_retries.remove(&key);
+            self.set_check_tries(&project, &card, 0);
             // The Worker is done and checked: the card leaves Work in Progress (PLAN.md 27).
             if auto {
                 self.worker_moves_on(&project, &card);
@@ -368,17 +484,13 @@ impl Daemon {
                 self.start_review(&project, &card);
             }
         } else if auto {
-            let tries = self.check_retries.get(&key).copied().unwrap_or(0);
+            let tries = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).map_or(0, |c| c.check_tries);
             let idle = worker.as_ref().and_then(|id| self.sessions.get(id)).is_some_and(|s| matches!(s.info.status, AgentStatus::Idle | AgentStatus::Done));
             match (&worker, command.as_deref()) {
                 (Some(id), Some(cmd)) if tries < max && idle => {
                     let prompt = retry_prompt(cmd, &log, tries + 1, max);
-                    self.note_typed(id, &prompt);
-                    if let Some(pty) = self.sessions.get(id).and_then(|s| s.pty.as_ref()) {
-                        let _ = pty.input.send(prompt.into_bytes());
-                        let _ = pty.input.send(b"\r".to_vec());
-                    }
-                    self.check_retries.insert(key, tries + 1);
+                    self.type_in(id, prompt);
+                    self.set_check_tries(&project, &card, tries + 1);
                     timeline(&store, &project, &card, now(), "checks", &format!("sent back to the Worker ({} of {max})", tries + 1));
                     info!(card, attempt = tries + 1, "checks failed: sent back to the Worker");
                     text = format!("The checks failed: sent back to the Worker ({} of {max})", tries + 1);
@@ -488,19 +600,76 @@ mod tests {
         let base = git(&["rev-parse", "HEAD"]).trim().to_string();
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
         std::fs::write(dir.join("new.txt"), "new\n").unwrap();
-        let before = fingerprint(&dir, &base).unwrap();
+        let before = fingerprint(&dir, &base, &[]).unwrap();
         // Commit & log commits exactly that code: the same fingerprint.
         git(&["add", "."]);
         git(&["commit", "-qm", "work"]);
-        assert_eq!(fingerprint(&dir, &base).unwrap(), before);
+        assert_eq!(fingerprint(&dir, &base, &[]).unwrap(), before);
         // A changed file, or a new untracked one, changes it.
         std::fs::write(dir.join("a.txt"), "three\n").unwrap();
-        let changed = fingerprint(&dir, &base).unwrap();
+        let changed = fingerprint(&dir, &base, &[]).unwrap();
         assert_ne!(changed, before);
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
-        assert_eq!(fingerprint(&dir, &base).unwrap(), before);
+        assert_eq!(fingerprint(&dir, &base, &[]).unwrap(), before);
         std::fs::write(dir.join("other.txt"), "x\n").unwrap();
-        assert_ne!(fingerprint(&dir, &base).unwrap(), before);
+        assert_ne!(fingerprint(&dir, &base, &[]).unwrap(), before);
+        std::fs::remove_file(dir.join("other.txt")).unwrap();
+        // A name that isn't ASCII, which git would quote: its content counts.
+        std::fs::write(dir.join("নতুন.txt"), "one\n").unwrap();
+        let one = fingerprint(&dir, &base, &[]).unwrap();
+        std::fs::write(dir.join("নতুন.txt"), "two\n").unwrap();
+        assert_ne!(fingerprint(&dir, &base, &[]).unwrap(), one);
+        // No known start (an existing branch): two commits still aren't the same code.
+        git(&["add", "."]);
+        git(&["commit", "-qm", "more"]);
+        let first = fingerprint(&dir, "HEAD", &[]).unwrap();
+        std::fs::write(dir.join("a.txt"), "four\n").unwrap();
+        let dirty = fingerprint(&dir, "HEAD", &[]).unwrap();
+        git(&["commit", "-qam", "again"]);
+        assert_ne!(first, dirty);
+        assert_eq!(fingerprint(&dir, "HEAD", &[]).unwrap(), dirty, "committing it changes nothing");
+        // A deleted file, and an ignored one the checks depend on.
+        std::fs::remove_file(dir.join("a.txt")).unwrap();
+        assert_ne!(fingerprint(&dir, "HEAD", &[]).unwrap(), dirty);
+        git(&["checkout", "-q", "a.txt"]);
+        std::fs::write(dir.join(".gitignore"), "local.cfg\n").unwrap();
+        std::fs::write(dir.join("local.cfg"), "a").unwrap();
+        let input = ["local.cfg".to_string()];
+        let (without, with) = (fingerprint(&dir, "HEAD", &[]), fingerprint(&dir, "HEAD", &input));
+        std::fs::write(dir.join("local.cfg"), "b").unwrap();
+        assert_eq!(fingerprint(&dir, "HEAD", &[]), without);
+        assert_ne!(fingerprint(&dir, "HEAD", &input), with);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pass_counts_again_only_for_the_same_command_and_code() {
+        let dir = std::env::temp_dir().join(format!("tt-reuse-{}", uuid::Uuid::new_v4().simple()));
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(&tree).unwrap();
+        let git = |args: &[&str]| proc::git(&tree, args).unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(tree.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        let log = dir.join("checks.log");
+        let set = |c: &str| CheckSettings { command: Some(c.into()), ..Default::default() };
+        let (pass, reused) = run(&tree, "HEAD", &set("exit 0"), &log, None);
+        assert!(!reused && pass.fingerprint.is_some());
+        assert!(run(&tree, "HEAD", &set("exit 0"), &log, Some(&pass)).1);
+        assert_eq!(passed_here(Some(&pass), &tree, "HEAD", &set("exit 0")).as_deref(), Some("exit 0"));
+        // Another command, reuse off, an old result with no command, changed code: it runs.
+        assert_eq!(run(&tree, "HEAD", &set("exit 1"), &log, Some(&pass)).0.state, CheckState::Failed);
+        assert_eq!(passed_here(Some(&pass), &tree, "HEAD", &set("exit 1")), None);
+        assert!(!run(&tree, "HEAD", &CheckSettings { reuse: false, ..set("exit 0") }, &log, Some(&pass)).1);
+        assert!(!run(&tree, "HEAD", &set("exit 0"), &log, Some(&Checks { command: None, ..pass.clone() })).1);
+        std::fs::write(tree.join("a.txt"), "two\n").unwrap();
+        assert!(!run(&tree, "HEAD", &set("exit 0"), &log, Some(&pass)).1);
+        // Checks that change the code themselves: a pass, but of no one code.
+        let (touched, _) = run(&tree, "HEAD", &set("echo x>made.txt"), &log, None);
+        assert_eq!((touched.state, touched.fingerprint), (CheckState::Passed, None));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -511,18 +680,19 @@ mod tests {
         proc::git(&dir, &["init", "-q"]).unwrap();
         std::fs::write(dir.join("a.txt"), "x\n").unwrap();
         let log = dir.join("checks.log");
-        let ok = run(&dir, "HEAD", Some("exit 0"), &log);
+        let run = |command: Option<&str>| super::run(&dir, "HEAD", &CheckSettings { command: command.map(str::to_string), ..Default::default() }, &log, None).0;
+        let ok = run(Some("exit 0"));
         assert_eq!((ok.state, ok.files), (CheckState::Passed, 1), "a.txt is new and untracked");
-        let bad = run(&dir, "HEAD", Some("echo broken here && exit 3"), &log);
+        let bad = run(Some("echo broken here && exit 3"));
         assert_eq!(bad.state, CheckState::Failed);
         assert!(bad.summary.contains("broken here"), "{}", bad.summary);
         assert!(std::fs::read_to_string(&log).unwrap().starts_with("$ echo broken here"));
         assert!(std::fs::read_to_string(dir.join("checks-failure.md")).unwrap().contains("broken here"));
         assert!(bad.fingerprint.is_none(), "a failure has no fingerprint");
-        let again = run(&dir, "HEAD", Some("exit 0"), &log);
+        let again = run(Some("exit 0"));
         assert!(!dir.join("checks-failure.md").exists(), "a pass removes the old report");
         assert_eq!(again.fingerprint, ok.fingerprint);
-        let none = run(&dir, "HEAD", None, &log);
+        let none = run(None);
         assert_eq!(none.state, CheckState::None);
         let _ = std::fs::remove_dir_all(&dir);
     }

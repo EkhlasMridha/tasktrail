@@ -79,7 +79,7 @@ tasktrail
 
 ![A task in progress](docs/images/task.png)
 
-**6. Review.** When the Worker is done and your checks pass, the card moves to **Review** and the Reviewer looks at the work. If it finds problems, the task goes back to the Worker. If it is happy, the card moves to **Ready to merge**.
+**6. Review.** When the Worker is done and your checks pass, the card moves to **Review** and the Reviewer tests and reviews the work. For apps with a dev server, Reviewers take turns in your browser. If one finds problems, the task goes back to the Worker. If the Reviewer is happy, the card moves to **Ready to merge**.
 
 **7. Merge.** Add a column for the branch you merge into (once), then move the card there:
 
@@ -180,6 +180,8 @@ tasktrail -f TK-0084,TT-3 -p shop-app
 | `task checks <task>` | Run the project's checks (tests, lint) in the task's folder and wait. Exits 1 if they fail. |
 | `task dev <task> start\|stop` | Start or stop the task's dev server. |
 | `task priority <task> low\|normal\|high` | How soon the task's Worker gets a free slot. |
+| `task gate <task> enforce\|warn\|project` | How strictly the task's review is held; `project`: as the project's setting. |
+| `task findings <task> [--accept F2]` | What the reviews found and what is still open; `--accept` takes a finding as it is. |
 | `task target <task> <branch\|none>` | Set the branch the task is heading to, or clear it. |
 | `task log <task> [<n>]` | Print an agent session's output: the latest, or session `n` as `task show` lists them. |
 | `task wait <task> [--until <state>] [--timeout <seconds>]` | Wait until the task is `plan-ready`, `idle` (no agent working, the default), `waiting` (it needs you) or on a column (for example `review`). The timeout is 600 seconds unless you give one. |
@@ -232,6 +234,7 @@ tasktrail config set deps.shared true --global
 | `tasktrail rules test [--role <agent>] <call>` | Whether an agent may make a call, for example `git push origin main`, `write src/a.rs`, `read .env` or `tool WebFetch`. The role is `worker` unless you give one. |
 | `tasktrail team [<task>] [--project <id>]` | The agents on a task: each one's column, job and rules, the moves it may make, and its sessions, plan and commits there. |
 | `tasktrail context [<task>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | What each of the task's agent sessions was asked, said and changed, in order, without its tool calls. `--kept` reads a deleted task's kept history. |
+| `tasktrail usage [<task>] [--by role\|model\|round\|strategy] [--project <id>] [--json]` | The tokens the agents spent on a task, or on the whole project: new input, cache writes, cache reads and output, with model calls, context size and time. Claude only; other sessions show as not known. `--compare` sets finished tasks side by side by how their Worker first started. |
 | `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, so you can trust them with `/hooks`. Once is enough: after that, Codex agents on the board are checked against your rules. |
 
 ```powershell
@@ -246,7 +249,8 @@ TaskTrail's agents run these inside their own session to tell TaskTrail what the
 | Command | What it does |
 |---|---|
 | `tasktrail agent done` | The work is finished: the card moves on when the turn ends (if your rules allow it). |
-| `tasktrail agent approve` | The Reviewer approves the work: the card moves to Ready to merge when the turn ends. It needs a written `review.md`. |
+| `tasktrail agent tested --result passed\|failed\|blocked` | The Reviewer tested the work, before it reviews the code. |
+| `tasktrail agent approve` | The Reviewer approves the work: the card moves to Ready to merge when the turn ends. It needs a passed test phase on exactly this code. |
 | `tasktrail agent stay --reason <why>` | The agent needs you: the card stays where it is and waits. |
 | `tasktrail agent send-back --to <board> [--findings <file>]` | Send the card back to an earlier column your rules allow, with a file that says what needs doing. |
 | `tasktrail agent size s\|m\|l\|xl [<why>]` | Rate the task's size, for the buffer on its logged time. |

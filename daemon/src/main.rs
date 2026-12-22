@@ -4,6 +4,7 @@
 //! no front end is open and nothing is running.
 
 mod grid;
+mod gate;
 mod guard;
 mod history;
 mod hooks;
@@ -21,6 +22,10 @@ mod state;
 mod linked;
 mod tracker;
 mod work;
+mod worker_start;
+mod after_turn;
+mod browser;
+mod capabilities;
 mod providers;
 mod watch;
 mod gitwatch;

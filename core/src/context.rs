@@ -73,6 +73,11 @@ pub fn earlier_line(exe: &str, card: &CardMeta, role: AgentRole) -> String {
     format!("Your earlier sessions on this card are in `{exe} context {} --role {who}`.", card.id)
 }
 
+/// The line a Worker gets when it starts in a conversation of its own after a Planner.
+pub fn planner_line(exe: &str, card: &CardMeta) -> String {
+    format!("How the Planner got to this plan is in `{exe} context {} --role planner`: read it only if the brief leaves something open.", card.id)
+}
+
 fn slash(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
@@ -98,6 +103,12 @@ mod tests {
             moves: vec![],
             transcript: None,
             usage: None,
+            stats: None,
+            start: None,
+            round: None,
+            instructions: None,
+            start_reason: None,
+            capabilities: None,
         }
     }
 

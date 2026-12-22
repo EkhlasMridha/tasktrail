@@ -183,13 +183,16 @@ fn board_name(boards: &[Board], key: &str) -> String {
 
 impl App {
     pub(super) fn on_rules(&mut self, view: RulesView) {
-        // Another project's rules: only the part for all projects is news here.
-        if view.project.is_some() && view.project != self.project_id() {
+        // Another project's rules, or none's: only the part for all projects is news here.
+        if view.project != self.project_id() {
             if let Some(mine) = self.rules.as_mut() {
                 mine.global = view.global;
                 mine.problems = view.problems;
+                return;
             }
-            return;
+            if view.project.is_some() {
+                return;
+            }
         }
         self.rules = Some(view);
         if self.settings.tab == crate::settings::Tab::Rules {
@@ -397,6 +400,8 @@ impl App {
             }
             // The agent's own instructions file, whatever row is selected.
             KeyCode::Char('i') => return vec![Effect::Send(ClientMsg::OpenAgentFile { role: self.settings.rules_role })],
+            // The shown rules file, also one that doesn't read.
+            KeyCode::Char('o') => return vec![Effect::Send(ClientMsg::OpenRulesFile { project: self.project_id().filter(|_| self.rules_here()) })],
             KeyCode::Enter if matches!(row, Some(RulesRow::OwnFile { .. })) => {
                 return vec![Effect::Send(ClientMsg::OpenAgentFile { role: self.settings.rules_role })];
             }
@@ -409,7 +414,7 @@ impl App {
             }
             _ if !editable => {
                 if matches!(key.code, KeyCode::Enter | KeyCode::Char('n' | 'd' | 'a' | 'x' | 'u' | ' ' | 'K' | 'J')) {
-                    self.message = Some(format!("The rules file doesn't read; fix it by hand first: {path}"));
+                    self.message = Some(format!("The rules file doesn't read; press o to open it and fix it first: {path}"));
                 }
             }
             KeyCode::Char('a') => {
@@ -453,15 +458,15 @@ impl App {
     pub fn rules_hints(&self) -> &'static str {
         let here = self.rules_here();
         match (self.rules_rows().get(self.settings.row), here) {
-            (Some(r), true) if r.check().is_some() => "Space switch · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · Tab tab · Esc back",
-            (Some(r), false) if r.check().is_some() => "Space switch · ↑↓ select · r agent · g this project · t test a call · a add agent · x remove it · Tab tab · Esc back",
+            (Some(r), true) if r.check().is_some() => "Space switch · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · o open file · Tab tab · Esc back",
+            (Some(r), false) if r.check().is_some() => "Space switch · ↑↓ select · r agent · g this project · t test a call · o open file · a add agent · x remove it · Tab tab · Esc back",
             (Some(RulesRow::Column { .. }), _) => "←→ own column or take one over · Enter rename · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
             (Some(RulesRow::Place { .. }), _) => "←→ after WIP or Review · K J earlier or later · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
-            (Some(r), true) if r.steps() => "←→ choose · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · Tab tab · Esc back",
-            (Some(r), false) if r.steps() => "←→ choose · ↑↓ select · r agent · g this project · t test a call · a add agent · Tab tab · Esc back",
-            (Some(RulesRow::Rule { .. }), _) => "Enter edit · d remove · n new rule · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
+            (Some(r), true) if r.steps() => "←→ choose · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · o open file · Tab tab · Esc back",
+            (Some(r), false) if r.steps() => "←→ choose · ↑↓ select · r agent · g this project · t test a call · o open file · a add agent · Tab tab · Esc back",
+            (Some(RulesRow::Rule { .. }), _) => "Enter edit · d remove · n new rule · o open rules.toml · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
             (Some(RulesRow::OwnFile { .. }), _) => "Enter (or i) open the agent's instructions file · ↑↓ select · r agent · t test a call · ←→ tab · Esc back",
-            _ => "Enter change · ↑↓ select · r agent · g this project/all · t test a call · a add agent · x remove it · ←→ tab · Esc back",
+            _ => "Enter change · ↑↓ select · r agent · g this project/all · t test a call · o open rules.toml · a add agent · x remove it · ←→ tab · Esc back",
         }
     }
 
@@ -497,7 +502,7 @@ impl App {
             Some(RulesRow::Job(job)) => {
                 if job.contains('\n') {
                     let path = self.rules.as_ref().map(|v| if self.rules_here() { v.project_path.clone().unwrap_or_default() } else { v.global_path.clone() });
-                    self.message = Some(format!("This job has several lines: change it in {}", path.unwrap_or_default()));
+                    self.message = Some(format!("This job has several lines: press o to change it in {}", path.unwrap_or_default()));
                     return vec![];
                 }
                 self.dialog = Some(Dialog::Input {
@@ -777,7 +782,8 @@ impl App {
         let Some(view) = &self.rules else { return "The rules haven't come yet.".into() };
         let role = self.settings.rules_role;
         let project = self.model().map(|_| &view.project_rules);
-        let merged = rules::merge(&view.global, project, role);
+        let mut merged = rules::merge(&view.global, project, role);
+        merged.rules.extend(rules::always_on(&tasktrail_core::paths::data_dir(), &tasktrail_core::paths::daemon_dir(), &view.global, project, role));
         let repo = self.model().map(|m| m.meta.repo_path.clone()).unwrap_or_else(|| ".".into());
         let card = match self.project_id() {
             Some(p) => tasktrail_core::store::Store::open_default().card_dir(&p, "CARD").display().to_string(),
@@ -962,6 +968,18 @@ mod tests {
         assert!(sent(&effects).is_empty());
         let effects = press(&mut app, KeyCode::Char('i'));
         assert!(matches!(sent(&effects)[..], [ClientMsg::OpenAgentFile { role: RulesRole::Worker }]), "i works from any row");
+        // o: the rules file that is shown.
+        assert!(matches!(sent(&press(&mut app, KeyCode::Char('o')))[..], [ClientMsg::OpenRulesFile { project: None }]));
+        press(&mut app, KeyCode::Char('g'));
+        let here = app.project_id();
+        assert!(here.is_some() && matches!(sent(&press(&mut app, KeyCode::Char('o')))[..], [ClientMsg::OpenRulesFile { project }] if *project == here));
+        // A change for all projects doesn't make the screen forget this project's own.
+        app.rules.as_mut().unwrap().project_rules.worker.job = "Mine.".into();
+        app.on_daemon(DaemonMsg::Rules(Box::new(RulesView { global: RulesFile::defaults(), global_path: "/d/rules.toml".into(), ..Default::default() })));
+        assert_eq!(app.rules.as_ref().unwrap().project_rules.worker.job, "Mine.");
+        assert!(app.rules.as_ref().unwrap().project_path.is_some());
+        app.rules.as_mut().unwrap().error = Some("line 3".into());
+        assert!(!sent(&press(&mut app, KeyCode::Char('o'))).is_empty(), "one that doesn't read is opened to be fixed");
         let _ = std::fs::remove_dir_all(&data);
     }
 

@@ -828,6 +828,19 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             Span::styled(why.clone(), Style::default().fg(Color::Yellow)),
         ]));
     }
+    if let Some(at) = tasktrail_core::review::status_line(card) {
+        let warns = tasktrail_core::review::warning(card).is_some() || card.review.as_ref().is_some_and(|r| r.changed);
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", "Review"), Style::default().fg(DIM)),
+            Span::styled(at, if warns { Style::default().fg(Color::Yellow) } else { Style::default() }),
+        ]));
+    }
+    if !card.open_findings.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", "Findings"), Style::default().fg(DIM)),
+            Span::raw(format!("{} open: {}", card.open_findings.len(), card.open_findings.join(", "))),
+        ]));
+    }
     // Which waiting Worker starts first (PLAN.md, section 22).
     let (prio, prio_style) = match card.priority {
         tasktrail_proto::Priority::High => ("▲ high", Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)),
@@ -839,6 +852,14 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         Span::styled(prio, prio_style),
         Span::styled("  ! changes it", Style::default().fg(DIM)),
     ]));
+    // Whether its approval must have everything in order (its own choice, else the project's).
+    if let Some(m) = app.model() {
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", "Review gate"), Style::default().fg(DIM)),
+            Span::raw(tasktrail_core::review::gate_label(card.review_gate, m.meta.settings.review_gate)),
+            Span::styled("  g changes it", Style::default().fg(DIM)),
+        ]));
+    }
     // The branch the task is heading to, set while triaging.
     lines.push(Line::from(vec![
         Span::styled(format!(" {:<12}", "Heading to"), Style::default().fg(DIM)),
@@ -913,6 +934,10 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             Span::raw(format!("{} kept", card.sessions.len())),
             Span::styled("  H lists them: their output, or go back to one", Style::default().fg(DIM)),
         ]));
+        let rows = tasktrail_core::usage::rows(card, false);
+        if let Some(t) = tasktrail_core::usage::line(&tasktrail_core::usage::sum("", &rows)) {
+            lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Tokens"), Style::default().fg(DIM)), Span::raw(t)]));
+        }
         for s in card.sessions.iter().rev().take(3) {
             lines.push(Line::styled(format!("              {}", clip(&session_summary(s), 100)), Style::default().fg(DIM)));
         }

@@ -242,7 +242,7 @@ pub fn seed(world: &World, opts: &SeedOpts) -> Result<SeedReport> {
     let mut global = store.global_settings();
     global.agents.max_workers = opts.max_workers;
     global.agents.resume_after_restart = true;
-    global.agents.worker_continues_planner = false;
+    global.agents.worker_start = Some(tasktrail_core::settings::WorkerStart::Never);
     store.save_global_settings(&global)?;
 
     // The cards.

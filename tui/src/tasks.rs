@@ -11,6 +11,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use tasktrail_client::conn::{self, Connected};
 use tasktrail_core::model::PLAN_READY;
+use tasktrail_core::settings::ReviewGate;
 use tasktrail_proto::{
     AgentRole, AgentStatus, Board, BoardKind, BranchList, CardMeta, CardStage, CheckState, ClientKind, ClientMsg, DaemonMsg, MergeMode,
     PlacementState, Priority, ProjectView, TimelineEvent, WorkChoice,
@@ -224,6 +225,22 @@ pub enum TaskCmd {
         card: String,
         level: PriorityArg,
     },
+    /// Set how strictly a task's review is held.
+    Gate {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        /// enforce: approved only when everything is tested and in order; warn: it moves on
+        /// and the timeline says what was missing; project: as the project's setting.
+        gate: GateArg,
+    },
+    /// List a task's review findings, or accept one as it is.
+    Findings {
+        /// The task: its id (TT-3) or number (3).
+        card: String,
+        /// Take this open finding (F2) as it is: it no longer blocks the approval.
+        #[arg(long, value_name = "ID")]
+        accept: Option<String>,
+    },
     /// Set the branch a task is heading to (or "none").
     Target {
         /// The task: its id (TT-3) or number (3).
@@ -306,6 +323,14 @@ pub enum Role {
 pub enum DevWhat {
     Start,
     Stop,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum GateArg {
+    Enforce,
+    Warn,
+    /// The project's setting again.
+    Project,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -506,6 +531,32 @@ impl Session {
             }
             TaskCmd::Checks { card } => self.checks(&card).await,
             TaskCmd::Dev { card, what } => self.dev(&card, what).await,
+            TaskCmd::Gate { card, gate } => {
+                // The Reviewer doesn't choose how strictly it is held.
+                if std::env::var("TASKTRAIL_CARD").is_ok_and(|c| !c.is_empty()) {
+                    bail!("only the user changes a task's review gate");
+                }
+                let id = self.card_id(&card)?;
+                let gate = match gate {
+                    GateArg::Enforce => Some(ReviewGate::Enforce),
+                    GateArg::Warn => Some(ReviewGate::Warn),
+                    GateArg::Project => None,
+                };
+                self.send(ClientMsg::SetCardGate { project: self.project.clone(), card: id.clone(), gate });
+                self.confirm_card(&id, "the review gate").await?;
+                let label = tasktrail_core::review::gate_label(gate, self.view.meta.settings.review_gate);
+                self.report(&id, &format!("{id}'s review gate: {label}.")).await
+            }
+            TaskCmd::Findings { card, accept } => {
+                let id = self.card_id(&card)?;
+                let Some(finding) = accept else { return self.findings(&id) };
+                if std::env::var("TASKTRAIL_CARD").is_ok_and(|c| !c.is_empty()) {
+                    bail!("only the user accepts a finding");
+                }
+                self.send(ClientMsg::AcceptFinding { project: self.project.clone(), card: id.clone(), id: finding.clone() });
+                self.confirm_card(&id, "the finding").await?;
+                self.report(&id, &format!("{id}: {} is accepted as it is.", finding.trim().to_uppercase())).await
+            }
             TaskCmd::Priority { card, level } => {
                 let id = self.card_id(&card)?;
                 let priority = match level {
@@ -676,6 +727,10 @@ impl Session {
         if c.priority != Priority::Normal {
             println!("priority  {}", c.priority.label());
         }
+        if !c.open_findings.is_empty() {
+            println!("findings  {} open", c.open_findings.join(", "));
+        }
+        println!("gate      {}", tasktrail_core::review::gate_label(c.review_gate, self.view.meta.settings.review_gate));
         if let Some(t) = &c.target {
             println!("heading   {t}");
         }
@@ -756,6 +811,8 @@ impl Session {
             "waits": c.waits,
             "plan_ready": plan_ready(c),
             "priority": c.priority.label(),
+            "open_findings": c.open_findings,
+            "review_gate": tasktrail_core::review::gate_of(c, self.view.meta.settings.review_gate).label(),
             "target": c.target,
             "branch": ws.map(|w| w.branch.clone()),
             "worktree": ws.map(|w| w.worktree.clone()),
@@ -780,6 +837,26 @@ impl Session {
     async fn confirm_card(&mut self, id: &str, what: &str) -> Result<()> {
         let id = id.to_string();
         self.wait(QUICK, what, move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == id).then_some(())).await
+    }
+
+    /// `task findings`: every finding of the card, from its folder.
+    fn findings(&self, id: &str) -> Result<()> {
+        let dir = tasktrail_core::store::Store::open_default().card_dir(&self.project, id);
+        let sent_back = self.view.cards.iter().any(|c| c.id == id && c.review_rounds > 0);
+        let ledger = tasktrail_core::findings::Ledger::read(&dir, sent_back)?;
+        if self.json {
+            let list: Vec<Value> = ledger.findings.iter().map(|t| json!({ "id": t.finding.id, "state": t.state, "severity": t.finding.severity, "by": t.by, "round": t.round, "file": t.finding.file, "line": t.finding.line, "problem": t.finding.problem, "fix": t.finding.fix })).collect();
+            println!("{}", serde_json::to_string_pretty(&list)?);
+            return Ok(());
+        }
+        if ledger.findings.is_empty() {
+            println!("{id} has no findings.");
+        }
+        for t in &ledger.findings {
+            let severity = if t.finding.blocking() { "blocking" } else { "minor" };
+            println!("{:<4} {:<15} {severity:<8}  {} (round {}, {})", t.finding.id, t.state.label(), tasktrail_core::findings::short(&t.finding.problem), t.round, t.by);
+        }
+        Ok(())
     }
 
     /// `task import`: the cards land (or fail) one by one; all are said at the end.

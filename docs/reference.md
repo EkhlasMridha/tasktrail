@@ -19,6 +19,7 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
   - [The task workflow](#the-task-workflow)
   - [Preparing a card's prompt](#preparing-a-cards-prompt)
   - [Running agents](#running-agents)
+  - [What each agent starts with](#what-each-agent-starts-with)
   - [Agent rules](#agent-rules)
   - [Your instructions for each agent](#your-instructions-for-each-agent)
   - [Agent moves](#agent-moves)
@@ -182,6 +183,8 @@ tasktrail uninstall
 | `task checks <task>` | Run the checks and wait; exit 1 if they fail. |
 | `task dev <task> start\|stop` | The task's dev server. |
 | `task priority <task> low\|normal\|high` | Worker queue priority. |
+| `task gate <task> enforce\|warn\|project` | The task's own review gate; `project` goes back to the project's setting. Refused in an agent's session. |
+| `task findings <task> [--accept F2]` | The findings of its reviews with their state; `--accept` takes an open one as it is. Accepting is refused in an agent's session. |
 | `task target <task> <branch\|none>` | The branch it is heading to. |
 | `task log <task> [N]` | An agent session's output (latest by default). |
 | `task wait <task> [--until plan-ready\|idle\|waiting\|<board>] [--timeout S]` | Block until it is true. |
@@ -304,8 +307,13 @@ A card is **● ready** once its prompt has been saved with a template and the c
 - **`P`** switches this window to another project. The list shows each project's running and waiting sessions; **Enter** (or its number) opens it here. Agents in every project keep running, and their notifications still appear.
 - The **Model** row of the Run agent panel (**`p`**, or **`c`** then **`n`**) changes the model of the card's agent. The choice also becomes that provider's default for the role.
 - Starting an agent that has run before **resumes its earlier conversation**, as long as the provider and model are the same.
-- **The Worker carries on the Planner's conversation.** The Worker's first start resumes the Planner's conversation on the Worker's own model, with the Worker's prompt as the next message, so it knows how the plan was worked out. It isn't told to read its brief again, since the plan and the story are already in that conversation, unless the plan was changed by hand after the Planner wrote it. This needs the same provider for both. The card's timeline says *carries on the Planner's conversation*. Turn it off with **Settings → All projects → Worker carries on the Planner** (`agents.worker_continues_planner`); the Worker then starts a conversation of its own.
-- **Progress and restarts.** TaskTrail keeps its own note of each agent's last 10 steps and its last to-do list, from the agent's hooks, in the card's folder (`worker.auto-state.md`). An agent can also record where it is when it finishes a large part of the work, with `tasktrail agent state "<done, doing, next>"`; TaskTrail keeps that note in the card's folder (`worker.state.md`) and on its timeline. When the daemon starts, it starts again every agent that was running when it stopped (a crash, `tasktrail daemon stop`, the PC shutting down), in its own conversation, opening their projects if needed. An agent that was in the middle of its work is told it was restarted, with its own last note and then TaskTrail's, and carries on. One that was waiting for you just waits again. An agent whose card has moved off its board since then stays stopped, and the timeline says why. Turn it off with **Settings → All projects → Resume agents after a restart** (`agents.resume_after_restart`).
+- **The Worker carries on the Planner's conversation.** The Worker's first start resumes the Planner's conversation on the Worker's own model, with the Worker's prompt as the next message, so it knows how the plan was worked out. It isn't told to read its brief again, since the plan and the story are already in that conversation, unless the plan was changed by hand after the Planner wrote it. This needs the same provider for both. The card's timeline says *carries on the Planner's conversation*. **Settings → All projects → Worker's first start** (`agents.worker_start`) chooses:
+  - `always` (the default): carry it on whenever the CLI still has it.
+  - `never`: a conversation of the Worker's own, with the brief.
+  - `adaptive`: carry it on only when both use the same model (another model can't use the Planner's cache), the plan wasn't changed by hand, and the Planner's last call read no more than `agents.continue_below` tokens. When that size isn't known (Codex, opencode), it is carried on.
+
+  With `never` and `adaptive`, and when the Worker runs on another provider, the Planner is asked to end its plan with a **Handover** section: what was decided, which files matter, what was ruled out and how to test. The choice and its reason are on the timeline and in the session's record. It is made once, at the Worker's first start: after a review, the Worker always resumes its own session.
+- **Progress and restarts.** TaskTrail keeps its own note of each agent's last 10 steps and its last to-do list, from the agent's hooks, in the card's folder (`worker.auto-state.md`). An agent can also record where it is when it finishes a large part of the work, with `tasktrail agent state "<done, doing, next>"`; TaskTrail keeps that note in the card's folder (`worker.state.md`) and on its timeline. When the daemon starts, it starts again every agent that was running when it stopped (a crash, `tasktrail daemon stop`, the PC shutting down), in its own conversation, opening their projects if needed. An agent that was in the middle of its work is told it was restarted, with its own last note and then TaskTrail's, and carries on. One that was waiting for you just waits again. An agent whose card has moved off its board since then stays stopped, and the timeline says why. What was under way is kept on the card: a request an agent had made (`done`, `approve`, `send-back`) is carried out, checks that were running run again, and findings or a review round not given yet are given. Turn the agents' restart off with **Settings → All projects → Resume agents after a restart** (`agents.resume_after_restart`).
 - When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
 - **Honest statuses.** An agent shows **◌ starting** until its first hook event, not *working*. If it shows nothing within 90 seconds (for example, it never got its prompt), or a working agent shows nothing for 15 minutes, the card shows **⚠ no activity** and a notification appears. **`c`** opens the agent to see why.
 - **The Worker's brief** is the plan with the original story below it. For a VivaOS card, the Planner is told to read the card's screenshots, attachments and latest comments with its VivaOS tools. The other agents are told that the card's description and comments, as they were when it was imported, are already in the story, and to read the card again only if they need its screenshots or later comments.
@@ -319,9 +327,10 @@ Set **Settings → This project → Check command** (`checks.command`) to what s
 
 - The command runs in the task's worktree, and the card shows the result with the size of the change: **✓ 7f +210 −40**, or **✗ checks**. `{base}` in the command is replaced with where the task started.
 - A failure goes back to the Worker as its next prompt, up to `checks.retries` times in a row (default 2). The prompt points first at a short report in the card's `checks-failure.md`: the command, its exit code, the error lines with a few lines around them, and the last 40 lines. The whole output stays in `checks.log`. After that, the card waits in Work in Progress with the failure on it.
-- **Checked code isn't checked twice.** When the checks pass, the card keeps a fingerprint of the code they ran on (the changed files and their contents, so committing doesn't change it). If the Reviewer starts on exactly that code, it is told the checks already passed and not to run that command again.
+- **Checked code isn't checked twice.** When the checks pass, the card keeps the command and a fingerprint of the code they ran on (every file and its content, so committing doesn't change it). While both are the same, the checks don't run again when the Worker finishes, and the Reviewer is told they already passed and not to run that command again. If the code changed while the checks ran, the pass isn't kept. Files git ignores aren't part of it: list the ones your checks depend on, such as your env file, in **Check inputs** (`checks.inputs`; only a hash of them is kept). Turn **Reuse passed checks** (`checks.reuse`) off if your checks depend on outside services.
 - Without a check command, the card still shows the size of the change.
-- **`V`** runs the checks again by hand. The card view (**Enter**) shows the last lines of a failure.
+- If TaskTrail stops while the checks run, they run again when it starts.
+- **`V`** runs the checks again by hand, always. The card view (**Enter**) shows the last lines of a failure.
 
 #### Committing
 
@@ -331,6 +340,22 @@ With **Commit & log action** set to a Claude skill such as `/commit-log` (`commi
 - **`L`** (card view) runs the same session by hand.
 - Turn **Commit & log after the Worker** (`commit.auto`) off to commit only by hand; the Worker then commits as it goes, as before.
 
+### What each agent starts with
+
+**Settings → All projects** and **Settings → This project** (press **`a`** for all settings) choose, for the Planner, the Worker and the Reviewer, what their CLI gets. The project's choice goes over the global one, and anything not chosen stays as the CLI is set up. Nothing is chosen at first.
+
+| Choice | Claude Code | Codex | opencode |
+|---|---|---|---|
+| Browser | `--chrome`, `--no-chrome` | off only | off only |
+| MCP servers: names (`playwright` is TaskTrail's own for the Reviewer), `none` or `all` | only those, from its own config | the others are off | the others' tools are hidden |
+| Effort | `--effort` | `model_reasoning_effort` | not supported |
+| Skills off | `--disable-slash-commands` | not supported | skill loading is refused |
+
+- **Off is always kept.** With the browser off, TaskTrail also refuses calls to browser tools, whichever CLI or MCP server they come from.
+- **Counts for new sessions.** A session that is resumed keeps what it began with, since other tools would make the CLI read the whole conversation again. For the same reason, the `adaptive` start only carries on the Planner's conversation when the Worker's choices are the same. With `always`, give both the same.
+- **What can't be followed is said:** in the Run agent panel, and on the card's timeline when the agent starts (an older Claude Code without the flag, a server that isn't in its config).
+- **MCP servers and secrets.** For Claude Code, the chosen servers' entries are copied to a file in the session's daemon folder, which is deleted when the session ends. claude.ai connectors can't be chosen by name: any choice but `all` leaves them out.
+
 ### Agent rules
 
 Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules**.
@@ -339,21 +364,27 @@ Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules
 - **The rules** say what the agent may do. They are never sent in a prompt. TaskTrail checks every tool call the agent makes (file edits, commands, git) and stops a call that breaks a rule. Only then is the agent told that rule's message.
 - **Defaults.** The Planner may write only its plan, and may run only commands that read (`ls`, `rg`, `git log`, …). The Worker may write only inside its worktree (and the temp folder), and may not push, merge, rebase, reset `--hard`, clean or switch branches. The Reviewer may write only its `review.md` (and the temp folder), may run only commands that read or run tests and checks (`cargo test`, `npm test`, `pytest`, `go test`, …), and may use only read-only git.
 - **Kinds of rule.** `write` and `read` (file paths, `**` for any folders), `shell` (commands, `*` for any text), `git` (the git command after git's own options, so `git -C x push -f` is `push -f`) and `tool` (tool names such as `WebFetch` or `mcp__*`). A rule has `deny` patterns, which are always stopped, and/or `only` patterns, outside which everything is stopped. Command lines are split at `&&`, `||`, `;` and `|`, and each part is checked. `> file` counts as a write.
+- **What a command really does.** TaskTrail looks inside `env`, `command`, `time`, `xargs`, `find -exec` and the like, follows `cd` and the variables a line sets, and leaves out comments and the text of here-documents. The files that `cp`, `mv`, `rm`, `tee`, `sed -i`, `sort -o`, `Set-Content`, `Copy-Item` and similar commands change count as writes. Git by another name counts as what it does: an alias for `push`, `checkout main` (a switch) or `update-ref`. A git command that changes another repo, or your own checkout, counts as a write there. To take back a file, agents use `git checkout -- <file>`.
+- **Always on.** Agents can't change TaskTrail's own files (the rules, the settings, the cards' records), run `tasktrail config set`, or write to the tracker: they can read it, and TaskTrail and Commit & log write there. To let a project's agent write to the tracker, add a rule named `tracker is read-only` with `off = true` for that agent. It counts from the agent's next start.
 - **For all projects, or one.** **`g`** switches between the rules for all projects and this project's own. A project's rules add to the others. A project rule with the same name replaces the global rule, and `off = yes` turns it off.
-- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`i`** open the agent's instructions file · **`t`** test a call, for example `git push` or `write src/main.rs` · **`a`** add an agent with a board of its own · **`x`** remove that agent.
+- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`i`** open the agent's instructions file · **`o`** open the shown `rules.toml` in your editor · **`t`** test a call, for example `git push` or `write src/main.rs` · **`a`** add an agent with a board of its own · **`x`** remove that agent.
 - **Live.** Changed rules apply at a running agent's next step.
 - **Safe when broken.** If the rules files don't read, agents don't start, and a running agent's calls are stopped until they are fixed. An agent whose calls run without the check (for example, Codex before you trust its hooks) is stopped.
 - **No pushing.** TaskTrail also adds a `pre-push` git hook that refuses any push made from an agent's session. Your own pushes are not affected.
-- The rules are kept in `data\rules.toml` (all projects) and `data\projects\<id>\rules.toml`. You can also edit them by hand; the file explains the format. `tasktrail rules show` checks them.
+- **After each turn.** A script can do what no command shows. So TaskTrail compares git before and after a turn, and writes on the timeline when the worktree is on another branch, the task's branch changed on the remote, a branch nobody has checked out moved, or the code changed during the Reviewer's turn. With the review gate on `enforce`, an approval is refused while the worktree is on another branch or the code isn't what the Reviewer's turn began with. If you changed the code yourself during that turn, move the card on with **`m`**.
+- **What this is not.** The rules check an agent's tool calls. They are not a sandbox of the operating system, and don't stop what a script does. `read` rules, such as the one for secret files, cover the agent's file tools, uploads to a page and, for what they `deny`, the files that commands name (`cat`, `grep`, `Get-Content`, `cp`, `source`, `< file`, …). A search through a whole folder (`grep -r`) or a script can still show one. Codex has a sandbox of its own that you can turn on (`agents.codex_sandbox`). Git's folder is read-only in it, so Codex agents can't commit: keep **Commit & log** on.
+- **Older Claude Code.** Before 2.1.295, Claude Code runs a step when the check itself fails. The Run agent panel and the timeline say so.
+- The rules are kept in `data\rules.toml` (all projects) and `data\projects\<id>\rules.toml`. You can also edit them by hand (**`o`** opens the one you are looking at); the file explains the format. If a file was changed by hand while the screen was open, the screen's next change isn't saved: it shows the file as it is now, so nothing you wrote is lost. `tasktrail rules show` checks them.
 
 ### Your instructions for each agent
 
 You can write each agent's steps yourself, in a Markdown file in the **`agents`** folder inside the data folder (for example `D:\tasktraildata\agents\`): `planner.md`, `worker.md`, `reviewer.md`, and `<name>.md` for an agent you added. The daemon makes the folder, with a `README.md` that explains it.
 
 - **Open it.** **`s`** → **Agent rules**, choose the agent with **`r`**, then **`i`** (or **Enter** on the **Instructions file** row) opens its file in your editor; it is made empty if it isn't there. `tasktrail agents` prints the folder and which files are in use.
-- **What it replaces.** A file with text in it is the agent's identity and its whole job. It opens the prompt under **Who you are**, ahead of the card's instruction and template, and TaskTrail's own "You are the Worker …" and job text, and the **Extra instructions** from Agent rules, are left out. Under **This task (from TaskTrail)**, TaskTrail still tells the agent what it must know to work in TaskTrail: which task it is and its place on the board ("On TaskTrail's board you are this card's Worker"), where the story, plan, brief and review are, the branch, the commit rule, the Reviewer's changes and checks, the VivaOS card, and the commands it moves the card with. The rules' permissions still apply. An empty file, or none, keeps TaskTrail's own identity and job, word for word.
+- **What it replaces.** A file with text in it is the agent's identity and its whole job. It opens the prompt under **Who you are**, ahead of the card's instruction and template, and TaskTrail's own "You are the Worker …" and job text, and the **Extra instructions** from Agent rules, are left out. Under **This task (from TaskTrail)**, TaskTrail still tells the agent what it must know to work in TaskTrail: which task it is and its place on the board ("On TaskTrail's board you are this card's Worker"), where the story, plan, brief and review are, the branch, the commit rule, the Reviewer's changes and checks, the VivaOS card, and the commands it moves the card with. The rules' permissions still apply. An empty file, or none, keeps TaskTrail's own identity and job, word for word. So without a `reviewer.md` the Reviewer works from TaskTrail's default prompt: test the work against the story and the plan, then review the code.
 - **Placeholders** are filled in for the task: `{code}`, `{title}`, `{story}`, `{plan}`, `{brief}`, `{review}`, `{branch}`, `{worktree}`, `{repo}`, `{card}` (the card's folder), `{temp}`, `{home}`.
-- **When.** A change applies at the agent's next start. A running agent keeps the instructions it started with.
+- **After a compaction.** When Claude Code or Codex compacts a long conversation, TaskTrail tells the agent again who it is, how far the review is, how it finishes, and to read its first prompt again. That prompt is kept as `<agent>.prompt.md` in the card's folder. opencode has no hook for this.
+- **When.** A change applies at the agent's next start. A running agent keeps the instructions it started with. One that resumes an earlier conversation is told with TaskTrail's next message to it (a review round, the findings): the changed parts are in `<agent>.instructions.md` in the card's folder. Conversations from before this was kept aren't told.
 
 ### Agent moves
 
@@ -371,13 +402,43 @@ Agents move cards between boards themselves, through TaskTrail, and your rules d
 
 - **When it runs.** After the Worker's turn passes the checks (and after **Commit & log**, if a skill runs it), the Reviewer starts on the card in the worktree. A Reviewer that ran before on the card gets the next round typed into its session instead.
 - **Waiting for Commit & log.** While a Commit & log run commits the Worker's changes, its tile says **committing** (with a spinner) instead of *Worker done*, and the card view has a **Committing** row. If the run asks you something, the tile says **commit needs you**: answer it in the session list (**`a`**). The card also says *the Reviewer starts once Commit & log has committed the Worker's changes*. If that run stops to ask you something, the card says so. The Reviewer never waits more than 5 minutes: after that it starts anyway, and the timeline says why. A daemon restart during the wait starts the Reviewer too.
-- **What it reads.** The plan, the story, its changes (`git log` and `git diff` from where the branch started), the card's own commits and the check results. Its job (**Agent rules**) can add your own review steps.
-- **Its verdict.** It writes `review.md` in the card's folder, starting with `Verdict: approve` or `Verdict: changes needed`, then runs `tasktrail agent approve` (the card moves to **Ready to merge**) or `tasktrail agent send-back --to wip --findings <its review>`. Approving needs a written review. `done` is refused for the Reviewer.
+- **Testing first, then the code.** Each round has two steps. The Reviewer starts with the plan, the story, the check results and the *names* of the changed files, and tests the work. It records the result with `tasktrail agent tested`:
+  - `--result passed`: TaskTrail notes exactly which code was tested and answers with the diff to review.
+  - `--result failed`: the code isn't reviewed this round; the findings go back to the Worker.
+  - `--result blocked --why "<why>"`: the card waits in Review for you, with the reason.
+
+  Until testing is recorded, `git diff`, `git show` and `git log -p` are stopped for the Reviewer (not in opencode, whose rules can't be lifted while it runs). It can still open the source files: TaskTrail holds the order of the steps, not what the model reads. Its job (**Agent rules**) can add your own review steps.
+- **Its verdict.** It writes `review.md` in the card's folder: `Verdict: approve` or `Verdict: changes needed`, what it checked, and at the end a `tasktrail-review` block with each acceptance criterion and finding. Then it runs `tasktrail agent approve` or `tasktrail agent send-back --to wip --findings <its review>`. `done` is refused for the Reviewer.
+- **What an approval needs.** All of this, checked when the Reviewer asks and again when its turn ends; a refusal says what is missing:
+  - testing passed in this round, on exactly the code that is there now;
+  - a `review.md` from this round that approves, with every criterion passed (or not applicable, with the reason) and no blocking finding;
+  - nothing left uncommitted (not asked for in your main checkout or a worktree that several cards share, where the changes may not be this card's);
+  - the project's checks passed on this code. If they aren't known to, TaskTrail runs them before the card moves on; if they fail, the card goes back to the Worker.
+
+  If the code changes between the approval and the move, the card stays and the Reviewer is told to test again, twice at most; then it waits for you.
+- **Enforce or warn.** **Settings → This project → Review gate** (`review_gate`) is `enforce`. With `warn`, only the approving `review.md` of this round is required: the rest is noted on the timeline and the card moves on. A task can have its own choice: **`g`** in the card view, or `tasktrail task gate`. It wins over the project's setting, counts at once (also for a Reviewer that is running), and goes with a clone.
+- **After the approval.** If one of your own agents works after Review and the code changed, the card goes back to Review instead of on to Ready to merge (this counts as a round). A card in Ready to merge says **changed since review** when its code is no longer what was approved (looked at when a commit lands or the card moves), and **not reviewed** when you moved it there past the Reviewer. You can always move cards by hand.
+- **What is kept.** Each round is saved as `reviews/<n>.json` in the card's folder: the code, the criteria with their evidence, the findings and the verdict. Each piece of evidence has a source: `verified` (TaskTrail ran that check on this code and it passed), `observed` (TaskTrail saw the agent run it, not how it ended) or `reported` (only the agent says so).
 - **Lock files and later rounds.** The diffs the Reviewer, your own agents and a clone's agents are given leave lock files out (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml` and the like); they are told which lock files changed. After a send-back, the next round names the range of the Worker's new commits since the last review.
-- **Findings go back to the Worker.** The card returns to Work in Progress, the findings are kept in `findings.md`, and the Worker gets them as its next prompt (typed into its session if it is still open). When it is done, the card goes to Review again and the Reviewer does the next round.
+- **Findings go back to the Worker.** The card returns to Work in Progress, and the Worker gets its open findings as its next prompt (typed into its session if it is still open). When it is done, the card goes to Review again and the Reviewer does the next round.
+- **Findings have ids.** TaskTrail gives each finding an id (`F1`, `F2`, …) that is never used again on that card, and keeps them all in the card's `findings.json`. `findings.md` is made from it and lists only what is open. In a later round the Reviewer says of each open finding whether it is `fixed`, `open` or `not tested`; without that, neither its approval nor its send-back is taken (with the gate on `warn`, it is). A review without a readable `tasktrail-review` block still goes back, as one finding.
+- **A finding that doesn't get fixed.** When a blocking finding is still open after the Worker had two tries at it, the card waits in Review for you: **`c`** on the Worker starts one more round. If you can live with it, `tasktrail task findings <task> --accept F2` takes it as it is, and a card that was waiting goes on with its Reviewer by itself.
+- **Results that are kept.** A criterion that passed isn't tested again in the next round when the review named the files that make it work and none of them changed since. Failed ones, and ones a finding was about, are always tested again. In `reviews/<n>.json` a kept result says the round it is from (`carried_from`).
+- **After a rebase.** When the last reviewed commit is no longer in the branch's history, no result is kept and the next round reviews the task's whole change.
 - **Review rounds.** A card goes back at most 3 times (**Settings → This project → Review rounds**, `review_rounds`). After that, the Reviewer's send-back is refused, its findings are kept, and the card waits in Review for you (**⏸**). Send-backs from your own agents count too. The count starts again when the card reaches Ready to merge.
 - **No verdict.** If the Reviewer ends its turn without approving or sending the card back, the card waits in Review for you.
-- The card view shows the Reviewer's state and how many times the card was sent back. `tasktrail team` lists the review and the findings.
+- The card view shows the Reviewer's state, how many times the card was sent back and the ids of its open findings. `tasktrail team` lists the review and the findings.
+
+**The Reviewer's browser**
+
+- **Claude in Chrome, else Playwright.** A Reviewer of a project with a dev command tests in Claude in Chrome. If that isn't there or isn't connected, it uses Playwright, which TaskTrail gives it (`@playwright/mcp`, through `npx`: needs Node.js 20 or newer, and the first start downloads it). Codex and opencode have no Claude in Chrome, so their Reviewers test with Playwright.
+- **What Playwright's browser is.** It has no window and none of your logins, and forgets everything when it closes. Its screenshots go to `tasktrail-browser` in the temp folder. Its tool that runs code on your machine is refused. A file that an agent uploads to a page, in either browser, counts as read, so the rules about secret files apply.
+- **Without Playwright.** Turn the Reviewer's browser off, or choose its MCP servers without `playwright` in the list. If you set up a server named `playwright` in the CLI yourself, that one is used.
+- **One at a time.** Claude in Chrome works in your own browser, and tasks on one domain share its login. So for a project with a dev command, one Reviewer tests in the browser at a time (**Settings → All projects → Reviewers in the browser at once**, `agents.max_browser`; `0` means no limit). The next one waits in the queue, and its card says whom it waits for. The turn ends when the Reviewer records its testing, or after it has waited 10 minutes for you.
+- **Only the task's app.** The Reviewer's browser opens the task's own address, its linked projects' and the hosts in `dev.test_hosts` (a login page, say). Without a known address, it opens only this machine. `*` allows any site.
+- **`curl`** to the task's own app runs too, but not with options that write files or send one.
+- **Whose server answers.** When something TaskTrail didn't start for the task answers at its address, the agent is told to check that it is this task's code, and testing done there is noted on the timeline.
+- **Limits.** These rules check the address of a tool call. Links, redirects and scripts on a page aren't covered, and TaskTrail can't see which backend the app talks to. Workers' browsers don't take turns.
 
 ### Your own agent boards
 
@@ -396,8 +457,9 @@ Besides the Planner, Worker and Reviewer, you can add agents of your own, each w
 
 Everything an agent did stays on its card.
 
-- **Every session is kept.** Each time an agent starts or resumes, the card records it: the agent, provider and model, when it started and ended, how it ended, how many steps the rules stopped, and the CLI's own transcript file. For a Claude session, the tokens it used are read from its transcript when it ends, written on the card's timeline (*Worker session 2: 41k in · 3k out · 1.2M cached*) and shown in `tasktrail team`. Its terminal output is saved too.
+- **Every session is kept.** Each time an agent starts or resumes, the card records it: the agent, provider and model, when it started and ended, how it ended, how many steps the rules stopped, and the CLI's own transcript file. For a Claude session, the tokens it used (its subagents' too) are read from its transcript after each turn and when it ends, written on the card's timeline at the end (*Worker session 2: 41k in · 3k out · 1.2M cached*) and shown in `tasktrail team`. Ended sessions without them, such as older ones or those cut short by a restart, are read when the project opens, while Claude still has the transcript. Its terminal output is saved too.
 - **Each session's context.** At the end of each of an agent's turns, and once more when its session ends, TaskTrail writes the session's context to `sessions\<n>.context.md` in the card's folder, read from the CLI's own transcript: a header (the task, the agent and model, when it ran, how it ended, the boards it moved the card to, the session it carries on, and where the full transcript is), **Asked** (one line naming the files TaskTrail's prompt pointed at, and your instruction and template as you set them), **Conversation** (your messages and the agent's text replies, and the messages TaskTrail typed in as one line each) and **Result** (the files its edit tools changed, its commits and its last progress note). Tool calls and their results, the agent's thinking and the CLI's own text are left out, so reading a past session costs a fraction of its transcript. A resumed session, and a Worker carrying on the Planner's conversation, keep only what came after their own start. Claude's and Codex's transcripts are read; opencode's comes from `opencode export`. When a transcript can't be read, no file is written and the session's `.log` stays its record.
+- **`tasktrail usage [<card>] [--by role|model|round|strategy] [--json]`** adds up what the agents spent, on one card or the whole project: new input, cache writes, cache reads, output, model calls, tool calls, compactions, and the middle session's context at its first call and at its largest. `round` is the review round a session started in, and `strategy` is how it started: fresh, resumed, or on the Planner's conversation. Commit & log by Claude's skill has its own line. The card view has the totals under **Tokens**. Codex and opencode sessions, and sessions whose transcript is gone, are counted as *not known* and never as 0. `tasktrail usage --compare` puts the project's planned tasks that reached Ready to merge side by side by how their Worker first started and on which models: tokens, model calls, the agents' time and review rounds per task, as the middle task with the smallest and largest.
 - **`tasktrail context [<card>] [--role <agent>] [--session <n>]`** prints the card's context files in order, all sessions or one agent's or one session's. A session without a context file shows as one line naming its log. When an agent starts a new conversation on a card where it ran before (not a resumed one), its prompt ends with a line naming this command for its own earlier sessions. A clone's agents are pointed at the original's context files.
 - **`H`** in the card's agents (**`c`**) lists the card's sessions, newest first. **Enter** shows a session's output (**`r`** reloads a running one). **`c`** goes back to that session: the card's agent for that role takes the session's provider and model, and the session resumes.
 - **The card's commits.** After each agent turn, and whenever you open the card, TaskTrail reads the card's own commits on its branch and keeps their hashes on the card: commits tagged `#<card id>:`, and untagged ones made after the task started when no other card shares the branch. A commit that is later amended or rebased away stays listed, marked as no longer on the branch. The card view shows them.
@@ -616,6 +678,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `U` | Log time on the VivaOS task (the agents' unlogged time is suggested) |
 | `L` (card view) | Commit & log: the project's log action, run in the Worker |
 | `z` (card view) | The task's size: S → M → L → XL. A size you set is yours: agents leave it alone |
+| `g` (card view) | The task's review gate: the project's → enforce → warn (see [The Reviewer](#the-reviewer)) |
 | `b` (card view) | The task's buffer in minutes (empty: from the size, see `worklog.buffer`) |
 | `H` (card view) | The card's agent sessions: **Enter** shows one's output, **`c`** goes back to it |
 | `Ctrl+]` | Leave an agent's terminal |
@@ -708,7 +771,8 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail jobs [--json]` / `jobs retry <id>` / `jobs dismiss <id>` | The Background jobs screen on its own (for a window of its own); `--json` prints the list once; retry a failed job, or take one off the list. |
 | `tasktrail deleted list` / `restore <card> [--as <branch>]` / `forget <card>` | Backups of work a delete removed: a branch with commits only here and uncommitted changes, kept `delete.backup_days` days. `restore` makes the branch again (kept changes become a stash entry). Takes `--project <id>` and `--json`. |
 | `tasktrail agent done` | In an agent's session: the work is finished, move the card on when the turn ends (if the rules allow it). |
-| `tasktrail agent approve` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (needs a written `review.md`). |
+| `tasktrail agent tested --result passed\|failed\|blocked [--why <why>]` | In the Reviewer's session: how testing went, before it reviews the code. |
+| `tasktrail agent approve` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (see [what an approval needs](#the-reviewer)). |
 | `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
 | `tasktrail agent send-back --to <board> [--findings <file>]` | In an agent's session: send the card back to a board the rules allow, with findings. |
 | `tasktrail agent size <s\|m\|l\|xl> [why]` | In an agent's session: rate the task's size, for the buffer of its logged time. |
@@ -764,8 +828,12 @@ tasktrail config show
 | `commit.model` | `sonnet` | The Claude model a skill action runs on, in its own session. |
 | `checks.command` | — | Runs in the worktree when the Worker finishes, e.g. `"npm run lint && npx tsc --noEmit"`. |
 | `checks.retries` | `2` | How many times in a row a failure goes back to the Worker (`0`: never). |
+| `checks.inputs` | `[]` | Files git ignores that the checks depend on, as paths in the worktree. A pass counts only while they are the same. |
+| `checks.reuse` | `true` | Don't run the checks again on exactly the code they passed on. |
 | `worktree_agents` | `1` | How many agents of the cards working in one folder (a shared worktree, or the main checkout) run there at once: `1` one by one, `0` all at once (see [Shared worktrees](#shared-worktrees)). |
 | `review_rounds` | `3` | How many times the Reviewer may send a card back to the Worker before the card waits for you (`0`: never). |
+| `dev.test_hosts` | empty | Hosts the Reviewer's browser may open besides the task's own app, e.g. `login.example.com`, `localhost:8080` or `*.example.com`. |
+| `review_gate` | `enforce` | What happens when an approval misses something: `enforce` refuses it, `warn` lets it through and says so on the timeline. |
 | `default_source` | — | The branch a card's branch is made from when the Planner finishes, so the Worker can start without you. |
 | `deps.shared` | `false` | Share one stored copy of each set of dependencies between the worktrees (see [Shared dependencies](#shared-dependencies)). |
 | `deps.store` | — | This project's store folder (`{primary}`, `{repo}` replaced). Must be on the drive of its worktrees. |
@@ -796,9 +864,14 @@ tasktrail config show
 | `delete.backup_days` | `30` | How long a backup of work a delete removed is kept; `0` keeps none. |
 | `deps.store_dir` | `<data folder>/deps` | The shared dependencies folder for all projects. Refused while a project that would use it is on another drive. |
 | `deps.drive_dirs` | `{}` | A store folder per drive, e.g. `{"D:":"D:\\.tasktrail-deps"}`, for the projects on that drive without a folder of their own. |
+| `agents.codex_sandbox` | `false` | Codex agents also run in Codex's `workspace-write` sandbox. They can't commit in it. |
+| `agents.max_browser` | `1` | Reviewers that test in the browser at once, for projects with a dev command. `0` means no limit. |
+| `capabilities.<role>.browser` / `.skills` | `default` | `on` or `off` for `planner`, `worker` or `reviewer`; also per project. See [What each agent starts with](#what-each-agent-starts-with). |
+| `capabilities.<role>.mcp` / `.effort` | empty | The MCP servers it gets (names, `none` or `all`), and the model's effort; also per project. |
 | `agents.max_workers` | `3` | Workers and Reviewers that run at once, across all projects. More wait in a queue by card priority, then first come. `0` means no limit. |
 | `agents.resume_after_restart` | `true` | Start the agents that were running when the daemon stopped again when it starts. |
-| `agents.worker_continues_planner` | `true` | The Worker's first start carries on the Planner's conversation, on the Worker's model (same provider only). |
+| `agents.worker_start` | `always` | The Worker's first start: `always` carries on the Planner's conversation on the Worker's model (same provider only), `never` starts one of its own, `adaptive` decides per task. `agents.worker_continues_planner` is saved with it for older versions, and is read when this is missing. |
+| `agents.continue_below` | `100000` | For `adaptive`: the largest Planner context, in tokens, that the Worker carries on. A provisional value. |
 | `agents.at_limit` | `ask` | What happens when an agent's CLI hits its usage limit: `ask` (the banner, and **`O`** switches it), `switch` (to another CLI by itself, and you're told) or `wait` (for the reset). |
 | `agents.back_after_reset` | `false` | After the reset, agents switched away at a usage limit go back to their CLI by themselves, between turns. Off: TaskTrail offers it. |
 | `agents.open_on_start` | `false` | Starting an agent with **`c`** or **`W`** opens its terminal in that window. Off: the board stays in front, and **Enter** or **`a`** opens the agent. |
