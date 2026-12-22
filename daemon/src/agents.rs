@@ -1662,7 +1662,8 @@ mod tests {
             ]),
         ];
         for (role, prompt, needed) in &parts {
-            let (theirs, mine) = (prompt(false), prompt(true));
+            // The card folder here is `/cards/TK-7`; on Windows `join` adds `\\` after it.
+            let (theirs, mine) = (prompt(false).replace('\\', "/"), prompt(true).replace('\\', "/"));
             assert!(theirs.contains(&format!("You are the {role}")), "{theirs}");
             assert!(!mine.contains("You are the") && mine.starts_with(super::THIS_TASK), "{mine}");
             assert!(mine.contains("This is task TK-7") && mine.contains(&format!("On TaskTrail's board you are this card's {role}")), "{mine}");

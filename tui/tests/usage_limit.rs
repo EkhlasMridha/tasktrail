@@ -250,10 +250,19 @@ fn claudes_usage_limit_pauses_the_agents_until_the_reset() {
             assert!(Instant::now() < deadline, "the Commit & log that waited runs at the reset: {list:?}");
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
-        // The task's time counts the limit as a wait.
-        c.link.send(ClientMsg::GetCard { project: p.clone(), card: a.clone() });
-        let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
-        assert!(card.waits_log.iter().any(|w| w.why == "the usage limit" && w.to.is_some()), "{:?}", card.waits_log);
+        // The task's time counts the limit as a wait. It ends when the Worker carries on:
+        // TASKTRAIL_LIMIT_GRACE after the reset (where the unix check above doesn't wait
+        // for that first, it may still be open now).
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            c.link.send(ClientMsg::GetCard { project: p.clone(), card: a.clone() });
+            let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
+            if card.waits_log.iter().any(|w| w.why == "the usage limit" && w.to.is_some()) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the usage limit's wait never ended: {:?}", card.waits_log);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
         let _ = b;
     });
     let _ = std::fs::remove_dir_all(&root);

@@ -200,8 +200,16 @@ fn agents_in_one_worktree_take_turns_unless_the_project_says_together() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(card_json(&e).contains("2nd in line for its worktree"), "E waits behind B: {}", card_json(&e));
-        let out = Command::new("git").arg("-C").arg(&repo).args(["branch", "--list", "feature/e"]).output().unwrap();
-        assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty(), "its unused branch goes too");
+        // The branch goes right after the folder (`git branch -D` after `git worktree remove`).
+        let branch_left = || {
+            let out = Command::new("git").arg("-C").arg(&repo).args(["branch", "--list", "feature/e"]).output().unwrap();
+            !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        };
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while branch_left() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(!branch_left(), "its unused branch goes too");
 
         // In the main checkout too: D waits for C.
         c.link.send(start(&cc));

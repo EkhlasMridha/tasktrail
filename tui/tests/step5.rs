@@ -120,7 +120,8 @@ fn planner_and_worker_run_as_card_agents() {
 
     let log = root.join("claude-calls.txt");
     let fake = root.join("fake-claude.cmd");
-    std::fs::write(&fake, "@echo off\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\nping -n 20 127.0.0.1 >nul\r\n").unwrap();
+    // `--version` and `--help` (the daemon asks once) answer at once and aren't agent runs.
+    std::fs::write(&fake, "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"--help\" exit /b 0\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\nping -n 20 127.0.0.1 >nul\r\nexit /b 0\r\n:version\r\necho 2.1.353 (Claude Code)\r\n").unwrap();
     let data = root.join("data");
     std::env::set_var("TASKTRAIL_PIPE", format!("tasktrail-step5-{tag}.sock"));
     std::env::set_var("TASKTRAIL_DATA", &data);

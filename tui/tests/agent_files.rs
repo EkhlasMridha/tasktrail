@@ -126,7 +126,8 @@ fn own_instructions_progress_and_a_restart() {
 
     let log = root.join("claude-calls.txt");
     let fake = root.join("fake-claude.cmd");
-    std::fs::write(&fake, "@echo off\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\nping -n 30 127.0.0.1 >nul\r\n").unwrap();
+    // `--version` and `--help` (the daemon asks once) answer at once and aren't agent runs.
+    std::fs::write(&fake, "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"--help\" exit /b 0\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\nping -n 30 127.0.0.1 >nul\r\nexit /b 0\r\n:version\r\necho 2.1.353 (Claude Code)\r\n").unwrap();
     let data = root.join("data");
     std::env::set_var("TASKTRAIL_PIPE", format!("tasktrail-agentfiles-{tag}.sock"));
     std::env::set_var("TASKTRAIL_DATA", &data);
@@ -200,7 +201,8 @@ fn own_instructions_progress_and_a_restart() {
         let second = wait_calls(&log, 2).await.remove(1);
         assert!(second.contains(&format!("--resume {planner_uuid}")) && second.contains("--model haiku") && second.contains("prompt.md"), "{second}");
         let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&worker.id).join("prompt.md")).unwrap();
-        assert!(prompt.contains("You are the Worker") && prompt.contains("step by step, on feature/plan-me."), "{prompt}");
+        // The user's file is who the agent is: the role is named in TaskTrail's task part.
+        assert!(prompt.contains("this card's Worker") && !prompt.contains("You are the Worker") && prompt.contains("step by step, on feature/plan-me."), "{prompt}");
         assert!(timeline(&card_dir).contains("carries on the Planner's conversation"), "{}", timeline(&card_dir));
 
         // It records where it is.
