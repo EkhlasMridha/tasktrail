@@ -174,15 +174,6 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     if let Some(from) = &card.clone_of {
         left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(Color::Indexed(141))));
     }
-    // Its VivaOS project, on To do and Planning, so a mixed batch can be told apart
-    // (PLAN-29, 29.2), when it fits beside the status.
-    if let Some(p) = card.tracker_project.as_ref().filter(|_| matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning)) {
-        let used: usize = left.iter().map(|s| tw::width(&s.content)).sum::<usize>() + tw::width(&status) + stop_w + 2;
-        let room = inner.saturating_sub(used + 1);
-        if room >= 4 {
-            left.push(Span::styled(format!(" {}", clip_to(p, room)), bg.fg(DIM)));
-        }
-    }
     let mut right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16, branch_row: None };
     let mut chip = vec![Span::styled(status, status_style.patch(bg))];
     if card.live {
@@ -204,10 +195,16 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar.clone(), vec![Span::styled(text, title_style)], vec![], inner, bg));
     }
 
-    // 4-5: where the branch came from and the worktree's branch (PLAN-37 37.1), whatever
+    // 4: its VivaOS project (PLAN-38), on a line of its own on every column, so a mixed
+    // batch can be told apart (PLAN-29, 29.2) and the name is never dropped for the status.
+    let (label, dim) = (bg.fg(FAINT), bg.fg(DIM));
+    if let Some(p) = &card.tracker_project {
+        lines.push(row(bar.clone(), vec![Span::styled("P: ", label), Span::styled(p.clone(), dim)], vec![], inner, bg));
+    }
+
+    // 5-6: where the branch came from and the worktree's branch (PLAN-37 37.1), whatever
     // is in flight.
     if let Some(b) = &card.branch {
-        let (label, dim) = (bg.fg(FAINT), bg.fg(DIM));
         if let Some(src) = card.source.as_ref().filter(|s| *s != b) {
             lines.push(row(bar.clone(), vec![Span::styled("S: ", label), Span::styled(src.clone(), dim)], vec![], inner, bg));
         }
@@ -225,11 +222,6 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar, context, vec![], inner, bg));
     }
     (lines, right)
-}
-
-/// `text` cut to `room` cells, with … when cut.
-fn clip_to(text: &str, room: usize) -> String {
-    tw::clip(text, room)
 }
 
 /// The tile's last line: work in flight, the agent's latest step, or the workspace.
