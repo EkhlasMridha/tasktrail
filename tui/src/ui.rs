@@ -3745,6 +3745,86 @@ mod tests {
         app
     }
 
+    /// `app_with_branch`, with the card's VivaOS project set to `project`.
+    fn app_with_project(project: &str, branch: Option<&str>) -> App {
+        use tasktrail_proto::{TaskKind, Tracker};
+        let mut p = project_without_todo(ProjectMeta {
+            id: "p".into(),
+            name: "my-repo".into(),
+            repo_path: "/r".into(),
+            origin: None,
+            created_at: 0,
+            settings: Default::default(),
+            last_prefix: None,
+            last_source: None,
+            last_env: None,
+        });
+        let t = Tracker { adapter: "vivaos".into(), code: "ST-0099".into(), project: project.into(), kind: TaskKind::Task, id: None, fetched_at: None };
+        let c = p.create_card_with_id("NV-0A1B2C", "Login page", 0, Some(t)).unwrap();
+        if let Some(branch) = branch {
+            let ws = tasktrail_proto::Workspace {
+                branch: branch.into(),
+                worktree: "D:/x".into(),
+                origin: tasktrail_proto::WorkspaceOrigin::NewFromSource { source: "financfy-dev".into() },
+                fork_point: None,
+                env: None,
+                port: None,
+                domain: None,
+                host: None,
+                host_unlisted: false,
+                provider: Default::default(),
+                installed: false,
+                in_primary: false,
+                created: true,
+                missing: false,
+                deps: None,
+            };
+            p.set_workspace(&c.id, Some(ws), 0).unwrap();
+            p.move_card(&c.id, "wip", None, 1).unwrap();
+        }
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened {
+            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
+        });
+        app
+    }
+
+    #[test]
+    fn the_project_line_comes_before_the_branch_lines_on_work_in_progress() {
+        // PLAN-38: P:, then S:, then B:, each on its own row, also off To do and Planning.
+        let app = app_with_project("Financfy", Some("feature/login"));
+        let s = screen(&app, 170, 16);
+        let rows: Vec<&str> = s.lines().collect();
+        let title = rows.iter().position(|r| r.contains("Login page")).unwrap_or_else(|| panic!("{s}"));
+        let proj = rows.iter().position(|r| r.contains("P: Financfy")).unwrap_or_else(|| panic!("no P: line\n{s}"));
+        let src = rows.iter().position(|r| r.contains("S: financfy-dev")).unwrap_or_else(|| panic!("no S: line\n{s}"));
+        let br = rows.iter().position(|r| r.contains("B: feature/login")).unwrap_or_else(|| panic!("no B: line\n{s}"));
+        assert_eq!((proj, src, br), (title + 1, title + 2, title + 3), "{s}");
+        // The B: line still opens the editor, a row lower than before.
+        let (s, hits) = drawn(&app, 170, 16);
+        let y = s.lines().position(|r| r.contains("B: feature/login")).unwrap() as u16;
+        let x = s.lines().nth(y as usize).unwrap().chars().position(|c| c == 'B').unwrap() as u16;
+        use tasktrail_client::mouse::Target;
+        assert!(matches!(hits.at(x, y).map(|h| h.1), Some(Target::CardKey { key, .. }) if key == Key::plain(KeyCode::Char('v'))), "{s}");
+        let yp = s.lines().position(|r| r.contains("P: Financfy")).unwrap() as u16;
+        assert!(matches!(hits.at(x, yp).map(|h| h.1), Some(Target::Card { .. })), "the P: line only selects the card: {s}");
+    }
+
+    #[test]
+    fn a_long_project_name_is_cut_and_keeps_its_label() {
+        let app = app_with_project("Financfy Accounting and Inventory for Bangladesh 2026", None);
+        let s = screen(&app, 70, 16);
+        let p_row = s.lines().find(|r| r.contains("P: Financfy")).unwrap_or_else(|| panic!("{s}"));
+        assert!(p_row.contains('…'), "{s}");
+    }
+
+    #[test]
+    fn a_card_with_no_tracker_project_has_no_p_line() {
+        let app = app_with_branch("feature/login", Some("financfy-dev"));
+        let s = screen(&app, 170, 14);
+        assert!(!s.contains("P: "), "{s}");
+    }
+
     #[test]
     fn a_branch_with_no_known_source_shows_only_b() {
         let app = app_with_branch("feature/login", None);
@@ -4163,7 +4243,12 @@ mod tests {
         });
         let s = screen(&app, 120, 20);
         assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
-        assert!(s.contains("Financfy"), "the VivaOS project on the Planning tile (PLAN-29, 29.2):\n{s}");
+        // The VivaOS project on a line of its own under the title (PLAN-29 29.2, PLAN-38).
+        let rows: Vec<&str> = s.lines().collect();
+        let title = rows.iter().position(|r| r.contains("Login page")).unwrap_or_else(|| panic!("{s}"));
+        let proj = rows.iter().position(|r| r.contains("P: Financfy")).unwrap_or_else(|| panic!("no P: line\n{s}"));
+        assert_eq!(proj, title + 1, "{s}");
+        assert!(!rows[title - 1].contains("Financfy"), "the code line no longer carries the project:\n{s}");
 
         app.col = 4;
         app.on_key(Key::plain(KeyCode::Char('S')));

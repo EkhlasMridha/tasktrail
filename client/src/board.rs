@@ -109,8 +109,8 @@ pub struct CardRow {
     pub issue: bool,
     /// It is a clone of this card (its code): the same task on another branch.
     pub clone_of: Option<String>,
-    /// Its tracker project (VivaOS's `Financfy`), shown on To do and Planning tiles so a
-    /// mixed batch can be told apart (PLAN-29, 29.2).
+    /// Its tracker project (VivaOS's `Financfy`), shown as `P: Financfy` on a line of its
+    /// own on every tile, so a mixed batch can be told apart (PLAN-29 29.2, PLAN-38).
     pub tracker_project: Option<String>,
     /// The card has a saved prompt (instruction or template).
     pub prompt: bool,
