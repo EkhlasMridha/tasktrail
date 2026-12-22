@@ -54,6 +54,29 @@ pub fn ensure(path: Option<PathBuf>, fresh: bool) -> Result<()> {
     Ok(())
 }
 
+/// `tasktrail deps unlink [path]`: removes the worktree's `node_modules` links (its own
+/// and its subfolder projects'), never what they point at. Needs no TaskTrail project, so
+/// a Worktrunk pre-remove hook can run it in any worktree.
+pub fn unlink(path: Option<PathBuf>) -> Result<()> {
+    let path = path.unwrap_or_else(|| PathBuf::from("."));
+    if !path.is_dir() {
+        bail!("{} is not a folder", path.display());
+    }
+    let mut links: Vec<PathBuf> = vec![path.join("node_modules")];
+    if let Ok(entries) = std::fs::read_dir(&path) {
+        links.extend(entries.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path().join("node_modules")));
+    }
+    let links: Vec<PathBuf> = links.into_iter().filter(|l| tasktrail_core::share::is_link(l)).collect();
+    deps::unlink(&path)?;
+    if links.is_empty() {
+        println!("No node_modules link in {}: nothing to remove.", path.display());
+    }
+    for l in &links {
+        println!("removed the link {}", l.display());
+    }
+    Ok(())
+}
+
 /// `tasktrail deps status [path]`.
 pub fn status(path: Option<PathBuf>) -> Result<()> {
     let path = path.unwrap_or_else(|| PathBuf::from("."));

@@ -104,6 +104,10 @@ pub struct DepsSettings {
     /// This project's store folder (`{primary}`, `{repo}` replaced); empty: the folder for
     /// its drive, else the global one.
     pub store: Option<String>,
+    /// What a worktree gets: `link` (its `node_modules` is a link to the stored copy, so the
+    /// worktree holds no dependency files of its own) or `files` (a real `node_modules`
+    /// whose files are clones of, or hard links to, the stored copy).
+    pub layout: DepsLayout,
     /// How files are shared: auto (clone, then hard link, then copy) or one of them.
     pub method: ShareMethod,
     /// Folders (relative to the repo) that hold Node projects; empty: found by scanning.
@@ -131,6 +135,7 @@ impl Default for DepsSettings {
         DepsSettings {
             shared: false,
             store: None,
+            layout: DepsLayout::Link,
             method: ShareMethod::Auto,
             paths: vec![],
             scan_depth: 3,
@@ -163,6 +168,22 @@ pub enum ShareMethod {
 
 impl ShareMethod {
     pub const ALL: [&'static str; 4] = ["auto", "clone", "hardlink", "copy"];
+}
+
+/// What a worktree's `node_modules` is when dependencies are shared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DepsLayout {
+    /// A link (a junction on Windows, a symlink elsewhere) to the stored copy's
+    /// `node_modules` in the shared dependencies folder.
+    #[default]
+    Link,
+    /// A real folder whose files are clones of, or hard links to, the stored copy.
+    Files,
+}
+
+impl DepsLayout {
+    pub const ALL: [&'static str; 2] = ["link", "files"];
 }
 
 /// The task's time for the worklog.

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tasktrail_core::proc;
-use tasktrail_core::settings::{GlobalDeps, ProjectSettings, ShareMethod};
+use tasktrail_core::settings::{DepsLayout, GlobalDeps, ProjectSettings, ShareMethod};
 use tasktrail_core::share::{self, Method, Mirror};
 
 use super::detect::{detect, package_json, Detected};
@@ -80,6 +80,8 @@ pub struct Report {
     pub users: u32,
     /// The provider's own install was taken over.
     pub adopted: bool,
+    /// The worktree's `node_modules` is a link to the stored copy (`deps.layout = link`).
+    pub linked: bool,
     /// The package manager (`npm`, `Yarn classic`).
     pub label: String,
     /// How the files are shared with the store, when they are.
@@ -143,7 +145,7 @@ fn own(det: &Detected, why: String, refused: Option<Refused>, ctx: &Ctx, progres
         install(ctx, det)?;
         installed = true;
     }
-    Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why, installed }, notes: vec![], refused, users: 0, adopted: false, label: String::new(), method: None })
+    Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why, installed }, notes: vec![], refused, users: 0, linked: false, adopted: false, label: String::new(), method: None })
 }
 
 fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut dyn FnMut(&str), disks: &dyn Disks) -> Result<Report> {
@@ -152,7 +154,7 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
         return own(det, why, None, ctx, progress);
     }
     if !ctx.settings.deps.shared {
-        return Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why: "sharing is off for this project".into(), installed: false }, notes: vec![], refused: None, users: 0, adopted: false, label: String::new(), method: None });
+        return Ok(Report { rel: String::new(), done: Done::Own { label: det.label(), why: "sharing is off for this project".into(), installed: false }, notes: vec![], refused: None, users: 0, linked: false, adopted: false, label: String::new(), method: None });
     }
     let project = ctx.project();
     let (folder_dir, source, probed) = match folder::resolve(&project, &ctx.global, &ctx.data_dir, disks) {
@@ -180,34 +182,44 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     let inputs = inputs(ctx, worktree, det);
     let name = key::copy_name(det, &env, &key::key(det, &env, &inputs)?);
     let nm = det.dir.join("node_modules");
+    let link = links(ctx, det);
+    // A link to a copy that is gone (deleted by hand): nothing to keep.
+    if share::is_link(&nm) && !nm.exists() {
+        share::remove_link(&nm)?;
+    }
     let mut notes = Vec::new();
     if source == Source::Default {
         tracing::debug!("{}: using the default store folder {}", ctx.name, folder_dir.display());
     }
     // A folder the setup provider installed (no marker): adopted, or replaced by the copy.
     let provider_install = !opts.fresh && opts.adopt && nm.is_dir() && !share::is_link(&nm) && Marker::read(&nm).is_none();
-    if !opts.fresh && Marker::read(&nm).is_some_and(|m| m.name == name) {
+    // Current: the folder came from this copy, and is a link when links are wanted (a
+    // worktree from before, with its own shared files, is moved onto the link below).
+    let is_current = Marker::read(&nm).is_some_and(|m| m.name == name) && (!link || share::is_link(&nm) || !store.complete(&name));
+    if !opts.fresh && is_current {
         store.note_use(&name, &det.dir)?;
         if Marker::read(&nm).is_some_and(|m| m.shared) && store.index().copies.get(&name).is_some_and(|e| e.changed) {
             notes.push(EDITED_NOTE.into());
         }
-        return Ok(Report { rel: String::new(), done: Done::Current { copy: name.clone() }, notes, refused: None, users: store.users(&name), adopted: false, label: String::new(), method: Some(method) });
+        return Ok(Report { rel: String::new(), done: Done::Current { copy: name.clone() }, notes, refused: None, users: store.users(&name), linked: share::is_link(&nm), adopted: false, label: String::new(), method: Some(method) });
     }
     // The worktree moves off a copy it shared: check that copy's files now, so an edit
     // made through this worktree marks it changed for everyone (31.3.6).
     if let Some(old) = Marker::read(&nm).filter(|m| m.shared && m.name != name) {
         let _ = store.healthy(&old.name);
     }
-    if !opts.fresh && store.healthy(&name) {
-        let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
-        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new(), method: Some(method) });
+    // A linked worktree sees the copy's files as they are, so an edited copy still serves.
+    let usable = |s: &Store, n: &str| if link { s.complete(n) } else { s.healthy(n) };
+    if !opts.fresh && usable(&store, &name) {
+        let (secs, files, linked) = materialize(ctx, &store, &name, det, method, link, progress, &mut notes)?;
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), linked, adopted: provider_install, label: String::new(), method: Some(method) });
     }
     // A store folder used before a change still hands out its healthy copies until the
     // new folder has the same key (31.3.2), when it is on the same drive.
     if !opts.fresh {
         if let Some(old) = old_store_with(ctx, &name, disks) {
-            let (secs, files) = materialize(ctx, &old, &name, det, method, progress, &mut notes)?;
-            return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: old.users(&name), adopted: provider_install, label: String::new(), method: Some(method) });
+            let (secs, files, linked) = materialize(ctx, &old, &name, det, method, link, progress, &mut notes)?;
+            return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: old.users(&name), linked, adopted: provider_install, label: String::new(), method: Some(method) });
         }
     }
     let lock_path = store.dir.join(format!("{name}.lock"));
@@ -215,10 +227,10 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     let lock = FileLock::acquire(&lock_path, &ctx.holder, INSTALL_LIMIT, &mut |holder| {
         progress(&format!("Waiting for {holder}'s install of the same dependencies…"));
     })?;
-    if !opts.fresh && store.healthy(&name) {
+    if !opts.fresh && usable(&store, &name) {
         drop(lock);
-        let (secs, files) = materialize(ctx, &store, &name, det, method, progress, &mut notes)?;
-        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), adopted: provider_install, label: String::new(), method: Some(method) });
+        let (secs, files, linked) = materialize(ctx, &store, &name, det, method, link, progress, &mut notes)?;
+        return Ok(Report { rel: String::new(), done: Done::Shared { copy: name.clone(), secs, files }, notes, refused: None, users: store.users(&name), linked, adopted: provider_install, label: String::new(), method: Some(method) });
     }
     let start = Instant::now();
     let adopted = provider_install && nm.is_dir();
@@ -242,7 +254,16 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
     retire_edited(ctx, &store, &name2);
     if store.copy_dir(&name2).is_dir() && store.record(&name2).is_some() {
         Marker { name: name2.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
-        return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None, users: 0, adopted, label: String::new(), method: None });
+        // `--fresh` keeps its own install: the copy of that name (perhaps the edited one it
+        // was run to get away from) is what it would link back to.
+        let linked = link && !opts.fresh && link_in_place(&store, &name2, det, &mut notes);
+        let users = if linked {
+            store.note_use(&name2, &det.dir)?;
+            store.users(&name2)
+        } else {
+            0
+        };
+        return Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored: false, secs }, notes, refused: None, users, linked, adopted, label: String::new(), method: None });
     }
     progress("Storing the dependencies for other worktrees…");
     let stored = store.store(&name2, &det.dir, &super::scan::module_folders(det), &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
@@ -254,8 +275,9 @@ fn one(ctx: &Ctx, worktree: &Path, det: &Detected, opts: Options, progress: &mut
             tracing::warn!("the packages of {name2} weren't added to the catalogue: {e:#}");
         }
     }
+    let linked = stored && link && link_in_place(&store, &name2, det, &mut notes);
     let users = store.users(&name2);
-    Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, adopted, label: String::new(), method: Some(method).filter(|_| stored) })
+    Ok(Report { rel: String::new(), done: Done::Installed { copy: name2, stored, secs }, notes, refused: None, users, linked, adopted, label: String::new(), method: Some(method).filter(|_| stored) })
 }
 
 /// A fresh install for the key of an edited copy: the edited copy moves aside so the
@@ -297,14 +319,28 @@ pub fn mirror_opts(ctx: &Ctx, method: Method, rewrite: Option<(PathBuf, PathBuf)
     Mirror { method, copy, skip: CACHES.iter().map(|s| s.to_string()).collect(), rewrite, ..Mirror::default() }
 }
 
-/// Puts the stored copy `name` in the worktree (31.3.5): under a temporary name first,
-/// renamed into place when complete; the old folder goes to the store's trash; then the
-/// after-link step. Returns the seconds taken and the files shared.
-fn materialize(ctx: &Ctx, store: &Store, name: &str, det: &Detected, method: Method, progress: &mut dyn FnMut(&str), notes: &mut Vec<String>) -> Result<(u64, u64)> {
+/// Puts the stored copy `name` in the worktree (31.3.5). With `link` (and a copy that is
+/// one `node_modules`), the worktree's `node_modules` becomes a link to the copy's.
+/// Otherwise its files are shared into a real folder: under a temporary name first,
+/// renamed into place when complete. The old folder goes to the store's trash; then the
+/// after-link step. Returns the seconds taken, the files shared, and whether it's a link.
+#[allow(clippy::too_many_arguments)]
+fn materialize(ctx: &Ctx, store: &Store, name: &str, det: &Detected, method: Method, link: bool, progress: &mut dyn FnMut(&str), notes: &mut Vec<String>) -> Result<(u64, u64, bool)> {
     let start = Instant::now();
-    progress("Sharing stored dependencies…");
     let record = store.record(name).context("the stored copy has no record")?;
     let copy = store.copy_dir(name);
+    if link && one_folder(&record) {
+        progress("Linking the stored dependencies…");
+        let nm = det.dir.join("node_modules");
+        store.trash(&nm);
+        share::link_dir(&copy.join("node_modules"), &nm)?;
+        if let Err(e) = after_link(ctx, det, progress) {
+            notes.push(format!("the after-link step failed: {e:#}"));
+        }
+        store.note_use(name, &det.dir)?;
+        return Ok((start.elapsed().as_secs(), 0, true));
+    }
+    progress("Sharing stored dependencies…");
     let made_from = PathBuf::from(&record.made_from);
     let mut files = 0;
     let folders = if record.folders.is_empty() { vec!["node_modules".to_string()] } else { record.folders.clone() };
@@ -343,7 +379,50 @@ fn materialize(ctx: &Ctx, store: &Store, name: &str, det: &Detected, method: Met
         notes.push(format!("the after-link step failed: {e:#}"));
     }
     store.note_use(name, &det.dir)?;
-    Ok((start.elapsed().as_secs(), files))
+    Ok((start.elapsed().as_secs(), files, false))
+}
+
+/// The worktree gets a link to the stored copy, not files of its own (`deps.layout =
+/// link`). Not for a project with workspaces: its copy keeps links into the worktree it
+/// was stored from, which only a copy of the files can point at this worktree.
+fn links(ctx: &Ctx, det: &Detected) -> bool {
+    ctx.settings.deps.layout == DepsLayout::Link && super::scan::workspace_dirs(det).is_empty()
+}
+
+/// The copy is one `node_modules` folder (no workspace packages' folders).
+fn one_folder(record: &super::store::Record) -> bool {
+    record.folders.is_empty() || record.folders == ["node_modules"]
+}
+
+/// After an install was stored (or its copy was there already): the worktree's own
+/// folder goes, and its `node_modules` becomes a link to the copy. Returns whether it is
+/// linked; when the link can't be made, the installed folder stays and a note says why.
+fn link_in_place(store: &Store, name: &str, det: &Detected, notes: &mut Vec<String>) -> bool {
+    if !store.record(name).is_some_and(|r| one_folder(&r)) {
+        return false;
+    }
+    let nm = det.dir.join("node_modules");
+    let target = store.copy_dir(name).join("node_modules");
+    // Made in the store's `.incoming` first and swapped in, so a link that can't be made
+    // leaves the installed folder alone.
+    let holder = store.incoming_dir("link");
+    let made = std::fs::create_dir_all(&holder).map_err(anyhow::Error::from).and_then(|()| share::link_dir(&target, &holder.join("node_modules")));
+    if let Err(e) = made {
+        let _ = share::remove_tree(&holder);
+        notes.push(format!("node_modules stays a folder of its own: linking it to the stored copy failed ({e:#})"));
+        return false;
+    }
+    store.trash(&nm);
+    let moved = share::rename_retry(&holder.join("node_modules"), &nm);
+    let _ = share::remove_tree(&holder);
+    if let Err(e) = moved {
+        // The folder is gone already: make the link in place.
+        if let Err(e2) = share::link_dir(&target, &nm) {
+            notes.push(format!("linking node_modules to the stored copy failed ({e:#}; {e2:#}): run `tasktrail deps ensure`"));
+            return false;
+        }
+    }
+    true
 }
 
 /// The after-link step (31.3.5): by default the project's `prepare` and `postinstall`
@@ -526,7 +605,15 @@ pub fn run_change(ctx: &Ctx, worktree: &Path, cwd: &Path, run: &mut dyn FnMut(&P
     retire_edited(ctx, &store, &name);
     if store.copy_dir(&name).is_dir() && store.record(&name).is_some() {
         Marker { name: name.clone(), store: store.dir.display().to_string(), shared: false }.write(&nm)?;
-        return Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored: false, secs }, notes: vec![], refused: None, users: 0, adopted: false, label: det.label(), method: None }));
+        let mut notes = vec![];
+        let linked = links(ctx, &det) && link_in_place(&store, &name, &det, &mut notes);
+        let users = if linked {
+            store.note_use(&name, &det.dir)?;
+            store.users(&name)
+        } else {
+            0
+        };
+        return Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored: false, secs }, notes, refused: None, users, linked, adopted: false, label: det.label(), method: None }));
     }
     progress("Storing the new dependencies for other worktrees…");
     let stored = store.store(&name, &det.dir, &super::scan::module_folders(&det), &mirror_opts(ctx, method, None), ctx.branch.as_deref(), &det.label())?;
@@ -537,6 +624,8 @@ pub fn run_change(ctx: &Ctx, worktree: &Path, cwd: &Path, run: &mut dyn FnMut(&P
             tracing::warn!("the packages of {name} weren't added to the catalogue: {e:#}");
         }
     }
+    let mut notes = vec![];
+    let linked = stored && links(ctx, &det) && link_in_place(&store, &name, &det, &mut notes);
     let users = store.users(&name);
-    Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored, secs }, notes: vec![], refused: None, users, adopted: false, label: det.label(), method: Some(method).filter(|_| stored) }))
+    Ok(Some(Report { rel: rel.unwrap_or_default(), done: Done::Installed { copy: name, stored, secs }, notes, refused: None, users, linked, adopted: false, label: det.label(), method: Some(method).filter(|_| stored) }))
 }

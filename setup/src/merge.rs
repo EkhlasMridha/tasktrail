@@ -289,7 +289,7 @@ fn link_node_modules(primary: &Path, task_worktree: Option<&Path>, worktree: &Pa
     let Some(from) = node_modules_source(primary, task_worktree) else {
         return Some("no node_modules to link into the merge worktree: git hooks that need it may fail".into());
     };
-    match make_dir_link(&from, &to) {
+    match tasktrail_core::share::link_dir(&from, &to) {
         Ok(()) => None,
         Err(e) => {
             tracing::warn!("{e:#}");
@@ -299,7 +299,8 @@ fn link_node_modules(primary: &Path, task_worktree: Option<&Path>, worktree: &Pa
 }
 
 /// The `node_modules` a merge worktree links to: the task worktree's, else the primary
-/// checkout's (the task worktree may be gone after an earlier merge).
+/// checkout's (the task worktree may be gone after an earlier merge). A `node_modules`
+/// that is itself a link (to a stored copy) is followed, so the merge links to the copy.
 fn node_modules_source(primary: &Path, task_worktree: Option<&Path>) -> Option<PathBuf> {
     task_worktree
         .filter(|t| *t != primary)
@@ -307,6 +308,7 @@ fn node_modules_source(primary: &Path, task_worktree: Option<&Path>) -> Option<P
         .into_iter()
         .chain([primary.join("node_modules")])
         .find(|p| p.is_dir())
+        .map(|p| tasktrail_core::share::link_target(&p).unwrap_or(p))
 }
 
 /// A hook's output with the reason it may have failed (no `node_modules` linked) first.
@@ -315,26 +317,6 @@ fn with_note(output: String, note: Option<&str>) -> String {
         Some(n) => format!("{n}\n{output}"),
         None => output,
     }
-}
-
-/// A folder link `to` → `from`: a junction on Windows (no Developer Mode needed), a
-/// symlink elsewhere. Paths are made absolute with `\` separators first: a stored primary
-/// such as `D:/repo` is a valid path, but tools that parse `/` as a switch reject it.
-fn make_dir_link(from: &Path, to: &Path) -> Result<()> {
-    let abs = |p: &Path| -> Result<PathBuf> {
-        let p = std::path::absolute(p).with_context(|| format!("resolving {}", p.display()))?;
-        #[cfg(windows)]
-        let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
-        Ok(p)
-    };
-    let (from, to) = (abs(from)?, abs(to)?);
-    #[cfg(windows)]
-    junction::create(&from, &to).with_context(|| format!("making the junction {} to {}", to.display(), from.display()))?;
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&from, &to).with_context(|| format!("linking {} to {}", to.display(), from.display()))?;
-    #[cfg(not(any(unix, windows)))]
-    bail!("can't link {} to {} here", to.display(), from.display());
-    Ok(())
 }
 
 /// What a merge of `task` into a destination would bring (PLAN.md, Step 7): the task's own

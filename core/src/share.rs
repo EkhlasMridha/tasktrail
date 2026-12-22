@@ -88,6 +88,39 @@ pub fn remove_link(path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// Makes `link` a folder link to `target`: a junction on Windows (no Developer Mode
+/// needed), a symlink elsewhere. Both paths are made absolute first, with `\` on Windows:
+/// a stored path such as `D:/repo` is valid, but some tools read `/repo` as a switch.
+pub fn link_dir(target: &Path, link: &Path) -> Result<()> {
+    let abs = |p: &Path| -> Result<PathBuf> {
+        let p = std::path::absolute(p).with_context(|| format!("resolving {}", p.display()))?;
+        #[cfg(windows)]
+        let p = PathBuf::from(p.to_string_lossy().replace('/', "\\"));
+        Ok(p)
+    };
+    let (target, link) = (abs(target)?, abs(link)?);
+    #[cfg(windows)]
+    junction::create(&target, &link).with_context(|| format!("making the junction {} to {}", link.display(), target.display()))?;
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).with_context(|| format!("linking {} to {}", link.display(), target.display()))?;
+    #[cfg(not(any(unix, windows)))]
+    bail!("can't link {} to {} here", link.display(), target.display());
+    Ok(())
+}
+
+/// Where the folder link `path` points, when it is one (a junction or a symlink).
+pub fn link_target(path: &Path) -> Option<PathBuf> {
+    if !is_link(path) {
+        return None;
+    }
+    #[cfg(windows)]
+    if let Ok(t) = junction::get_target(path) {
+        return Some(t);
+    }
+    let t = std::fs::read_link(path).ok()?;
+    Some(if t.is_absolute() { t } else { path.parent().unwrap_or(path).join(t) })
+}
+
 /// Renames, retrying for about 10 seconds: on Windows an antivirus or an indexer can hold
 /// a file or folder briefly (31.3.10).
 pub fn rename_retry(from: &Path, to: &Path) -> std::io::Result<()> {

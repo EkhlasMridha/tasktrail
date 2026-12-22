@@ -254,7 +254,15 @@ pub fn move_project_copies(from: &Path, to: &Path, id: &str) -> Result<usize> {
             if !src.is_dir() || dst.exists() {
                 continue;
             }
+            // Worktrees linked into the copy follow it (`deps.layout = link`).
+            let linked = old.linked_users(name);
             share::rename_retry(&src, &dst).with_context(|| format!("moving {} to {}", src.display(), dst.display()))?;
+            for w in linked {
+                let nm = Path::new(&w).join("node_modules");
+                if let Err(e) = share::remove_link(&nm).and_then(|_| share::link_dir(&dst.join("node_modules"), &nm)) {
+                    tracing::warn!("{w}: its node_modules link wasn't moved with {name}: {e:#} (`tasktrail deps ensure` there links it again)");
+                }
+            }
             new.update_index(|i| {
                 i.copies.insert(name.clone(), e.clone());
                 if i.method.is_none() {

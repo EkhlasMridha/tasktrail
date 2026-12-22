@@ -487,6 +487,13 @@ enum DepsCmd {
     /// Move the copies of old store folders (after the folder setting changed) into the
     /// folders in use now, when they are on the same drive.
     Move,
+    /// Remove a worktree's node_modules links (to a stored copy, or a merge worktree's to a
+    /// checkout), never what they point at. Run it before anything else deletes the
+    /// worktree, e.g. as a Worktrunk pre-remove hook: `tasktrail deps unlink .`.
+    Unlink {
+        /// The worktree (default: the current folder).
+        path: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -551,6 +558,7 @@ fn main() {
         Some(Command::Deps { action: DepsCmd::Run { command } }) => deps::run(command),
         Some(Command::Deps { action: DepsCmd::Gc { path, dry_run } }) => deps::gc(path, dry_run),
         Some(Command::Deps { action: DepsCmd::Move }) => deps::move_copies(),
+        Some(Command::Deps { action: DepsCmd::Unlink { path } }) => deps::unlink(path),
         Some(Command::Dev { action: DevCmd::Url { card, project, json } }) => tools::dev_url(card, project, json),
         Some(Command::Dev { action: DevCmd::Start { card, project } }) => tools::dev_start(card, project),
         Some(Command::Agent { action }) => (|| {

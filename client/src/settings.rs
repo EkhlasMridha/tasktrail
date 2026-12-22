@@ -4,7 +4,7 @@
 
 use serde_json::Value;
 use tasktrail_core::groups::{remote_name, GroupRepo, Groups};
-use tasktrail_core::settings::{Adapter, SetupProvider, ShareMethod};
+use tasktrail_core::settings::{Adapter, DepsLayout, SetupProvider, ShareMethod};
 use tasktrail_proto::{GlobalSettings, ProjectMeta, Provider};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,9 +78,10 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     f("Deleting a card: folder ticked", "/delete/worktree", Kind::Bool, "When a card is deleted: start with these ticked. The worktree folder box (a folder with uncommitted changes still starts unticked)"),
     f("Deleting a card: branch ticked", "/delete/branch", Kind::Bool, "the branch box (a branch with work only here still starts unticked)"),
     f("Deleting a card: session history ticked", "/delete/sessions", Kind::Bool, "the session history box: TaskTrail's logs of the card's agent runs and the agent CLIs' own files for them"),
-    f("Share dependencies", "/deps/shared", Kind::Bool, "worktrees get node_modules from one stored copy per lockfile: real folders whose files are hard links or clones, so tools work as usual and deleting a worktree removes only it. The store must be on the worktrees' drive"),
+    f("Share dependencies", "/deps/shared", Kind::Bool, "worktrees get node_modules from one stored copy per lockfile in the dependencies store: a link to it (layout link), so a worktree holds no node_modules of its own, and deleting a worktree removes only the link. The store must be on the worktrees' drive"),
     f("Dependencies store", "/deps/store", Kind::OptText, "this project's store folder ({primary}, {repo}); empty: the folder for its drive, else the shared dependencies folder for all projects. Must be on the drive of its worktrees"),
-    adv("Sharing method", "/deps/method", Kind::Choice(&ShareMethod::ALL), "auto: clone where the disk can, else hard link, else copy"),
+    adv("Dependencies layout", "/deps/layout", Kind::Choice(&DepsLayout::ALL), "link: node_modules is a link to the stored copy; files: a real folder whose files are hard links or clones of it. Projects with workspaces always get files"),
+    adv("Sharing method", "/deps/method", Kind::Choice(&ShareMethod::ALL), "for the files layout and for storing copies: auto clones where the disk can, else hard links, else copies"),
     adv("Dependency key files", "/deps/key_files", Kind::List, "files whose content changes what ends up in node_modules, e.g. prisma/schema.prisma"),
     adv("Copied per worktree", "/deps/copy_paths", Kind::List, "folders in node_modules copied instead of shared (generated clients)"),
     adv("After sharing a copy", "/deps/after_link", Kind::Text, "lifecycle (the prepare and postinstall scripts), none, or a command"),

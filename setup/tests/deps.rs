@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tasktrail_core::proc::git;
-use tasktrail_core::settings::{GlobalDeps, ProjectSettings};
+use tasktrail_core::settings::{DepsLayout, GlobalDeps, ProjectSettings};
 use tasktrail_core::share;
 use tasktrail_setup::cleanup;
 use tasktrail_setup::deps::store::{Marker, Store};
@@ -53,6 +53,9 @@ impl Fixture {
         git(&primary, &["commit", "-qm", "first"]).unwrap();
         let mut settings = ProjectSettings::default();
         settings.deps.shared = true;
+        // These tests are about worktrees with files of their own; the link layout (the
+        // default) has its own tests below.
+        settings.deps.layout = DepsLayout::Files;
         settings.deps.after_link = "none".into();
         settings.install = Some("node fake-install.js".into());
         let ctx = Ctx {
@@ -776,5 +779,136 @@ fn a_new_lockfile_installs_only_the_packages_the_store_has_not_got() {
     // Cleanup takes deleted copies out of the catalogue.
     deps::packages::forget(&store, &[first_copy.clone()]).unwrap();
     assert!(!deps::packages::read(&store).copies.contains(&first_copy));
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+fn linked_fixture(name: &str) -> Fixture {
+    let mut f = Fixture::new(name);
+    f.ctx.settings.deps.layout = DepsLayout::Link;
+    f
+}
+
+#[test]
+fn with_the_link_layout_a_worktree_holds_no_dependency_files_of_its_own() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = linked_fixture("link");
+    let store = f.store();
+    // The first install is stored, then the worktree's folder becomes a link to the copy.
+    let a = f.worktree("feature/a");
+    let r = deps::ensure(&f.ctx, &a, Options::default(), &mut |_| {}).unwrap();
+    let Done::Installed { copy, stored: true, .. } = r[0].done.clone() else { panic!("{r:?}") };
+    assert!(r[0].linked, "{r:?}");
+    let stored = store.copy_dir(&copy).join("node_modules");
+    assert!(share::is_link(&a.join("node_modules")));
+    assert_eq!(share::link_target(&a.join("node_modules")).map(|t| std::fs::canonicalize(t).unwrap()), Some(std::fs::canonicalize(&stored).unwrap()));
+    assert_eq!(std::fs::read_to_string(a.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    // The link is the marker: nothing is written into the shared copy.
+    assert!(Marker::read(&a.join("node_modules")).is_some_and(|m| m.name == copy && m.shared));
+    assert!(!stored.join(".tasktrail-deps").exists());
+    assert_eq!(f.ensure(&a), Done::Current { copy: copy.clone() });
+
+    // The next worktree links to the copy: no install, no files.
+    let b = f.worktree("feature/b");
+    assert_eq!(f.ensure(&b), Done::Shared { copy: copy.clone(), secs: 0, files: 0 });
+    assert_eq!(f.runs(), 1);
+    assert!(share::is_link(&b.join("node_modules")));
+    assert_eq!(store.index().copies[&copy].worktrees.len(), 2);
+    assert_eq!(store.linked_users(&copy).len(), 2);
+
+    // Removing worktrees TaskTrail's ways removes the links only.
+    let t = cleanup::Target {
+        repo: f.primary.clone(),
+        branch: "feature/b".into(),
+        worktree: Some(b.clone()),
+        created: true,
+        in_primary: false,
+        helpers: vec![],
+        destinations: vec!["main".into()],
+        landed_as_copies: false,
+        shared_with: vec![],
+    };
+    let r = cleanup::remove(&t, false, false, None);
+    assert!(r.worktree && !b.exists(), "{r:?}");
+    let c = f.worktree("feature/c");
+    f.ensure(&c);
+    deps::unlink(&c).unwrap();
+    assert!(!c.join("node_modules").exists());
+    git(&f.primary, &["worktree", "remove", "--force", &c.display().to_string()]).unwrap();
+    for (p, size, _) in store.record(&copy).unwrap().files {
+        assert_eq!(std::fs::metadata(store.copy_dir(&copy).join(&p)).unwrap().len(), size, "{p}");
+    }
+    assert!(store.healthy(&copy), "nothing in the copy changed");
+
+    // A link to a copy that was deleted is replaced: the worktree gets its dependencies again.
+    share::remove_tree(&store.copy_dir(&copy)).unwrap();
+    let again = f.ensure(&a);
+    assert!(matches!(again, Done::Installed { stored: true, .. }), "{again:?}");
+    assert!(share::is_link(&a.join("node_modules")) && a.join("node_modules/pkg/index.js").is_file());
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn a_worktree_with_shared_files_moves_onto_the_link() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let mut f = Fixture::new("link-migrate");
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy, .. } = f.ensure(&a) else { panic!() };
+    assert!(!share::is_link(&a.join("node_modules")), "the files layout keeps a real folder");
+    f.ctx.settings.deps.layout = DepsLayout::Link;
+    assert_eq!(f.ensure(&a), Done::Shared { copy: copy.clone(), secs: 0, files: 0 });
+    assert!(share::is_link(&a.join("node_modules")) && a.join("node_modules/pkg/lib/a.js").is_file());
+    assert_eq!(f.ensure(&a), Done::Current { copy });
+    assert_eq!(f.runs(), 1);
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn moving_copies_to_a_new_store_folder_moves_the_links_too() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = linked_fixture("link-move");
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy, .. } = f.ensure(&a) else { panic!() };
+    let (old_dir, new_dir) = (f.root.join("data/deps"), f.root.join("new-deps"));
+    assert_eq!(deps::gc::move_copies(&old_dir, &new_dir).unwrap(), 1);
+    let new_store = Store::new(&new_dir, "local-app");
+    let target = share::link_target(&a.join("node_modules")).unwrap();
+    assert_eq!(std::fs::canonicalize(target).unwrap(), std::fs::canonicalize(new_store.copy_dir(&copy).join("node_modules")).unwrap());
+    assert!(a.join("node_modules/pkg/lib/a.js").is_file());
+    let _ = std::fs::remove_dir_all(&f.root);
+}
+
+#[test]
+fn an_edited_copy_with_linked_worktrees_is_not_moved_aside() {
+    if !node_available() {
+        eprintln!("skipped: no node");
+        return;
+    }
+    let f = linked_fixture("link-edit");
+    let a = f.worktree("feature/a");
+    let Done::Installed { copy, .. } = f.ensure(&a) else { panic!() };
+    // An edit through the link is an edit of the copy: it is marked changed...
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::write(a.join("node_modules/pkg/lib/a.js"), "module.exports = 7").unwrap();
+    let store = f.store();
+    assert!(!store.healthy(&copy));
+    // ...but stays where the links point, and a new worktree links to it as it is.
+    assert_eq!(store.retire(&copy).unwrap(), None);
+    let b = f.worktree("feature/b");
+    assert!(matches!(f.ensure(&b), Done::Shared { .. }));
+    assert_eq!(std::fs::read_to_string(b.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 7");
+    // `--fresh` gives the worktree its own install instead of the link back to it.
+    let r = deps::ensure(&f.ctx, &b, Options { fresh: true, adopt: false }, &mut |_| {}).unwrap();
+    assert!(!r[0].linked && !share::is_link(&b.join("node_modules")), "{r:?}");
+    assert_eq!(std::fs::read_to_string(b.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 42");
+    assert_eq!(std::fs::read_to_string(a.join("node_modules/pkg/lib/a.js")).unwrap(), "module.exports = 7");
     let _ = std::fs::remove_dir_all(&f.root);
 }

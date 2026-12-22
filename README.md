@@ -268,12 +268,13 @@ TaskTrail's agents run these inside their own session to tell TaskTrail what the
 
 ### Shared dependencies
 
-These are for projects that share one stored copy of their `node_modules` between task folders. Turn it on with `tasktrail config set deps.shared true`.
+These are for projects that share one stored copy of their `node_modules` between task folders: each task folder's `node_modules` is a link to the stored copy in the shared dependencies folder (`deps.layout`, `link` by default). Turn it on with `tasktrail config set deps.shared true`.
 
 | Command | What it does |
 |---|---|
 | `tasktrail deps status [<path>]` | The store folder, whether it passes the drive check, the Node projects found and the stored copies. |
-| `tasktrail deps ensure [<path>] [--fresh]` | Give a task folder its `node_modules`, from a stored copy or a fresh install that is then stored. `--fresh` installs again. |
+| `tasktrail deps ensure [<path>] [--fresh]` | Give a task folder its `node_modules`: a link to a stored copy, or a fresh install that is then stored. `--fresh` installs again, as the folder's own. |
+| `tasktrail deps unlink [<path>]` | Remove a task folder's `node_modules` links before something else deletes it. `git worktree remove --force` deletes through a junction, so a Worktrunk `pre-remove` hook should run `tasktrail deps unlink .`. |
 | `tasktrail deps install [<path>] [--dry-run]` | Install a task folder's dependencies, taking every package the store already has and installing only the missing ones. `--dry-run` shows what it would link and install. |
 | `tasktrail deps packages [<path>] [--list]` | The packages the stored copies hold (the store's `packages.json`). |
 | `tasktrail deps run -- <command>` | Change dependencies in a shared folder (`tasktrail deps run -- yarn add zod`) without touching what other folders share. The result is stored for them. |

@@ -95,11 +95,34 @@ pub struct Marker {
 }
 
 impl Marker {
+    /// The marker of a worktree's `node_modules`. A `node_modules` that is a link to a
+    /// stored copy (`<store>/<copy>/node_modules`) has none of its own: the link says it.
     pub fn read(node_modules: &Path) -> Option<Marker> {
+        if let Some(m) = Marker::of_link(node_modules) {
+            return Some(m);
+        }
         serde_json::from_slice(&std::fs::read(node_modules.join(MARKER)).ok()?).ok()
     }
 
+    /// The marker a link to a stored copy stands for: the copy is the folder holding the
+    /// target, the store the one above it. None for anything else.
+    pub fn of_link(node_modules: &Path) -> Option<Marker> {
+        let target = share::link_target(node_modules)?;
+        let copy = target.parent()?;
+        if !copy.join("tasktrail.json").is_file() {
+            return None;
+        }
+        let name = copy.file_name()?.to_string_lossy().to_string();
+        let store = copy.parent()?.display().to_string();
+        Some(Marker { name, store, shared: true })
+    }
+
+    /// Writes the marker. Never through a link: that would write into the stored copy,
+    /// which every linked worktree shares (the link is its marker).
     pub fn write(&self, node_modules: &Path) -> Result<()> {
+        if share::is_link(node_modules) {
+            return Ok(());
+        }
         std::fs::write(node_modules.join(MARKER), serde_json::to_vec_pretty(self)?).with_context(|| format!("writing the marker in {}", node_modules.display()))
     }
 }
@@ -141,6 +164,25 @@ impl Store {
 
     pub fn record(&self, name: &str) -> Option<Record> {
         serde_json::from_slice(&std::fs::read(self.copy_dir(name).join("tasktrail.json")).ok()?).ok()
+    }
+
+    /// The copy is complete (its folder and record are there), edited or not: what a linked
+    /// worktree needs, since every linked worktree sees the same files anyway.
+    pub fn complete(&self, name: &str) -> bool {
+        self.copy_dir(name).is_dir() && self.record(name).is_some()
+    }
+
+    /// Worktrees whose `node_modules` is a link into the copy `name` now.
+    pub fn linked_users(&self, name: &str) -> Vec<String> {
+        let copy = self.copy_dir(name);
+        self.index()
+            .copies
+            .get(name)
+            .map(|e| e.worktrees.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|w| share::link_target(&Path::new(w).join("node_modules")).is_some_and(|t| same_dir(&t, &copy.join("node_modules"))))
+            .collect()
     }
 
     /// The copy is complete and nobody edited a file in it: it may go to new worktrees.
@@ -226,6 +268,10 @@ impl Store {
     /// Returns the new name, None when `name` isn't an edited copy.
     pub fn retire(&self, name: &str) -> Result<Option<String>> {
         if !self.copy_dir(name).is_dir() || !self.index().copies.get(name).is_some_and(|e| e.changed) {
+            return Ok(None);
+        }
+        // Linked worktrees point at the copy's folder: moving it would break them.
+        if !self.linked_users(name).is_empty() {
             return Ok(None);
         }
         let new = format!("{name}-edited-{}", now());
@@ -337,6 +383,16 @@ impl Store {
         self.update_index(|i| i.method = Some(m))?;
         Ok(m)
     }
+}
+
+/// Two paths name the same folder (case and separators aside on Windows).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let n = |p: &Path| {
+        let s = p.display().to_string().replace('\\', "/");
+        let s = s.trim_start_matches("//?/").trim_end_matches('/').to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    n(a) == n(b)
 }
 
 fn now_nanos() -> u128 {

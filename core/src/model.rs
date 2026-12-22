@@ -1177,10 +1177,15 @@ pub struct DepsState {
     pub note: Option<String>,
     /// A quick fingerprint of the lockfile inputs, to notice a change cheaply.
     pub inputs: String,
-    /// The files are hard links (not clones): agents change dependencies through
-    /// `tasktrail deps run` (31.3.6).
+    /// The files are hard links (not clones), or `node_modules` is a link to the stored
+    /// copy: an install in place would change the copy, so agents change dependencies
+    /// through `tasktrail deps run` (31.3.6).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hard_links: bool,
+    /// The worktree's `node_modules` is a link to the stored copy: it has no dependency
+    /// files of its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub linked: bool,
 }
 
 impl DepsState {
@@ -1192,7 +1197,8 @@ impl DepsState {
                     Some((pm, key)) if key.len() > 4 => format!("{pm}-{}…", &key[..4]),
                     _ => c.clone(),
                 };
-                format!("shared, {short}, {} worktree{}", self.worktrees, if self.worktrees == 1 { "" } else { "s" })
+                let how = if self.linked { "linked" } else { "shared" };
+                format!("{how}, {short}, {} worktree{}", self.worktrees, if self.worktrees == 1 { "" } else { "s" })
             }
             _ => format!("own install ({})", self.label),
         }

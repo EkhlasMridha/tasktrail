@@ -131,7 +131,9 @@ pub fn for_workspace(ctx: &crate::workspace::Ctx, ws: &mut tasktrail_core::model
                     state.shared = shared;
                     state.copy = Some(copy.clone());
                     state.worktrees = first.users.max(1);
-                    state.hard_links = shared && first.method == Some(tasktrail_core::share::Method::Hardlink);
+                    state.linked = shared && first.linked;
+                    // A link or hard links: an install in place would change the stored copy.
+                    state.hard_links = shared && (first.linked || first.method == Some(tasktrail_core::share::Method::Hardlink));
                 }
                 Done::Own { .. } => {}
             }
