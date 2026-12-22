@@ -8,3 +8,4 @@ PLAN*
 
 # The load test's local results (summaries are kept in loadtest/results/)
 loadtest/results-local/
+AGENT_WORKFLOW_*

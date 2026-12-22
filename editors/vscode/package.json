@@ -2,17 +2,26 @@
   "name": "tasktrail-vscode",
   "displayName": "TaskTrail",
   "description": "Shows the TaskTrail task of the worktree you have open, and tells TaskTrail how long you worked on it.",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "publisher": "tasktrail",
   "license": "UNLICENSED",
   "private": true,
-  "engines": { "vscode": "^1.80.0" },
-  "categories": ["Other"],
-  "activationEvents": ["onStartupFinished"],
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
-      { "command": "tasktrail.openCard", "title": "TaskTrail: Open this task's card" }
+      {
+        "command": "tasktrail.openCard",
+        "title": "TaskTrail: Open this task's card"
+      }
     ],
     "configuration": {
       "title": "TaskTrail",

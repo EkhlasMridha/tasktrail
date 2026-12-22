@@ -457,10 +457,16 @@ New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 Stop-InstalledDaemon
 foreach ($p in $Programs) {
     $target = Join-Path $InstallDir $p
-    try {
-        Copy-Item (Join-Path $sourceDir $p) $target -Force
-    } catch {
-        throw "Could not replace $target. Close TaskTrail and try again."
+    # The programs that VS Code windows run (tasktrail editor attach) end by themselves just
+    # after the daemon stops: give them a moment to let go of the file.
+    for ($try = 1; ; $try++) {
+        try {
+            Copy-Item (Join-Path $sourceDir $p) $target -Force
+            break
+        } catch {
+            if ($try -ge 10) { throw "Could not replace $target. Close TaskTrail and try again." }
+            Start-Sleep -Milliseconds 300
+        }
     }
     Write-Ok "copied $p"
 }

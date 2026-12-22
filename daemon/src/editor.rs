@@ -196,6 +196,20 @@ impl Daemon {
         self.editor_launched.insert(format!("{project}/{card}"), now());
     }
 
+    /// A project was read from disk: windows saved as open by a daemon that stopped are not
+    /// linked to this one. The extension attaches again and marks its card anew.
+    pub(crate) fn clear_lost_editors(&mut self, project: &str) {
+        let linked: Vec<CardId> = self.editors.values().filter(|l| l.project == project).map(|l| l.card.clone()).collect();
+        let Some(p) = self.projects.get(project) else { return };
+        let lost: Vec<CardId> = p.state.cards.values().filter(|c| c.editor.is_some() && !linked.contains(&c.id)).map(|c| c.id.clone()).collect();
+        for card in lost {
+            self.edit_card(project, &card, |c| {
+                c.editor = None;
+                true
+            });
+        }
+    }
+
     /// The card changed: an editor window on it hears its new column.
     pub(crate) fn tell_editors(&mut self, project: &str, card: &str) {
         let to: Vec<ClientId> = self.editors.iter().filter(|(_, l)| l.project == project && l.card == card).map(|(c, _)| *c).collect();

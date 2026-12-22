@@ -361,6 +361,7 @@ impl Daemon {
         if !self.projects.contains_key(&id) {
             self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new(), idle_since: None });
             self.mark_interrupted(&id);
+            self.clear_lost_editors(&id);
             self.watch_git(&id);
             // The user's agents have their boards (PLAN.md, 23.7 phase 6).
             self.sync_agent_boards(&id);

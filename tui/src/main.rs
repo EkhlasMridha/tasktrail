@@ -75,6 +75,9 @@ enum EditorCmd {
         /// The editor's name (VS Code's `vscode.env.appName`).
         #[arg(long, default_value = "VS Code")]
         editor: String,
+        /// Fail when the daemon isn't running, don't start it (the extension's retries).
+        #[arg(long)]
+        no_start: bool,
     },
 }
 
@@ -583,7 +586,7 @@ fn main() {
             DeletedCmd::Forget { card } => deleted::run(tasktrail_proto::DeletedAction::Forget, Some(card), None, project, json),
         },
         Some(Command::Agents) => tools::agents(),
-        Some(Command::Editor { action: EditorCmd::Attach { path, editor } }) => editor::attach(path, editor),
+        Some(Command::Editor { action: EditorCmd::Attach { path, editor, no_start } }) => editor::attach(path, editor, !no_start),
         Some(Command::Editor { action: EditorCmd::Install { vsix } }) => editor::install(vsix),
         Some(Command::Deps { action: DepsCmd::Status { path } }) => deps::status(path),
         Some(Command::Deps { action: DepsCmd::Ensure { path, fresh } }) => deps::ensure(path, fresh),

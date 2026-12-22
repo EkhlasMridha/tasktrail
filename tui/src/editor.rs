@@ -34,8 +34,8 @@ pub fn focus_line(line: &str) -> Option<bool> {
 }
 
 /// `tasktrail editor attach`: exits 3 at once when the folder isn't a TaskTrail worktree,
-/// else stays until stdin closes (the window closed).
-pub fn attach(path: String, editor: String) -> Result<()> {
+/// else stays until stdin closes (the window closed). `start`: start the daemon if need be.
+pub fn attach(path: String, editor: String, start: bool) -> Result<()> {
     // Links resolved, as the worktree was saved (Windows adds a \\?\ prefix, so not there).
     let path = if cfg!(windows) { path } else { std::fs::canonicalize(&path).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path) };
     // Lines from the extension, read off the runtime: stdin blocks.
@@ -53,7 +53,7 @@ pub fn attach(path: String, editor: String) -> Result<()> {
     });
     let rt = crate::runtime()?;
     rt.block_on(async {
-        let mut c = conn::connect(ClientKind::Tool, "editor", true).await?;
+        let mut c = conn::connect(ClientKind::Tool, "editor", start).await?;
         c.link.send(ClientMsg::EditorOpened { path, editor });
         let first = crate::project::wait(&mut c, |m| match m {
             DaemonMsg::EditorCard { card } => Some(card),
