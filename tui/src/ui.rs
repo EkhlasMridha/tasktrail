@@ -4280,11 +4280,13 @@ mod tests {
         });
         let s = screen(&app, 120, 20);
         assert!(s.contains("ST-0099") && s.contains("Login page") && !s.contains("NV-0A1B2C"), "{s}");
-        // The VivaOS project on a line of its own under the title (PLAN-29 29.2, PLAN-38).
+        // The VivaOS project on a line of its own (PLAN-29 29.2, PLAN-38), after the title and
+        // the next step the selected card shows.
         let rows: Vec<&str> = s.lines().collect();
         let title = rows.iter().position(|r| r.contains("Login page")).unwrap_or_else(|| panic!("{s}"));
         let proj = rows.iter().position(|r| r.contains("P: Financfy")).unwrap_or_else(|| panic!("no P: line\n{s}"));
-        assert_eq!(proj, title + 1, "{s}");
+        assert!(rows[title + 1].contains("c run Planner"), "{s}");
+        assert_eq!(proj, title + 2, "{s}");
         assert!(!rows[title - 1].contains("Financfy"), "the code line no longer carries the project:\n{s}");
 
         app.col = 4;
@@ -4583,5 +4585,41 @@ mod tests {
         assert!(s.lines().nth(3).is_some_and(|l| l.contains("VivaOS")), "{s}");
         app.on_key(Key::plain(KeyCode::Esc));
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn a_selected_card_that_needs_you_keeps_its_badge_and_its_key() {
+        let mut app = app_with_project("Financfy", Some("feature/login"));
+        app.col = app.columns().iter().position(|c| !c.cards.is_empty()).unwrap();
+        let card = app.columns()[app.col].cards[0].id.clone();
+        app.on_daemon(DaemonMsg::SessionChanged {
+            info: SessionInfo {
+                id: "s1".into(),
+                title: "p".into(),
+                status: AgentStatus::WaitingForInput,
+                last_event: None,
+                agent_session_id: None,
+                provider: None,
+                card: Some(card),
+                role: Some(AgentRole::Worker),
+                project: Some("p".into()),
+            },
+        });
+        // The narrowest a column gets, and a wide one: the key to press is never cut.
+        for w in [24, 48, 72, 100, 170] {
+            let mut term = Terminal::new(TestBackend::new(w, 16)).unwrap();
+            term.draw(|f| {
+                draw(f, &app);
+            })
+            .unwrap();
+            let buf = term.backend().buffer();
+            let s: String = (0..16).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect();
+            assert!(s.contains("· c ↵"), "{w}:\n{s}");
+            // The highlight doesn't paint over the badge.
+            let (x, y) = find(&s, if s.contains("◆ Worker") { "◆ Worker" } else { "◆ W" });
+            assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (Color::Black, Color::Yellow), "{w}:\n{s}");
+            // What waits for the user comes before the project and the branches.
+            assert!(find(&s, "· c ↵").1 < find(&s, "P: ").1, "{w}:\n{s}");
+        }
     }
 }

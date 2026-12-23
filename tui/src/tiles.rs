@@ -17,12 +17,37 @@ use tasktrail_client::width as tw;
 use tasktrail_proto::{AgentRole, AgentStatus, CheckState, Placement, PlacementState, Provider};
 
 use crate::hits::Hits;
-use crate::ui::{clip, ACCENT, DIM, FAINT, SELECTED_BG};
+use crate::ui::{clip, ACCENT};
 
 /// Braille spinner, one frame per 100 ms.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// Title lines a tile shows before it clips.
 const TITLE_LINES: usize = 2;
+
+// A tile's colours. State has a colour (green goes well, yellow waits for you, red failed,
+// cyan is done); everything else is grey, so what needs you stands out.
+/// The selected tile: lighter than the board, dark enough that every colour reads on it.
+const TILE_BG: Color = Color::Indexed(236);
+const GOOD: Color = Color::Indexed(114);
+const BAD: Color = Color::Indexed(210);
+const DONE: Color = Color::Indexed(80);
+const KEY: Color = Color::Indexed(117);
+
+/// A tile's greys, a step lighter on the selected tile's background.
+#[derive(Clone, Copy)]
+struct Tones {
+    /// The project, the branches, the agent's latest step.
+    text: Color,
+    /// Labels, separators and key hints.
+    label: Color,
+}
+
+impl Tones {
+    fn new(selected: bool) -> Tones {
+        let (text, label) = if selected { (250, 248) } else { (247, 245) };
+        Tones { text: Color::Indexed(text), label: Color::Indexed(label) }
+    }
+}
 
 pub fn spinner() -> &'static str {
     let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -146,7 +171,8 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     let moving = ctx.app.moving.as_ref().is_some_and(|m| m.has(&card.id));
     // Picked to move with others (PLAN-37 37.2): one ✓ beside the code, in place of the bar there.
     let picked = moving && ctx.app.moving.as_ref().is_some_and(|m| m.from.is_some());
-    let bg = if selected { Style::default().bg(SELECTED_BG) } else { Style::default() };
+    let bg = if selected { Style::default().bg(TILE_BG) } else { Style::default() };
+    let tones = Tones::new(selected);
     let bar = Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color));
     let mark = if picked { Span::styled("✓", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)) } else { bar.clone() };
     // The bar and a space on the left, a margin on the right.
@@ -155,26 +181,27 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     // 1: the code (and issue), the status on the right.
     let marker = if card.priority == tasktrail_proto::Priority::Normal { 0 } else { 2 };
     let stop_w = if card.live { tw::width(STOP) } else { 0 };
-    let (status, status_style) = status_chip(card, inner.saturating_sub(tw::width(&card.code) + marker + 2 + stop_w));
-    let code_style = if card.placed_only { bg.fg(DIM) } else { bg.fg(ACCENT).add_modifier(Modifier::BOLD) };
+    let (status, status_style) = status_chip(card, inner.saturating_sub(tw::width(&card.code) + marker + 2 + stop_w), tones);
+    let code_style = if card.placed_only { bg.fg(tones.label) } else { bg.fg(ACCENT) };
     let mut left = vec![Span::styled(card.code.clone(), code_style)];
     // Priority, when it isn't normal: which waiting Worker starts first.
     match card.priority {
-        tasktrail_proto::Priority::High => left.push(Span::styled(" ▲", bg.fg(Color::LightRed).add_modifier(Modifier::BOLD))),
-        tasktrail_proto::Priority::Low => left.push(Span::styled(" ▼", bg.fg(DIM))),
+        tasktrail_proto::Priority::High => left.push(Span::styled(" ▲", bg.fg(BAD).add_modifier(Modifier::BOLD))),
+        tasktrail_proto::Priority::Low => left.push(Span::styled(" ▼", bg.fg(tones.label))),
         tasktrail_proto::Priority::Normal => {}
     }
     if card.issue {
-        left.push(Span::styled(" issue", bg.fg(Color::LightRed)));
+        left.push(Span::styled(" issue", bg.fg(BAD)));
     }
     // A clone: the card it was cloned from.
     if let Some(from) = &card.clone_of {
-        left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(Color::Indexed(141))));
+        left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(tones.text)));
     }
     let mut right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16, branch_row: None };
-    let mut chip = vec![Span::styled(status, status_style.patch(bg))];
+    let mut chip = vec![Span::styled(status, bg.patch(status_style))];
     if card.live {
-        chip.push(Span::styled(STOP, bg.fg(Color::LightRed).add_modifier(Modifier::BOLD)));
+        // Grey: red on every card at work would hide the one that failed.
+        chip.push(Span::styled(STOP, bg.fg(tones.text)));
     }
     let mut lines = vec![row(mark, left, chip, inner, bg)];
 
@@ -182,24 +209,29 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     let title_style = if moving {
         bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)
     } else if card.placed_only {
-        bg.fg(DIM)
+        bg.fg(tones.label)
     } else if selected {
         bg.fg(Color::White).add_modifier(Modifier::BOLD)
     } else {
-        bg.fg(Color::Indexed(252))
+        bg.fg(Color::Indexed(252)).add_modifier(Modifier::BOLD)
     };
     for text in wrap(&card.title, inner, TITLE_LINES) {
         lines.push(row(bar.clone(), vec![Span::styled(text, title_style)], vec![], inner, bg));
     }
 
-    // 4: its VivaOS project (PLAN-38), on a line of its own on every column, so a mixed
+    // Then what is going on: read before the lines that never change.
+    if let Some(context) = context_line(ctx, card, selected, bg, inner) {
+        lines.push(row(bar.clone(), context, vec![], inner, bg));
+    }
+
+    // Its VivaOS project (PLAN-38), on a line of its own on every column, so a mixed
     // batch can be told apart (PLAN-29, 29.2) and the name is never dropped for the status.
-    let (label, dim) = (bg.fg(FAINT), bg.fg(DIM));
+    let (label, dim) = (bg.fg(tones.label), bg.fg(tones.text));
     if let Some(p) = &card.tracker_project {
         lines.push(row(bar.clone(), vec![Span::styled("P: ", label), Span::styled(p.clone(), dim)], vec![], inner, bg));
     }
 
-    // 5-6: where the branch came from and the worktree's branch (PLAN-37 37.1), whatever
+    // Last: where the branch came from and the worktree's branch (PLAN-37 37.1), whatever
     // is in flight.
     if let Some(b) = &card.branch {
         if let Some(src) = card.source.as_ref().filter(|s| *s != b) {
@@ -211,19 +243,15 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
             right.branch_row = Some(lines.len() as u16);
         }
         let style = if opens { dim.add_modifier(Modifier::UNDERLINED) } else { dim };
-        lines.push(row(bar.clone(), vec![Span::styled("B: ", label), Span::styled(b.clone(), style)], vec![], inner, bg));
-    }
-
-    // Last: what is going on, or where the work is.
-    if let Some(context) = context_line(ctx, card, selected, bg, inner) {
-        lines.push(row(bar, context, vec![], inner, bg));
+        lines.push(row(bar, vec![Span::styled("B: ", label), Span::styled(b.clone(), style)], vec![], inner, bg));
     }
     (lines, right)
 }
 
-/// The tile's last line: work in flight, the agent's latest step, or the workspace.
+/// The line under the title: work in flight, the agent's latest step, or the workspace.
 fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner: usize) -> Option<Vec<Span<'static>>> {
-    let dim = bg.fg(DIM);
+    let tones = Tones::new(selected);
+    let (dim, faint) = (bg.fg(tones.text), bg.fg(tones.label));
     if let Some(busy) = &card.busy {
         return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled(busy.clone(), bg.fg(Color::Yellow))]);
     }
@@ -247,18 +275,19 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     }
     match &card.agent {
         Some((_, AgentStatus::WaitingForInput)) => {
-            return Some(vec![Span::styled("needs your answer · ", bg.fg(Color::Yellow)), Span::styled("c ↵", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
+            let head = if inner >= 23 { "needs your answer" } else { "needs you" };
+            return Some(with_key(head.into(), "c ↵", " opens it", inner, bg.fg(Color::Yellow)));
         }
         Some((_, AgentStatus::Stalled)) => {
             let why = card.activity.clone().unwrap_or_else(|| "no sign of work for a while".into());
-            return Some(vec![Span::styled(format!("{why} · "), bg.fg(Color::Yellow)), Span::styled("c ↵", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)), Span::styled(" opens it", bg.fg(Color::Yellow))]);
+            return Some(with_key(why, "c ↵", " opens it", inner, bg.fg(Color::Yellow)));
         }
         Some((_, AgentStatus::Starting)) => {
             return Some(vec![Span::styled(format!("{} ", spinner()), bg.fg(Color::Yellow)), Span::styled("starting the agent…", bg.fg(Color::Yellow))]);
         }
         _ if card.queued.is_some() => {
-            let warn = bg.fg(Color::Yellow);
-            return Some(vec![Span::styled("waits for a slot · ", warn), Span::styled("c ↵", warn.add_modifier(Modifier::BOLD)), Span::styled(" leaves the queue", warn)]);
+            let head = if inner >= 22 { "waits for a slot" } else { "in the queue" };
+            return Some(with_key(head.into(), "c ↵", " leaves the queue", inner, bg.fg(Color::Yellow)));
         }
         Some((_, AgentStatus::Working)) => {
             if let Some(a) = &card.activity {
@@ -292,35 +321,35 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     let mut parts: Vec<Span> = Vec::new();
     let mut push_all = |s: Vec<Span<'static>>| {
         if !parts.is_empty() {
-            parts.push(Span::styled(" · ", bg.fg(FAINT)));
+            parts.push(Span::styled(" · ", faint));
         }
         parts.extend(s);
     };
     // A running dev server first. The branch has lines of its own above (PLAN-37 37.1).
     if card.running {
-        push_all(vec![Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(Color::Green))]);
+        push_all(vec![Span::styled(card.port.map(|p| format!("▶ :{p}")).unwrap_or_else(|| "▶ running".into()), bg.fg(GOOD))]);
     }
     let mut push = |s: Span<'static>| push_all(vec![s]);
     if let Some(c) = card.checks.as_ref().filter(|_| ctx.col.kind.is_work()) {
         let size = format!("{}f +{} −{}", c.files, c.added, c.removed);
         let (text, style) = match c.state {
             CheckState::Running => (format!("{} checking", spinner()), bg.fg(Color::Yellow)),
-            CheckState::Passed => (format!("✓ {size}"), bg.fg(Color::Green)),
-            CheckState::Failed => (format!("✗ checks · {size}"), bg.fg(Color::Red)),
+            CheckState::Passed => (format!("✓ {size}"), bg.fg(GOOD)),
+            CheckState::Failed => (format!("✗ checks · {size}"), bg.fg(BAD)),
             CheckState::None => (size, dim),
         };
         push(Span::styled(text, style));
     }
     // Sent back by the Reviewer: which round (PLAN-29, 29.9).
     if let Some((round, max)) = card.round.filter(|_| ctx.col.kind.is_work()) {
-        push(Span::styled(format!("↻ round {round}/{max}"), bg.fg(Color::Indexed(180))));
+        push(Span::styled(format!("↻ round {round}/{max}"), dim));
     }
     if let Some(w) = card.unreviewed {
         push(Span::styled(format!("⚠ {w}"), bg.fg(Color::Yellow)));
     }
     // Its worktree is open in VS Code (PLAN-29, 29.7 C).
     if let Some(e) = &card.editor {
-        push(Span::styled(format!("⌨ {e}"), bg.fg(Color::Indexed(75))));
+        push(Span::styled(format!("⌨ {e}"), dim));
     }
     if card.prompt && !card.ready && card.agent.is_none() {
         push(Span::styled("✎ prompt", dim));
@@ -328,24 +357,24 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     // In Work in Progress the Worker waits for the user: say how to start it.
     let no_worker = !matches!(card.agent, Some((AgentRole::Worker, _)));
     if selected && no_worker && ctx.col.kind == ColumnKind::WorkInProgress && card.busy.is_none() {
-        let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
-        push_all(vec![Span::styled("c", key), Span::styled(" run Worker", bg.fg(FAINT))]);
+        let key = bg.fg(KEY).add_modifier(Modifier::BOLD);
+        push_all(vec![Span::styled("c", key), Span::styled(" run Worker", faint)]);
     }
     // The next step, on the selected card that has no agent yet.
     if parts.is_empty() && selected && card.agent.is_none() && matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning) {
-        let key = bg.fg(Color::Indexed(117)).add_modifier(Modifier::BOLD);
+        let key = bg.fg(KEY).add_modifier(Modifier::BOLD);
         let step = if ctx.col.kind == ColumnKind::Todo { " plan it · " } else { " run Planner · " };
-        return Some(vec![Span::styled("c", key), Span::styled(step, bg.fg(FAINT)), Span::styled("p", key), Span::styled(" prompt", bg.fg(FAINT))]);
+        return Some(vec![Span::styled("c", key), Span::styled(step, faint), Span::styled("p", key), Span::styled(" prompt", faint)]);
     }
     // Where the task is heading, and (before it is planned) that it has no story.
     let sep = |parts: &mut Vec<Span<'static>>| {
         if !parts.is_empty() {
-            parts.push(Span::styled(" · ", bg.fg(FAINT)));
+            parts.push(Span::styled(" · ", faint));
         }
     };
     if let Some(t) = card.target.as_ref().filter(|_| ctx.col.kind != ColumnKind::Destination) {
         sep(&mut parts);
-        parts.push(Span::styled(format!("→ {t}"), bg.fg(Color::Indexed(114))));
+        parts.push(Span::styled(format!("→ {t}"), dim));
     }
     if card.no_story && card.agent.is_none() && matches!(ctx.col.kind, ColumnKind::Todo | ColumnKind::Planning) {
         sep(&mut parts);
@@ -354,18 +383,27 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
     (!parts.is_empty()).then_some(parts)
 }
 
+/// What waits for the user, and the key for it. On a narrow tile the words are cut, never
+/// the key.
+fn with_key(head: String, key: &'static str, end: &'static str, inner: usize, style: Style) -> Vec<Span<'static>> {
+    let fixed = 3 + tw::width(key);
+    let end = if tw::width(&head) + fixed + tw::width(end) <= inner { end } else { "" };
+    let head = clip(&head, inner.saturating_sub(fixed));
+    vec![Span::styled(format!("{head} · "), style), Span::styled(key, style.add_modifier(Modifier::BOLD)), Span::styled(end, style)]
+}
+
 /// The status at the right of the first line: a merge, else work in flight, else the agent.
 /// `room` is what the line has left after the code; short forms when the words don't fit.
-fn status_chip(card: &CardRow, room: usize) -> (String, Style) {
-    let full = chip(card, false);
+fn status_chip(card: &CardRow, room: usize, tones: Tones) -> (String, Style) {
+    let full = chip(card, false, tones);
     if tw::width(&full.0) <= room {
         full
     } else {
-        chip(card, true)
+        chip(card, true, tones)
     }
 }
 
-fn chip(card: &CardRow, short: bool) -> (String, Style) {
+fn chip(card: &CardRow, short: bool, tones: Tones) -> (String, Style) {
     if let Some(p) = &card.placement {
         return placement_chip(p, short);
     }
@@ -387,20 +425,20 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
     let Some((role, status)) = &card.agent else {
         // No agent yet: the prompt is ready (PLAN.md, section 20).
         if card.ready {
-            return (if short { "●" } else { "● ready" }.to_string(), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD));
+            return (if short { "●" } else { "● ready" }.to_string(), Style::default().fg(GOOD).add_modifier(Modifier::BOLD));
         }
         return (String::new(), Style::default());
     };
     let letter = role.letter();
     let who = if short { letter.as_str() } else { role.name() };
     let (symbol, what, style) = match status {
-        AgentStatus::Working => (spinner(), "", Style::default().fg(Color::Green)),
+        AgentStatus::Working => (spinner(), "", Style::default().fg(GOOD)),
         AgentStatus::WaitingForInput => ("◆", "needs you", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        AgentStatus::Idle => ("○", "idle", Style::default().fg(DIM)),
-        AgentStatus::Done | AgentStatus::Exited { code: 0 } => ("✓", "done", Style::default().fg(Color::Cyan)),
-        AgentStatus::Failed | AgentStatus::Exited { .. } => ("✗", "failed", Style::default().fg(Color::Red)),
-        AgentStatus::Interrupted => ("⏸", "stopped", Style::default().fg(Color::Red)),
-        AgentStatus::Queued => ("…", "queued", Style::default().fg(DIM)),
+        AgentStatus::Idle => ("○", "idle", Style::default().fg(tones.label)),
+        AgentStatus::Done | AgentStatus::Exited { code: 0 } => ("✓", "done", Style::default().fg(DONE)),
+        AgentStatus::Failed | AgentStatus::Exited { .. } => ("✗", "failed", Style::default().fg(BAD)),
+        AgentStatus::Interrupted => ("⏸", "stopped", Style::default().fg(BAD)),
+        AgentStatus::Queued => ("…", "queued", Style::default().fg(tones.label)),
         AgentStatus::Starting => ("◌", "starting", Style::default().fg(Color::Yellow)),
         AgentStatus::Stalled => ("⚠", "no activity", Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)),
         // At its CLI's usage limit (PLAN-30.md, 30.17b).
@@ -419,12 +457,12 @@ fn chip(card: &CardRow, short: bool) -> (String, Style) {
 fn placement_chip(p: &Placement, short: bool) -> (String, Style) {
     let (symbol, what, color) = match &p.state {
         PlacementState::Merging => ("⋯".to_string(), "merging".to_string(), Color::Yellow),
-        PlacementState::Conflicts { count } => (format!("⇄{count}"), "conflicts".into(), Color::Red),
-        PlacementState::HookFailed { .. } => ("✗".into(), "hook failed".into(), Color::Red),
+        PlacementState::Conflicts { count } => (format!("⇄{count}"), "conflicts".into(), BAD),
+        PlacementState::HookFailed { .. } => ("✗".into(), "hook failed".into(), BAD),
         PlacementState::Blocked { .. } => ("⏸".into(), "blocked".into(), Color::Yellow),
-        PlacementState::Merged { .. } => ("✓".into(), "merged".into(), Color::Cyan),
-        PlacementState::Pushed { .. } => ("⇡".into(), "pushed".into(), Color::Green),
-        PlacementState::Found => ("≈".into(), "found".into(), Color::Green),
+        PlacementState::Merged { .. } => ("✓".into(), "merged".into(), DONE),
+        PlacementState::Pushed { .. } => ("⇡".into(), "pushed".into(), GOOD),
+        PlacementState::Found => ("≈".into(), "found".into(), GOOD),
     };
     let newer = if p.newer_commits { " +new" } else { "" };
     let text = if short { format!("{symbol}{}", if p.newer_commits { "+" } else { "" }) } else { format!("{symbol} {what}{newer}") };
@@ -435,16 +473,17 @@ fn placement_chip(p: &Placement, short: bool) -> (String, Style) {
 fn pending_tile(p: &PendingTile, width: usize) -> Vec<Line<'static>> {
     let inner = width.saturating_sub(3);
     let bar = Span::raw(" ");
+    let grey = Style::default().fg(Tones::new(false).label);
     let (head, what, note) = match p.kind {
         PendingKind::Import => (p.code.clone(), "loading", "reading the story from VivaOS…"),
         PendingKind::New => ("new task".to_string(), "creating", "creating the task…"),
     };
     let chip = vec![Span::styled(format!("{} {what}", spinner()), Style::default().fg(Color::Yellow))];
-    let mut lines = vec![row(bar.clone(), vec![Span::styled(head, Style::default().fg(DIM).add_modifier(Modifier::BOLD))], chip, inner, Style::default())];
+    let mut lines = vec![row(bar.clone(), vec![Span::styled(head, grey.add_modifier(Modifier::BOLD))], chip, inner, Style::default())];
     for text in wrap(&p.title, inner, TITLE_LINES) {
-        lines.push(row(bar.clone(), vec![Span::styled(text, Style::default().fg(DIM).add_modifier(Modifier::ITALIC))], vec![], inner, Style::default()));
+        lines.push(row(bar.clone(), vec![Span::styled(text, grey.add_modifier(Modifier::ITALIC))], vec![], inner, Style::default()));
     }
-    lines.push(row(bar, vec![Span::styled(note, Style::default().fg(FAINT))], vec![], inner, Style::default()));
+    lines.push(row(bar, vec![Span::styled(note, grey)], vec![], inner, Style::default()));
     lines
 }
 

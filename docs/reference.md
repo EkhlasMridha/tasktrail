@@ -245,7 +245,7 @@ The bar at the bottom of the screen always shows the keys that fit where you are
 - **Branch lines:** a card with a worktree shows **`S:`**, the branch it was made from, and **`B:`**, its worktree's branch, on lines of their own under the title, also while an agent works. With no known source (an existing branch whose fork point wasn't found) only **`B:`** shows. On Work in Progress and Review a click on **`B:`** opens the worktree in your editor.
 - **Regular columns:** your own columns, such as *QA* (`b`, then choose *regular*).
 
-Each tile shows the task id, its title, the agent's status (`⟳ working`, `? waiting for you`, `○ idle`, `✓ done`), its VivaOS project when it has one, and, once it has a branch, the branch and the branch it was made from.
+Each tile shows the task id, its title, the agent's status (`⟳ working`, `? waiting for you`, `○ idle`, `✓ done`), its VivaOS project when it has one, and, once it has a branch, the branch and the branch it was made from. The line right under the title says what is happening now, or what waits for you and the key for it. Colour is kept for state: green goes well, yellow waits, red failed, cyan is done; the details are grey.
 
 ### The task workflow
 
