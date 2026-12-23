@@ -27,6 +27,9 @@ const AUTO_ROWS: u16 = 30;
 impl Daemon {
     /// An agent's `tasktrail agent …`: checked now, answered with what will happen.
     pub(crate) fn on_agent_event(&mut self, client: ClientId, session: &SessionId, action: AgentAction, stamp: Option<u64>) {
+        if let AgentAction::Ask { to, question } = &action {
+            return self.on_ask(client, session, to, question);
+        }
         if !self.ask_gate(client, session, &action, stamp) {
             self.answer_agent(client, session, action, stamp, None);
         }
@@ -185,6 +188,7 @@ impl Daemon {
             AgentAction::Size { .. } => unreachable!("sized above"),
             AgentAction::State { .. } => unreachable!("noted above"),
             AgentAction::Send { .. } => unreachable!("sent above"),
+            AgentAction::Ask { .. } => unreachable!("asked in on_agent_event"),
             AgentAction::Done if role == AgentRole::Reviewer => {
                 bail!(
                     "The Reviewer gives a verdict instead: `tasktrail agent approve --review -` if the work is right, or \
@@ -378,7 +382,7 @@ impl Daemon {
         channel::post(&dir, who, topic, &text)?;
         Ok(match topic {
             Topic::Plan => format!("The plan is on the card's channel ({} characters). When it is complete and right, run `tasktrail agent done`.", text.chars().count()),
-            Topic::Review => format!("The review is on the card's channel ({} characters). Now give your verdict: `tasktrail agent approve`, or `tasktrail agent send-back --to wip`.", text.chars().count()),
+            _ => format!("The review is on the card's channel ({} characters). Now give your verdict: `tasktrail agent approve`, or `tasktrail agent send-back --to wip`.", text.chars().count()),
         })
     }
 
@@ -466,7 +470,7 @@ impl Daemon {
         }
         match action {
             AgentAction::Stay { .. } => true,
-            AgentAction::Size { .. } | AgentAction::State { .. } | AgentAction::Send { .. } | AgentAction::Tested { .. } => false,
+            AgentAction::Size { .. } | AgentAction::State { .. } | AgentAction::Send { .. } | AgentAction::Tested { .. } | AgentAction::Ask { .. } => false,
             // The code is compared once more, then the card moves on (gate.rs).
             AgentAction::Approve => {
                 self.pass_gate(link, false);

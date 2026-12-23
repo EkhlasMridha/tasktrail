@@ -73,11 +73,11 @@ fn hook(session: &str, json: &str) {
 fn fake(root: &Path, name: &str) -> PathBuf {
     if cfg!(windows) {
         let path = root.join(format!("{name}.cmd"));
-        std::fs::write(&path, "@echo off\r\nif \"%~1\"==\"--version\" (echo 2.1.355 & exit /b 0)\r\nif \"%~1\"==\"--help\" exit /b 0\r\necho %* > \"%FAKE_OUT%\\args-%RANDOM%%RANDOM%.txt\"\r\nset \"IN=%FAKE_OUT%\\in-%RANDOM%%RANDOM%.txt\"\r\npowershell -NoProfile -Command \"while ($null -ne ($l = [Console]::In.ReadLine())) { Add-Content -Encoding UTF8 -Path $env:IN -Value $l }\"\r\n").unwrap();
+        std::fs::write(&path, "@echo off\r\nif \"%~1\"==\"--version\" (echo 2.1.355 & exit /b 0)\r\nif \"%~1\"==\"--help\" exit /b 0\r\nif \"%~1\"==\"-p\" goto ask\r\necho %* > \"%FAKE_OUT%\\args-%RANDOM%%RANDOM%.txt\"\r\nset \"IN=%FAKE_OUT%\\in-%RANDOM%%RANDOM%.txt\"\r\npowershell -NoProfile -Command \"while ($null -ne ($l = [Console]::In.ReadLine())) { Add-Content -Encoding UTF8 -Path $env:IN -Value $l }\"\r\nexit /b 0\r\n:ask\r\necho %* > \"%FAKE_OUT%\\ask-args.txt\"\r\nfindstr \"^\" > \"%FAKE_OUT%\\ask-in.txt\"\r\necho {\"result\":\"The sum leaves out the tax\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":7}}\r\n").unwrap();
         path
     } else {
         let path = root.join(format!("{name}.sh"));
-        std::fs::write(&path, "#!/bin/sh\n[ \"$1\" = --version ] && echo 2.1.355 && exit 0\n[ \"$1\" = --help ] && exit 0\nprintf '%s\\n' \"$@\" > \"$FAKE_OUT/args-$$.txt\"\ncat > \"$FAKE_OUT/in-$$.txt\"\n").unwrap();
+        std::fs::write(&path, "#!/bin/sh\n[ \"$1\" = --version ] && echo 2.1.355 && exit 0\n[ \"$1\" = --help ] && exit 0\n[ \"$1\" = -p ] && echo \"$@\" > \"$FAKE_OUT/ask-args.txt\" && cat > \"$FAKE_OUT/ask-in.txt\" && echo '{\"result\":\"The sum leaves out the tax\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":7}}' && exit 0\nprintf '%s\\n' \"$@\" > \"$FAKE_OUT/args-$$.txt\"\ncat > \"$FAKE_OUT/in-$$.txt\"\n").unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -276,6 +276,29 @@ fn findings_keep_their_ids_until_they_are_fixed_or_accepted() {
         let worker = session_of(&mut c, AgentRole::Worker).await;
         resumed_with(&data, &out, &worker, &talk(AgentRole::Worker), "sent").await;
         file_with(&out, "args-", &["back to you (review round 1 of 3)"]).await;
+
+        // It asks the Reviewer, once the user lets it: a copy of the Reviewer's conversation
+        // answers, and the card stays where it is.
+        let ask = |to: &str| AgentAction::Ask { to: to.into(), question: "Which total does F2 mean?".into() };
+        let (ok, text) = say(&mut c, &worker, ask("reviewer")).await;
+        assert!(!ok && text.contains("don't let the Worker ask the Reviewer") && text.contains("nobody"), "{text}");
+        for (key, value) in [("ask.worker_reviewer", "true"), ("ask.per_run", "1")] {
+            let set = Command::new(exe("tasktrail")).current_dir(&repo).args(["config", "set", "--global", key, value]).output().unwrap();
+            assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
+        }
+        let (ok, text) = say(&mut c, &worker, ask("planner")).await;
+        assert!(!ok && text.contains("It may ask: reviewer"), "{text}");
+        let (ok, text) = say(&mut c, &worker, ask("reviewer")).await;
+        assert!(ok && text.contains("The Reviewer answers:") && text.contains("leaves out the tax"), "{text}");
+        let args = file_with(&out, "ask-args", &["--resume", &talk(AgentRole::Reviewer), "--fork-session", "--no-session-persistence"]).await;
+        assert!(args.contains("--tools"), "{args}");
+        file_with(&out, "ask-in", &["The Worker asks:", "Which total does F2 mean?"]).await;
+        let (ok, text) = say(&mut c, &worker, ask("reviewer")).await;
+        assert!(!ok && text.contains("the most the user allows"), "{text}");
+        let shown = Command::new(exe("tasktrail")).args(["channel", &id, "--only", "questions", "--project", &p]).output().unwrap();
+        let shown = String::from_utf8_lossy(&shown.stdout).to_string();
+        assert!(shown.contains("To the Reviewer: Which total") && shown.contains("To the Worker: The sum leaves out the tax"), "{shown}");
+        assert_eq!(card_when(&mut c, &p, &id, "nothing moved", |_| true).await.home_board, "wip");
 
         // Round 2: `other.txt` changes, so only the export's result is kept. Every open
         // finding needs a word; the fixed one leaves the Worker's list. The daemon dies

@@ -481,13 +481,16 @@ fn ask(action: tasktrail_proto::AgentAction) -> Result<String> {
     // When this command started: a verdict that arrives after the turn's end still counts
     // when the agent ran it before (PLAN-34 34.3.5).
     let stamp = Some(tasktrail_core::model::stamp());
+    let asks = matches!(action, tasktrail_proto::AgentAction::Ask { .. });
+    // An answer takes longer, but the CLIs end a command after two minutes.
+    let limit = Duration::from_secs(if asks { 100 } else { 60 });
     let rt = crate::runtime()?;
     let received = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let got = received.clone();
     let answer = rt.block_on(async {
         // TaskTrail says at once that it has the message, and answers when it has handled
         // it: under load that can take a while, so the wait is long (34.3.5 item 5).
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(limit, async {
             let mut c = conn::connect(ClientKind::Tool, "agent", false).await?;
             c.link.send(ClientMsg::AgentEvent { session, action, stamp });
             while let Some(msg) = c.inbox.recv().await {
@@ -504,6 +507,9 @@ fn ask(action: tasktrail_proto::AgentAction) -> Result<String> {
     });
     let (ok, text) = match answer {
         Ok(answer) => answer?,
+        Err(_) if asks && received.load(std::sync::atomic::Ordering::Relaxed) => {
+            return Ok("No answer yet; it is still being worked out. Go on with something else and look later with `tasktrail channel --only questions`. Don't ask again.".into());
+        }
         Err(_) if received.load(std::sync::atomic::Ordering::Relaxed) => {
             return Ok("TaskTrail has your request and will act on it; it is busy right now. End your turn as you planned.".into());
         }

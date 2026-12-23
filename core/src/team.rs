@@ -44,6 +44,17 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
     )
 }
 
+/// The line that tells an agent whom it may ask, when the user's settings let it ask anyone.
+pub fn ask_line(exe: &str, targets: &[AgentRole]) -> Option<String> {
+    let first = targets.first()?;
+    let names = targets.iter().map(|r| format!("the {} (`{}`)", r.name(), r.key())).collect::<Vec<_>>().join(" or ");
+    Some(format!(
+        "If something in another agent's work isn't clear and you can't find it out from the plan, the review or the code, you may ask {names}: \
+         `{exe} agent ask {} \"<question>\"` waits and prints the answer. Each question costs tokens, so ask only what you need to go on.",
+        first.key()
+    ))
+}
+
 /// Where an agent's whole first prompt is kept, as of its last start: `worker.prompt.md` in
 /// the card's folder.
 pub fn prompt_path(card_dir: &Path, role: AgentRole) -> std::path::PathBuf {

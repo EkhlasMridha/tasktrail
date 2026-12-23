@@ -1,7 +1,8 @@
 //! A card's channel: what its agents hand to each other. The Planner sends its plan and the
 //! Reviewer its review with `tasktrail agent …`; TaskTrail keeps the messages in the card's
 //! `channel.jsonl` and puts them into the next agent's prompt, or prints them for
-//! `tasktrail channel`. No agent writes or reads a file for it.
+//! `tasktrail channel`. No agent writes or reads a file for it. Questions between agents
+//! (`tasktrail agent ask`) and their answers are kept there too.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -22,6 +23,8 @@ pub const FILE: &str = "channel.jsonl";
 pub enum Topic {
     Plan,
     Review,
+    Question,
+    Answer,
 }
 
 impl Topic {
@@ -39,15 +42,26 @@ impl Topic {
         match self {
             Topic::Plan => "plan",
             Topic::Review => "review",
+            Topic::Question => "question",
+            Topic::Answer => "answer",
+        }
+    }
+
+    /// The part of the channel it is shown with (`--only`).
+    fn part(self) -> &'static str {
+        match self {
+            Topic::Question | Topic::Answer => "questions",
+            _ => self.label(),
         }
     }
 
     /// The file it was kept in before there was a channel. One that is newer than the last
     /// message was written by hand, and counts.
-    fn file(self) -> &'static str {
+    fn file(self) -> Option<&'static str> {
         match self {
-            Topic::Plan => "plan.md",
-            Topic::Review => "review.md",
+            Topic::Plan => Some("plan.md"),
+            Topic::Review => Some("review.md"),
+            Topic::Question | Topic::Answer => None,
         }
     }
 }
@@ -87,7 +101,8 @@ pub fn read(dir: &Path) -> Vec<Message> {
 /// The last message on a topic: its text, and when it was sent (milliseconds).
 pub fn latest(dir: &Path, topic: Topic) -> Option<(String, u64)> {
     let sent = read(dir).into_iter().rev().find(|m| m.topic == topic).map(|m| (m.text, m.at));
-    let path = dir.join(topic.file());
+    let Some(file) = topic.file() else { return sent };
+    let path = dir.join(file);
     let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok().map(millis);
     match (sent, written) {
         (Some(sent), Some(at)) if at <= sent.1 => Some(sent),
@@ -111,15 +126,15 @@ pub fn show(exe: &str, part: &str) -> String {
 }
 
 /// What `tasktrail channel` prints: the last plan and review and the open findings, one of
-/// them (`only`), or every message (`all`).
+/// them (`only`), or every message (`all`). Questions and answers show when asked for.
 pub fn print(store: &Store, project: &str, card: &str, only: Option<&str>, all: bool) -> Result<String> {
     let state = store.load(project).with_context(|| format!("reading project {project}"))?;
     let meta = state.cards.get(card).with_context(|| format!("no card {card} in project {project}"))?;
     let dir = store.card_dir(project, &meta.id);
     let wants = |part: &str| only.is_none_or(|o| o == part);
     let mut out = String::new();
-    if all {
-        for m in read(&dir).iter().filter(|m| wants(m.topic.label())) {
+    if all || only == Some("questions") {
+        for m in read(&dir).iter().filter(|m| wants(m.topic.part())) {
             let _ = writeln!(out, "# {} UTC · {} · {}\n\n{}\n", utc_time(m.at / 1000), m.from, m.topic.label(), m.text.trim());
         }
     } else {

@@ -141,7 +141,7 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         /// The card (default: the agent's own card, from TASKTRAIL_CARD).
         card: Option<String>,
         /// Only this one.
-        #[arg(long, value_parser = ["plan", "review", "findings"])]
+        #[arg(long, value_parser = ["plan", "review", "findings", "questions"])]
         only: Option<String>,
         /// Every plan and review that was sent, oldest first.
         #[arg(long)]
@@ -356,6 +356,16 @@ enum AgentCmd {
         /// The next part of what you sent last, for a long text.
         #[arg(long)]
         add: bool,
+    },
+    /// Ask another of the card's agents about its work, where the user's settings allow it.
+    /// Waits for the answer and prints it.
+    Ask {
+        /// planner, worker or reviewer.
+        #[arg(value_parser = ["planner", "worker", "reviewer"])]
+        to: String,
+        /// The question; `-` reads it from standard input.
+        #[arg(required = true)]
+        question: Vec<String>,
     },
     /// The Reviewer approves the work: the card moves on to Ready to merge when your turn ends.
     Approve {
@@ -639,6 +649,11 @@ fn main() {
                     tasktrail_proto::AgentAction::Tested { result, why }
                 }
                 AgentCmd::Send { add } => tasktrail_proto::AgentAction::Send { text: tools::text_from("-".as_ref())?, add },
+                AgentCmd::Ask { to, question } => {
+                    let question = question.join(" ");
+                    let question = if question == "-" { tools::text_from("-".as_ref())? } else { question };
+                    tasktrail_proto::AgentAction::Ask { to, question }
+                }
                 AgentCmd::Approve { review } => {
                     if let Some(from) = review {
                         tools::agent_first(tasktrail_proto::AgentAction::Send { text: tools::text_from(&from)?, add: false })?;

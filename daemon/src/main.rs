@@ -47,6 +47,7 @@ mod switch;
 mod limit;
 mod slim;
 mod trash;
+mod ask;
 mod jobs;
 mod cli_history;
 mod deleting;

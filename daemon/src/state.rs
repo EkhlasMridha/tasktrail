@@ -39,6 +39,8 @@ pub enum Event {
     /// Time to press Enter after a text typed into an agent's session, or to look whether
     /// it took the text. `typed`: when it was typed.
     PressEnter { session: SessionId, typed: Instant, presses: u32 },
+    /// One agent's question to another was answered, or not.
+    Answered(Box<crate::ask::Answered>),
     /// The checks after a Worker's turn finished (or ones run by hand).
     Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
@@ -106,6 +108,7 @@ impl Event {
             Event::Watchdog => "Watchdog",
             Event::DeliverInput { .. } => "DeliverInput",
             Event::PressEnter { .. } => "PressEnter",
+            Event::Answered(_) => "Answered",
             Event::Checked(_) => "Checked",
             Event::ProjectFound { .. } => "ProjectFound",
             Event::Prepared { .. } => "Prepared",
@@ -601,6 +604,7 @@ impl Daemon {
             Event::GitSettled { project } => self.on_git_settled(&project),
             Event::GitTick => self.on_git_tick(),
             Event::Checked(done) => self.on_checked(done),
+            Event::Answered(done) => self.on_answered(*done),
             Event::DeliverInput { session } => self.deliver_input(&session),
             Event::PressEnter { session, typed, presses } => self.press_enter(&session, typed, presses),
             Event::LimitReset { provider, at } => self.on_limit_timer(provider, at),

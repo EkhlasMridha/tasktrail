@@ -538,6 +538,8 @@ pub enum AgentAction {
     /// What it hands to the card's other agents (the plan, the review), for the card's
     /// channel. `add`: the next part of what it sent last, for a long text.
     Send { text: String, add: bool },
+    /// A question to another of the card's agents (`to`: its key), where the settings allow it.
+    Ask { to: String, question: String },
 }
 
 /// An agent's request that waits for its turn to end.

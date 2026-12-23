@@ -432,6 +432,15 @@ Agents move cards between boards themselves, through TaskTrail, and your rules d
 - **No verdict.** If the Reviewer ends its turn without approving or sending the card back, the card waits in Review for you.
 - The card view shows the Reviewer's state, how many times the card was sent back and the ids of its open findings. `tasktrail team` lists the review and the findings.
 
+#### Agents asking each other
+
+An agent can ask another of the card's agents about its work, for example the Worker asks the Reviewer what a finding means. You decide who may ask whom, and nobody may until you turn it on: **Settings → All projects** has one on/off row for each direction (**Worker may ask the Reviewer**, …). **Space** or **Enter** switches it, and it counts at once.
+
+- **What happens.** The agent runs `tasktrail agent ask reviewer "…"` and waits. A copy of the Reviewer's conversation answers, on the Reviewer's model, with no tools. The card doesn't move, no slot is used, and the Reviewer's own conversation stays as it was. For an agent that ran on opencode or Codex, Claude answers from its session notes (`tasktrail context`).
+- **Limits.** An agent may ask 3 questions per session (**Questions per session**). It can ask only an agent that has worked on the card. A Worker that carries on the Planner's conversation can't ask the Planner, as it has that conversation itself.
+- **Tokens.** Each question reads the other agent's whole conversation again. The timeline says how many tokens it took; they aren't in the card's token counts.
+- **What was said.** `tasktrail channel --only questions` prints the questions and answers. When an answer takes longer than 100 seconds, the agent goes on and finds it there.
+
 **The Reviewer's browser**
 
 - **Claude in Chrome, else Playwright.** A Reviewer of a project with a dev command tests in Claude in Chrome. If that isn't there or isn't connected, it uses Playwright, which TaskTrail gives it (`@playwright/mcp`, through `npx`: needs Node.js 20 or newer, and the first start downloads it). Codex and opencode have no Claude in Chrome, so their Reviewers test with Playwright.
@@ -770,7 +779,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail rules path` | Show where the agent rules files are. |
 | `tasktrail rules test [--role planner\|worker\|reviewer] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
 | `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, its allowed moves, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
-| `tasktrail channel [<card>] [--only plan\|review\|findings] [--all] [--project <id>]` | What the card's agents handed to each other: the plan, the last review and the open findings, or one of them. `--all` shows every plan and review that was sent. In an agent's session, the card is its own. |
+| `tasktrail channel [<card>] [--only plan\|review\|findings\|questions] [--all] [--project <id>]` | What the card's agents handed to each other: the plan, the last review and the open findings, or one of them. `--all` shows every plan and review that was sent. In an agent's session, the card is its own. |
 | `tasktrail context [<card>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | The card's session context files in order: what each session was asked, said and changed, without its tool calls. In an agent's session, its own card is the default. `--kept`: a deleted card's kept session history. |
 | `tasktrail jobs [--json]` / `jobs retry <id>` / `jobs dismiss <id>` | The Background jobs screen on its own (for a window of its own); `--json` prints the list once; retry a failed job, or take one off the list. |
 | `tasktrail deleted list` / `restore <card> [--as <branch>]` / `forget <card>` | Backups of work a delete removed: a branch with commits only here and uncommitted changes, kept `delete.backup_days` days. `restore` makes the branch again (kept changes become a stash entry). Takes `--project <id>` and `--json`. |
@@ -778,6 +787,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail agent tested --result passed\|failed\|blocked [--why <why>]` | In the Reviewer's session: how testing went, before it reviews the code. |
 | `tasktrail agent send [--add]` | The Planner hands over its plan, or the Reviewer its review, on the card's channel. The text is read from standard input; `--add` sends the next part of a long one. |
 | `tasktrail agent approve [--review <file>]` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (see [what an approval needs](#the-reviewer)). |
+| `tasktrail agent ask planner\|worker\|reviewer <question>` | In an agent's session: ask another of the card's agents about its work, where your settings allow it (see [agents asking each other](#agents-asking-each-other)). Waits for the answer and prints it; `-` reads the question from standard input. |
 | `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
 | `tasktrail agent send-back --to <board> [--findings <file>]` | In an agent's session: send the card back to a board the rules allow, with findings (`-` reads them from standard input). |
 | `tasktrail agent size <s\|m\|l\|xl> [why]` | In an agent's session: rate the task's size, for the buffer of its logged time. |
@@ -878,6 +888,9 @@ tasktrail config show
 | `agents.resume_after_restart` | `true` | Start the agents that were running when the daemon stopped again when it starts. |
 | `agents.worker_start` | `always` | The Worker's first start: `always` carries on the Planner's conversation on the Worker's model (same provider only), `never` starts one of its own, `adaptive` decides per task. `agents.worker_continues_planner` is saved with it for older versions, and is read when this is missing. |
 | `agents.continue_below` | `100000` | For `adaptive`: the largest Planner context, in tokens, that the Worker carries on. A provisional value. |
+| `ask.<asker>_<asked>` | `false` | Which agent may ask which: `ask.worker_reviewer`, `ask.worker_planner`, `ask.reviewer_worker`, `ask.reviewer_planner`, `ask.planner_worker`, `ask.planner_reviewer`. |
+| `ask.own_agents` | `false` | The agents you added may ask the Planner, the Worker and the Reviewer. |
+| `ask.per_run` | `3` | Questions an agent may ask in one session (one round of its work). `0` means no limit. |
 | `agents.at_limit` | `ask` | What happens when an agent's CLI hits its usage limit: `ask` (the banner, and **`O`** switches it), `switch` (to another CLI by itself, and you're told) or `wait` (for the reset). |
 | `agents.back_after_reset` | `false` | After the reset, agents switched away at a usage limit go back to their CLI by themselves, between turns. Off: TaskTrail offers it. |
 | `agents.open_on_start` | `false` | Starting an agent with **`c`** or **`W`** opens its terminal in that window. Off: the board stays in front, and **Enter** or **`a`** opens the agent. |

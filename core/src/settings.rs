@@ -620,6 +620,8 @@ pub struct GlobalSettings {
     pub notifications: NotificationSettings,
     /// How many agents run at once (PLAN.md, 6.2 and section 22).
     pub agents: AgentLimits,
+    /// Which agents may ask each other.
+    pub ask: AskSettings,
     /// Background git updates (PLAN.md, Step 7).
     pub git: GitSettings,
     /// Where TaskTrail keeps its data; `None`: `data\` next to the binaries. Not saved with
@@ -707,6 +709,59 @@ pub struct AgentLimits {
     /// Starting an agent from a window (`c`, `W`) opens its terminal there. Off: the board
     /// stays in front, and Enter or `a` opens the agent when you want it.
     pub open_on_start: bool,
+}
+
+/// Which of a card's agents may ask which other one about its work (`tasktrail agent
+/// ask`). All off until the user turns one on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AskSettings {
+    pub planner_worker: bool,
+    pub planner_reviewer: bool,
+    pub worker_planner: bool,
+    pub worker_reviewer: bool,
+    pub reviewer_planner: bool,
+    pub reviewer_worker: bool,
+    /// The user's own agents may ask all three.
+    pub own_agents: bool,
+    /// Questions an agent may ask in one session; 0: no limit.
+    pub per_run: u32,
+}
+
+impl Default for AskSettings {
+    fn default() -> Self {
+        AskSettings {
+            planner_worker: false,
+            planner_reviewer: false,
+            worker_planner: false,
+            worker_reviewer: false,
+            reviewer_planner: false,
+            reviewer_worker: false,
+            own_agents: false,
+            per_run: 3,
+        }
+    }
+}
+
+impl AskSettings {
+    pub fn allows(&self, from: AgentRole, to: AgentRole) -> bool {
+        use AgentRole::{Custom, Planner, Reviewer, Worker};
+        match (from, to) {
+            (Planner, Worker) => self.planner_worker,
+            (Planner, Reviewer) => self.planner_reviewer,
+            (Worker, Planner) => self.worker_planner,
+            (Worker, Reviewer) => self.worker_reviewer,
+            (Reviewer, Planner) => self.reviewer_planner,
+            (Reviewer, Worker) => self.reviewer_worker,
+            (Custom(_), Planner | Worker | Reviewer) => self.own_agents,
+            _ => false,
+        }
+    }
+
+    /// Whom an agent may ask.
+    pub fn targets(&self, from: AgentRole) -> Vec<AgentRole> {
+        AgentRole::BUILT_IN.into_iter().filter(|to| self.allows(from, *to)).collect()
+    }
 }
 
 /// What TaskTrail does when an agent's CLI hits its usage limit.
@@ -903,6 +958,7 @@ impl Default for GlobalSettings {
             default_story: None,
             default_issue: None,
             notifications: NotificationSettings::default(),
+            ask: AskSettings::default(),
             agents: AgentLimits::default(),
             git: GitSettings::default(),
             data_folder: None,
@@ -1139,6 +1195,20 @@ mod tests {
         assert_eq!(s.worktree_limit(), Some(2));
         let s: ProjectSettings = serde_json::from_str(r#"{"worktree_agents":80}"#).unwrap();
         assert_eq!(s.problems().len(), 1);
+    }
+
+    #[test]
+    fn agents_ask_only_whom_the_user_chose() {
+        use AgentRole::{Planner, Reviewer, Worker};
+        let mut s = AskSettings::default();
+        let own = AgentRole::custom("security");
+        assert!([Planner, Worker, Reviewer, own].iter().all(|r| s.targets(*r).is_empty()), "off until turned on");
+        s.worker_reviewer = true;
+        assert_eq!(s.targets(Worker), [Reviewer]);
+        assert!(!s.allows(Reviewer, Worker), "one direction only");
+        s.own_agents = true;
+        assert_eq!(s.targets(own), [Planner, Worker, Reviewer]);
+        assert!(!s.allows(Worker, own) && !s.allows(Worker, Worker));
     }
 
     #[test]
