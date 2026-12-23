@@ -1,7 +1,7 @@
 //! Switching a card's agent to another CLI (PLAN-30.md, 30.17a), end to end against a real
 //! daemon: an idle Worker switched to opencode starts there at once with the hand-over; a
 //! Worker in the middle of a turn switches only at its turn's end, and back on Claude it
-//! resumes its first conversation with the catch-up typed in; `--now` cuts a turn off;
+//! resumes its first conversation with the catch-up; `--now` cuts a turn off;
 //! `tasktrail task switch` prints what the board shows.
 //!
 //! The CLIs are fake scripts (`TASKTRAIL_CLAUDE`, `TASKTRAIL_OPENCODE`) that write their
@@ -249,12 +249,12 @@ fn a_worker_switches_cli_and_carries_its_work_over() {
         assert!(list.iter().any(|s| s.id == o1.id && s.status.is_running()), "it still runs until its turn ends");
         hook(&o1.id, r#"{"hook_event_name":"Stop"}"#);
         let c2 = new_worker(&mut c, &[w1.id.clone(), o1.id.clone()]).await;
-        // Its first conversation is resumed, and what happened meanwhile is typed in.
+        // Its first conversation is resumed with what happened meanwhile.
         let args = file_with(&out, "args-", "--resume").await;
         assert!(args.contains(&claude_id), "{args}");
         if cfg!(unix) {
-            let typed = file_with(&out, "in-", "now you are back on Claude").await;
-            assert!(typed.contains("TaskTrail switched you to opencode for a while"), "{typed}");
+            let given = file_with(&out, "args-", "now you are back on Claude").await;
+            assert!(given.contains("TaskTrail switched you to opencode for a while"), "{given}");
         }
 
         // --now cuts the turn off.
@@ -266,8 +266,8 @@ fn a_worker_switches_cli_and_carries_its_work_over() {
         new_worker(&mut c, &[w1.id.clone(), o1.id.clone(), c2.id.clone()]).await;
         // Back on opencode, whose conversation is there: the catch-up says the turn was cut off.
         if cfg!(unix) {
-            let typed = file_with(&out, "in-", "now you are back on opencode").await;
-            assert!(typed.contains("Its last turn on Claude was cut off in the middle"), "{typed}");
+            let given = file_with(&out, "args-", "now you are back on opencode").await;
+            assert!(given.contains("Its last turn on Claude was cut off in the middle"), "{given}");
         }
 
         // From the command line, an agent that isn't running switches for its next start.

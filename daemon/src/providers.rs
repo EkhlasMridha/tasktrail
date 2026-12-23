@@ -35,7 +35,8 @@ pub(crate) struct AgentLaunch {
     pub add_dir: Option<PathBuf>,
     /// The first prompt; only for a new session, unless `prompt_on_resume`.
     pub prompt: Option<String>,
-    /// A resumed conversation gets the prompt too (the Worker carrying on the Planner's).
+    /// A resumed conversation gets the prompt too (the Worker carrying on the Planner's, or
+    /// an agent's next step: the Reviewer's findings, a new review round).
     pub prompt_on_resume: bool,
     /// The browser, MCP servers, effort and skills it starts with.
     pub capabilities: tasktrail_core::capabilities::Capabilities,

@@ -3,12 +3,12 @@
 //! sends its review to the card's channel, and approves the card (on to Ready to merge) or sends it back to
 //! the Worker with its findings, a few rounds at most.
 //!
-//! Also here: what TaskTrail tells an agent that is already running or resumed (a resumed
-//! CLI takes no first prompt), typed into its session once it is idle.
+//! Also here: what TaskTrail tells an agent that is already running, typed into its session
+//! once it is idle. (A resumed one gets it as its prompt, see `start_agent`.)
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tasktrail_core::findings::{self, FindingState, Ledger};
 use tasktrail_core::model::{now, AgentRole, AgentStatus, CardMeta, CheckState, Workspace, WorkspaceOrigin};
@@ -19,8 +19,15 @@ use tracing::{info, warn};
 use crate::projects::timeline;
 use crate::state::{Daemon, Event};
 
-/// How long a resumed agent gets before TaskTrail types into it, and between tries.
+/// How long an agent gets before TaskTrail types into it, and between tries.
 const INPUT_DELAY: Duration = Duration::from_secs(4);
+/// Enter comes this long after the text: right behind it, a CLI takes both as one paste and
+/// the text stays in its input box.
+const ENTER_DELAY: Duration = Duration::from_millis(800);
+/// How long the CLI gets to show that it took the text, before Enter is pressed again.
+const ENTER_CHECK: Duration = Duration::from_secs(4);
+/// Enter is pressed at most this often for one text.
+const ENTER_PRESSES: u32 = 4;
 /// The longest the Reviewer waits for Commit & log to commit the Worker's changes; then it
 /// starts anyway (a slow pre-commit hook, a run that hangs or waits for an answer).
 /// Tests shorten it with `TASKTRAIL_COMMIT_WAIT_SECS`.
@@ -660,7 +667,7 @@ impl Daemon {
             }
             return;
         };
-        if !matches!(s.info.status, AgentStatus::Idle | AgentStatus::Done) {
+        if !takes_input(&s.info.status, s.info.last_event.as_deref()) {
             if give_up(&p) {
                 warn!(session, "the agent stayed busy: what TaskTrail had to tell it was dropped");
                 self.pending_input.remove(session);
@@ -701,8 +708,39 @@ impl Daemon {
         self.note_typed(session, &text);
         if let Some(pty) = self.sessions.get(session).and_then(|s| s.pty.as_ref()) {
             let _ = pty.input.send(text.into_bytes());
-            let _ = pty.input.send(b"\r".to_vec());
+            self.enter_in(session, ENTER_DELAY, Instant::now(), 0);
         }
+    }
+
+    fn enter_in(&self, session: &SessionId, wait: Duration, typed: Instant, presses: u32) {
+        let events = self.events.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = events.send(Event::PressEnter { session, typed, presses }).await;
+        });
+    }
+
+    /// Presses Enter after a typed text, and again while the agent shows no sign that it
+    /// took it (its hooks report a prompt it got).
+    pub(crate) fn press_enter(&mut self, session: &SessionId, typed: Instant, presses: u32) {
+        let Some(s) = self.sessions.get(session) else { return };
+        let Some(pty) = s.pty.as_ref() else { return };
+        // Any hook since then: it took the text, or asks something Enter would answer.
+        if presses > 0 && s.last_sign > typed {
+            return;
+        }
+        if presses >= ENTER_PRESSES {
+            warn!(session, "the agent didn't take what TaskTrail typed into it");
+            if let Some(l) = self.agent_links.get(session).cloned() {
+                let who = l.role.name();
+                timeline(&self.store, &l.project, &l.card, now(), "agent", &format!("the {who} hasn't taken what TaskTrail typed into its session: open it and press Enter"));
+                self.toast(crate::watch::Toast::NeedsYou, session, &format!("The {who} hasn't taken its next step: open it and press Enter"));
+            }
+            return;
+        }
+        let _ = pty.input.send(b"\r".to_vec());
+        self.enter_in(session, ENTER_CHECK, typed, presses + 1);
     }
 
     /// Keeps what an agent has yet to be told, on the card too: a restart doesn't lose it.
@@ -756,6 +794,16 @@ pub(crate) struct PendingInput {
     pub(crate) keep: bool,
 }
 
+/// The agent is between turns, so a text typed in now starts its next one. Claude Code says
+/// it is "waiting for your input" when it was idle for a minute: that is no question.
+fn takes_input(status: &AgentStatus, last_event: Option<&str>) -> bool {
+    match status {
+        AgentStatus::Idle | AgentStatus::Done => true,
+        AgentStatus::WaitingForInput => last_event.is_some_and(|e| e.contains("is waiting for your input")),
+        _ => false,
+    }
+}
+
 /// A plain text is dropped after `INPUT_TRIES`; the next step is kept.
 fn give_up(p: &PendingInput) -> bool {
     !p.keep && p.tries + 1 >= INPUT_TRIES
@@ -764,6 +812,14 @@ fn give_up(p: &PendingInput) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_idle_for_a_minute_still_takes_its_next_step() {
+        assert!(takes_input(&AgentStatus::Idle, None) && takes_input(&AgentStatus::Done, None));
+        assert!(takes_input(&AgentStatus::WaitingForInput, Some("Claude is waiting for your input")));
+        assert!(!takes_input(&AgentStatus::WaitingForInput, Some("Claude needs your permission to use Bash")), "a question isn't answered for the user");
+        assert!(!takes_input(&AgentStatus::WaitingForInput, None) && !takes_input(&AgentStatus::Working, None));
+    }
 
     #[test]
     fn the_prompts_name_the_channel_and_stay_one_line() {

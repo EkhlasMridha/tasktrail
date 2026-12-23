@@ -624,7 +624,9 @@ impl Daemon {
             _ => providers::new_session_id(provider),
         };
         // What TaskTrail has to tell it this time (the Reviewer's findings, a new review
-        // round): in the first prompt of a new session, typed in once a resumed one is idle.
+        // round): in the first prompt of a new session, and the prompt a resumed one starts
+        // with. It isn't typed in: a CLI that is still loading takes the text and the Enter
+        // as one paste, and the step then waits in its input box for the user.
         let followup = self.take_followup(project, card, role);
         // One that a restart must not lose is on the card as well.
         let kept = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.next_steps.contains_key(&role));
@@ -644,8 +646,20 @@ impl Daemon {
             }
             _ => None,
         };
-        if let (Some(text), true) = (&followup, sends_prompt) {
-            prompt = format!("{prompt}\n\n{text}");
+        // A resumed conversation has its instructions: it is given its next step alone, after
+        // the note that they changed.
+        let step = followup.as_ref().filter(|_| !sends_prompt).map(|text| match &changed {
+            Some(new) => format!("{} {text}", new.note),
+            None => text.clone(),
+        });
+        let (had, changed) = match (&step, changed) {
+            (Some(_), Some(new)) => (Some(new.key), None),
+            (_, changed) => (had, changed),
+        };
+        match (&step, &followup) {
+            (Some(step), _) => prompt = step.clone(),
+            (None, Some(text)) => prompt = format!("{prompt}\n\n{text}"),
+            _ => {}
         }
         let title = format!("{card} {} · {}", role.name(), meta.title);
         let sent = sends_prompt.then(|| prompt.clone());
@@ -665,7 +679,7 @@ impl Daemon {
                 model: Some(model.clone()).filter(|m| !m.is_empty()),
                 add_dir: Some(dir.clone()),
                 prompt: Some(prompt),
-                prompt_on_resume: continues,
+                prompt_on_resume: continues || step.is_some(),
                 capabilities: capabilities.clone(),
                 sandbox: provider == Provider::Codex && global.agents.codex_sandbox,
                 guard: Some(guard),
@@ -690,11 +704,10 @@ impl Daemon {
             self.new_instructions.insert(id.clone(), new);
             timeline(&store, project, card, now(), "agent", &format!("the {}'s instructions changed: it is told with TaskTrail's next message to it", role.name()));
         }
-        match followup {
-            Some(text) if !sends_prompt && kept => self.queue_followup(&id, text),
-            Some(text) if !sends_prompt => self.queue_input(&id, text),
-            Some(_) if kept => self.step_given(project, card, role),
-            _ => {}
+        // A resumed one's step stays on the card until its turn starts (`on_worker_turn`): a
+        // resume that fails doesn't lose it.
+        if followup.is_some() && kept && step.is_none() {
+            self.step_given(project, card, role);
         }
         self.clear_worktree_wait(project, card);
         if role.uses_slot() {
@@ -721,6 +734,9 @@ impl Daemon {
             timeline(&store, project, card, record.started_at, "agent", &format!("the {} started without all its settings: {}", role.name(), unmet.join("; ")));
         }
         self.context_started(&id, &dir, sent.as_deref());
+        if let Some(step) = &step {
+            self.note_typed(&id, step);
+        }
         // The hand-over (or catch-up) and the finished card's part were given.
         self.finished_starts.remove(&(project.to_string(), card.to_string(), role));
         if switch.is_some() {
@@ -1145,6 +1161,11 @@ impl Daemon {
             self.commit_turn_ended(session);
         }
         let Some(link) = self.agent_links.get(session).cloned() else { return };
+        // A turn, begun or ended: it has the step it was resumed with. One still to be typed
+        // in stays on the card.
+        if !self.pending_input.contains_key(session) {
+            self.step_given(&link.project, &link.card, link.role);
+        }
         // What the turn does to git is compared: the rules see commands, not scripts.
         match turn {
             Turn::Started => self.turn_began(session),

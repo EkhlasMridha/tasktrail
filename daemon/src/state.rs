@@ -36,6 +36,9 @@ pub enum Event {
     Watchdog,
     /// Time to type a waiting text into an agent's session (`pending_input`).
     DeliverInput { session: SessionId },
+    /// Time to press Enter after a text typed into an agent's session, or to look whether
+    /// it took the text. `typed`: when it was typed.
+    PressEnter { session: SessionId, typed: Instant, presses: u32 },
     /// The checks after a Worker's turn finished (or ones run by hand).
     Checked(crate::checks::CheckDone),
     /// A project was found (and read from disk) off the event loop.
@@ -102,6 +105,7 @@ impl Event {
             Event::IdleCheck { .. } => "IdleCheck",
             Event::Watchdog => "Watchdog",
             Event::DeliverInput { .. } => "DeliverInput",
+            Event::PressEnter { .. } => "PressEnter",
             Event::Checked(_) => "Checked",
             Event::ProjectFound { .. } => "ProjectFound",
             Event::Prepared { .. } => "Prepared",
@@ -598,6 +602,7 @@ impl Daemon {
             Event::GitTick => self.on_git_tick(),
             Event::Checked(done) => self.on_checked(done),
             Event::DeliverInput { session } => self.deliver_input(&session),
+            Event::PressEnter { session, typed, presses } => self.press_enter(&session, typed, presses),
             Event::LimitReset { provider, at } => self.on_limit_timer(provider, at),
             Event::LimitNudge { session } => self.on_limit_nudge(&session),
             Event::IdleCheck { generation } => {

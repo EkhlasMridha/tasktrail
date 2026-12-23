@@ -127,8 +127,7 @@ fn own_instructions_progress_and_a_restart() {
     let log = root.join("claude-calls.txt");
     let fake = root.join("fake-claude.cmd");
     // `--version` and `--help` (the daemon asks once) answer at once and aren't agent runs.
-    // What is typed into it goes to `typed.txt`.
-    std::fs::write(&fake, "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"--help\" exit /b 0\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\npowershell -NoProfile -Command \"while ($null -ne ($l = [Console]::In.ReadLine())) { Add-Content -Encoding UTF8 -Path $env:TASKTRAIL_FAKE_TYPED -Value $l }\"\r\nexit /b 0\r\n:version\r\necho 2.1.353 (Claude Code)\r\n").unwrap();
+    std::fs::write(&fake, "@echo off\r\nif \"%1\"==\"--version\" goto version\r\nif \"%1\"==\"--help\" exit /b 0\r\necho %*>>\"%TASKTRAIL_FAKE_LOG%\"\r\nping -n 90 127.0.0.1 >nul\r\nexit /b 0\r\n:version\r\necho 2.1.353 (Claude Code)\r\n").unwrap();
     let data = root.join("data");
     std::env::set_var("TASKTRAIL_PIPE", format!("tasktrail-agentfiles-{tag}.sock"));
     std::env::set_var("TASKTRAIL_DATA", &data);
@@ -136,8 +135,6 @@ fn own_instructions_progress_and_a_restart() {
     std::env::set_var("TASKTRAIL_VIVASYNC_CONFIG", root.join("vivasync.json"));
     std::env::set_var("TASKTRAIL_CLAUDE", &fake);
     std::env::set_var("TASKTRAIL_FAKE_LOG", &log);
-    let typed = root.join("typed.txt");
-    std::env::set_var("TASKTRAIL_FAKE_TYPED", &typed);
     std::env::set_var("TASKTRAIL_NO_TOAST", "1");
     std::env::set_var("TASKTRAIL_NO_OPEN", "1");
     std::env::set_var("TASKTRAIL_IDLE_EXIT", "30");
@@ -241,14 +238,26 @@ fn own_instructions_progress_and_a_restart() {
     std::fs::write(&card_file, kept.to_string()).unwrap();
     let _daemon = start_daemon();
     let again = rt.block_on(wait_calls(&log, before + 1)).remove(before);
-    assert!(again.contains(&format!("--resume {planner_uuid}")) && again.contains("--model haiku") && !again.contains("prompt.md"), "{again}");
+    assert!(again.contains(&format!("--resume {planner_uuid}")) && again.contains("--model haiku") && again.contains("prompt.md"), "{again}");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !timeline(&card_dir).contains("started again in its own conversation") {
         assert!(Instant::now() < deadline, "{}", timeline(&card_dir));
         std::thread::sleep(Duration::from_millis(100));
     }
 
-    // Both reach the resumed conversation with TaskTrail's next message.
+    // Both are what the resumed conversation starts with, and the step stays on the card
+    // until the Worker's turn starts.
+    let session = card()["sessions"].as_array().unwrap().len();
+    assert!(session >= 3, "{}", card());
+    let given = std::fs::read_dir(data.join("daemon").join("sessions"))
+        .unwrap()
+        .flatten()
+        .find(|e| std::fs::read_to_string(e.path().join("prompt.md")).is_ok_and(|t| t.contains("Fix the header row.")))
+        .expect("no session was given the step");
+    let prompt = std::fs::read_to_string(given.path().join("prompt.md")).unwrap();
+    assert!(prompt.contains("worker.instructions.md first") && !prompt.contains("this card's Worker"), "{prompt}");
+    assert_eq!(card()["next_steps"]["worker"], "Fix the header row.");
+    hook(&given.file_name().to_string_lossy(), r#"{"hook_event_name":"UserPromptSubmit","prompt":"go"}"#);
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let c = card();
@@ -256,15 +265,6 @@ fn own_instructions_progress_and_a_restart() {
             break;
         }
         assert!(Instant::now() < deadline, "not told: {c}");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let t = std::fs::read_to_string(&typed).unwrap_or_default();
-        if t.contains("worker.instructions.md first") && t.contains("Fix the header row.") {
-            break;
-        }
-        assert!(Instant::now() < deadline, "typed: {t}");
         std::thread::sleep(Duration::from_millis(100));
     }
     let new = std::fs::read_to_string(card_dir.join("worker.instructions.md")).unwrap();

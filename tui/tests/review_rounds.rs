@@ -1,6 +1,7 @@
 //! A card's findings over its review rounds, end to end: they keep their ids, the Worker
 //! gets only the open ones, results stay while their files don't change, and a finding
-//! that two tries didn't fix waits for the user.
+//! that two tries didn't fix waits for the user. Each round starts by itself: a resumed
+//! agent's conversation begins with its next step, a running one gets it typed in.
 //!
 //! The CLI is a fake script (`TASKTRAIL_CLAUDE`) that waits.
 
@@ -72,7 +73,7 @@ fn hook(session: &str, json: &str) {
 fn fake(root: &Path, name: &str) -> PathBuf {
     if cfg!(windows) {
         let path = root.join(format!("{name}.cmd"));
-        std::fs::write(&path, "@echo off\r\nif \"%~1\"==\"--version\" (echo 2.1.355 & exit /b 0)\r\nif \"%~1\"==\"--help\" exit /b 0\r\necho %* > \"%FAKE_OUT%\\args-%RANDOM%%RANDOM%.txt\"\r\nping -n 90 127.0.0.1 >nul\r\n").unwrap();
+        std::fs::write(&path, "@echo off\r\nif \"%~1\"==\"--version\" (echo 2.1.355 & exit /b 0)\r\nif \"%~1\"==\"--help\" exit /b 0\r\necho %* > \"%FAKE_OUT%\\args-%RANDOM%%RANDOM%.txt\"\r\nset \"IN=%FAKE_OUT%\\in-%RANDOM%%RANDOM%.txt\"\r\npowershell -NoProfile -Command \"while ($null -ne ($l = [Console]::In.ReadLine())) { Add-Content -Encoding UTF8 -Path $env:IN -Value $l }\"\r\n").unwrap();
         path
     } else {
         let path = root.join(format!("{name}.sh"));
@@ -97,6 +98,41 @@ async fn card_when(c: &mut Connected, project: &str, card: &str, what: &str, pre
         }
         assert!(Instant::now() < deadline, "{what}: {:?}", meta);
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// A file in `dir` whose name starts with `prefix` and whose text has all of `parts`.
+async fn file_with(dir: &Path, prefix: &str, parts: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let texts: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(prefix)).filter_map(|e| std::fs::read_to_string(e.path()).ok()).collect();
+        if let Some(t) = texts.iter().find(|t| parts.iter().all(|p| t.contains(p))) {
+            return t.clone();
+        }
+        assert!(Instant::now() < deadline, "no {prefix} file with {parts:?}: {texts:#?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// What a resumed session was started with: its arguments, or the file they name (Windows,
+/// where the fake CLI runs through cmd.exe).
+async fn resumed_with(data: &Path, out: &Path, session: &str, conversation: &str, text: &str) {
+    let file = data.join("daemon").join("sessions").join(session).join("prompt.md");
+    if file.exists() {
+        file_with(out, "args-", &["--resume", conversation, "prompt.md"]).await;
+        let prompt = std::fs::read_to_string(&file).unwrap();
+        assert!(prompt.contains(text), "{prompt}");
+    } else {
+        file_with(out, "args-", &["--resume", conversation, text]).await;
+    }
+}
+
+/// Claude Code saved the conversations of the card's agents, so they are resumed.
+fn save_conversations(claude_home: &Path, card: &CardMeta) {
+    let dir = claude_home.join("projects").join("app");
+    std::fs::create_dir_all(&dir).unwrap();
+    for a in &card.agents {
+        std::fs::write(dir.join(format!("{}.jsonl", a.session_id)), "{}\n").unwrap();
     }
 }
 
@@ -229,15 +265,23 @@ fn findings_keep_their_ids_until_they_are_fixed_or_accepted() {
         let one = r#"{"criteria":[{"text":"Exports CSV","result":"passed","evidence":"ran it","files":["export.txt"]},{"text":"Prints","result":"passed","evidence":"saw it","files":["other.txt"]}],
             "findings":[{"severity":"blocking","file":"header.txt","problem":"No header","fix":"Add it"},{"severity":"blocking","problem":"The total is wrong"},{"severity":"minor","problem":"A name"}],"verdict":"changes"}"#;
         assert!(sends_back(&mut c, &reviewer, &dir, one).await.0);
+        save_conversations(&claude_home, &card_when(&mut c, &p, &id, "both ran", |m| m.agents.len() == 2).await);
         hook(&reviewer, STOP);
         let card = card_when(&mut c, &p, &id, "back once", |m| m.home_board == "wip" && m.review_rounds == 1).await;
         assert_eq!(card.open_findings, ["F1", "F2", "F3"]);
         assert!(list().contains("## F1 · blocking · header.txt") && list().contains("What to do: Add it") && list().contains("## F3 · minor"), "{}", list());
 
+        // The Worker's conversation goes on with the findings, without a key pressed.
+        let talk = |role: AgentRole| card.agent(role).unwrap().session_id.clone();
+        let worker = session_of(&mut c, AgentRole::Worker).await;
+        resumed_with(&data, &out, &worker, &talk(AgentRole::Worker), "sent").await;
+        file_with(&out, "args-", &["back to you (review round 1 of 3)"]).await;
+
         // Round 2: `other.txt` changes, so only the export's result is kept. Every open
         // finding needs a word; the fixed one leaves the Worker's list. The daemon dies
         // before the turn ends: nothing is lost, and no id is given twice.
         let reviewer = work(&mut c, &p, &id, &tree, "header.txt").await;
+        resumed_with(&data, &out, &reviewer, &talk(AgentRole::Reviewer), "The Worker has worked on your findings (review round 2").await;
         std::fs::write(tree.join("other.txt"), "y\n").unwrap();
         git(&tree, &["commit", "-q", "-a", "-m", "other again"]);
         let (ok, text) = say(&mut c, &reviewer, tested(TestResult::Passed, "")).await;
@@ -288,6 +332,8 @@ fn findings_keep_their_ids_until_they_are_fixed_or_accepted() {
         assert!(ok && text.contains("accepted by you") && text.contains("The page is blank") && text.lines().count() >= 4, "{text}");
         let card = card_when(&mut c, &p, &id, "it goes on", |m| !m.brake && m.waits.is_none() && m.next_steps.is_empty()).await;
         assert!(card.open_findings.is_empty() && list().is_empty(), "{:?}", card.open_findings);
+        // It still ran: its next step is typed in, and Enter pressed.
+        file_with(&out, "in-", &["The user accepts F2 as it is"]).await;
 
         // The branch is rebased before its next turn: earlier results don't count, whatever files
         // they name.
