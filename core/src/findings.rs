@@ -1,7 +1,7 @@
 //! A card's findings and test results over its review rounds: each finding has an id that
 //! is never reused, the Reviewer says of each open one whether it is fixed, and a test
 //! result stays good while none of the files it covers change. Kept by TaskTrail in the
-//! card's `findings.json`; `findings.md` lists what is open, for the Worker.
+//! card's `findings.json`; `tasktrail channel` lists what is open, for the Worker.
 
 use std::fmt::Write;
 use std::path::Path;
@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::review::{plain, Block, Criterion, Finding, Source};
 
-/// The ledger's file in the card's folder, and the list made from it.
+/// The ledger's file in the card's folder, and the list older versions kept next to it.
 pub const FILE: &str = "findings.json";
 pub const LIST: &str = "findings.md";
 /// Who a finding is from, beside the user's own agents (by their name).
@@ -141,15 +141,14 @@ impl Ledger {
         Ok(out)
     }
 
-    /// Writes the ledger, and the list of what is open (none: the list goes).
-    pub fn write(&self, dir: &Path, code: &str) -> Result<()> {
+    /// Writes the ledger. An older version's list goes: it would be out of date.
+    pub fn write(&self, dir: &Path) -> Result<()> {
         crate::store::write_atomic(&dir.join(FILE), &serde_json::to_vec_pretty(self)?)?;
         let list = dir.join(LIST);
-        match self.list(code) {
-            Some(text) => crate::store::write_atomic(&list, text.as_bytes()),
-            None if list.exists() => std::fs::remove_file(&list).with_context(|| format!("removing {}", list.display())),
-            None => Ok(()),
+        if list.exists() {
+            std::fs::remove_file(&list).with_context(|| format!("removing {}", list.display()))?;
         }
+        Ok(())
     }
 
     pub fn open(&self) -> impl Iterator<Item = &Tracked> {
@@ -324,8 +323,8 @@ impl Ledger {
         self.criteria.iter().filter(|p| p.criterion.passed() && p.head.is_some() && !tied(p)).collect()
     }
 
-    /// `findings.md`: what is open.
-    fn list(&self, code: &str) -> Option<String> {
+    /// What is open, as the Worker reads it.
+    pub fn list(&self, code: &str) -> Option<String> {
         self.open().next()?;
         let mut out = format!("# Open findings of {code}\n");
         for t in self.open() {
@@ -471,11 +470,11 @@ mod tests {
         let mut l = Ledger::read(&dir, true).unwrap();
         assert_eq!((l.open_ids(), l.findings[0].sent), (vec!["F1".to_string()], 1));
         assert_eq!(short(&l.findings[0].finding.problem), "the header");
-        l.write(&dir, "TT-1").unwrap();
+        l.write(&dir).unwrap();
         assert_eq!(Ledger::read(&dir, true).unwrap(), l);
-        l.close(REVIEWER, 2);
-        l.write(&dir, "TT-1").unwrap();
         assert!(!dir.join(LIST).exists());
+        l.close(REVIEWER, 2);
+        assert_eq!(l.list("TT-1"), None);
         std::fs::write(dir.join(FILE), "{oops").unwrap();
         assert!(Ledger::read(&dir, true).is_err());
         let _ = std::fs::remove_dir_all(&dir);

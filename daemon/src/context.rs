@@ -576,9 +576,9 @@ pub(crate) fn handover(meta: &CardMeta, role: AgentRole, sw: &tasktrail_core::mo
         let branch = meta.workspace.as_ref().map(|w| format!(" on {}", w.branch)).unwrap_or_default();
         out.push_str(&format!("\nThe commits so far{branch}: {}\n", commits.join("; ")));
     }
-    let findings = card_dir.join("findings.md");
-    if meta.review_rounds > 0 && role == AgentRole::Worker && findings.is_file() {
-        out.push_str(&format!("\nThe Reviewer's open findings are in {}.\n", slash(&findings)));
+    let open = || tasktrail_core::findings::Ledger::read(card_dir, true).is_ok_and(|l| l.open().next().is_some());
+    if meta.review_rounds > 0 && role == AgentRole::Worker && open() {
+        out.push_str(&format!("\nTo read the open findings, run `{}`.\n", tasktrail_core::channel::show(exe, "findings")));
     }
     // Its last session first, then the card's others, newest first.
     let mut runs: Vec<&SessionRecord> = last.into_iter().collect();
@@ -985,7 +985,7 @@ mod tests {
             "?? new.txt",
             "src/a.rs | 2 +-",
             "abcdef1 #TK-84: half",
-            "findings.md",
+            "`tt channel --only findings`",
             "# TK-84 · Worker · session 3",
         ] {
             assert!(h.contains(want), "{want}: {h}");

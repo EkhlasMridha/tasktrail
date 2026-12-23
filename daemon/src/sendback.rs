@@ -78,10 +78,9 @@ impl Daemon {
         })
     }
 
-    /// Keeps the ledger and `findings.md`; the card shows what is open.
+    /// Keeps the ledger; the card shows what is open.
     pub(crate) fn save_ledger(&mut self, project: &str, card: &str, ledger: &Ledger) {
-        let code = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map_or(card.to_string(), |c| c.code().to_string());
-        if let Err(e) = ledger.write(&self.store.card_dir(project, card), &code) {
+        if let Err(e) = ledger.write(&self.store.card_dir(project, card)) {
             warn!(card, "findings not saved: {e:#}");
         }
         let open = ledger.open_ids();
@@ -117,7 +116,7 @@ impl Daemon {
             self.set_waits(project, card, None);
             let text = format!(
                 "The user accepts {id} as it is, so nothing blocking is open any more. Finish this round: a criterion that fails only because of {id} is not applicable, \
-                 with that as its evidence. Record your testing with `tasktrail agent tested`, rewrite your review, then approve the card, or send it back if you find something new."
+                 with that as its evidence. Record your testing with `tasktrail agent tested`, then approve the card with a new review, or send it back if you find something new."
             );
             self.arrive(project, card, REVIEW, Some(text), true);
         }
@@ -186,9 +185,8 @@ impl Daemon {
         let max = setting + meta.extra_rounds + 1;
         if !in_wip {
             self.edit_ledger(project, card, |l| [REVIEWER, CHECKS].iter().for_each(|by| l.sent(by)));
-            let dir = self.store.card_dir(project, card);
             let exe = tasktrail_core::paths::sibling_exe("tasktrail").display().to_string().replace('\\', "/");
-            let text = crate::review::findings_prompt("Reviewer", meta.code(), &dir, round, max, &exe);
+            let text = crate::review::findings_prompt("Reviewer", meta.code(), round, max, &exe);
             self.keep_step(project, card, AgentRole::Worker, &text);
             self.followups.insert((card.to_string(), AgentRole::Worker), text);
         }

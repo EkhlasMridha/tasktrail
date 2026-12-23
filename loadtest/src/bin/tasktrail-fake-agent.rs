@@ -11,8 +11,8 @@
 //! - fires `UserPromptSubmit`, `PreToolUse`/`PostToolUse` and `Stop` through
 //!   `tasktrail hook`, with the JSON Claude would send;
 //! - the Worker edits files in its worktree and commits, then `tasktrail agent done`;
-//!   the Reviewer writes `review.md` and `tasktrail agent approve`; the Planner writes
-//!   `plan.md` and `tasktrail agent done`;
+//!   the Reviewer runs `tasktrail agent approve --review -`; the Planner `tasktrail agent
+//!   send` and `tasktrail agent done`;
 //! - stays open after its turn, as Claude does, and answers what is typed in with a
 //!   short turn; exits when TaskTrail stops it (or after its turn, `--exit-after-turn`);
 //! - on purpose, a share of runs crash halfway, hang without hooks, or show Claude's
@@ -67,7 +67,6 @@ fn profile(name: &str) -> Profile {
 struct Config {
     role: Role,
     card: String,
-    project: String,
     session: String,
     agent_session: String,
     profile: String,
@@ -110,7 +109,6 @@ fn config() -> Config {
     Config {
         role,
         card: pick("--card", "TASKTRAIL_CARD").unwrap_or_default(),
-        project: pick("--project", "TASKTRAIL_PROJECT").unwrap_or_default(),
         session,
         agent_session,
         profile: pick("--profile", "FAKE_PROFILE").unwrap_or_else(|| "quick".into()),
@@ -180,8 +178,19 @@ impl Fake {
 
     /// `tasktrail agent <args>`: what Claude is told to run.
     fn agent(&mut self, args: &[&str]) -> bool {
+        self.agent_with(args, "")
+    }
+
+    /// `text`: what the command reads from its standard input.
+    fn agent_with(&mut self, args: &[&str], text: &str) -> bool {
         let t = Instant::now();
-        let out = Command::new(&self.c.tasktrail).arg("agent").args(args).stdin(Stdio::null()).output();
+        let out = Command::new(&self.c.tasktrail).arg("agent").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().and_then(|mut child| {
+            // Closed once it is written, so the command sees its end.
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            child.wait_with_output()
+        });
         let ok = out.as_ref().is_ok_and(|o| o.status.success());
         let said = out.map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))).unwrap_or_else(|e| e.to_string());
         self.say(&format!("\x1b[2m$ tasktrail agent {}\x1b[0m {}", args.join(" "), said.trim()));
@@ -253,10 +262,6 @@ impl Fake {
             }
             std::thread::sleep(Duration::from_secs_f64(tick));
         }
-    }
-
-    fn card_dir(&self) -> PathBuf {
-        tasktrail_core::store::Store::open_default().card_dir(&self.c.project, &self.c.card)
     }
 
     /// The failure this run plays, if any: crash, hang and the usage limit each at
@@ -388,11 +393,10 @@ impl Fake {
         if !failed && f != Failure::None {
             self.fail(f);
         }
-        let review = self.card_dir().join("review.md");
         self.agent(&["tested", "--result", "passed"]);
         let block = r#"{"criteria":[{"text":"The module changed","result":"passed","evidence":"read it"}],"findings":[],"verdict":"approve"}"#;
-        let _ = std::fs::write(&review, format!("Verdict: approve\n\n# Review of {}\n\nThe fake Reviewer read the diff: it does what the plan says.\n\n```tasktrail-review\n{block}\n```\n", self.c.card));
-        self.agent(&["approve"]);
+        let review = format!("Verdict: approve\n\n# Review of {}\n\nThe fake Reviewer read the diff: it does what the plan says.\n\n```tasktrail-review\n{block}\n```\n", self.c.card);
+        self.agent_with(&["approve", "--review", "-"], &review);
     }
 
     fn planner_turn(&mut self, f: Failure) {
@@ -405,8 +409,8 @@ impl Fake {
                 me.fail(f);
             }
         });
-        let plan = self.card_dir().join("plan.md");
-        let _ = std::fs::write(&plan, format!("# Plan for {}\n\n1. Change the module.\n2. Add a test.\n", self.c.card));
+        let plan = format!("# Plan for {}\n\n1. Change the module.\n2. Add a test.\n", self.c.card);
+        self.agent_with(&["send"], &plan);
         self.agent(&["done"]);
     }
 

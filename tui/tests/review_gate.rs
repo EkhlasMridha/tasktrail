@@ -262,9 +262,11 @@ fn only_tested_code_reaches_ready_to_merge() {
         assert!(prompt.contains("export.txt") && prompt.contains("agent tested --result passed") && !prompt.contains("main...HEAD"), "{prompt}");
         assert!(guard(&reviewer).contains("test first"));
         // A finished review isn't enough without testing.
-        std::fs::write(&review, GOOD).unwrap();
+        let send = |text: &str| AgentAction::Send { text: text.into(), add: false };
+        assert!(say(&mut c, &reviewer, send(GOOD)).await.0);
         let (ok, text) = say(&mut c, &reviewer, AgentAction::Approve).await;
         assert!(!ok && text.contains("testing isn't recorded"), "{text}");
+        assert!(!say(&mut c, &reviewer, send(" \n")).await.0, "an empty review isn't one");
         // It can't test: the card waits for the user.
         assert!(!say(&mut c, &reviewer, tested(TestResult::Blocked, " ")).await.0, "it says why");
         assert!(say(&mut c, &reviewer, tested(TestResult::Blocked, "no login")).await.0);
@@ -289,14 +291,17 @@ fn only_tested_code_reaches_ready_to_merge() {
         assert!(ok && text.contains("runs the project's checks"), "{text}");
         hook(&reviewer, STOP);
         card_when(&mut c, &p, &id, "back to the Worker", |m| m.home_board == "wip" && m.review_rounds == 1).await;
-        assert!(std::fs::read_to_string(dir.join("findings.md")).unwrap().contains("broken here"));
+        assert!(std::fs::read_to_string(dir.join("findings.json")).unwrap().contains("broken here"));
         settings.checks.command = Some("exit 0".into());
         save(&mut c, &p, &settings).await;
 
         // Round 2 starts at testing. A file nobody committed, made after the tests.
+        let worker = session_of(&mut c, AgentRole::Worker).await;
+        let (ok, text) = say(&mut c, &worker, send("what I did")).await;
+        assert!(!ok && text.contains("nothing to send"), "only what a role hands over goes on the channel: {text}");
         let reviewer = work(&mut c, &p, &id, &tree, "header.txt").await;
         assert!(guard(&reviewer).contains("test first"), "each round tests first");
-        std::fs::write(&review, GOOD).unwrap();
+        assert!(say(&mut c, &reviewer, send(GOOD)).await.0);
         assert!(say(&mut c, &reviewer, tested(TestResult::Passed, "")).await.0);
         std::fs::write(tree.join("left.txt"), "x").unwrap();
         let (ok, text) = say(&mut c, &reviewer, AgentAction::Approve).await;
@@ -307,8 +312,25 @@ fn only_tested_code_reaches_ready_to_merge() {
         // The code changes between the approval and the turn's end: the card stays, and
         // the Reviewer is told.
         assert!(say(&mut c, &reviewer, tested(TestResult::Passed, "")).await.0);
-        let (ok, text) = say(&mut c, &reviewer, AgentAction::Approve).await;
-        assert!(ok && !text.contains("checks"), "{text}");
+        // The review and the verdict in one command, through the shells agents have.
+        std::fs::remove_file(&review).unwrap();
+        let program = exe("tasktrail").display().to_string().replace('\\', "/");
+        // Windows may find WSL's bash first; the agents use Git's.
+        let git_home = Command::new("git").arg("--exec-path").output().unwrap();
+        let bash = PathBuf::from(String::from_utf8_lossy(&git_home.stdout).trim()).join("../../../bin/bash.exe");
+        let bash = if cfg!(windows) { bash.display().to_string() } else { "bash".to_string() };
+        let mut shells = vec![(bash, vec!["-c".to_string(), format!("\"{program}\" agent approve --review - <<'TTEND'\n{GOOD}TTEND")])];
+        if cfg!(windows) {
+            shells.push(("powershell".to_string(), vec!["-NoProfile".into(), "-Command".into(), format!("@'\n{GOOD}\n'@ | & '{program}' agent approve --review -")]));
+        }
+        for (shell, args) in shells {
+            let (session, program) = (reviewer.clone(), shell.clone());
+            let out = tokio::task::spawn_blocking(move || Command::new(program).args(args).env("TASKTRAIL_SESSION", session).output().unwrap()).await.unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(out.status.success() && text.contains("Noted") && !text.contains("checks"), "{shell}: {out:?}");
+            assert!(!text.contains("on the card's channel"), "one answer, to the verdict: {text}");
+            assert_eq!(tasktrail_core::channel::latest(&dir, tasktrail_core::channel::Topic::Review).unwrap().0.trim(), GOOD.trim(), "{shell}");
+        }
         std::fs::write(tree.join("late.txt"), "x").unwrap();
         git(&tree, &["add", "."]);
         git(&tree, &["commit", "-q", "-m", "late"]);

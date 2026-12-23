@@ -7,7 +7,7 @@
 //!     project.json               project info
 //!     boards.json                boards and card order
 //!     cards\<card-id>\
-//!       card.json, story.md, plan.md, timeline.jsonl
+//!       card.json, story.md, channel.jsonl, timeline.jsonl
 //! ```
 //!
 //! Every file is written to a temporary name and renamed, so a crash never leaves a half
@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::channel::{self, Topic};
 use crate::groups::Groups;
 use crate::model::*;
 use crate::project::ProjectState;
@@ -412,7 +413,12 @@ impl Store {
     }
 
     pub fn read_plan(&self, project: &str, card: &str) -> Option<String> {
-        std::fs::read_to_string(self.card_dir(project, card).join("plan.md")).ok()
+        channel::latest(&self.card_dir(project, card), Topic::Plan).map(|(text, _)| text)
+    }
+
+    /// The Reviewer's last review, and when it was sent (seconds).
+    pub fn read_review(&self, project: &str, card: &str) -> Option<(String, u64)> {
+        channel::latest(&self.card_dir(project, card), Topic::Review).map(|(text, at)| (text, at / 1000))
     }
 
     pub fn append_timeline(&self, project: &str, card: &str, event: &TimelineEvent) -> Result<()> {

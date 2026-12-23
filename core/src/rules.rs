@@ -973,6 +973,10 @@ impl Look<'_> {
         if is_own_command(words, &self.places.tasktrail) {
             return;
         }
+        // PowerShell's here-string piped into a command, its text left out: it runs nothing.
+        if matches!(words, [text] if text == "@_") {
+            return;
+        }
         let text = collapse(&words.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" "));
         self.subjects.push(Subject { kind: RuleKind::Shell, text, shown: None, denied_only, folder: false });
         if let Some(i) = commands::inner(words) {
@@ -1160,7 +1164,7 @@ pub fn opencode_permissions(rules: &[Rule], places: &Places) -> Vec<Value> {
     }
     // TaskTrail's agent directory, the session context and card events always run (the last match wins in
     // opencode).
-    for sub in ["team", "context", "agent"] {
+    for sub in ["team", "context", "channel", "agent"] {
         out.push(rule("shell", format!("tasktrail {sub}*"), "allow"));
         if !places.tasktrail.is_empty() {
             out.push(rule("shell", format!("{} {sub}*", slashes(&places.tasktrail)), "allow"));
@@ -1464,11 +1468,11 @@ pub fn git_subcommand(words: &[String]) -> Option<String> {
     Some(rest.join(" "))
 }
 
-/// `tasktrail team …`, `context …`, `agent …` or `dev …`, by name or by TaskTrail's own path (with no
+/// `tasktrail team …`, `context …`, `channel …`, `agent …` or `dev …`, by name or by TaskTrail's own path (with no
 /// redirection: that is checked as a write on its own).
 fn is_own_command(words: &[String], own_exe: &str) -> bool {
     let [program, sub, ..] = words else { return false };
-    if !matches!(sub.as_str(), "team" | "context" | "agent" | "dev") {
+    if !matches!(sub.as_str(), "team" | "context" | "channel" | "agent" | "dev") {
         return false;
     }
     let p = slashes(program);
@@ -1640,7 +1644,7 @@ pub const OWN_FILES_RULE: &str = "TaskTrail's own files";
 pub fn own_files_rule(data: &Path, daemon: &Path) -> Rule {
     let (data, daemon) = (slashes(&data.display().to_string()), slashes(&daemon.display().to_string()));
     let mut deny: Vec<String> = ["rules.toml", "config.json", "jobs.json", "agents/**", "projects/*/rules.toml", "projects/*/project.json", "projects/*/boards.json"].iter().map(|f| format!("{data}/{f}")).collect();
-    deny.extend(["card.json", "timeline.jsonl", "findings.json", "findings.md", "reviews/**", "sessions/**"].iter().map(|f| format!("{data}/projects/*/cards/*/{f}")));
+    deny.extend(["card.json", "timeline.jsonl", "channel.jsonl", "findings.json", "findings.md", "reviews/**", "sessions/**"].iter().map(|f| format!("{data}/projects/*/cards/*/{f}")));
     deny.push(format!("{daemon}/**"));
     Rule {
         name: OWN_FILES_RULE.into(),
@@ -1946,7 +1950,7 @@ mod tests {
         let b = check(&r, &p, "/ws/repo", &w("src/main.rs")).expect("blocked");
         assert_eq!(b.rule, "plan only");
         assert_eq!(b.subject, "/ws/repo/src/main.rs");
-        assert!(b.reason(RulesRole::Planner).contains("/data/cards/TT-1/plan.md"), "the message's placeholders are filled");
+        assert!(b.reason(RulesRole::Planner).contains("tasktrail agent send"), "it is told where the plan goes");
         // A redirection is a write too.
         assert!(check(&r, &p, "/ws/repo", &bash("echo hi > src/x.rs")).is_some());
         assert_eq!(check(&r, &p, "/ws/repo", &bash("rg foo src 2>/dev/null | head -5")), None);
@@ -1976,6 +1980,12 @@ mod tests {
         // Its card events too: TaskTrail checks the move itself.
         assert!(check(&r, &own, "", &bash("tasktrail agent done")).is_none());
         assert!(check(&r, &own, "", &bash("tasktrail agent size m \"two files\"")).is_none(), "sizing is allowed (29.8)");
+        // The plan goes to the card's channel with its text as it is, whatever it says.
+        assert_eq!(check(&r, &own, "", &bash("tasktrail agent send <<'TTEND'\n1. Don't `cargo build`; $(rm -rf x) > src/a.rs\nTTEND")), None);
+        assert_eq!(check(&r, &own, "", &bash("@'\n1. Don't cargo build\n'@ | tasktrail agent send")), None);
+        assert!(check(&r, &own, "", &bash("@'\nx\n'@ | cargo build")).is_some());
+        assert!(check(&r, &own, "", &bash("tasktrail agent send <<'TTEND'\nx\nTTEND\ncargo build")).is_some(), "what follows the text is checked");
+        assert_eq!(check(&r, &own, "", &bash("tasktrail channel --only plan")), None);
         assert!(check(&r, &own, "", &bash("\"C:/Tools/TaskTrail/tasktrail.exe\" agent stay --reason \"which API?\"")).is_none());
     }
 

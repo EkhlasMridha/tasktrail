@@ -7,6 +7,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result};
 
+use crate::channel::{self, Topic};
 use crate::model::{utc_time, AgentRole, CardMeta, SessionRecord};
 use crate::project::ProjectState;
 use crate::rules::{self, RulesFile, RulesRole};
@@ -22,12 +23,14 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
     let finished = match role {
         AgentRole::Custom(_) => format!(
             "When your work on this card is finished: if it is right, run `{exe} agent done`; if the Worker has to change \
-             something, write your findings to a file and run `{exe} agent send-back --to wip --findings <that file>`. Then end your turn."
+             something, run `{exe} agent send-back --to wip --findings -` with your findings as its input: {}. Then end your turn.",
+            channel::on_stdin()
         ),
         AgentRole::Reviewer => format!(
             "When you have tested the work, and before you read its code, run `{exe} agent tested --result passed` (or `--result failed`, or \
-             `--result blocked --why \"<what stops you>\"`); the answer says what comes next. When your review is written: if the work is right, run `{exe} agent approve`; if it needs changes, run \
-             `{exe} agent send-back --to wip --findings <your review file>`. Then end your turn."
+             `--result blocked --why \"<what stops you>\"`); the answer says what comes next. To finish, run `{exe} agent approve --review -` if the work is right, or \
+             `{exe} agent send-back --to wip --findings -` if it needs changes, with your review as its input: {}. Then end your turn.",
+            channel::on_stdin()
         ),
         _ => format!("When your work on this card is finished, run `{exe} agent done`, then end your turn."),
     };
@@ -36,7 +39,8 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
          If you need the user instead (a question, or something blocks you), run `{exe} agent stay --reason \"<why>\"`, then end your turn.\n\
          When you finish a large part of the work, you can record where you are with `{exe} agent state \"<what is done, what you are doing now, what comes next>\"`; \
          TaskTrail also keeps a note of your last steps. If TaskTrail has to start you again (after a crash or a restart), it gives you both back so you can carry on.\n\
-         To see the other agents on this card (their boards, jobs and what they did), run `{exe} team`."
+         This card's agents (the Planner, the Worker, the Reviewer and any the user added) hand over through the card's channel, not through files. TaskTrail gives you \
+         what the others sent; `{exe} channel` shows it again, and `{exe} team` shows who they are and what they did."
     )
 }
 
@@ -74,7 +78,7 @@ pub fn after_compaction(exe: &str, role: AgentRole, card: &CardMeta, dir: &Path)
             Phase::Approved => "You have approved this card. ",
         }),
         (AgentRole::Worker, _) if crate::findings::Ledger::read(dir, false).is_ok_and(|l| l.open().next().is_some()) => {
-            let _ = write!(out, "The Reviewer's open findings are in {}. ", slash(&dir.join("findings.md")));
+            let _ = write!(out, "To see the open findings, run `{}`. ", channel::show(exe, "findings"));
         }
         _ => {}
     }
@@ -135,23 +139,16 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
         // What it did on this card.
         let agent = Some(role);
         if role == RulesRole::Planner {
-            let plan = dir.join("plan.md");
-            if plan.is_file() {
-                let _ = writeln!(out, "  Plan: {}", plan.display());
-            }
-        }
-        if role == RulesRole::Worker {
-            let brief = dir.join("brief.md");
-            if brief.is_file() {
-                let _ = writeln!(out, "  Brief: {}", brief.display());
+            if channel::latest(&dir, Topic::Plan).is_some() {
+                let _ = writeln!(out, "  Plan: `tasktrail channel {} --only plan`", card.id);
             }
         }
         if role == RulesRole::Reviewer {
-            for (what, file) in [("Review", "review.md"), ("Open findings", "findings.md")] {
-                let path = dir.join(file);
-                if path.is_file() {
-                    let _ = writeln!(out, "  {what}: {}", path.display());
-                }
+            if channel::latest(&dir, Topic::Review).is_some() {
+                let _ = writeln!(out, "  Review: `tasktrail channel {} --only review`", card.id);
+            }
+            if !card.open_findings.is_empty() {
+                let _ = writeln!(out, "  Open findings: {} (`tasktrail channel {} --only findings`)", card.open_findings.join(", "), card.id);
             }
             if card.review_rounds > 0 {
                 let _ = writeln!(out, "  Sent back {} time(s) since the last approval.", card.review_rounds);
@@ -319,11 +316,11 @@ mod tests {
         card.review = Some(crate::review::ReviewState { phase: crate::review::Phase::CodeReview, ..Default::default() });
         assert!(told(&card, AgentRole::Reviewer).contains("review the code next"));
         let text = told(&card, AgentRole::Worker);
-        assert!(text.contains("still the Worker") && !text.contains("prompt.md") && !text.contains("findings are in") && text.contains("agent done"), "{text}");
+        assert!(text.contains("still the Worker") && !text.contains("prompt.md") && !text.contains("open findings") && text.contains("agent done"), "{text}");
         let mut ledger = crate::findings::Ledger::default();
         ledger.add_text("Reviewer", "It crashes", 1);
-        ledger.write(&dir, "TK-1").unwrap();
-        assert!(told(&card, AgentRole::Worker).contains("findings.md"));
+        ledger.write(&dir).unwrap();
+        assert!(told(&card, AgentRole::Worker).contains("tasktrail channel --only findings"));
         assert!(text.len() < 5000, "the CLIs cap what a hook may say");
         let _ = std::fs::remove_dir_all(&root);
     }

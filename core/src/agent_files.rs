@@ -54,6 +54,22 @@ pub fn fill(text: &str, values: &[(&str, String)]) -> String {
 pub const PLACEHOLDERS: &[(&str, &str)] = &[
     ("{code}", "the task's code (TK-0084, or TaskTrail's id)"),
     ("{title}", "the task's title"),
+    ("{card}", "the card's folder (story.md, ...)"),
+    ("{story}", "the story file"),
+    ("{plan}", "the plan on the card's channel: how the Planner sends it, how the others see it"),
+    ("{brief}", "the Worker's brief, at the top of its task: the plan with the story below it"),
+    ("{review}", "the review on the card's channel: how the Reviewer sends it, how the others see it"),
+    ("{worktree}", "the folder the agent works in (the task's worktree; the checkout for a Planner before the branch exists)"),
+    ("{branch}", "the task's branch (empty before it exists)"),
+    ("{repo}", "the project's checkout"),
+    ("{temp}", "the temp folder"),
+    ("{home}", "your home folder"),
+];
+
+/// The placeholders as the README explained them before the card's channel.
+const PLACEHOLDERS_BEFORE: &[(&str, &str)] = &[
+    ("{code}", "the task's code (TK-0084, or TaskTrail's id)"),
+    ("{title}", "the task's title"),
     ("{card}", "the card's folder (story.md, plan.md, review.md, ...)"),
     ("{story}", "the story file"),
     ("{plan}", "the plan file (the Planner writes it)"),
@@ -72,17 +88,17 @@ pub fn ensure(data: &Path) -> Result<PathBuf> {
     let dir = dir(data);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let readme = dir.join("README.md");
-    // The text written before the file became the agent's identity is replaced; a README
-    // the user changed is left alone.
+    // A text TaskTrail wrote earlier is replaced; a README the user changed is left alone.
     let old = std::fs::read_to_string(&readme).ok();
-    if old.is_none() || old.as_deref() == Some(readme_text_before().as_str()) {
-        crate::store::write_atomic(&readme, readme_text().as_bytes())?;
+    let ours = [readme_text_before(), readme_text(PLACEHOLDERS_BEFORE)];
+    if old.is_none_or(|o| ours.contains(&o)) {
+        crate::store::write_atomic(&readme, readme_text(PLACEHOLDERS).as_bytes())?;
     }
     Ok(dir)
 }
 
-fn readme_text() -> String {
-    let places: String = PLACEHOLDERS.iter().map(|(k, v)| format!("- `{k}`: {v}\n")).collect();
+fn readme_text(placeholders: &[(&str, &str)]) -> String {
+    let places: String = placeholders.iter().map(|(k, v)| format!("- `{k}`: {v}\n")).collect();
     format!(
         "# Your agents' instructions\n\n\
          Write who an agent is and how it works in its own file here, and TaskTrail gives it to that agent\n\
@@ -111,7 +127,7 @@ fn readme_text() -> String {
 
 /// The README as written before PLAN-30, 30.18, to replace it when unchanged.
 fn readme_text_before() -> String {
-    let places: String = PLACEHOLDERS.iter().map(|(k, v)| format!("- `{k}`: {v}\n")).collect();
+    let places: String = PLACEHOLDERS_BEFORE.iter().map(|(k, v)| format!("- `{k}`: {v}\n")).collect();
     format!(
         "# Your agents' instructions\n\n\
          Write the steps for an agent in its own file here, and TaskTrail gives them to that agent as its job\n\
@@ -153,7 +169,11 @@ mod tests {
         // The old text is replaced; the user's own README stays.
         std::fs::write(dir.join("README.md"), readme_text_before()).unwrap();
         ensure(&data).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), readme_text());
+        assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), readme_text(PLACEHOLDERS));
+        // The one from before the card's channel is TaskTrail's own too.
+        std::fs::write(dir.join("README.md"), readme_text(PLACEHOLDERS_BEFORE)).unwrap();
+        ensure(&data).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), readme_text(PLACEHOLDERS));
         std::fs::write(dir.join("README.md"), "mine").unwrap();
         ensure(&data).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("README.md")).unwrap(), "mine");

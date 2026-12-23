@@ -144,14 +144,11 @@ const STOP: &str = " ■";
 
 fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Vec<Line<'static>>, Right) {
     let moving = ctx.app.moving.as_ref().is_some_and(|m| m.has(&card.id));
-    // Picked to move with others (PLAN-37 37.2): ✓ in place of the bar.
+    // Picked to move with others (PLAN-37 37.2): one ✓ beside the code, in place of the bar there.
     let picked = moving && ctx.app.moving.as_ref().is_some_and(|m| m.from.is_some());
     let bg = if selected { Style::default().bg(SELECTED_BG) } else { Style::default() };
-    let bar = if picked {
-        Span::styled("✓", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD))
-    } else {
-        Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color))
-    };
+    let bar = Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color));
+    let mark = if picked { Span::styled("✓", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)) } else { bar.clone() };
     // The bar and a space on the left, a margin on the right.
     let inner = width.saturating_sub(3);
 
@@ -179,7 +176,7 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     if card.live {
         chip.push(Span::styled(STOP, bg.fg(Color::LightRed).add_modifier(Modifier::BOLD)));
     }
-    let mut lines = vec![row(bar.clone(), left, chip, inner, bg)];
+    let mut lines = vec![row(mark, left, chip, inner, bg)];
 
     // 2-3: the title, wrapped.
     let title_style = if moving {

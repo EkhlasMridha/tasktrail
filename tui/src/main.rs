@@ -135,6 +135,21 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         #[arg(long)]
         project: Option<String>,
     },
+    /// What the card's agents handed to each other: the plan, the review and the open
+    /// findings, as they are now. Agents run it to see one of them again.
+    Channel {
+        /// The card (default: the agent's own card, from TASKTRAIL_CARD).
+        card: Option<String>,
+        /// Only this one.
+        #[arg(long, value_parser = ["plan", "review", "findings"])]
+        only: Option<String>,
+        /// Every plan and review that was sent, oldest first.
+        #[arg(long)]
+        all: bool,
+        /// The project id (default: the agent's, else the current folder's).
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// The card's session context files, in order: what each agent session was asked,
     /// said and changed, without its tool calls. Agents run it to read earlier sessions.
     Context {
@@ -335,8 +350,20 @@ enum AgentCmd {
         #[arg(long, default_value = "")]
         why: String,
     },
+    /// Hand your plan (the Planner) or review (the Reviewer) to the card's other agents,
+    /// read from standard input. It replaces the one you sent before.
+    Send {
+        /// The next part of what you sent last, for a long text.
+        #[arg(long)]
+        add: bool,
+    },
     /// The Reviewer approves the work: the card moves on to Ready to merge when your turn ends.
-    Approve,
+    Approve {
+        /// The review: `-` reads it from standard input (else a file). Left out: the one
+        /// sent before in this round.
+        #[arg(long)]
+        review: Option<std::path::PathBuf>,
+    },
     /// You need the user: the card stays where it is and waits for them.
     Stay {
         /// Why: the question, or what blocks you.
@@ -364,7 +391,7 @@ enum AgentCmd {
         /// The board, by name or id (e.g. "Work in Progress" or wip).
         #[arg(long)]
         to: String,
-        /// A file with what needs doing there.
+        /// What needs doing there: `-` reads it from standard input (else a file).
         #[arg(long)]
         findings: Option<std::path::PathBuf>,
     },
@@ -573,6 +600,7 @@ fn main() {
         Some(Command::Rules { action: RulesAction::Test { role, call } }) => tools::rules_test(&role, &call.join(" ")),
         Some(Command::CodexHooks) => tools::codex_hooks(),
         Some(Command::Team { card, project }) => tools::team(card, project),
+        Some(Command::Channel { card, only, all, project }) => tools::channel(card, only.as_deref(), all, project),
         Some(Command::Context { card, role, session, project, kept: false }) => tools::context(card, role, session, project),
         Some(Command::Context { card, role, session, project, kept: true }) => tools::context_kept(card, role, session, project),
         Some(Command::Usage { card, by, compare, project, json }) => tools::usage(card, &by, compare, project, json),
@@ -610,15 +638,18 @@ fn main() {
                     };
                     tasktrail_proto::AgentAction::Tested { result, why }
                 }
-                AgentCmd::Approve => tasktrail_proto::AgentAction::Approve,
+                AgentCmd::Send { add } => tasktrail_proto::AgentAction::Send { text: tools::text_from("-".as_ref())?, add },
+                AgentCmd::Approve { review } => {
+                    if let Some(from) = review {
+                        tools::agent_first(tasktrail_proto::AgentAction::Send { text: tools::text_from(&from)?, add: false })?;
+                    }
+                    tasktrail_proto::AgentAction::Approve
+                }
                 AgentCmd::Stay { reason } => tasktrail_proto::AgentAction::Stay { reason },
                 AgentCmd::Size { size, why } => tasktrail_proto::AgentAction::Size { size, why },
                 AgentCmd::State { text } => tasktrail_proto::AgentAction::State { text: text.join(" ") },
                 AgentCmd::SendBack { to, findings } => {
-                    let findings = match findings {
-                        Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?),
-                        None => None,
-                    };
+                    let findings = findings.map(|from| tools::text_from(&from)).transpose()?;
                     tasktrail_proto::AgentAction::SendBack { to, findings }
                 }
             };

@@ -285,7 +285,7 @@ fn the_worker_carries_on_the_planner_only_when_the_rules_say_so() {
         let large = w.began("Large", 150_000, "opus", false).await;
         assert_ne!(large.worker.agent_session_id.as_deref(), Some(large.planner.as_str()));
         assert_eq!(w.run(&large.card, 2).await, (Some(RunStart::Fresh), "the Planner's context is 150k, above 100k".into()));
-        assert!(large.prompt.contains("brief.md") && large.prompt.contains("--role planner") && !large.prompt.contains("Planner is over"), "{}", large.prompt);
+        assert!(large.prompt.contains("## The brief\n\n1. Do X") && large.prompt.contains("--role planner") && !large.prompt.contains("Planner is over"), "{}", large.prompt);
         let timeline = std::fs::read_to_string(large.dir.join("timeline.jsonl")).unwrap();
         assert!(timeline.contains("in a conversation of its own: the Planner's context is 150k, above 100k"), "{timeline}");
 
@@ -296,7 +296,7 @@ fn the_worker_carries_on_the_planner_only_when_the_rules_say_so() {
         let edited = w.began("Edited", 50_000, "opus", true).await;
         let (start, why) = w.run(&edited.card, 2).await;
         assert!(start == Some(RunStart::Fresh) && why.contains("changed by hand"), "{start:?} {why}");
-        assert!(std::fs::read_to_string(edited.dir.join("brief.md")).unwrap().contains("Do Y"));
+        assert!(edited.prompt.contains("Do Y"), "{}", edited.prompt);
 
         // A Worker that ran before resumes its own session, whatever its size.
         let own = large.worker.agent_session_id.clone().unwrap();

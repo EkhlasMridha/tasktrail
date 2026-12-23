@@ -4,6 +4,7 @@ pub mod agent_cli;
 pub mod agent_files;
 pub mod browser;
 pub mod capabilities;
+pub mod channel;
 pub mod commands;
 pub mod context;
 pub mod findings;

@@ -213,7 +213,7 @@ fn findings_keep_their_ids_until_they_are_fixed_or_accepted() {
         let id = card.id;
         let dir = data.join("projects").join(&p).join("cards").join(&id);
 
-        let list = || std::fs::read_to_string(dir.join("findings.md")).unwrap_or_default();
+        let list = || tasktrail_core::findings::Ledger::read(&dir, true).unwrap().list("TT").unwrap_or_default();
         let record = |n: u32| std::fs::read_to_string(dir.join("reviews").join(format!("{n}.json"))).unwrap();
         c.link.send(ClientMsg::StartWork { project: p.clone(), card: id.clone(), choice: WorkChoice::New { source: "main".into(), branch: "feature/export".into(), prefix: "feature".into() } });
         next(&mut c, "WorkDone", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;

@@ -75,7 +75,7 @@ pub fn earlier_line(exe: &str, card: &CardMeta, role: AgentRole) -> String {
 
 /// The line a Worker gets when it starts in a conversation of its own after a Planner.
 pub fn planner_line(exe: &str, card: &CardMeta) -> String {
-    format!("How the Planner got to this plan is in `{exe} context {} --role planner`: read it only if the brief leaves something open.", card.id)
+    format!("How the Planner got to this plan is in `{exe} context {} --role planner`: read it only if the plan leaves something open.", card.id)
 }
 
 fn slash(p: &Path) -> String {

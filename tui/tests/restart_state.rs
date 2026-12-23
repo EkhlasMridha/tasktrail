@@ -273,9 +273,10 @@ fn a_killed_daemon_loses_no_step_of_the_workflow() {
         let worker = session_of(&mut c, AgentRole::Worker).await;
         let card = card_when(&mut c, &p, &id, "the findings were given", |m| m.home_board == "wip" && m.next_steps.is_empty()).await;
         assert_eq!(card.review_rounds, 1);
-        assert!(std::fs::read_to_string(dir.join("findings.md")).unwrap().contains("header row"));
+        let shown = Command::new(exe("tasktrail")).args(["channel", &id, "--only", "findings", "--project", &p]).output().unwrap();
+        assert!(String::from_utf8_lossy(&shown.stdout).contains("header row"), "{shown:?}");
         let prompt = prompt_of(&data, &out, &worker, "sent").await;
-        assert!(prompt.contains("back to you") && prompt.contains("findings.md"), "{prompt}");
+        assert!(prompt.contains("back to you") && prompt.contains("channel --only findings"), "{prompt}");
         drop(d);
     });
     let _ = std::fs::remove_dir_all(&root);

@@ -221,14 +221,14 @@ fn write_rule(role: AgentRole, level: WriteLevel) -> Option<Rule> {
             RuleKind::Write,
             vec![],
             strings(&["{card}/plan.md"]),
-            "You are the Planner and don't change code: the plan ({card}/plan.md) is the only file you write. Put the change you would make into the plan.".into(),
+            "You are the Planner and write no files: put the change you would make into the plan, and send the plan with `tasktrail agent send`.".into(),
         ),
         (WriteLevel::Notes, AgentRole::Reviewer) => rule(
             "review only",
             RuleKind::Write,
             vec![],
             strings(&["{card}/review.md", "{temp}/**"]),
-            "You are the Reviewer and don't change code: your review ({card}/review.md) is the only file you write. Put what needs changing into the review and send the card back.".into(),
+            "You are the Reviewer and don't change code: put what needs changing into your review, and send the card back with it (`tasktrail agent send-back --to wip --findings -`).".into(),
         ),
         (WriteLevel::Notes, _) => rule(
             "no changes",
@@ -432,6 +432,18 @@ pub fn generated(role: AgentRole, p: &Resolved) -> Vec<Rule> {
     .collect()
 }
 
+/// A write rule as older versions spelled it out in the rules file: only its message differed.
+fn old_write_rule(role: AgentRole, level: WriteLevel) -> Option<Rule> {
+    let message = match (level, role) {
+        (WriteLevel::Notes, AgentRole::Planner) => "You are the Planner and don't change code: the plan ({card}/plan.md) is the only file you write. Put the change you would make into the plan.",
+        (WriteLevel::Notes, AgentRole::Reviewer) => {
+            "You are the Reviewer and don't change code: your review ({card}/review.md) is the only file you write. Put what needs changing into the review and send the card back."
+        }
+        _ => return None,
+    };
+    write_rule(role, level).map(|r| Rule { message: message.into(), ..r })
+}
+
 /// Rules spelled out by hand that are exactly what a choice makes become that choice; the
 /// rest stay as they are. A choice already made is kept.
 pub fn recognize(role: AgentRole, permissions: &mut Permissions, rules: &mut Vec<Rule>) {
@@ -450,6 +462,7 @@ pub fn recognize(role: AgentRole, permissions: &mut Permissions, rules: &mut Vec
             };
         }
         try_level!(write, WriteLevel::ALL, write_rule);
+        try_level!(write, WriteLevel::ALL, old_write_rule);
         try_level!(shell, ShellLevel::ALL, shell_rule);
         try_level!(git, GitLevel::ALL, git_rule);
         try_level!(read, ReadLevel::ALL, read_rule);

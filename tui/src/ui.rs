@@ -3872,6 +3872,18 @@ mod tests {
     }
 
     #[test]
+    fn a_picked_card_has_one_tick_beside_its_code() {
+        let mut app = app_with_branch("feature/login", Some("financfy-dev"));
+        app.col = app.columns().iter().position(|c| !c.cards.is_empty()).unwrap();
+        let code = app.columns()[app.col].cards[0].code.clone();
+        app.on_key(Key::plain(KeyCode::Char('m')));
+        let s = screen(&app, 170, 14);
+        assert!(s.contains(&format!("✓ {code}")), "{s}");
+        // The other tick is the column title's "✓ 1 picked", cut at this width.
+        assert!(s.contains("✓ 1 pick") && s.matches('✓').count() == 2, "{s}");
+    }
+
+    #[test]
     fn a_click_on_the_b_line_opens_the_editor_on_work_in_progress() {
         let app = app_with_branch("feature/login", Some("financfy-dev"));
         let (s, hits) = drawn(&app, 170, 14);

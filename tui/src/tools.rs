@@ -180,6 +180,26 @@ pub fn team(card: Option<String>, project: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// `tasktrail channel`: what the card's agents handed to each other.
+pub fn channel(card: Option<String>, only: Option<&str>, all: bool, project: Option<String>) -> Result<()> {
+    let store = tasktrail_core::store::Store::open_default();
+    let (project, card) = agent_card(&store, card, project, "channel")?;
+    print!("{}", tasktrail_core::channel::print(&store, &project, &card, only, all)?);
+    Ok(())
+}
+
+/// The text an agent gives a command: a file, or `-` for standard input.
+pub fn text_from(from: &std::path::Path) -> Result<String> {
+    if from.as_os_str() != "-" {
+        return std::fs::read_to_string(from).with_context(|| format!("reading {}", from.display()));
+    }
+    let mut bytes = Vec::new();
+    std::io::stdin().read_to_end(&mut bytes).context("reading standard input")?;
+    // PowerShell puts a mark before what it pipes, and ends its lines its own way.
+    let text = String::from_utf8(bytes).context("the text isn't UTF-8")?;
+    Ok(text.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
+}
+
 /// `tasktrail context`: the card's session context files (PLAN-30.md, 30.15a).
 pub fn context(card: Option<String>, role: Option<String>, session: Option<u32>, project: Option<String>) -> Result<()> {
     let store = tasktrail_core::store::Store::open_default();
@@ -443,6 +463,17 @@ pub fn codex_hooks() -> Result<()> {
 /// `tasktrail agent …` from an agent's session: TaskTrail answers what it will do with the
 /// card, or why it won't. A refusal exits with 1 so the agent's tool shows it as one.
 pub fn agent(action: tasktrail_proto::AgentAction) -> Result<()> {
+    println!("{}", ask(action)?);
+    Ok(())
+}
+
+/// A request that goes ahead of another one: only a refusal of it is said.
+pub fn agent_first(action: tasktrail_proto::AgentAction) -> Result<()> {
+    ask(action).map(|_| ())
+}
+
+/// The daemon's answer; a refusal ends the command.
+fn ask(action: tasktrail_proto::AgentAction) -> Result<String> {
     let session = std::env::var("TASKTRAIL_SESSION")
         .ok()
         .filter(|s| !s.is_empty())
@@ -474,16 +505,15 @@ pub fn agent(action: tasktrail_proto::AgentAction) -> Result<()> {
     let (ok, text) = match answer {
         Ok(answer) => answer?,
         Err(_) if received.load(std::sync::atomic::Ordering::Relaxed) => {
-            println!("TaskTrail has your request and will act on it; it is busy right now. End your turn as you planned.");
-            return Ok(());
+            return Ok("TaskTrail has your request and will act on it; it is busy right now. End your turn as you planned.".into());
         }
         Err(_) => anyhow::bail!("TaskTrail did not answer; tell the user"),
     };
-    println!("{text}");
     if !ok {
+        println!("{text}");
         std::process::exit(1);
     }
-    Ok(())
+    Ok(text)
 }
 
 pub fn daemon_status() -> Result<()> {

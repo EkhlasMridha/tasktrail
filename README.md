@@ -233,6 +233,7 @@ tasktrail config set deps.shared true --global
 | `tasktrail rules show` | Check the rules files and show each agent's rules. |
 | `tasktrail rules test [--role <agent>] <call>` | Whether an agent may make a call, for example `git push origin main`, `write src/a.rs`, `read .env` or `tool WebFetch`. The role is `worker` unless you give one. |
 | `tasktrail team [<task>] [--project <id>]` | The agents on a task: each one's column, job and rules, the moves it may make, and its sessions, plan and commits there. |
+| `tasktrail channel [<task>] [--only plan\|review\|findings] [--all] [--project <id>]` | What the task's agents handed to each other: the plan, the last review and the open findings. |
 | `tasktrail context [<task>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | What each of the task's agent sessions was asked, said and changed, in order, without its tool calls. `--kept` reads a deleted task's kept history. |
 | `tasktrail usage [<task>] [--by role\|model\|round\|strategy] [--project <id>] [--json]` | The tokens the agents spent on a task, or on the whole project: new input, cache writes, cache reads and output, with model calls, context size and time. Claude only; other sessions show as not known. `--compare` sets finished tasks side by side by how their Worker first started. |
 | `tasktrail codex-hooks` | Open Codex once with TaskTrail's hooks, so you can trust them with `/hooks`. Once is enough: after that, Codex agents on the board are checked against your rules. |
@@ -250,9 +251,10 @@ TaskTrail's agents run these inside their own session to tell TaskTrail what the
 |---|---|
 | `tasktrail agent done` | The work is finished: the card moves on when the turn ends (if your rules allow it). |
 | `tasktrail agent tested --result passed\|failed\|blocked` | The Reviewer tested the work, before it reviews the code. |
-| `tasktrail agent approve` | The Reviewer approves the work: the card moves to Ready to merge when the turn ends. It needs a passed test phase on exactly this code. |
+| `tasktrail agent send [--add]` | The Planner hands over its plan, or the Reviewer its review, on the card's channel. The text is read from standard input; `--add` sends the next part of a long one. |
+| `tasktrail agent approve [--review <file>]` | The Reviewer approves the work: the card moves to Ready to merge when the turn ends. It needs a passed test phase on exactly this code. |
 | `tasktrail agent stay --reason <why>` | The agent needs you: the card stays where it is and waits. |
-| `tasktrail agent send-back --to <board> [--findings <file>]` | Send the card back to an earlier column your rules allow, with a file that says what needs doing. |
+| `tasktrail agent send-back --to <board> [--findings <file>]` | Send the card back to an earlier column your rules allow, with what needs doing (`-` reads it from standard input). |
 | `tasktrail agent size s\|m\|l\|xl [<why>]` | Rate the task's size, for the buffer on its logged time. |
 | `tasktrail agent state <text>` | Note where it is (done, doing, next). TaskTrail gives the note back if it has to start the agent again after a crash or restart. |
 | `tasktrail dev url [<task>] [--project <id>] [--json]` | Where the task's app runs, and whether its dev server is running. |

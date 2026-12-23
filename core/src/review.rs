@@ -1,4 +1,4 @@
-//! The review gate: where a card's review stands, the block the Reviewer ends `review.md`
+//! The review gate: where a card's review stands, the block the Reviewer ends its review
 //! with, and what is kept of each round. The Reviewer tests first; TaskTrail records the
 //! code it tested, and only that code, with nothing left open, may move on.
 
@@ -9,7 +9,7 @@ use crate::findings::{short, Ledger};
 use crate::model::{AgentRole, CardMeta, READY, REVIEW, WIP};
 use crate::settings::ReviewGate;
 
-/// The fence of the Reviewer's block in `review.md`.
+/// The fence of the Reviewer's block in its review.
 pub const FENCE: &str = "tasktrail-review";
 
 /// How testing went (`tasktrail agent tested --result …`).
@@ -136,7 +136,7 @@ pub struct Answer {
     pub evidence: String,
 }
 
-/// The block at the end of `review.md`.
+/// The block at the end of a review.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Block {

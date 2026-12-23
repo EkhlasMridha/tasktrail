@@ -177,8 +177,7 @@ fn own_instructions_progress_and_a_restart() {
         let planner_uuid = info.agent_session_id.clone().unwrap();
         wait_calls(&log, 1).await;
         let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&info.id).join("prompt.md")).unwrap();
-        let plan = card_dir.join("plan.md").display().to_string().replace('\\', "/");
-        assert!(prompt.contains("1. Read every file under src.") && prompt.contains(&format!("into {plan} as a checklist")), "{prompt}");
+        assert!(prompt.contains("1. Read every file under src.") && prompt.contains("into the card's channel (`") && prompt.contains("agent send`) as a checklist"), "{prompt}");
         assert!(!prompt.contains("{code}") && !prompt.contains("Rewrite it into a clear plan"), "the built-in job gives way: {prompt}");
         assert!(prompt.contains("agent state"), "agents are told to record their progress: {prompt}");
         std::fs::write(card_dir.join("plan.md"), "1. Do X\n").unwrap();

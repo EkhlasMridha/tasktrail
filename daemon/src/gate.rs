@@ -249,8 +249,6 @@ impl Daemon {
     /// `tasktrail agent tested`: how testing went, and what comes next.
     pub(crate) fn accept_tested(&mut self, session: &SessionId, link: &AgentLink, meta: &CardMeta, result: TestResult, why: &str, facts: Option<&GateFacts>) -> Result<String> {
         let store = self.store.clone();
-        let dir = store.card_dir(&link.project, &link.card);
-        let path = crate::review::slashes(&dir.join("review.md"));
         let exe = tasktrail_core::paths::sibling_exe("tasktrail").display().to_string().replace('\\', "/");
         let open: Vec<String> = self.ledger(&link.project, &link.card).for_reviewer().map(|t| t.finding.id.clone()).collect();
         // The commit it tested, for results that later rounds may keep.
@@ -272,7 +270,7 @@ impl Daemon {
                 }
                 let shared: Vec<String> = self.sharers(&link.project, &link.card).iter().map(|s| s.code().to_string()).collect();
                 let base = meta.workspace.as_ref().map(crate::checks::base_of).unwrap_or_else(|| "HEAD".into());
-                Ok(crate::review::code_review_text(meta, &base, &shared, &facts.review.clone().unwrap_or_default(), &open, &path, &exe))
+                Ok(crate::review::code_review_text(meta, &base, &shared, &facts.review.clone().unwrap_or_default(), &open, &exe))
             }
             TestResult::Failed => {
                 self.set_review(&link.project, &link.card, |r| {
@@ -283,8 +281,8 @@ impl Daemon {
                 });
                 note("the Reviewer tested it: failed; the code isn't read this round");
                 Ok(format!(
-                    "Recorded. Don't review the code this round. Write {path}, replacing the whole file: a first line `Verdict: changes needed`, what failed and \
-                     how to see it, and at its end this block, filled in:\n\n{}\n\nThen run `{exe} agent send-back --to wip --findings {path}` and end your turn.",
+                    "Recorded. Don't review the code this round. Write your review: a first line `Verdict: changes needed`, what failed and \
+                     how to see it, and at its end this block, filled in:\n\n{}\n\nGive it as the input of `{exe} agent send-back --to wip --findings -` and end your turn.",
                     review::form(&open)
                 ))
             }
@@ -332,16 +330,14 @@ impl Daemon {
         let commit = if commit && !facts.uncommitted.is_empty() { "\nCommit & log is committing the Worker's changes right now: wait for it (`git status`), then run approve again." } else { "" };
         let open: Vec<String> = self.ledger(&link.project, &link.card).for_reviewer().map(|t| t.finding.id.clone()).collect();
         let form = if gate.iter().any(|g| g.contains(review::FENCE) || g.contains("\"earlier\"")) { format!("\n\nThe block:\n\n{}", review::form(&open)) } else { String::new() };
-        bail!("Not approved yet:\n- {}{commit}\nPut that right, then run `tasktrail agent approve` again, or send the card back.{form}", gate.join("\n- "));
+        bail!("Not approved yet:\n- {}{commit}\nPut that right, then run `tasktrail agent approve` again (with `--review -` and the whole review, if the review changes), or send the card back.{form}", gate.join("\n- "));
     }
 
-    /// `Err`: the review file isn't an approval of this round. `Ok`: what the gate misses.
+    /// `Err`: the review isn't an approval of this round. `Ok`: what the gate misses.
     fn approval(&self, link: &AgentLink, facts: &GateFacts) -> std::result::Result<Vec<String>, String> {
-        let file = self.store.card_dir(&link.project, &link.card).join("review.md");
-        let text = std::fs::read_to_string(&file).ok();
-        let written = std::fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+        let (text, written) = self.store.read_review(&link.project, &link.card).unzip();
         let card = self.gate_card(&link.project, &link.card);
-        if let Some(why) = crate::review::approve_problem(text.as_deref(), written, card.and_then(|c| c.review_since), &crate::review::slashes(&file)) {
+        if let Some(why) = crate::review::approve_problem(text.as_deref(), written, card.and_then(|c| c.review_since)) {
             return Err(why);
         }
         Ok(missing(card.and_then(|c| c.review.as_ref()), facts, &text.unwrap_or_default(), &self.ledger(&link.project, &link.card)))
@@ -543,8 +539,8 @@ impl Daemon {
         true
     }
 
-    fn review_text(&self, link: &AgentLink) -> String {
-        std::fs::read_to_string(self.store.card_dir(&link.project, &link.card).join("review.md")).unwrap_or_default()
+    pub(crate) fn review_text(&self, link: &AgentLink) -> String {
+        self.store.read_review(&link.project, &link.card).map(|(text, _)| text).unwrap_or_default()
     }
 
     /// Keeps a round as `reviews/<n>.json` in the card's folder. A review without a block

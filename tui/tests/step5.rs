@@ -163,7 +163,7 @@ fn planner_and_worker_run_as_card_agents() {
         // The prompt has line breaks (the story), so a .cmd gets it through a file.
         assert!(first.contains("prompt.md"), "{first}");
         let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&info.id).join("prompt.md")).unwrap();
-        assert!(prompt.contains("plan.md") && prompt.contains("Planner") && prompt.contains("As a user I want X."), "{prompt}");
+        assert!(prompt.contains("agent send`") && !prompt.contains("plan.md") && prompt.contains("Planner") && prompt.contains("As a user I want X."), "{prompt}");
 
         // A question from Claude: the session and the card wait for the user.
         hook(&info.id, r#"{"hook_event_name":"Notification","message":"May I read src?"}"#);
@@ -173,12 +173,29 @@ fn planner_and_worker_run_as_card_agents() {
         .await;
 
         // The Planner writes the plan and stops: the windows get it.
-        std::fs::write(card_dir.join("plan.md"), "1. Do X\n2. Test X\n").unwrap();
+        // It sends the plan as its shell does: on standard input, in two parts.
+        let send = |args: &[&str], text: &[u8]| {
+            let mut cmd = Command::new(exe("tasktrail"));
+            cmd.arg("agent").args(args).env("TASKTRAIL_SESSION", &info.id).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped());
+            let mut child = cmd.spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), text).unwrap();
+            child
+        };
+        for (args, text) in [(&["send"][..], &b"\xef\xbb\xbf1. Do X\r\n"[..]), (&["send", "--add"][..], "2. Test X → \"y\"\n".as_bytes())] {
+            let out = tokio::task::spawn_blocking({
+                let child = send(args, text);
+                move || child.wait_with_output().unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("on the card's channel"), "{out:?}");
+        }
+        assert!(!card_dir.join("plan.md").exists(), "no file is made for it");
         hook(&info.id, r#"{"hook_event_name":"Stop"}"#);
         let DaemonMsg::PlanChanged { plan, .. } = next(&mut c, "PlanChanged", |m| matches!(m, DaemonMsg::PlanChanged { .. })).await else {
             unreachable!()
         };
-        assert_eq!(plan, "1. Do X\n2. Test X\n");
+        assert_eq!(plan, "1. Do X\n2. Test X → \"y\"\n");
 
         // A model for this card's Worker; it becomes the Worker default too.
         c.link.send(ClientMsg::SetCardModel { project: p.clone(), card: id.clone(), role: AgentRole::Worker, model: Some("haiku".into()) });
@@ -200,10 +217,10 @@ fn planner_and_worker_run_as_card_agents() {
         let second = wait_calls(&log, 2).await.remove(1);
         assert!(second.contains("--model haiku") && second.contains("prompt.md"), "{second}");
         let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&worker.id).join("prompt.md")).unwrap();
-        assert!(prompt.contains("brief.md") && prompt.contains("feature/plan-me"), "{prompt}");
-        // The brief: the plan, then the story it was made from.
-        let brief = std::fs::read_to_string(card_dir.join("brief.md")).unwrap();
-        assert!(brief.starts_with("1. Do X\n2. Test X\n") && brief.contains("## The original story") && brief.contains("As a user I want X."), "{brief}");
+        assert!(!prompt.contains(".md`") && prompt.contains("feature/plan-me"), "{prompt}");
+        // The brief is in the prompt: the plan, then the story it was made from.
+        let brief = prompt.split_once("## The brief\n\n").expect("the brief").1;
+        assert!(brief.starts_with("1. Do X\n2. Test X → \"y\"\n") && brief.contains("## The original story") && brief.contains("As a user I want X."), "{brief}");
 
         // Planning is locked now.
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
@@ -284,7 +301,7 @@ fn planner_and_worker_run_as_card_agents() {
             }
             n += 1;
         };
-        assert!(resumed.contains(&format!("--resume {worker_uuid}")) && !resumed.contains("brief.md"), "{resumed}");
+        assert!(resumed.contains(&format!("--resume {worker_uuid}")) && !resumed.contains("The brief"), "{resumed}");
     });
 
     drop(rt);

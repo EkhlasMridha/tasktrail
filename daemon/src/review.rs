@@ -1,6 +1,6 @@
 //! The Reviewer (PLAN.md, 23.1): when the Worker says it is done and the checks pass, the
 //! Reviewer reviews the card's commits against the plan and the story, runs the tests,
-//! writes `review.md`, and approves the card (on to Ready to merge) or sends it back to
+//! sends its review to the card's channel, and approves the card (on to Ready to merge) or sends it back to
 //! the Worker with its findings, a few rounds at most.
 //!
 //! Also here: what TaskTrail tells an agent that is already running or resumed (a resumed
@@ -162,24 +162,24 @@ fn verdict_of(review: &str) -> Option<String> {
     review.lines().map(plain).find_map(|l| l.strip_prefix("verdict").and_then(|r| r.trim_start_matches(['*', '_', ' ']).strip_prefix(':').map(|v| v.trim_matches(|c: char| "*_`. ".contains(c)).to_string())))
 }
 
-/// Why this `review.md` can't approve the card, in words for the Reviewer; `None` when it
-/// can. `written`: when the file was last written; `since`: when the card came to Review.
-pub(crate) fn approve_problem(review: Option<&str>, written: Option<u64>, since: Option<u64>, path: &str) -> Option<String> {
+/// Why this review can't approve the card, in words for the Reviewer; `None` when it
+/// can. `written`: when it was sent; `since`: when the card came to Review.
+pub(crate) fn approve_problem(review: Option<&str>, written: Option<u64>, since: Option<u64>) -> Option<String> {
     let Some(text) = review.filter(|t| !t.trim().is_empty()) else {
-        return Some(format!("There is no review yet: write it to {path} first, then run approve again."));
+        return Some("There is no review yet: give it with the approval, `tasktrail agent approve --review -`.".into());
     };
     if let (Some(written), Some(since)) = (written, since) {
         if written < since {
-            return Some(format!("{path} is from an earlier round: the card came back to Review after it was written. Review the work as it is now, write the whole file again, then run approve again."));
+            return Some("Your last review is from an earlier round: the card came back to Review after it. Review the work as it is now, and give the new review with `tasktrail agent approve --review -`.".into());
         }
     }
     match verdict_of(text) {
         Some(v) if v == "approve" || v == "approved" => None,
         Some(v) => Some(format!(
-            "{path} says `Verdict: {v}`, not `Verdict: approve`. If the work is right, correct the review and run approve again; if it needs \
-             changes, run `tasktrail agent send-back --to wip --findings {path}`."
+            "Your review says `Verdict: {v}`, not `Verdict: approve`. If the work is right, give the corrected review with `tasktrail agent approve --review -`; if it \
+             needs changes, run `tasktrail agent send-back --to wip`, which sends this review back."
         )),
-        None => Some(format!("{path} has no verdict: start it with a line `Verdict: approve`, then run approve again.")),
+        None => Some("Your review has no verdict: start it with a line `Verdict: approve`, and give it again with `tasktrail agent approve --review -`.".into()),
     }
 }
 
@@ -317,7 +317,7 @@ fn task_changes(card: &CardMeta, base: &str, shared: &[String], facts: &ReviewFa
 
 /// What the Reviewer is told when its testing passed: the code to read, and the form of
 /// its review.
-pub(crate) fn code_review_text(card: &CardMeta, base: &str, shared: &[String], facts: &ReviewFacts, open: &[String], review: &str, exe: &str) -> String {
+pub(crate) fn code_review_text(card: &CardMeta, base: &str, shared: &[String], facts: &ReviewFacts, open: &[String], exe: &str) -> String {
     let new = match &facts.since {
         Some(_) => new_commits(facts),
         None => String::new(),
@@ -326,9 +326,9 @@ pub(crate) fn code_review_text(card: &CardMeta, base: &str, shared: &[String], f
     let new = format!("{}{new}", facts.whole_line());
     let warn = if facts.uncommitted.is_empty() { "" } else { " The card can't be approved while they aren't committed." };
     format!(
-        "Recorded: testing passed on this code. Now review the code.{new}{}{warn}\n\nWrite {review}, replacing the whole file: first a line `Verdict: approve` or \
-         `Verdict: changes needed`, then what you checked, and at its end this block, filled in:\n\n{}\n\nThen run `{exe} agent approve`, or \
-         `{exe} agent send-back --to wip --findings {review}`, and end your turn. If the code changes before that, test it again first.",
+        "Recorded: testing passed on this code. Now review the code.{new}{}{warn}\n\nThen write your review: first a line `Verdict: approve` or \
+         `Verdict: changes needed`, then what you checked, and at its end this block, filled in:\n\n{}\n\nGive it as the input of `{exe} agent approve --review -`, or \
+         `{exe} agent send-back --to wip --findings -`, and end your turn. If the code changes before that, test it again first.",
         if facts.since.is_none() { task_changes(card, base, shared, facts) } else { String::new() },
         tasktrail_core::review::form(open)
     )
@@ -345,7 +345,7 @@ fn steps(exe: &str) -> String {
 
 /// What the Reviewer is told at the start of its session: what to test. The diff comes
 /// with the answer to `tested`. `shared`: the other cards on the same branch.
-pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, tracker: &str, shared: &[String], own: bool, facts: &ReviewFacts) -> String {
+pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, tracker: &str, shared: &[String], own: bool, facts: &ReviewFacts) -> String {
     let exe = slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
     let steps = steps(&exe);
     let changes = if shared.is_empty() { facts.names_line() } else { format!(" {} share this branch: review only this task's own work.", shared.join(", ")) };
@@ -362,29 +362,23 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, track
     if own {
         return format!(
             "{this}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's Reviewer. The Worker's work is in \
-             this worktree (branch {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes}{checks}\n\n{steps}\n\nWrite your \
-             review as Markdown to {review}, replacing the whole file: first a line `Verdict: approve` or `Verdict: changes \
+             this worktree (branch {branch}); what it was asked is in the brief above.{tracker}{changes}{checks}\n\n{steps}\n\nYour \
+             review is Markdown and goes to the card's channel with your verdict, not to a file: first a line `Verdict: approve` or `Verdict: changes \
              needed`, then the rest.",
             this = crate::agents::THIS_TASK,
             id = card.code(),
             title = card.title.replace('"', "'"),
             branch = ws.branch,
-            plan = slashes(&dir.join("plan.md")),
-            story = slashes(&dir.join("story.md")),
-            review = slashes(&dir.join("review.md")),
         );
     }
     format!(
         "You are the Reviewer for task {id} \"{title}\". Review the Worker's work in this worktree (branch {branch}) against \
-         the plan in {plan} and the story in {story}.{tracker}{changes}{checks} {run}Don't change code.\n\n{steps}\n\nWrite your review as Markdown to {review}, replacing the whole file: first a line \
+         the brief above.{tracker}{changes}{checks} {run}Don't change code.\n\n{steps}\n\nYour review is Markdown and goes to the card's channel with your verdict, not to a file: first a line \
          `Verdict: approve` or `Verdict: changes needed`, then what you checked, and for changes, each problem with where it \
          is and what to do.",
         id = card.code(),
         title = card.title.replace('"', "'"),
         branch = ws.branch,
-        plan = slashes(&dir.join("plan.md")),
-        story = slashes(&dir.join("story.md")),
-        review = slashes(&dir.join("review.md")),
         run = if checked.is_some() {
             "Follow the review steps in your job, if it has any. "
         } else {
@@ -396,7 +390,7 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, dir: &Path, track
 /// What one of the user's own agents is told at the start of its session (PLAN.md, 23.7
 /// phase 6): where the work is; its job (from the rules, added after this) says what to do.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Workspace, dir: &Path, base: &str, tracker: &str, shared: &[String], facts: &ReviewFacts, own: bool) -> String {
+pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Workspace, base: &str, tracker: &str, shared: &[String], facts: &ReviewFacts, own: bool) -> String {
     let commits: Vec<String> = card.commits.iter().filter(|c| !c.gone).map(|c| c.hash.chars().take(10).collect()).collect();
     let range = format!("{base}...HEAD");
     let changes = if shared.is_empty() {
@@ -410,23 +404,19 @@ pub(crate) fn custom_prompt(who: &str, board: &str, card: &CardMeta, ws: &Worksp
     if own {
         return format!(
             "{this}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's {who}, on the {board} board. The \
-             Worker's work is in this worktree (branch {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes}",
+             Worker's work is in this worktree (branch {branch}); what it was asked is in the brief above.{tracker}{changes}",
             this = crate::agents::THIS_TASK,
             id = card.code(),
             title = card.title.replace('"', "'"),
             branch = ws.branch,
-            plan = slashes(&dir.join("plan.md")),
-            story = slashes(&dir.join("story.md")),
         );
     }
     format!(
         "You are the {who} for task {id} \"{title}\", on the {board} board. The Worker's work is in this worktree (branch \
-         {branch}); the plan is in {plan} and the story in {story}.{tracker}{changes} Do your job below on this task.",
+         {branch}); what it was asked is in the brief above.{tracker}{changes} Do your job below on this task.",
         id = card.code(),
         title = card.title.replace('"', "'"),
         branch = ws.branch,
-        plan = slashes(&dir.join("plan.md")),
-        story = slashes(&dir.join("story.md")),
     )
 }
 
@@ -459,43 +449,44 @@ pub(crate) fn again_prompt(round: u32, facts: &ReviewFacts) -> String {
 }
 
 /// The Reviewer's next round, typed into its session (one line).
-pub(crate) fn next_round_prompt(dir: &Path, round: u32, facts: &ReviewFacts) -> String {
+pub(crate) fn next_round_prompt(round: u32, facts: &ReviewFacts) -> String {
     let (tests, checked) = match facts.checked_line() {
         Some(line) => (String::new(), line),
         None => (" run the tests again,".to_string(), String::new()),
     };
     let exe = slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
-    let list = slashes(&dir.join(findings::LIST));
+    let list = tasktrail_core::channel::show(&exe, "findings");
     let start = match (facts.open.is_empty(), facts.others) {
-        (false, _) => format!("The Worker has worked on your findings (review round {round}; the open ones are in {list}: {}).", facts.open.join(", ")),
-        (true, true) => format!("The Worker has worked on what others found (review round {round}; that is in {list})."),
+        (false, _) => format!("The Worker has worked on your findings (review round {round}; open: {}; `{list}` shows them).", facts.open.join(", ")),
+        (true, true) => format!("The Worker has worked on what others found (review round {round}; `{list}` shows it)."),
         (true, false) => format!("The work has changed since your last review (review round {round})."),
     };
     let first = if facts.open.is_empty() { "what the changes touch" } else { "the open findings and what the changes touch" };
     format!(
         "{start}{}{}{checked}{} First test {first},{tests} and record it with `{exe} agent tested --result passed` (or failed, or blocked --why \"<why>\"): when it passed, TaskTrail's answer \
-         gives you the new commits to review. Then rewrite {}, and approve the card or send it back.",
+         gives you the new commits to review. Then give your new review with your verdict.",
         facts.whole_line(),
         facts.names_line(),
         facts.earlier_line(),
-        slashes(&dir.join("review.md"))
     )
 }
 
 /// The Worker's next prompt when the Reviewer sends the card back (one line).
-pub(crate) fn findings_prompt(who: &str, code: &str, dir: &Path, round: u32, max: u32, exe: &str) -> String {
-    if who != "Reviewer" {
-        return format!(
-            "The {who} sent {code} back to you (round {round} of {max}). Its findings are in {}. Fix them in this worktree, \
-             commit, and run `{exe} agent done` when you are finished.",
-            slashes(&dir.join("findings.md")),
-        );
-    }
+pub(crate) fn findings_prompt(who: &str, code: &str, round: u32, max: u32, exe: &str) -> String {
+    let round_name = if who == "Reviewer" { "review round" } else { "round" };
     format!(
-        "The Reviewer sent {code} back to you (review round {round} of {max}). Its open findings are in {}. Fix them in this worktree, \
+        "The {who} sent {code} back to you ({round_name} {round} of {max}). Run `{}` to read the open findings. Fix them in this worktree, \
          commit, and run `{exe} agent done` when you are finished.",
-        slashes(&dir.join("findings.md")),
+        tasktrail_core::channel::show(exe, "findings"),
     )
+}
+
+/// What an agent is told when the work comes back to it.
+fn round_prompt(meta: &CardMeta, role: AgentRole, facts: &ReviewFacts) -> String {
+    match role {
+        AgentRole::Reviewer => next_round_prompt(meta.review_rounds + 1, facts),
+        _ => again_prompt(meta.review_rounds + 1, facts),
+    }
 }
 
 impl Daemon {
@@ -526,7 +517,7 @@ impl Daemon {
                 });
             }
             None => {
-                let followup = again.then(|| self.round_prompt(project, card, &meta, role, &ReviewFacts::default()));
+                let followup = again.then(|| round_prompt(&meta, role, &ReviewFacts::default()));
                 info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
                 self.arrived_with(project, card, &meta.home_board.clone(), followup);
             }
@@ -541,16 +532,9 @@ impl Daemon {
         if !(role == AgentRole::Reviewer || role.is_custom()) {
             return;
         }
-        let followup = Some(self.round_prompt(project, card, &meta, role, &facts));
+        let followup = Some(round_prompt(&meta, role, &facts));
         info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
         self.arrived_with(project, card, &meta.home_board.clone(), followup);
-    }
-
-    fn round_prompt(&self, project: &str, card: &str, meta: &CardMeta, role: AgentRole, facts: &ReviewFacts) -> String {
-        match role {
-            AgentRole::Reviewer => next_round_prompt(&self.store.card_dir(project, card), meta.review_rounds + 1, facts),
-            _ => again_prompt(meta.review_rounds + 1, facts),
-        }
     }
 
     /// A Commit & log run ended: a Reviewer waiting for it starts.
@@ -782,18 +766,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_prompts_name_the_files_and_stay_one_line() {
-        let dir = Path::new("C:\\data\\cards\\TT-1");
-        let w = findings_prompt("Reviewer", "TT-1", dir, 2, 3, "tasktrail");
-        assert!(!w.contains('\n') && w.contains("C:/data/cards/TT-1/findings.md") && w.contains("round 2 of 3") && w.contains("tasktrail agent done"), "{w}");
-        let r = next_round_prompt(dir, 2, &ReviewFacts::default());
-        assert!(!r.contains('\n') && r.contains("C:/data/cards/TT-1/review.md") && r.contains("round 2"), "{r}");
+    fn the_prompts_name_the_channel_and_stay_one_line() {
+        let w = findings_prompt("Reviewer", "TT-1", 2, 3, "tasktrail");
+        assert!(!w.contains('\n') && w.contains("`tasktrail channel --only findings`") && w.contains("round 2 of 3") && w.contains("tasktrail agent done"), "{w}");
+        let r = next_round_prompt(2, &ReviewFacts::default());
+        assert!(!r.contains('\n') && r.contains("give your new review") && r.contains("round 2"), "{r}");
         assert!(r.contains("run the tests again"), "{r}");
     }
 
     #[test]
     fn only_this_rounds_approving_review_approves() {
-        let why = |text: Option<&str>, written, since| approve_problem(text, written, since, "/r/review.md");
+        let why = |text: Option<&str>, written, since| approve_problem(text, written, since);
         for ok in ["Verdict: approve\n\nfine", "# Review\n\n**Verdict:** Approve.", "**Verdict: approved**", "## verdict : approve"] {
             assert_eq!(why(Some(ok), Some(20), Some(10)), None, "{ok}");
         }
@@ -813,7 +796,7 @@ mod tests {
         let long: Vec<String> = (0..50).map(|i| format!("n{i}")).collect();
         assert!(ReviewFacts { names: long, ..Default::default() }.names_line().contains("n39 and 10 more"));
         let facts = ReviewFacts { uncommitted: (0..12).map(|i| format!("f{i}.rs")).collect(), since: Some("abc".into()), ..Default::default() };
-        let line = next_round_prompt(Path::new("/c"), 2, &facts);
+        let line = next_round_prompt(2, &facts);
         assert!(line.contains("12 file(s)") && line.contains("f9.rs and 2 more") && !line.contains("f10.rs") && !line.contains('\n'), "{line}");
         assert_eq!(ReviewFacts::default().uncommitted_line(), "");
     }
@@ -835,14 +818,13 @@ mod tests {
 
     #[test]
     fn a_second_round_gets_the_range_and_the_checks_that_ran() {
-        let dir = Path::new("/data/cards/TT-1");
         let facts = ReviewFacts { since: Some("0123456789abcdef".into()), checked: Some("cargo test".into()), ..Default::default() };
-        let r = next_round_prompt(dir, 2, &facts);
+        let r = next_round_prompt(2, &facts);
         assert!(r.contains("agent tested --result passed") && !r.contains("git diff"), "the diff comes after testing: {r}");
-        let code = code_review_text(&CardMeta::default(), "main", &[], &facts, &[], "/r/review.md", "tasktrail");
+        let code = code_review_text(&CardMeta::default(), "main", &[], &facts, &[], "tasktrail");
         assert!(code.contains("Its new commits: `git log --oneline 0123456789ab..HEAD` and `git diff 0123456789ab..HEAD`."), "{code}");
         assert!(code.contains("```tasktrail-review") && !code.contains("main...HEAD"), "{code}");
-        let first = code_review_text(&CardMeta::default(), "main", &[], &ReviewFacts::default(), &[], "/r/review.md", "tasktrail");
+        let first = code_review_text(&CardMeta::default(), "main", &[], &ReviewFacts::default(), &[], "tasktrail");
         assert!(first.contains("`git diff main...HEAD`"), "{first}");
         assert!(r.contains("TaskTrail ran `cargo test` on exactly this code and it passed"), "{r}");
         assert!(!r.contains("run the tests again"), "{r}");
@@ -874,7 +856,7 @@ mod tests {
             "findings":[{"severity":"blocking","problem":"x"}]}"#;
         let mut l = Ledger::default();
         l.apply(&serde_json::from_str(block).unwrap(), 1, Some(&reviewed));
-        l.write(&card_dir, "TT-1").unwrap();
+        l.write(&card_dir).unwrap();
         let ws = Workspace {
             worktree: tree.display().to_string(),
             branch: "task".into(),
@@ -899,8 +881,8 @@ mod tests {
         commit("src/b.ts", "2");
         let f = facts();
         assert_eq!((f.carried.clone(), f.whole_from.clone(), f.names.clone()), (vec![("A".to_string(), 1)], None, vec!["src/b.ts".to_string()]));
-        let text = next_round_prompt(&card_dir, 2, &f);
-        assert!(text.contains("findings.md: F1") && text.contains("don't test or list them again: \"A\" (round 1)") && text.contains("same text: \"B\", \"Gone\", \"Unknown\"") && !text.contains('\n'), "{text}");
+        let text = next_round_prompt(2, &f);
+        assert!(text.contains("open: F1;") && text.contains("don't test or list them again: \"A\" (round 1)") && text.contains("same text: \"B\", \"Gone\", \"Unknown\"") && !text.contains('\n'), "{text}");
         std::fs::write(tree.join("src/a.ts"), "not committed").unwrap();
         assert!(facts().carried.is_empty(), "an uncommitted change counts");
         git(&["checkout", "-q", "src/a.ts"]);
@@ -914,8 +896,8 @@ mod tests {
         let f = facts();
         assert_eq!((f.carried.len(), f.since.clone(), f.whole_from.clone()), (0, None, Some(main.clone())));
         assert_eq!(f.names, ["src/a.ts", "src/b.ts"]);
-        assert!(next_round_prompt(&card_dir, 2, &f).contains("The branch was rebased"));
-        let code = code_review_text(&card, &fork, &[], &f, &f.open, "/r/review.md", "tasktrail");
+        assert!(next_round_prompt(2, &f).contains("The branch was rebased"));
+        let code = code_review_text(&card, &fork, &[], &f, &f.open, "tasktrail");
         assert!(code.contains(&format!("`git diff {main}...HEAD`")) && code.contains("rebased") && code.contains("\"id\": \"F1\""), "{code}");
         let own = again_prompt(2, &f);
         assert!(own.contains(&format!("{main}...HEAD")) && !own.contains('\n'), "{own}");

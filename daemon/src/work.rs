@@ -274,7 +274,7 @@ impl Daemon {
         store.write_story(&project, &id, &story)?;
         // The original's plan is the clone's first draft: its Planner adapts it.
         if let Some(plan) = store.read_plan(&project, &from).filter(|p| !p.trim().is_empty()) {
-            tasktrail_core::store::write_atomic(&store.card_dir(&project, &id).join("plan.md"), plan.as_bytes())?;
+            tasktrail_core::channel::post(&store.card_dir(&project, &id), AgentRole::Planner.name(), tasktrail_core::channel::Topic::Plan, &plan)?;
         }
         let boards = p.state.boards.clone();
         timeline(&store, &project, &id, at, "created", &format!("clone of {code}: the same task, done again on another branch"));

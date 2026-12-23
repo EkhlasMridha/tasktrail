@@ -173,20 +173,22 @@ impl Daemon {
                 name(own_board)
             );
         }
+        if let AgentAction::Send { text, add } = &action {
+            return self.agent_send(&link, text, *add);
+        }
         let moves = self.moves_of(&link.project, role);
         let next_board = self.next_board(&link.project, role);
         let at = now();
         let who = role.name();
         let team = "(`tasktrail team` shows what each agent may do.)";
-        let review_file = store.card_dir(&link.project, &link.card).join("review.md");
-        let review_path = review_file.display().to_string().replace('\\', "/");
         let answer = match &action {
             AgentAction::Size { .. } => unreachable!("sized above"),
             AgentAction::State { .. } => unreachable!("noted above"),
+            AgentAction::Send { .. } => unreachable!("sent above"),
             AgentAction::Done if role == AgentRole::Reviewer => {
                 bail!(
-                    "The Reviewer gives a verdict instead: `tasktrail agent approve` if the work is right, or \
-                     `tasktrail agent send-back --to wip --findings {review_path}` if it needs changes."
+                    "The Reviewer gives a verdict instead: `tasktrail agent approve --review -` if the work is right, or \
+                     `tasktrail agent send-back --to wip --findings -` if it needs changes."
                 );
             }
             AgentAction::Tested { .. } if role != AgentRole::Reviewer => {
@@ -200,7 +202,7 @@ impl Daemon {
                 let checks_first = self.accept_approval(&link, gate)?;
                 if !moves.next {
                     if let Some(facts) = gate {
-                        let text = std::fs::read_to_string(&review_file).unwrap_or_default();
+                        let text = self.review_text(&link);
                         self.keep_review(&link, "approve", &text, Some(facts), Vec::new());
                         self.set_approved(&link.project, &link.card, facts);
                     }
@@ -231,9 +233,8 @@ impl Daemon {
                     );
                 }
                 if role == AgentRole::Planner {
-                    let plan = store.card_dir(&link.project, &link.card).join("plan.md");
                     if store.read_plan(&link.project, &link.card).is_none_or(|p| p.trim().is_empty()) {
-                        bail!("There is no plan yet: write it to {} first, then run done again.", plan.display().to_string().replace('\\', "/"));
+                        bail!("There is no plan yet: send it with `tasktrail agent send` first, then run done again.");
                     }
                 }
                 // The Planner's plan waits for the user to approve it, unless the project approves by itself.
@@ -277,13 +278,16 @@ impl Daemon {
                     bail!("The findings are empty: say what needs fixing.");
                 }
                 if role.is_custom() && findings.is_none() {
-                    bail!("Say what needs fixing: write it to a file and run `tasktrail agent send-back --to {to} --findings <that file>`.");
+                    bail!("Say what needs fixing: run `tasktrail agent send-back --to {to} --findings -` with your findings as its input.");
                 }
                 if role == AgentRole::Reviewer || role.is_custom() {
-                    if findings.is_none() && std::fs::read_to_string(&review_file).map_or(true, |t| t.trim().is_empty()) {
-                        bail!("Say what needs fixing: write it to {review_path} and run `tasktrail agent send-back --to wip --findings {review_path}`.");
+                    if let (AgentRole::Reviewer, Some(text)) = (role, findings) {
+                        tasktrail_core::channel::post(&store.card_dir(&link.project, &link.card), who, tasktrail_core::channel::Topic::Review, text)?;
                     }
-                    let new = findings.clone().or_else(|| std::fs::read_to_string(&review_file).ok()).unwrap_or_default();
+                    let new = findings.clone().unwrap_or_else(|| self.review_text(&link));
+                    if new.trim().is_empty() {
+                        bail!("Say what needs fixing: run `tasktrail agent send-back --to wip --findings -` with your review as its input.");
+                    }
                     let ledger = self.ledger(&link.project, &link.card);
                     let block = if role == AgentRole::Reviewer { tasktrail_core::review::parse(&new).ok().flatten() } else { None };
                     if let Some(block) = &block {
@@ -292,9 +296,9 @@ impl Daemon {
                         if !missing.is_empty() && self.gate_enforced(&link.project, &link.card) {
                             let open: Vec<String> = ledger.for_reviewer().map(|t| t.finding.id.clone()).collect();
                             bail!(
-                                "Not sent back yet: {}. They are in {}. Put that right in your review, then run send-back again.\n\nThe block:\n\n{}",
+                                "Not sent back yet: {}. `{}` shows them. Put that right in your review, then run send-back again.\n\nThe block:\n\n{}",
                                 tasktrail_core::review::unanswered_line(&missing),
-                                crate::review::slashes(&store.card_dir(&link.project, &link.card).join(findings::LIST)),
+                                tasktrail_core::channel::show("tasktrail", "findings"),
                                 tasktrail_core::review::form(&open)
                             );
                         }
@@ -351,6 +355,31 @@ impl Daemon {
         info!(card = link.card, role = who, ?action, "agent event accepted");
         self.set_pending(session, Some(action));
         Ok(answer)
+    }
+
+    /// `tasktrail agent send`: the plan or the review, for the card's other agents. Only
+    /// what the role hands over goes on the channel.
+    fn agent_send(&mut self, link: &AgentLink, text: &str, add: bool) -> Result<String> {
+        use tasktrail_core::channel::{self, Topic};
+        let who = link.role.name();
+        let Some(topic) = Topic::of(link.role) else {
+            bail!("The {who} has nothing to send: the others see your commits. When your work is finished, run `tasktrail agent done`.");
+        };
+        if text.trim().is_empty() {
+            bail!("Nothing was sent: give the {} as the command's input. {}.", topic.label(), channel::on_stdin());
+        }
+        let dir = self.store.card_dir(&link.project, &link.card);
+        let text = if add {
+            let sent = channel::read(&dir).into_iter().rev().find(|m| m.topic == topic).with_context(|| format!("There is no {} to add to: send the first part without --add.", topic.label()))?;
+            format!("{}\n{text}", sent.text.trim_end_matches('\n'))
+        } else {
+            text.to_string()
+        };
+        channel::post(&dir, who, topic, &text)?;
+        Ok(match topic {
+            Topic::Plan => format!("The plan is on the card's channel ({} characters). When it is complete and right, run `tasktrail agent done`.", text.chars().count()),
+            Topic::Review => format!("The review is on the card's channel ({} characters). Now give your verdict: `tasktrail agent approve`, or `tasktrail agent send-back --to wip`.", text.chars().count()),
+        })
     }
 
     /// What the agent asked for, until its turn ends; on the card too, for a restart.
@@ -437,7 +466,7 @@ impl Daemon {
         }
         match action {
             AgentAction::Stay { .. } => true,
-            AgentAction::Size { .. } | AgentAction::State { .. } | AgentAction::Tested { .. } => false,
+            AgentAction::Size { .. } | AgentAction::State { .. } | AgentAction::Send { .. } | AgentAction::Tested { .. } => false,
             // The code is compared once more, then the card moves on (gate.rs).
             AgentAction::Approve => {
                 self.pass_gate(link, false);
@@ -514,14 +543,13 @@ impl Daemon {
 
     /// The Planner updated the plan of a card whose work has begun: the card stays where it
     /// is, and the Worker is told to read the new plan (it starts by itself if its rules say
-    /// so). Its brief is written again from the new plan when it next starts.
+    /// so).
     fn replan_done(&mut self, link: &AgentLink) {
         let store = self.store.clone();
-        let dir = store.card_dir(&link.project, &link.card);
-        let _ = std::fs::remove_file(dir.join("brief.md"));
-        let plan = dir.join("plan.md").display().to_string().replace('\\', "/");
+        let exe = crate::review::slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
+        let show = tasktrail_core::channel::show(&exe, "plan");
         timeline(&store, &link.project, &link.card, now(), "agent", "the plan was updated: the Worker is told to read it");
-        let text = format!("The user changed the plan. Read {plan} again before you go on, and follow it where it differs from what you had.");
+        let text = format!("The user changed the plan. Run `{show}` to read it before you go on, and follow it where it differs from what you had.");
         self.toast(crate::watch::Toast::Finished, &self.agent_session_of(link).unwrap_or_default(), "The plan is updated: the Worker will read it");
         // Its job is done: it stops, so one agent works on the card at a time again.
         self.leave_board(&link.project, &link.card, AgentRole::Planner);
@@ -556,22 +584,13 @@ impl Daemon {
         }
         self.note_run_move(link, &target);
         let reviews = link.role != AgentRole::Worker && link.role != AgentRole::Planner;
-        let review = || std::fs::read_to_string(store.card_dir(&link.project, &link.card).join("review.md")).ok();
-        let text = findings.clone().or_else(|| review().filter(|_| link.role == AgentRole::Reviewer)).filter(|t| !t.trim().is_empty());
-        match text {
-            Some(text) if reviews => self.take_findings(link, by, &text),
-            Some(text) => {
-                let path = store.card_dir(&link.project, &link.card).join(findings::LIST);
-                if let Err(e) = tasktrail_core::store::write_atomic(&path, text.as_bytes()) {
-                    warn!(card = link.card, "findings not saved: {e:#}");
-                }
-            }
-            None => {}
+        let text = findings.clone().or_else(|| (link.role == AgentRole::Reviewer).then(|| self.review_text(link))).filter(|t| !t.trim().is_empty());
+        if let Some(text) = text {
+            self.take_findings(link, by, &text);
         }
         // The Reviewer's findings are the Worker's next prompt (PLAN.md, 23.1).
         let mut followup = None;
         if reviews && target == WIP {
-            let dir = store.card_dir(&link.project, &link.card);
             self.edit_ledger(&link.project, &link.card, |l| l.sent(by));
             let setting = self.projects.get(&link.project).map(|p| p.state.meta.settings.review_rounds).unwrap_or(3);
             // Where the work stood: a "done" from the same place changed nothing.
@@ -592,9 +611,9 @@ impl Daemon {
             let why = if why.is_empty() { String::new() } else { format!(": {why}") };
             timeline(&store, &link.project, &link.card, now(), "agent", &format!("sent back (round {round} of {max}) by the {by}{why}"));
             let exe = tasktrail_core::paths::sibling_exe("tasktrail").display().to_string().replace('\\', "/");
-            followup = Some(crate::review::findings_prompt(link.role.name(), &code, &dir, round, max, &exe));
+            followup = Some(crate::review::findings_prompt(link.role.name(), &code, round, max, &exe));
         } else {
-            let with = if findings.is_some() { " with its findings (findings.md)" } else { "" };
+            let with = if findings.is_some() { " with its findings" } else { "" };
             timeline(&store, &link.project, &link.card, now(), "agent", &format!("the {} sent it back to {name}{with}", link.role.name()));
         }
         // Back to an agent that looked before (the Reviewer): its next round.

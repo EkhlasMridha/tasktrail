@@ -535,6 +535,9 @@ pub enum AgentAction {
     /// Where the agent is in its work, in its own words: kept on the card, and given back
     /// to it if TaskTrail has to start it again.
     State { text: String },
+    /// What it hands to the card's other agents (the plan, the review), for the card's
+    /// channel. `add`: the next part of what it sent last, for a long text.
+    Send { text: String, add: bool },
 }
 
 /// An agent's request that waits for its turn to end.
