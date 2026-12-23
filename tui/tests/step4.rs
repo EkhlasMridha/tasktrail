@@ -86,10 +86,10 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
     git(&repo, &["config", "user.email", "t@example.com"]);
     git(&repo, &["config", "user.name", "t"]);
     std::fs::write(repo.join(".gitignore"), ".env*\n").unwrap();
-    // The dev "server": listens on PORT until stopped (PowerShell on Windows).
+    // The dev "server": prints 80 lines, then listens on PORT until stopped (PowerShell on Windows).
     std::fs::write(
         repo.join("serve.ps1"),
-        "param([int]$Port)\n$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)\n$l.Start()\nwhile ($true) { Start-Sleep -Seconds 1 }\n",
+        "param([int]$Port)\n$l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)\n1..80 | ForEach-Object { Write-Host \"request $_\" }\n$l.Start()\nwhile ($true) { Start-Sleep -Seconds 1 }\n",
     )
     .unwrap();
     git(&repo, &["add", "."]);
@@ -167,7 +167,8 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
 
         // Run: a dev session for the card, answering on the port.
         c.link.send(ClientMsg::RunDev { project: p.clone(), card: id.clone() });
-        next(&mut c, "dev session", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.card.as_deref() == Some(&id))).await;
+        let started = next(&mut c, "dev session", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.card.as_deref() == Some(&id) && tasktrail_proto::is_dev_session(info))).await;
+        let DaemonMsg::SessionChanged { info: dev } = started else { unreachable!() };
         next(&mut c, "starting notice", |m| matches!(m, DaemonMsg::Notice { text } if text.starts_with("Starting ") && text.contains("'s dev server ("))).await;
         let deadline = Instant::now() + Duration::from_secs(30);
         while !tasktrail_setup::dev::is_listening(port) {
@@ -177,6 +178,16 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
         c.link.send(ClientMsg::RunDev { project: p.clone(), card: id.clone() });
         next(&mut c, "error: already running", |m| matches!(m, DaemonMsg::Error { message } if message.contains("already running"))).await;
 
+        // Its whole output can be read, not only the last screen.
+        let output = |m: DaemonMsg| {
+            let DaemonMsg::TermHistory { lines, .. } = m else { unreachable!() };
+            lines.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let all_80 = |lines: &[String]| (1..=80).all(|i| lines.iter().filter(|l| **l == format!("request {i}")).count() == 1);
+        c.link.send(ClientMsg::GetTermHistory { session: dev.id.clone() });
+        let lines = output(next(&mut c, "history", |m| matches!(m, DaemonMsg::TermHistory { .. })).await);
+        assert!(all_80(&lines), "{lines:#?}");
+
         // Stop: the session ends and the port is free.
         c.link.send(ClientMsg::StopDev { project: p.clone(), card: id.clone() });
         next(&mut c, "stopped", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("stopped"))).await;
@@ -185,6 +196,10 @@ fn work_in_progress_makes_a_workspace_that_runs_and_tags_commits() {
             assert!(Instant::now() < deadline, "port {port} still answers after stop");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        // Its output is still there: why a server stopped is read in it.
+        c.link.send(ClientMsg::GetTermHistory { session: dev.id.clone() });
+        let lines = output(next(&mut c, "history after the stop", |m| matches!(m, DaemonMsg::TermHistory { .. })).await);
+        assert!(all_80(&lines), "{lines:#?}");
         (ws.worktree, id)
     });
 

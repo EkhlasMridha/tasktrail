@@ -39,7 +39,7 @@ pub(crate) const KEY_BG: Color = Color::Indexed(239);
 const KEY_FG: Color = Color::Indexed(117);
 
 /// Hint phrases that start with a plain word, not a key.
-const PLAIN_WORDS: [&str; 4] = ["type", "any", "fix", "every"];
+const PLAIN_WORDS: [&str; 5] = ["type", "any", "fix", "every", "drag"];
 
 pub fn main_area(size: Rect) -> Rect {
     let [_, main, _] = layout(size);
@@ -230,7 +230,7 @@ fn key_chip(key: &str) -> Span<'static> {
 fn title(app: &App) -> String {
     if let Some(s) = app.attached_info() {
         // A dev server isn't an agent: it runs, it doesn't work.
-        let dev = s.role.is_none() && s.title.starts_with(tasktrail_proto::DEV_TITLE);
+        let dev = tasktrail_proto::is_dev_session(s);
         let status = if dev && s.status.is_running() { "running".to_string() } else { s.status.label().to_string() };
         return format!("{} · {status}", s.title);
     }
@@ -2853,12 +2853,16 @@ fn draw_sessions(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
 }
 
 fn draw_terminal(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
-    // The front end turns the pointer into this window's cell.
-    hits.add(area, Target::Terminal { col: 0, row: 0 });
+    // The front end turns the pointer into this window's cell. A window that only shows
+    // output selects as text does.
+    let read_only = app.read_only();
+    hits.add(area, if read_only { Target::Text { row: 0, col: 0 } } else { Target::Terminal { col: 0, row: 0 } });
+    let held = app.log_view.as_ref();
+    let lines = held.map_or(&app.term.lines[..], |v| v.lines.get(v.top..).unwrap_or_default());
     // Each span at the agent's own column: a letter that took more cells in the agent's
     // terminal than its text measures (Bangla কি) keeps them, so the row lines up.
     let buf = frame.buffer_mut();
-    for (y, row) in app.term.lines.iter().take(area.height as usize).enumerate() {
+    for (y, row) in lines.iter().take(area.height as usize).enumerate() {
         let y = area.y + y as u16;
         let mut x = area.x;
         for s in row {
@@ -2879,10 +2883,30 @@ fn draw_terminal(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             x += cells as u16;
         }
     }
+    if let Some(v) = held {
+        if let Some(sel) = &v.select {
+            textview::paint_selection(buf, area, &v.rows, v.top, sel);
+        }
+        draw_log_place(frame, v, area, hits);
+    }
     let c = app.term.cursor;
-    if c.visible && c.row < area.height && c.col < area.width {
+    if !read_only && c.visible && c.row < area.height && c.col < area.width {
         frame.set_cursor_position(Position { x: area.x + c.col, y: area.y + c.row });
     }
+}
+
+/// Over the output's bottom right corner while it is scrolled up: how far, and the way back.
+fn draw_log_place(frame: &mut Frame, v: &tasktrail_client::app::log_view::LogView, area: Rect, hits: &mut Hits) {
+    let below = v.below(area.height as usize);
+    if below == 0 {
+        return;
+    }
+    let text = format!(" ↓ {below} more{} · End ", if v.newer { ", and new output" } else { "" });
+    let width = (tw::width(&text) as u16).min(area.width);
+    let rect = Rect { x: area.right() - width, y: area.bottom() - 1, width, height: 1 };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(text).style(Style::default().fg(KEY_FG).bg(KEY_BG)), rect);
+    hits.add(rect, Target::Key(tasktrail_client::keys::Key::plain(tasktrail_client::keys::KeyCode::End)));
 }
 
 fn style(s: &CellStyle) -> Style {
@@ -4585,6 +4609,51 @@ mod tests {
         assert!(s.lines().nth(3).is_some_and(|l| l.contains("VivaOS")), "{s}");
         app.on_key(Key::plain(KeyCode::Esc));
         assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn the_dev_server_window_scrolls_and_highlights_like_a_terminal() {
+        let mut app = app_with_branch("feature/login", None);
+        app.set_term_area(60, 8);
+        app.on_daemon(DaemonMsg::SessionChanged {
+            info: SessionInfo {
+                id: "d".into(),
+                title: format!("{}TT-1", proto::DEV_TITLE),
+                status: AgentStatus::Working,
+                last_event: None,
+                agent_session_id: None,
+                provider: None,
+                card: None,
+                role: None,
+                project: Some("p".into()),
+            },
+        });
+        app.open_session("d".into());
+        let lines = |from: usize, to: usize| -> Vec<proto::Line> { (from..to).map(|i| vec![proto::Span { text: format!("GET /page/{i} 200"), ..Default::default() }]).collect() };
+        app.on_daemon(DaemonMsg::TermGrid { session: "d".into(), cols: 60, rows: 8, lines: lines(12, 20), cursor: proto::Cursor { visible: true, ..Default::default() } });
+        let s = screen(&app, 60, 10);
+        assert!(s.contains("/page/19") && !s.contains("more · End") && s.contains("Esc  back"), "{s}");
+
+        use tasktrail_client::mouse::{Mouse, MouseKind};
+        app.on_mouse(Mouse::new(MouseKind::ScrollUp, Target::Text { row: 0, col: 0 }));
+        app.on_daemon(DaemonMsg::TermHistory { session: "d".into(), lines: lines(0, 20), soft: vec![] });
+        let (s, hits) = drawn(&app, 60, 10);
+        assert!(s.contains("/page/9 ") && !s.contains("/page/19") && s.contains("↓ 3 more · End"), "{s}");
+        let (x, y) = find(&s, "3 more");
+        assert_eq!(hits.at(x, y).map(|h| h.1), Some(Target::Key(Key::plain(KeyCode::End))));
+
+        // A double click highlights the word under the pointer, where it is drawn.
+        let (x, y) = find(&s, "/page/10");
+        let Some((area, Target::Text { .. })) = hits.at(x, y) else { panic!("the output is text:\n{s}") };
+        app.on_mouse(Mouse::double_click(Target::Text { row: (y - area.y) as i16, col: x - area.x }));
+        let mut term = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        term.draw(|f| {
+            draw(f, &app);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let on: String = (0..60).filter(|x| buf[(*x, y)].modifier.contains(Modifier::REVERSED)).map(|x| buf[(x, y)].symbol()).collect();
+        assert_eq!(on, "/page/10", "{s}");
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -32,6 +32,12 @@ pub const COMMIT_TITLE: &str = " Commit & log";
 /// The session is a card's Commit & log run (not an agent, not a dev server).
 pub fn is_commit_session(s: &SessionInfo) -> bool {
     s.role.is_none() && s.card.is_some() && s.title.contains(COMMIT_TITLE)
+}
+
+/// The session is a card's dev server (not an agent, not Commit & log). Its window only
+/// shows the output.
+pub fn is_dev_session(s: &SessionInfo) -> bool {
+    s.role.is_none() && s.title.starts_with(DEV_TITLE)
 }
 
 /// Longest line accepted from the other side, so a broken peer can't make us
@@ -72,6 +78,8 @@ pub enum ClientMsg {
     Detach { session: SessionId },
     TermInput { session: SessionId, data: String },
     TermResize { session: SessionId, cols: u16, rows: u16 },
+    /// The session's kept output, scrolled off and on screen (answered with TermHistory).
+    GetTermHistory { session: SessionId },
     KillSession { session: SessionId },
     /// Which session this front end is showing right now (skips notifications for it).
     Focus { session: Option<SessionId> },
@@ -362,6 +370,9 @@ pub enum DaemonMsg {
     SessionGone { session: SessionId },
     TermGrid { session: SessionId, cols: u16, rows: u16, lines: Vec<Line>, cursor: Cursor },
     TermRows { session: SessionId, rows: Vec<RowUpdate>, cursor: Cursor },
+    /// Every row the session keeps, oldest first, the screen's last. `soft`: the rows that go
+    /// on from the one above (the terminal wrapped a long line).
+    TermHistory { session: SessionId, lines: Vec<Line>, soft: Vec<u32> },
     /// A notification for this session was clicked: show it.
     OpenSession { session: SessionId },
     Pong { id: u64 },

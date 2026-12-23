@@ -191,6 +191,9 @@ pub(crate) struct Session {
     pub(crate) guard: crate::guard::GuardWatch,
     /// For a card agent: its output, kept on the card (PLAN.md, 23.5).
     pub(crate) raw: Option<crate::history::RawLog>,
+    /// An ended dev server's output (`grid::history`), kept when its terminal went: why it
+    /// stopped is read there.
+    log: Option<(Vec<Line>, Vec<u32>)>,
 }
 
 impl Session {
@@ -212,10 +215,14 @@ impl Session {
     /// An ended session nobody watches lets go of its terminal (PLAN-34 34.3.8, pick 3):
     /// its 500 rows of scrollback and the copy of what was sent go, and its last screen is
     /// kept, drawn again in a terminal with no scrollback, for anyone who opens it later.
-    /// The full output is in the card's session log already.
+    /// An agent's full output is in the card's session log already; a dev server has none, so
+    /// its rows are kept as text, which is far smaller than the terminal's cells.
     pub(crate) fn let_go(&mut self) {
         if self.pty.is_some() || !self.subscribers.is_empty() {
             return;
+        }
+        if self.log.is_none() && proto::is_dev_session(&self.info) {
+            self.log = Some(grid::history(&mut self.parser));
         }
         let screen = self.parser.screen();
         let (rows, cols) = screen.size();
@@ -683,6 +690,14 @@ impl Daemon {
                     c.attached.remove(&session);
                 }
             }
+            ClientMsg::GetTermHistory { session } => {
+                // The screen it is matched with first, so both are of the same moment.
+                self.flush(&session);
+                if let Some(s) = self.sessions.get_mut(&session) {
+                    let (lines, soft) = s.log.clone().unwrap_or_else(|| grid::history(&mut s.parser));
+                    self.send(client, &DaemonMsg::TermHistory { session, lines, soft });
+                }
+            }
             ClientMsg::TermInput { session, data } => {
                 if let Some(pty) = self.sessions.get(&session).and_then(|s| s.pty.as_ref()) {
                     let _ = pty.input.send(data.into_bytes());
@@ -820,6 +835,7 @@ impl Daemon {
                 subscribers: HashSet::new(),
                 guard: crate::guard::GuardWatch::new(guarded),
                 raw: None,
+                log: None,
             },
         );
         self.order.push(id.clone());

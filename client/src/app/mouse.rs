@@ -370,6 +370,7 @@ impl App {
     fn on_mouse_attached(&mut self, m: Mouse) -> Vec<Effect> {
         let Some(session) = self.attached.clone() else { return vec![] };
         match m.target {
+            Target::Text { .. } => self.on_mouse_log(m),
             Target::Terminal { col, row } => {
                 let modes = self.term.cursor.modes;
                 let data = match terminal_mouse(m.kind, col, row, modes) {

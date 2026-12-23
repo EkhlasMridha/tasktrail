@@ -46,7 +46,7 @@ impl App {
     }
 
     /// Puts `text` on the clipboard and says so.
-    fn copy_text(&mut self, text: String) -> Vec<Effect> {
+    pub(super) fn copy_text(&mut self, text: String) -> Vec<Effect> {
         if text.is_empty() {
             self.message = Some("Nothing to copy there".into());
             return vec![];

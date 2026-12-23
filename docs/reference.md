@@ -715,9 +715,11 @@ What you copy is what was drawn: no left margin, wrapped lines joined, tables as
 | `w` | The card's branch and worktree; makes a missing worktree again |
 | `W` | Approve the plan: new branch, worktree and Worker, from the default source branch or last time's choices |
 | `v` | Open the card's worktree in the editor. With TaskTrail for VS Code installed, the card shows **⌨ VS Code** while it is open |
-| `r` / `x` | Run / stop the task's dev server. Starting it leaves the board in front; on a running server `r` shows its terminal (Ctrl+] comes back) |
+| `r` / `x` | Run / stop the task's dev server. Starting it leaves the board in front; on a running server `r` shows its output (Esc comes back) |
 | `o` | Open the task's dev server in the browser |
-| `l` (card view) | Show the dev server's output |
+| `l` (card view) | Show the dev server's output, also after it stopped |
+
+The dev server's output window is read-only: nothing you type or click reaches the server. It scrolls and selects like a terminal. The wheel, **↑↓**, **PgUp** / **PgDn** and **Home** scroll through the last 500 lines that went off the screen, and the text stays still while new output comes in; **End** goes back to the newest. Drag to select (double-click a word, triple-click a line), then **`y`**, **Ctrl+C** or a right-click copies; **Ctrl+A** selects everything. **Esc** clears the selection, then goes to the newest output, then leaves the window.
 
 The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for example `http://invoice.finstylentdev.com:21970` on a `feature/stylent@…` branch. Set the project's **Subdomain** in Settings → This project; left empty, it is read from the project's own URL in its env files. The environment comes from the branch name, as with `wtk open`: its env file (`.env.local.<env>`) is loaded into the dev server, and the env files' ports and domain are set again on each `r`. When the hosts file lacks the host, `localhost` opens instead.
 | `A` | Also open the branch in the linked group's other projects |

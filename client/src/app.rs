@@ -30,6 +30,7 @@ mod history;
 mod projects;
 mod mouse;
 mod text_select;
+pub mod log_view;
 pub mod model_pick;
 pub mod switch;
 
@@ -346,6 +347,8 @@ pub struct App {
     pub selected: usize,
     /// The session whose live window is open, if any.
     pub attached: Option<SessionId>,
+    /// The dev server's output held still, while the user scrolls or selects in it.
+    pub log_view: Option<log_view::LogView>,
     /// How far the help can scroll, as the last drawing found (it wraps to the width).
     pub help_max: std::cell::Cell<u16>,
     /// The task view's rows as the last drawing wrapped them, and the text area's height,
@@ -831,6 +834,7 @@ impl App {
                 self.clamp_session();
                 if self.attached.as_ref() == Some(&session) {
                     self.attached = None;
+                    self.log_view = None;
                 }
             }
             DaemonMsg::TermGrid { session, cols, rows, lines, cursor } => {
@@ -844,6 +848,15 @@ impl App {
                     return (effects, false);
                 }
                 self.term.apply_rows(rows, cursor);
+                // Held still: only the note that there is more changes, once.
+                if let Some(v) = &mut self.log_view {
+                    let first = !std::mem::replace(&mut v.newer, true);
+                    return (effects, first);
+                }
+            }
+            DaemonMsg::TermHistory { session, lines, soft } => {
+                let changed = self.on_term_history(&session, lines, &soft);
+                return (effects, changed);
             }
             DaemonMsg::OpenSession { session } => effects.extend(self.open_session(session)),
             DaemonMsg::Error { message } => {
@@ -1822,6 +1835,9 @@ impl App {
     }
 
     fn on_paste_untracked(&mut self, text: String) -> Vec<Effect> {
+        if self.read_only() {
+            return self.say_read_only();
+        }
         if let Some(id) = &self.attached {
             return vec![Effect::Send(ClientMsg::TermInput { session: id.clone(), data: text })];
         }
@@ -1903,6 +1919,9 @@ impl App {
         if key.is_leave_terminal() {
             return self.close_session();
         }
+        if self.read_only() {
+            return self.on_key_log(key);
+        }
         match terminal_bytes(&key, false) {
             Some(data) => vec![Effect::Send(ClientMsg::TermInput { session: id, data })],
             None => vec![],
@@ -1917,6 +1936,7 @@ impl App {
         }
         self.term_area = (cols, rows);
         self.fit_resolver();
+        self.fit_log();
         match &self.attached {
             Some(id) => vec![Effect::Send(ClientMsg::TermResize { session: id.clone(), cols, rows })],
             None => vec![],
@@ -1940,6 +1960,7 @@ impl App {
         self.screen = Screen::Sessions;
         self.dialog = None;
         self.term = TermView::default();
+        self.log_view = None;
         self.attached = Some(id.clone());
         let (cols, rows) = self.term_area;
         if cols > 0 && rows > 0 {
@@ -1953,6 +1974,7 @@ impl App {
     fn close_session(&mut self) -> Vec<Effect> {
         let Some(id) = self.attached.take() else { return vec![] };
         self.term = TermView::default();
+        self.log_view = None;
         if let Some(back) = self.return_to.take() {
             self.screen = back;
         }
@@ -1995,8 +2017,12 @@ impl App {
     /// The key hints for the status bar.
     pub fn hints(&self) -> &'static str {
         if let Some(s) = self.attached_info() {
-            if s.role.is_none() && s.title.starts_with(tasktrail_proto::DEV_TITLE) {
-                return "Ctrl+] back · x (on the board) stops it · every other key goes to the dev server";
+            if tasktrail_proto::is_dev_session(s) {
+                return match &self.log_view {
+                    Some(v) if v.select.is_some() => "y copy · Esc clear the selection · ↑↓ scroll · End newest output",
+                    Some(_) => "End newest output · ↑↓ PgUp PgDn Home scroll · drag to select · Ctrl+A select all · Esc newest output",
+                    None => "Esc back · ↑↓ PgUp PgDn Home scroll · drag to select · Ctrl+A select all",
+                };
             }
             return "Ctrl+] back · every other key goes to the agent";
         }
@@ -2178,6 +2204,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("W", "approve the plan and start the work: makes the branch (from the default source branch when there is one) and the Worker starts by itself"),
         ("v", "open the card's worktree in the editor (or click ⎇ on its tile)"),
         ("r / x", "run / stop the task's dev server"),
+        ("dev server output", "read-only: wheel, ↑↓, PgUp, PgDn, Home and End scroll; drag selects (double-click a word, triple-click a line), y, Ctrl+C or right-click copies; Esc goes back"),
         ("o", "open the task's dev server in the browser"),
         ("r  (running)", "show the dev server's terminal (starting it leaves the board in front)"),
         ("l  (card view)", "show the dev server's output"),

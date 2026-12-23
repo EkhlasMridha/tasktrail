@@ -10,6 +10,51 @@ pub fn lines(screen: &vt100::Screen) -> Vec<Line> {
     (0..rows).map(|row| line(screen, row, cols)).collect()
 }
 
+/// Rows of history sent at most, whatever `TASKTRAIL_SCROLLBACK` keeps.
+const HISTORY_ROWS: usize = 5000;
+
+/// Every row the terminal keeps, oldest first and the screen's last, and which of them go on
+/// from the row above.
+pub fn history(parser: &mut vt100::Parser) -> (Vec<Line>, Vec<u32>) {
+    let (rows, cols) = parser.screen().size();
+    let screen = lines(parser.screen());
+    let screen_wraps: Vec<bool> = (0..rows).map(|r| wraps(parser.screen(), r, cols)).collect();
+    parser.set_scrollback(HISTORY_ROWS);
+    let back = parser.screen().scrollback() as u16;
+    parser.set_scrollback(0);
+    let (mut out, mut wrapped) = (Vec::new(), Vec::new());
+    if back > 0 {
+        // `vt100` can't look further back than the screen is high, so it is made higher for
+        // a moment. That adds blank rows at its end, and the way back takes them off again.
+        parser.set_size(rows.max(back), cols);
+        parser.set_scrollback(back.into());
+        for row in 0..back {
+            out.push(line(parser.screen(), row, cols));
+            wrapped.push(wraps(parser.screen(), row, cols));
+        }
+        parser.set_scrollback(0);
+        parser.set_size(rows, cols);
+    }
+    out.extend(screen);
+    wrapped.extend(screen_wraps);
+    let soft = (1..out.len()).filter(|i| wrapped[i - 1]).map(|i| i as u32).collect();
+    (out, soft)
+}
+
+/// The row's text goes on in the next one. `vt100` forgets it when the size is set, so a row
+/// written to its very end counts too, unless a box or a rule ends there.
+fn wraps(screen: &vt100::Screen, row: u16, cols: u16) -> bool {
+    let last = || {
+        let cell = screen.cell(row, cols.checked_sub(1)?)?;
+        if cell.is_wide_continuation() {
+            return Some(true);
+        }
+        let c = cell.contents().chars().next()?;
+        Some(!c.is_whitespace() && !('\u{2500}'..='\u{259f}').contains(&c) && !"-=_*|".contains(c))
+    };
+    screen.row_wrapped(row) || last().unwrap_or(false)
+}
+
 pub fn cursor(screen: &vt100::Screen) -> Cursor {
     let (row, col) = screen.cursor_position();
     Cursor { row, col, visible: !screen.hide_cursor(), modes: modes(screen) }
@@ -131,6 +176,32 @@ fn color(c: vt100::Color) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_is_every_kept_row_and_leaves_the_terminal_as_it_was() {
+        let mut p = vt100::Parser::new(3, 10, 50);
+        for i in 0..20 {
+            p.process(format!("\x1b[32mline {i}\x1b[0m\r\n").as_bytes());
+        }
+        p.process(b"abcdefghijkl\r\n> ");
+        let (screen, at) = (lines(p.screen()), p.screen().cursor_position());
+        for _ in 0..2 {
+            let (all, soft) = history(&mut p);
+            let text: Vec<String> = all.iter().map(|l| l.iter().map(|s| s.text.as_str()).collect()).collect();
+            assert_eq!((text.len(), text[0].as_str(), text[19].as_str()), (23, "line 0", "line 19"));
+            assert_eq!(text[20..], ["abcdefghij", "kl", ">"]);
+            assert_eq!(soft, [21], "only the long line goes on");
+            assert_eq!(all[0][0].style.fg, Color::Idx(2), "with its colours");
+            assert_eq!((lines(p.screen()), p.screen().cursor_position(), p.screen().size()), (screen.clone(), at, (3, 10)));
+        }
+        // It goes on scrolling as before.
+        p.process(b"x\r\ny");
+        assert_eq!(history(&mut p).0.len(), 24);
+        // Full: the oldest rows went.
+        let mut p = vt100::Parser::new(3, 10, 5);
+        p.process("a\r\n".repeat(40).as_bytes());
+        assert_eq!(history(&mut p).0.len(), 8);
+    }
 
     #[test]
     fn styled_runs_and_trimming() {

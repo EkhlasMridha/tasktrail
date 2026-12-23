@@ -96,6 +96,12 @@ impl TextSelect {
         copied(rows, a, b)
     }
 
+    /// The text to copy from a terminal: as it was printed, only wrapped rows joined.
+    pub fn plain_text(&self, rows: &[TextRow]) -> String {
+        let (a, b) = self.range(rows);
+        joined(rows, a, b, false).iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
+    }
+
     /// Moves the cursor (or grows the selection with `extend`).
     pub fn move_to(&mut self, to: Pos, extend: bool) {
         self.head = to;
@@ -237,6 +243,14 @@ pub fn part_rows(rows: &[TextRow], part: Part) -> Option<(usize, usize)> {
 /// The text between `a` and `b`: TaskTrail's one-space left indent and the padding go,
 /// soft wraps join without a line end, a table becomes its cells with two spaces between.
 pub fn copied(rows: &[TextRow], a: Pos, b: Pos) -> String {
+    let lines = joined(rows, a, b, true);
+    let out: Vec<String> = lines.iter().filter(|l| !is_table_rule(l)).map(|l| table_cells(l).unwrap_or_else(|| l.trim_end().to_string())).collect();
+    out.join("\n")
+}
+
+/// The lines between `a` and `b`, soft wraps joined. `indent`: the rows have the view's
+/// one-space left indent, which goes.
+fn joined(rows: &[TextRow], a: Pos, b: Pos, indent: bool) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     for row in a.row..=b.row.min(rows.len().saturating_sub(1)) {
         let r = &rows[row];
@@ -245,7 +259,7 @@ pub fn copied(rows: &[TextRow], a: Pos, b: Pos) -> String {
         let to = if row == b.row { b.col.min(chars.len()) } else { chars.len() };
         let mut piece: String = chars[from..to.max(from)].iter().collect();
         // The view's left indent is on a line's first row only.
-        if !r.soft && from == 0 && piece.starts_with(' ') {
+        if indent && !r.soft && from == 0 && piece.starts_with(' ') {
             piece.remove(0);
         }
         if r.soft && row != a.row && !lines.is_empty() {
@@ -254,8 +268,7 @@ pub fn copied(rows: &[TextRow], a: Pos, b: Pos) -> String {
             lines.push(piece);
         }
     }
-    let out: Vec<String> = lines.iter().filter(|l| !is_table_rule(l)).map(|l| table_cells(l).unwrap_or_else(|| l.trim_end().to_string())).collect();
-    out.join("\n")
+    lines
 }
 
 /// The line under a table's header: only rule characters.
