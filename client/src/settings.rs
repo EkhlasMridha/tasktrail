@@ -61,6 +61,7 @@ const TOGGLES: [&str; 3] = tasktrail_core::capabilities::Toggle::KEYS;
 pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Branch pattern", "/branch_pattern", Kind::Text, "{prefix} ends in /, {env} picks the env file, {feature} is the name"),
     f("Default source branch", "/default_source", Kind::OptText, "the branch new tasks start from. W uses it to approve a plan and start the work; empty: it uses last time's choice or asks"),
+    f("Environments", "/env/names", Kind::List, "more environments to pick for a task, besides the ones found from env files (.env.local.stylent → stylent), e.g. staging, qa. One without an env file uses the fallback file"),
     adv("Env file per environment", "/env/file", Kind::Text, "{env} is replaced"),
     adv("Env file fallback", "/env/fallback", Kind::Text, "used for branches without an environment"),
     adv("Env files copied", "/env/copy", Kind::List, "copied from the primary checkout; * matches any text"),
@@ -364,6 +365,7 @@ mod tests {
         }
 
         set_text(&mut v, field("/env/copy"), ".env, .env.local ,").unwrap();
+        set_text(&mut v, field("/env/names"), "staging, qa").unwrap();
         set_text(&mut v, field("/dev/when_file"), "scripts/dev.js = yarn dev {env} -p {port}").unwrap();
         set_text(&mut v, field("/install"), "  ").unwrap();
         assert!(set_text(&mut v, field("/domain/overrides"), "dev").is_err());
@@ -371,6 +373,7 @@ mod tests {
         step(&mut v, field("/ports/enabled"));
         let s: ProjectSettings = serde_json::from_value(v.clone()).unwrap();
         assert_eq!(s.env.copy, [".env", ".env.local"]);
+        assert_eq!(s.env.names, ["staging", "qa"]);
         assert_eq!(s.dev.when_file["scripts/dev.js"], "yarn dev {env} -p {port}");
         assert_eq!(s.setup.provider, SetupProvider::Worktrunk);
         assert!(!s.ports.enabled && s.install.is_none());

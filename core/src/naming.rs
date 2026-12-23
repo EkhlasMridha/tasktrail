@@ -190,6 +190,26 @@ pub fn environments(env_file_pattern: &str, file_names: &[String]) -> Vec<String
     out
 }
 
+/// The environments found from the env files, then the ones named in the settings: a named
+/// one never becomes the default in place of a found one.
+pub fn with_named(mut found: Vec<String>, named: &[String]) -> Vec<String> {
+    for n in named {
+        if !found.contains(n) {
+            found.push(n.clone());
+        }
+    }
+    found
+}
+
+/// A name that can be an environment: it goes into branch names, file names and domains.
+pub fn is_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && !name.starts_with(['.', '-'])
+        && !name.ends_with('.')
+        && !name.contains("..")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +239,7 @@ mod tests {
         assert!(branch_problem("feature/dev@ok-name").is_none());
         let files = [".env", ".env.local", ".env.local.dev", ".env.local.stylent", ".env.local.example"].map(String::from);
         assert_eq!(environments(".env.local.{env}", &files), ["dev", "stylent"]);
+        let named = ["staging", "dev", "alpha", "staging"].map(String::from);
+        assert_eq!(with_named(environments(".env.local.{env}", &files), &named), ["dev", "stylent", "staging", "alpha"]);
     }
 }

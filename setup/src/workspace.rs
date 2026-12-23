@@ -74,12 +74,12 @@ pub fn branch_list(ctx: &Ctx, linked: &HashMap<String, CardId>, destinations: &[
     Ok(BranchList { branches, environments: environments(ctx), sources, primary_branch, destinations: destinations.to_vec() })
 }
 
-/// The environments the primary checkout has env files for.
+/// The environments the primary checkout has env files for, and the ones the settings name.
 pub fn environments(ctx: &Ctx) -> Vec<String> {
     let names: Vec<String> = std::fs::read_dir(&ctx.primary)
         .map(|d| d.flatten().filter_map(|e| e.file_name().to_str().map(String::from)).collect())
         .unwrap_or_default();
-    naming::environments(&ctx.settings.env.file, &names)
+    naming::with_named(naming::environments(&ctx.settings.env.file, &names), &ctx.settings.env.names)
 }
 
 /// Makes (or finds) the task's worktree and sets it up. `progress` gets short notes.
@@ -281,6 +281,13 @@ pub fn refresh(ctx: &Ctx, ws: &mut Workspace) -> Result<Vec<String>> {
     ws.env = naming::env_of(&s.branch_pattern, &ws.branch);
     if ws.env.is_none() && s.branch_pattern.contains("{env}") {
         notes.push(format!("{} has no environment in its name: it uses {}", ws.branch, s.env.fallback));
+    }
+    // An environment named in the settings may have no env file of its own.
+    if let Some(env) = ws.env.as_ref().filter(|e| s.env.names.contains(e)) {
+        let file = s.env.file.replace("{env}", env);
+        if !ctx.primary.join(&file).exists() && !Path::new(&ws.worktree).join(&file).exists() {
+            notes.push(format!("there is no {file}: {} uses {}", ws.branch, s.env.fallback));
+        }
     }
     ws.domain = ws.env.as_ref().and_then(|env| {
         let pattern = s.domain.pattern.as_deref().filter(|p| !p.trim().is_empty())?;

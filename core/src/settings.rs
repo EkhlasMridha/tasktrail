@@ -280,6 +280,8 @@ pub struct EnvSettings {
     pub fallback: String,
     /// Files copied from the primary checkout into a task worktree (`*` matches any text).
     pub copy: Vec<String>,
+    /// Environments offered besides the ones with an env file in the primary checkout.
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -475,7 +477,7 @@ impl Default for ProjectSettings {
 
 impl Default for EnvSettings {
     fn default() -> Self {
-        EnvSettings { file: ".env.local.{env}".into(), fallback: ".env.local".into(), copy: vec![".env*".into()] }
+        EnvSettings { file: ".env.local.{env}".into(), fallback: ".env.local".into(), copy: vec![".env*".into()], names: vec![] }
     }
 }
 
@@ -515,6 +517,9 @@ impl ProjectSettings {
         }
         if self.env.file.trim().is_empty() {
             out.push("the env file can't be empty".into());
+        }
+        for e in self.env.names.iter().filter(|e| !crate::naming::is_env_name(e)) {
+            out.push(format!("the environment '{e}' takes letters, digits, - _ and . only, like staging"));
         }
         for f in &self.checks.inputs {
             let p = std::path::Path::new(f.trim());
@@ -1134,6 +1139,17 @@ mod tests {
         assert_eq!(s.worktree_limit(), Some(2));
         let s: ProjectSettings = serde_json::from_str(r#"{"worktree_agents":80}"#).unwrap();
         assert_eq!(s.problems().len(), 1);
+    }
+
+    #[test]
+    fn environment_names_must_fit_a_branch_name() {
+        let with = |names: &[&str]| {
+            let mut s = ProjectSettings::default();
+            s.env.names = names.iter().map(|n| n.to_string()).collect();
+            s.problems()
+        };
+        assert!(with(&["staging", "pathao-2", "v1.2", "my_env"]).is_empty());
+        assert_eq!(with(&["a b", "a/b", "a@b", "", ".x", "a..b"]).len(), 6);
     }
 
     #[test]

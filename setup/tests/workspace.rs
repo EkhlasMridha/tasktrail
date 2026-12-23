@@ -126,6 +126,16 @@ fn builtin_workspaces_from_new_and_existing_branches() {
     let url = dev::browse_url(&ws_again).unwrap();
     assert!([format!("http://localhost:{own}"), format!("http://invoice.finstylentdev.com:{own}")].contains(&url), "{url}");
 
+    // An environment named in the settings, without an env file: offered, and it uses the fallback.
+    let mut named_ctx = web_ctx.clone();
+    named_ctx.settings.env.names = vec!["staging".into()];
+    assert_eq!(tasktrail_setup::branch_list(&named_ctx, &HashMap::new(), &[]).unwrap().environments, ["stylent", "staging"]);
+    let choice = Choice::New { source: "develop".into(), branch: "feature/staging@x".into() };
+    let (ws_named, notes) = tasktrail_setup::start(&named_ctx, &choice, &["develop".into()], &mut |_| {}).unwrap();
+    assert_eq!((ws_named.env.as_deref(), ws_named.domain.as_deref()), (Some("staging"), Some("finstagingdev.com")));
+    assert!(notes.iter().any(|n| n.contains("there is no .env.local.staging")), "{notes:?}");
+    assert_eq!(dev::env_file(&named_ctx, &ws_named), ".env.local");
+
     // Errors: the primary checkout's branch, a taken name, a bad name.
     let err = tasktrail_setup::start(&web_ctx, &Choice::Existing { branch: "main".into(), use_primary: false }, &[], &mut |_| {}).unwrap_err();
     assert!(err.to_string().contains("primary checkout"), "{err}");
