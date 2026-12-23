@@ -29,6 +29,7 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
   - [Deleting a card](#deleting-a-card)
+  - [Archiving finished cards](#archiving-finished-cards)
   - [Shared worktrees](#shared-worktrees)
   - [Shared dependencies](#shared-dependencies)
   - [Merging](#merging)
@@ -555,6 +556,31 @@ Instead of the built-in setup, you can use Worktrunk (`git-wt`), your own script
 - **Every project's jobs** show, each with its project's name.
 - `tasktrail jobs --json` prints the list once; `tasktrail jobs retry <id>` and `tasktrail jobs dismiss <id>` act from scripts.
 
+### Archiving finished cards
+
+Cards pile up on the branch columns. Archiving takes them off the board without deleting anything: **archived cards are not read when TaskTrail opens**, so the board stays quick.
+
+**Archive** with **`Ctrl+A`** on a branch column, then choose how:
+
+- **Bulk archive:** type a number, up to the cards that can be archived. That many go from the bottom of the column, after a confirmation that lists them.
+- **Choose cards:** **`↑ ↓`** move, **Enter** (or **Space**) picks and unpicks, **`*`** picks all, **`a`** archives the picked ones, **Esc** cancels.
+
+A card can't be archived while it is still being worked on (it only *appears* in the branch column), has an unfinished merge, or has an agent, dev server or background job running. While picking, those are marked **⊘**; in bulk they aren't counted. With a filter on, only the cards shown are counted. A card shown in several branch columns leaves all of them. A worktree the card still has stays (**`D`** before archiving cleans it up), and cleaning up or deleting another card keeps a branch an archived card shares.
+
+**The archive** opens with **`Ctrl+O`** on a branch column: that branch's archived cards, newest first, a page at a time.
+
+| Key | Action |
+|---|---|
+| `↑ ↓` / `k j` | Move |
+| `← →` / `PgUp PgDn` | Previous / next page |
+| `/` | Search by card number or title, over all pages (**Enter** keeps it, **Esc** clears it) |
+| `Tab` | This branch / all branches |
+| `Enter` / `Space` | Select or deselect (kept across pages and searches); `*` the whole page |
+| `u` | Unarchive the selected cards, or the one under the cursor |
+| `Esc` | Back to the board |
+
+An unarchived card comes back to the top of its column with its story, plan, sessions and timeline. Its task number is never given to another task while it is away. Usage figures and size estimates count only cards on the board.
+
 ### Shared worktrees
 
 Several cards can work on one branch in one worktree, for example a feature split into smaller tasks.
@@ -675,6 +701,8 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `Shift+↑ ↓` / `K J` | Reorder the card within its column |
 | `d` | Delete the card, with boxes for its worktree folder, its branch and its session history (see [Deleting a card](#deleting-a-card)). **Space** or **1**–**3** tick, **Enter** deletes, **Esc** cancels |
 | `D` | Clean up a finished task: worktrees, local branches, port block |
+| `Ctrl+A` (branch column) | Archive finished cards (see [Archiving finished cards](#archiving-finished-cards)) |
+| `Ctrl+O` (branch column) | Show the branch's archived cards |
 | `Y` | Clone the task onto Planning, to do it again on another branch (see [Cloning a task](#cloning-a-task-for-another-branch)) |
 
 #### Agents
@@ -920,7 +948,7 @@ The folder holds:
 | `config.json` | Global settings, prompt templates and the list of projects. |
 | `rules.toml` | The agents' jobs and rules for all projects (each project can have its own in `projects\<id>\`). |
 | `agents\` | Your instructions for each agent: `planner.md`, `worker.md`, `reviewer.md`, `<name>.md`. |
-| `projects\<id>\` | Each project's columns, settings and cards. `.trash\` holds deleted cards' folders until their job removes them; `kept\` the session history of deleted cards you chose to keep; `deleted.json` the backups of deleted branches. |
+| `projects\<id>\` | Each project's columns, settings and cards. `.trash\` holds deleted cards' folders until their job removes them; `archive\` archived cards' folders and `index.json`; `kept\` the session history of deleted cards you chose to keep; `deleted.json` the backups of deleted branches. |
 | `jobs.json` | The background jobs: finished ones for 7 days (the last 100), failed ones until you dismiss them. |
 | `projects\<id>\cards\<card>\` | A card's details, `story.md`, `channel.jsonl` (the plans and reviews its agents sent), each agent's last progress notes (`worker.state.md`, its own, and `worker.auto-state.md`, TaskTrail's), the last check failure's short report (`checks-failure.md`) and timeline. `sessions\` holds each agent session's output as text (`<n>.log`) and its context without tool calls (`<n>.context.md`). While a session runs, its raw terminal output is kept in `<n>.raw`; once the session has ended and its `<n>.log` is written, the raw file is deleted (one that couldn't be deleted then goes at the next start). The CLI's own transcript keeps the whole conversation. |
 | `daemon\` | The daemon's process id, session files and log (`daemon.log`; when it is over 5 MB as the daemon starts, it becomes `daemon.log.1`, replacing the older one). |

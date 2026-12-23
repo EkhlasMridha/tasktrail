@@ -107,7 +107,7 @@ impl Store {
         &self.data
     }
 
-    fn project_dir(&self, id: &str) -> PathBuf {
+    pub(crate) fn project_dir(&self, id: &str) -> PathBuf {
         self.data.join("projects").join(id)
     }
 
@@ -239,6 +239,23 @@ impl Store {
             crate::metrics::took("card_write", t, format_args!("card={}", card.id));
         }
         r
+    }
+
+    /// Puts the card's newest `card.json` on disk and drops anything still waiting, so its
+    /// folder can be moved.
+    pub(crate) fn settle_card(&self, project: &str, card: &CardMeta) -> Result<()> {
+        if let Some(w) = &self.writer {
+            w.write_now(&self.card_dir(project, &card.id).join("card.json"));
+        }
+        self.forget_card(project, &card.id);
+        write_json(&self.card_dir(project, &card.id).join("card.json"), card)
+    }
+
+    /// The card's folder is in `cards/` again: it is written to as before.
+    pub(crate) fn remember_card(&self, project: &str, card: &str) {
+        if let Some(w) = &self.writer {
+            w.revive(&self.card_dir(project, card));
+        }
     }
 
     /// A card's folder is going away: its waiting writes are dropped, and nothing more is

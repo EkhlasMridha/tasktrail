@@ -85,7 +85,8 @@ impl Daemon {
         let Some(ws) = c.workspace.clone() else { return vec![] };
         let helpers: Vec<String> = c.placements.iter().filter_map(|pl| pl.picked.as_ref().map(|k| k.branch.clone())).collect();
         let copies = c.placements.iter().any(|pl| pl.picked.is_some() && pl.state.is_in() && !pl.newer_commits);
-        let shared_with: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
+        let mut shared_with: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
+        shared_with.extend(self.archived_sharers(project, card));
         let mut targets = vec![(
             None,
             Target {

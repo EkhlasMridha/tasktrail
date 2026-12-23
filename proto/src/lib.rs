@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use tasktrail_core::archive::ArchivedCard;
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
     AgentAction, AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
@@ -21,7 +22,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -143,6 +144,14 @@ pub enum ClientMsg {
         #[serde(default)]
         parts: DeleteParts,
     },
+    /// Archive cards of the branch columns (PLAN-39), in this order. Those that can't be
+    /// stay; one `Notice` says how many went and why any didn't.
+    ArchiveCards { project: ProjectId, cards: Vec<CardId> },
+    /// Bring archived cards back onto the board.
+    UnarchiveCards { project: ProjectId, cards: Vec<CardId> },
+    /// One page of the archive: `branch`'s cards (`None`: all), matching `query` (a card
+    /// number or part of a title). Answered with ArchivePage.
+    ListArchive { project: ProjectId, branch: Option<String>, query: String, page: u32, per_page: u32 },
     /// What deleting the card would do (PLAN-32 32.3.3): answered with DeletePreview, then
     /// again with the sizes.
     DeletePreview { project: ProjectId, card: CardId },
@@ -450,6 +459,10 @@ pub enum DaemonMsg {
     /// window that asked).
     CardCreated { project: ProjectId, request: String, card: CardId },
     CardRemoved { project: ProjectId, card: CardId },
+    /// The answer to ListArchive. `page` (from 0) is within `pages`; `total`: the matches.
+    ArchivePage { project: ProjectId, branch: Option<String>, query: String, page: u32, pages: u32, total: u32, cards: Vec<ArchivedCard> },
+    /// Cards went into the archive or came back: a window showing it asks again.
+    ArchiveChanged { project: ProjectId },
     /// The card's addresses (`GetDevUrl`); `why` it has none (PLAN-29, 29.10).
     DevUrl { project: ProjectId, card: CardId, urls: Option<tasktrail_core::urls::TaskUrls>, why: Option<String> },
     CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },

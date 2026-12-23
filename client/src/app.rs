@@ -24,6 +24,7 @@ pub use merges::StageStep;
 pub use resolver::{gutter_w, is_current, layout, pending_text, Area, ResLayout, ResPopup, ResolverView};
 mod work_dialog;
 mod move_many;
+pub mod archive;
 pub mod delete_dialog;
 pub mod jobs_screen;
 mod history;
@@ -69,6 +70,8 @@ pub enum Screen {
     Resolver,
     /// Background jobs (PLAN-32 32.3.9): `t`, or `tasktrail jobs` on its own.
     Jobs,
+    /// A branch column's archived cards (PLAN-39): `Ctrl+O`.
+    Archive,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -133,6 +136,11 @@ pub const TASK_CODE_QUESTION: &str =
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
+    /// `Ctrl+A` on a branch column (PLAN-39): by a number, or by picking.
+    ArchiveMenu { plan: Box<archive::ArchivePlan>, index: usize },
+    /// How many cards to archive from the bottom of the column.
+    ArchiveCount { plan: Box<archive::ArchivePlan>, number: String },
+    ArchiveConfirm { name: String, cards: Vec<CardId> },
     Task(TaskForm),
     /// `d`: delete a card, with checkboxes for what goes with it (PLAN-32 32.3.2).
     Delete(Box<delete_dialog::DeleteDialog>),
@@ -305,6 +313,10 @@ pub struct App {
     pub filter: TextInput,
     pub filtering: bool,
     pub moving: Option<Moving>,
+    /// Cards being picked to archive.
+    pub archiving: Option<archive::Archiving>,
+    /// The archive screen.
+    pub archive: archive::ArchiveView,
     /// A card held down with the mouse; dropping it on a column moves it there.
     drag: Option<mouse::Drag>,
     pub card: Option<CardView>,
@@ -721,6 +733,10 @@ impl App {
 
             DaemonMsg::Projects { list } => self.on_projects(list),
             DaemonMsg::ProjectOpened { project } => {
+                self.archiving = None;
+                if self.screen == Screen::Archive {
+                    self.screen = Screen::Board;
+                }
                 self.project = ProjectStatus::Open(Box::new(ProjectModel::new(project)));
                 if let Some(card) = self.pending_card.take() {
                     effects.extend(self.open_pending_card(card));
@@ -790,6 +806,12 @@ impl App {
                     self.focus = None;
                 }
                 self.fix_selection();
+            }
+            DaemonMsg::ArchivePage { project, branch, query, page, pages, total, cards } => self.on_archive_page(&project, branch, query, page, pages, total, cards),
+            DaemonMsg::ArchiveChanged { project } => {
+                if self.screen == Screen::Archive && self.project_id() == Some(project) {
+                    effects.extend(self.list_archive());
+                }
             }
             DaemonMsg::SessionLog { card, n, text, .. } => self.on_session_log(card, n, text),
             DaemonMsg::CardDetail { card, story, plan, timeline, .. } => {
@@ -1081,6 +1103,9 @@ impl App {
             return self.on_key_moving(key);
         }
         self.message = None;
+        if self.screen == Screen::Board && self.archiving.is_some() {
+            return self.on_key_archiving(key);
+        }
         if key.code == KeyCode::Char('P') && !key.mods.ctrl && !key.mods.alt && matches!(self.screen, Screen::Board | Screen::Sessions) {
             return self.open_projects();
         }
@@ -1090,6 +1115,7 @@ impl App {
             Screen::Card => self.on_key_card(key),
             Screen::Resolver => self.on_key_resolver(key),
             Screen::Jobs => self.on_key_jobs(key),
+            Screen::Archive => self.on_key_archive(key),
             Screen::Board => match &self.project {
                 ProjectStatus::Open(_) => self.on_key_board(key),
                 _ => self.on_key_no_project(key),
@@ -1130,6 +1156,13 @@ impl App {
         }
         if key.mods.ctrl && key.code == KeyCode::Char('p') {
             return self.open_plan_next();
+        }
+        // Before the plain keys: `a` and `o` don't look at Ctrl.
+        if key.mods.ctrl && key.code == KeyCode::Char('a') {
+            return self.open_archive_menu();
+        }
+        if key.mods.ctrl && key.code == KeyCode::Char('o') {
+            return self.open_archive();
         }
         if let Some(out) = self.on_key_card_action(key) {
             return out;
@@ -1572,6 +1605,10 @@ impl App {
         if matches!(self.dialog, Some(Dialog::ModelPick(_))) {
             return self.on_key_model_pick(key);
         }
+        if matches!(self.dialog, Some(Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. })) {
+            self.message = None;
+            return self.on_key_archive_dialog(key);
+        }
         if matches!(self.dialog, Some(Dialog::Work(_))) {
             return self.on_key_work_dialog(key);
         }
@@ -1622,7 +1659,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -2027,6 +2064,12 @@ impl App {
             return "Ctrl+] back · every other key goes to the agent";
         }
         match &self.dialog {
+            Some(Dialog::ArchiveMenu { .. }) => return "↑↓ choose · Enter or 1-2 go on · Esc cancel",
+            Some(Dialog::ArchiveCount { .. }) => return "type a number · Enter go on · Esc cancel",
+            Some(Dialog::ArchiveConfirm { .. }) => return "y archive them · n cancel",
+            None if self.screen == Screen::Board && self.archiving.is_some() => return "↑↓ move · Enter pick · * all · a archive the picked · Esc cancel",
+            None if self.screen == Screen::Archive && self.archive.searching => return "type a number or title · Enter done · Esc clear",
+            None if self.screen == Screen::Archive => return "↑↓ move · Enter select · u unarchive · Esc back · ←→ page · / search · Tab all branches · * page",
             Some(Dialog::Task(f)) if f.asking_code => return "y make it a local task · n change the number",
             Some(Dialog::Task(f)) if f.editing.is_none() => return "Tab title/number/story · Enter (in title or number) or Ctrl+S save · Esc cancel",
             Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Esc cancel",
@@ -2112,6 +2155,8 @@ impl App {
             return "←→ pick a board (or 1-9) · Enter move · Esc cancel";
         }
         match self.screen {
+            // Its own hints are given above, with the dialogs'.
+            Screen::Archive => "Esc back",
             Screen::Resolver => self.resolver_hints(),
             Screen::Sessions => "↑↓ select · Enter open · t shell · x stop · P projects · Esc board · q quit",
             Screen::Jobs if self.jobs_screen.filtering => "type to filter · Enter keep it · Esc clear",
@@ -2127,6 +2172,9 @@ impl App {
                 Tab::Events => "↑↓ select · n new event · Enter change · Space on/off · d remove · ←→ tab · Esc back",
             },
             Screen::Board => match self.project {
+                ProjectStatus::Open(_) if self.columns().get(self.col).is_some_and(|c| c.kind == ColumnKind::Destination) => {
+                    "Ctrl+A archive · Ctrl+O archived · Enter open · m move · / filter · ? all keys · q quit"
+                }
                 ProjectStatus::Open(_) if self.model().is_some_and(|m| m.meta.settings.adapter == tasktrail_proto::Adapter::Vivaos) => {
                     "n new task · Enter open · c agent · m move · i import · / filter · s settings · ? all keys · q quit"
                 }
@@ -2209,6 +2257,10 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("r  (running)", "show the dev server's terminal (starting it leaves the board in front)"),
         ("l  (card view)", "show the dev server's output"),
         ("A", "also open the branch in the other linked projects"),
+    ]),
+    ("Archive  (branch columns)", &[
+        ("Ctrl+A", "archive finished cards: a number of them from the bottom of the column, or cards you pick (Enter picks, * all, a archives, Esc cancels). Archived cards aren't loaded when TaskTrail opens"),
+        ("Ctrl+O", "show the archive of the column's branch: ←→ pages, / searches by number or title, Tab all branches, Enter selects, u unarchives, Esc back"),
     ]),
     ("Merging", &[
         ("move to a branch column", "merges the task there (on your computer only, never pushed)"),

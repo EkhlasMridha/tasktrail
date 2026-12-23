@@ -234,7 +234,8 @@ impl Daemon {
         let destinations = self.destinations(project)?;
         let helpers: Vec<String> = c.placements.iter().filter_map(|p| p.picked.as_ref().map(|k| k.branch.clone())).collect();
         let copies = c.placements.iter().any(|p| p.picked.is_some() && p.state.is_in() && !p.newer_commits);
-        let shared_with: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
+        let mut shared_with: Vec<String> = self.sharers(project, card).iter().map(|s| s.code().to_string()).collect();
+        shared_with.extend(self.archived_sharers(project, card));
         let mut targets = vec![Target {
             repo: PathBuf::from(&self.project_mut(project)?.state.meta.repo_path),
             branch: ws.branch.clone(),

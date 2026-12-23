@@ -60,7 +60,7 @@ impl App {
         match target {
             // Over a column: that column's selection moves.
             Target::Card { col, .. } | Target::CardKey { col, .. } | Target::Column(col) if on_board && !self.filtering => {
-                if self.moving.is_some() {
+                if self.moving.is_some() || (self.archiving.is_some() && col != self.col) {
                     return vec![];
                 }
                 if col != self.col && self.columns().get(col).is_some_and(|c| !c.minimized) {
@@ -94,6 +94,16 @@ impl App {
         // A click elsewhere keeps the filter typed so far, as Enter does.
         if self.filtering && target != Target::Message {
             self.filtering = false;
+        }
+        // Picking cards to archive: a click picks a card of the column; the rest waits.
+        if self.archiving.is_some() && self.dialog.is_none() && self.screen == Screen::Board && !matches!(target, Target::Message | Target::Home | Target::Sessions) {
+            if let Target::Card { col, row } | Target::CardKey { col, row, .. } = target {
+                if col == self.col {
+                    self.set_row(col, row);
+                    return self.press(KeyCode::Char(' '));
+                }
+            }
+            return vec![];
         }
         match target {
             Target::Key(_) => unreachable!("handled above"),
@@ -141,6 +151,9 @@ impl App {
             }
             Target::Row(i) => {
                 self.select_row(i);
+                if self.dialog.is_none() && self.screen == Screen::Archive {
+                    return if double { vec![] } else { self.press(KeyCode::Char(' ')) };
+                }
                 // A search result: a click ticks it, a double click imports the ticked rows
                 // (PLAN-29, 29.2).
                 if matches!(&self.dialog, Some(Dialog::Fetch(f)) if f.in_list) {
@@ -195,6 +208,7 @@ impl App {
         }
         self.dialog = None;
         self.moving = None;
+        self.archiving = None;
         self.drag = None;
         self.card = None;
         self.screen = if sessions { Screen::Sessions } else { Screen::Board };
@@ -278,6 +292,7 @@ impl App {
             return;
         }
         match &mut self.dialog {
+            Some(Dialog::ArchiveMenu { index, .. }) => *index = i.min(1),
             Some(Dialog::AlsoOpen { index, .. }) => *index = i,
             Some(Dialog::Switch(f)) => f.index = i.min(f.options.len().saturating_sub(1)),
             // Clicking a row ticks it (PLAN-32 32.3.2).
@@ -304,6 +319,7 @@ impl App {
                     self.clamp_settings_row();
                 }
                 Screen::Sessions => self.selected = i.min(self.project_sessions().len().saturating_sub(1)),
+                Screen::Archive => self.archive.cursor = i.min(self.archive.rows.len().saturating_sub(1)),
                 Screen::Jobs => self.jobs_screen.selected = i.min(self.visible_jobs().len().saturating_sub(1)),
                 _ => {}
             },
@@ -398,7 +414,7 @@ impl App {
 
 /// Dialogs a click outside closes; ones with typed text stay, so nothing typed is lost.
 fn closes_on_outside_click(d: &Dialog) -> bool {
-    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_))
+    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_) | Dialog::ArchiveCount { .. })
 }
 
 #[cfg(test)]

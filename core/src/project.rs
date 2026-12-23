@@ -94,11 +94,17 @@ impl ProjectState {
     /// with `-2`, `-3`, …, so every card's id is its own. The code it shows, names its
     /// branch and tags commits with stays the tracker's.
     pub fn import_card(&mut self, title: &str, at: u64, tracker: crate::model::Tracker) -> Result<CardMeta> {
+        self.import_card_beside(title, at, tracker, &Default::default())
+    }
+
+    /// As [`ProjectState::import_card`], keeping clear of `reserved` ids too (the archived
+    /// cards', PLAN-39).
+    pub fn import_card_beside(&mut self, title: &str, at: u64, tracker: crate::model::Tracker, reserved: &std::collections::HashSet<CardId>) -> Result<CardMeta> {
         if let Some(c) = self.cards.values().find(|c| c.is_tracker_item(&tracker.code, &tracker.project, tracker.id.as_deref())) {
             anyhow::bail!("{} ({}) is already on the board as {} ({})", tracker.code, tracker.project, c.id, c.title);
         }
         let code = tracker.code.trim().to_uppercase();
-        let taken = |s: &Self, id: &str| s.cards.contains_key(id) || s.cards.values().any(|c| c.id == id || c.aliases.iter().any(|a| a == id));
+        let taken = |s: &Self, id: &str| reserved.contains(id) || s.cards.contains_key(id) || s.cards.values().any(|c| c.id == id || c.aliases.iter().any(|a| a == id));
         let mut id = code.clone();
         let mut n = 2;
         while taken(self, &id) {
@@ -324,6 +330,35 @@ impl ProjectState {
         }
         self.meta.name = name.chars().take(MAX_NAME).collect();
         Ok(())
+    }
+
+    /// Takes an archived card off the boards (PLAN-39). Its task numbers count as given,
+    /// so they are never given again while the card isn't loaded.
+    pub fn retire_card(&mut self, id: &str) -> Result<CardMeta> {
+        let card = self.delete_card(id)?;
+        let highest = std::iter::once(&card.id).chain(&card.aliases).filter_map(|id| task_number(id)).max();
+        self.last_task = self.last_task.max(highest.unwrap_or(0));
+        Ok(card)
+    }
+
+    /// Puts an unarchived card back at the top of its column; when that column is gone, on
+    /// a branch column it was merged into, else any branch column, else Ready to merge.
+    pub fn restore_card(&mut self, mut card: CardMeta) -> Result<CardMeta> {
+        if self.cards.contains_key(&card.id) {
+            bail!("{} is on the board already", card.id);
+        }
+        let home = self
+            .board(&card.home_board)
+            .map(|b| b.id.clone())
+            .or_else(|| card.placements.iter().map(|p| Board::destination_id(&p.branch)).find(|id| self.board(id).is_some()))
+            .or_else(|| self.boards.iter().find(|b| matches!(b.kind, BoardKind::Destination { .. })).map(|b| b.id.clone()))
+            .unwrap_or_else(|| READY.into());
+        let i = self.board_index(&home)?;
+        card.home_board = home;
+        card.archived_at = None;
+        self.boards[i].card_ids.insert(0, card.id.clone());
+        self.cards.insert(card.id.clone(), card.clone());
+        Ok(card)
     }
 
     pub fn delete_card(&mut self, id: &str) -> Result<CardMeta> {

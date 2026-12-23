@@ -2,6 +2,7 @@
 
 pub mod agent_cli;
 pub mod agent_files;
+pub mod archive;
 pub mod browser;
 pub mod capabilities;
 pub mod channel;

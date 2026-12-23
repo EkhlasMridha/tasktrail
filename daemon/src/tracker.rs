@@ -255,6 +255,9 @@ impl Daemon {
             bail!("{why}");
         }
         let id = item.id.clone();
+        if let Some(c) = self.store.archived(project).iter().find(|c| c.tracker.as_ref().is_some_and(|t| crate::archive::same_item(t, &code, &item.project, Some(id.as_str()).filter(|i| !i.is_empty())))) {
+            bail!("{code} is archived ({}: {}); unarchive it from its branch column with Ctrl+O", c.id, c.title);
+        }
         let repo = self.repo_of(project)?;
         let model = self.store.global_settings().models.fetcher;
         let viva = self.vivasync();
@@ -637,8 +640,18 @@ impl Daemon {
         let at = now();
         // A tracker card's id is its own even when its code repeats (another project's).
         let card = match tracker {
-            Some(t) => p.state.import_card(title, at, t)?,
-            None => p.state.create_card_with_id(id, title, at, None)?,
+            Some(t) => {
+                let archived = store.archived(project);
+                if let Some(c) = archived.iter().find(|c| c.tracker.as_ref().is_some_and(|x| crate::archive::same_item(x, &t.code, &t.project, t.id.as_deref()))) {
+                    anyhow::bail!("{} is archived already ({}: {}); unarchive it from its branch column with Ctrl+O", t.code, c.id, c.title);
+                }
+                let reserved = archived.into_iter().map(|c| c.id).collect();
+                p.state.import_card_beside(title, at, t, &reserved)?
+            }
+            None => {
+                crate::archive::refuse_archived(&store, project, id)?;
+                p.state.create_card_with_id(id, title, at, None)?
+            }
         };
         let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
         store.save_card(project, &card)?;

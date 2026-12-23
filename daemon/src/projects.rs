@@ -202,6 +202,15 @@ impl Daemon {
             }
             ClientMsg::MergeCard { project, card, board, mode, with } => self.request_merge(client, &project, &card, &board, Some(mode), with),
             ClientMsg::DeleteCard { project, card, parts } => self.delete_card(&project, &card, parts),
+            ClientMsg::ArchiveCards { project, cards } => {
+                self.archive_cards(client, &project, cards);
+                Ok(())
+            }
+            ClientMsg::UnarchiveCards { project, cards } => self.unarchive_cards(client, &project, &cards),
+            ClientMsg::ListArchive { project, branch, query, page, per_page } => {
+                self.list_archive(client, &project, branch, query, page, per_page);
+                Ok(())
+            }
             ClientMsg::GetJobs => {
                 let jobs = self.job_views();
                 self.send(client, &DaemonMsg::Jobs { jobs });
@@ -440,6 +449,9 @@ impl Daemon {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
+        if let Some(Ok(Some(id))) = typed.map(tasktrail_core::model::typed_task_id) {
+            crate::archive::refuse_archived(&store, project, &id)?;
+        }
         let card = match typed.filter(|t| !t.trim().is_empty()) {
             Some(t) => p.state.create_card_typed(t, title, at)?,
             None => p.state.create_card(title, at)?,

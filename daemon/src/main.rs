@@ -3,6 +3,7 @@
 //! One per user, for all repos. Started by `tasktrail` when needed, exits by itself once
 //! no front end is open and nothing is running.
 
+mod archive;
 mod grid;
 mod gate;
 mod guard;

@@ -87,6 +87,8 @@ pub enum Event {
     TurnSeen { session: SessionId, turn: u64, ended: bool, seen: Box<crate::after_turn::Seen> },
     /// A background job's step moved on (PLAN-32 32.3.8).
     Job(crate::jobs::JobEvent),
+    /// The rest of a long archive request (PLAN-39).
+    ArchiveMore(Box<crate::archive::ArchiveBatch>),
     /// A failed job's notification was clicked: show the Background jobs screen.
     OpenJobs,
     /// Once a second while the load test's timing lines are on (PLAN-33, 33.3.3).
@@ -126,6 +128,7 @@ impl Event {
             Event::CommitTurnDone { .. } => "CommitTurnDone",
             Event::GitRefs { .. } => "GitRefs",
             Event::MoveMore(_) => "MoveMore",
+            Event::ArchiveMore(_) => "ArchiveMore",
             Event::LimitReset { .. } => "LimitReset",
             Event::LimitNudge { .. } => "LimitNudge",
             Event::GitSettled { .. } => "GitSettled",
@@ -608,6 +611,7 @@ impl Daemon {
             Event::Watchdog => self.on_watchdog(),
             Event::GitRefs { project } => self.on_git_refs(project),
             Event::MoveMore(batch) => self.move_batch(*batch),
+            Event::ArchiveMore(batch) => self.archive_batch(*batch),
             Event::GitSettled { project } => self.on_git_settled(&project),
             Event::GitTick => self.on_git_tick(),
             Event::Checked(done) => self.on_checked(done),

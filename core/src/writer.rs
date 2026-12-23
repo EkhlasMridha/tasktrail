@@ -75,6 +75,12 @@ impl Writer {
         }
     }
 
+    /// A forgotten folder is in use again (an archived card came back, or its folder
+    /// didn't move): writes under it go through.
+    pub fn revive(&self, dir: &Path) {
+        self.lock().dead.remove(dir);
+    }
+
     /// Writes `path` now if a write of it waits (to read the file back as it will be).
     pub fn write_now(&self, path: &Path) {
         let bytes = {

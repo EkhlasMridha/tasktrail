@@ -67,6 +67,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> Hits {
             Screen::Card => draw_card(frame, app, main, &mut hits),
             Screen::Resolver => crate::resolve_ui::draw_resolver(frame, app, main, &mut hits),
             Screen::Jobs => draw_jobs(frame, app, main, &mut hits),
+            Screen::Archive => draw_archive(frame, app, main, &mut hits),
             Screen::Board => match &app.project {
                 ProjectStatus::Open(_) => draw_board(frame, app, main, &mut hits),
                 ProjectStatus::Loading => {
@@ -240,6 +241,7 @@ fn title(app: &App) -> String {
     match app.screen {
         Screen::Sessions => with("agent sessions".into()),
         Screen::Jobs => "Background jobs".into(),
+        Screen::Archive => with(format!("{} ▸ archive", app.archive.branch)),
         Screen::Settings => with("settings".into()),
         Screen::Resolver => match app.resolver.as_deref() {
             Some(v) => with(format!("{} ▸ resolving the merge into {}", v.card, v.branch)),
@@ -463,6 +465,13 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
         block = block.title_bottom(Line::styled(" ⏎ move here ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)).centered());
     }
 
+    // The count of picks, where a narrow column's title can't cut it off (PLAN-39).
+    let archiving = app.archiving.as_ref().filter(|a| a.board == col.board_id);
+    if let Some(a) = archiving {
+        let note = format!(" ✓ {} to archive ", a.picked.len());
+        block = block.title_bottom(Line::styled(note, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)).centered());
+    }
+
     // A tile on its way is drawn by draw_tiles, even on an empty column (PLAN-29, 29.5).
     if col.cards.is_empty() && col.pending.is_empty() {
         let dim = Style::default().fg(DIM);
@@ -542,7 +551,7 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     frame.render_widget(block.clone(), area);
     let ctx = crate::tiles::TileCtx { app, col, index, focused: selected, color };
     let (above, below) = crate::tiles::draw_tiles(frame, &ctx, content, hits);
-    if above + below > 0 && !target {
+    if above + below > 0 && !target && archiving.is_none() {
         let mut more = Vec::new();
         if above > 0 {
             more.push(format!("↑ {above}"));
@@ -1141,6 +1150,69 @@ pub(crate) fn dialog_block(title: &str) -> Block<'_> {
 
 fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: &mut Hits) {
     match dialog {
+        Dialog::ArchiveMenu { plan, index } => {
+            let can = plan.ready.len();
+            let mut note = format!(" {can} card{} can be archived", if can == 1 { "" } else { "s" });
+            if plan.blocked > 0 {
+                note.push_str(&format!(" · {} can't now", plan.blocked));
+            }
+            let mut lines = vec![Line::styled(note, Style::default().fg(DIM)), Line::raw("")];
+            for (i, text) in ["1  Bulk archive: a number of cards from the bottom", "2  Choose cards"].into_iter().enumerate() {
+                let style = if i == *index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                lines.push(Line::styled(format!(" {text} "), style));
+            }
+            let rect = centered(area, 58, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            for i in 0..2 {
+                hits.line(inner, 2 + i, Target::Row(i));
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block(&format!("Archive from {}", plan.name))), rect);
+        }
+        Dialog::ArchiveCount { plan, number } => {
+            let lines = vec![
+                Line::raw(format!(" How many, from the bottom of {}? 1 to {}", plan.name, plan.ready.len())),
+                Line::raw(""),
+                Line::styled(format!(" {number}▏"), Style::default().add_modifier(Modifier::BOLD)),
+            ];
+            let rect = centered(area, 58, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Bulk archive")), rect);
+        }
+        Dialog::ArchiveConfirm { name, cards } => {
+            const SHOWN: usize = 10;
+            let m = app.model();
+            let of = |id: &String| m.and_then(|m| m.cards.get(id));
+            let trees = cards.iter().filter(|c| of(c).is_some_and(|c| c.workspace.as_ref().is_some_and(|w| !w.missing))).count();
+            let mut lines = vec![Line::raw(format!(" Archive {} card{} from {name}?", cards.len(), if cards.len() == 1 { "" } else { "s" })), Line::raw("")];
+            for id in cards.iter().take(SHOWN) {
+                if let Some(c) = of(id) {
+                    lines.push(Line::raw(format!("   {}  {}", c.code(), clip(&c.title, 48))));
+                }
+            }
+            if cards.len() > SHOWN {
+                lines.push(Line::styled(format!("   …and {} more", cards.len() - SHOWN), Style::default().fg(DIM)));
+            }
+            if trees > 0 {
+                let still = if trees == 1 { "1 still has its worktree, which stays".to_string() } else { format!("{trees} still have their worktrees, which stay") };
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(format!(" {still} (D on a card cleans up)."), Style::default().fg(Color::Yellow)));
+            }
+            lines.push(Line::raw(""));
+            let buttons = Line::from(vec![Span::raw(" "), key_chip("y"), Span::styled(" yes   ", Style::default().fg(DIM)), key_chip("n"), Span::styled(" no", Style::default().fg(DIM))]);
+            let at = lines.len();
+            lines.push(buttons.clone());
+            let rect = centered(area, 66, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            if at < inner.height as usize {
+                hits.chips(Rect { y: inner.y + at as u16, height: 1, ..inner }, &buttons, Alignment::Left, KEY_BG);
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("Archive")), rect);
+        }
         Dialog::Help { scroll } => draw_help(frame, *scroll, area, hits, &app.help_max, &app.help_groups),
         // With nothing but the card it is a plain yes/no, as before.
         Dialog::Delete(d) if d.only_the_card() => confirm(frame, area, "Delete task", &format!("Delete {} \"{}\"? Its story and history go too.", d.card, d.title), hits),
@@ -2704,6 +2776,79 @@ pub(crate) fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
     }
 }
 
+// --- archive ---------------------------------------------------------------------------
+
+/// A branch column's archived cards (PLAN-39), a page at a time.
+fn draw_archive(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
+    let v = &app.archive;
+    let [head, search, _, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let whose = if v.all { "all branches".to_string() } else { v.branch.clone() };
+    let mut facts = format!("{} card{} · page {} of {}", v.total, if v.total == 1 { "" } else { "s" }, v.page + 1, v.pages.max(1));
+    if !v.picked.is_empty() {
+        facts.push_str(&format!(" · {} selected", v.picked.len()));
+        let elsewhere = v.picked.iter().filter(|p| !v.rows.iter().any(|r| &&r.id == p)).count();
+        if elsewhere > 0 {
+            facts.push_str(&format!(" ({elsewhere} not shown)"));
+        }
+    }
+    let title = Line::from(vec![
+        Span::styled(format!(" Archive · {whose}   "), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+        Span::styled(facts, Style::default().fg(DIM)),
+    ]);
+    frame.render_widget(Paragraph::new(title), head);
+    let query = v.query.text();
+    let typed = match (v.searching, query.is_empty()) {
+        (true, _) => Span::raw(format!("{query}▏")),
+        (false, true) => Span::styled("/ to search by number or title", Style::default().fg(FAINT)),
+        (false, false) => Span::raw(query.clone()),
+    };
+    let label = Style::default().fg(if v.searching { ACCENT } else { DIM });
+    frame.render_widget(Paragraph::new(Line::from(vec![Span::styled(" Search: ", label), typed])), search);
+    if v.rows.is_empty() {
+        let text = if v.loading {
+            "   Reading the archive…"
+        } else if !query.is_empty() {
+            "   No archived card matches."
+        } else if v.all {
+            "   Nothing is archived yet."
+        } else {
+            "   Nothing from this branch is archived yet."
+        };
+        frame.render_widget(Paragraph::new(text).fg(DIM), list);
+        return;
+    }
+    let codes = v.rows.iter().map(|c| tw::width(&c.code)).max().unwrap_or(0);
+    let offset = v.cursor.saturating_sub((list.height as usize).saturating_sub(1));
+    let mut lines = Vec::new();
+    for (i, c) in v.rows.iter().enumerate().skip(offset).take(list.height as usize) {
+        let here = i == v.cursor;
+        let picked = v.picked.contains(&c.id);
+        let date: String = tasktrail_core::proc::utc(c.archived_at).chars().take(10).collect();
+        let others: Vec<&str> = c.branches.iter().map(String::as_str).filter(|b| v.all || *b != v.branch).collect();
+        let also = match others.as_slice() {
+            [] => String::new(),
+            o if v.all => format!("{}  ", o.join(", ")),
+            o => format!("also: {}  ", o.join(", ")),
+        };
+        let code = format!("{}{}", c.code, " ".repeat(codes - tw::width(&c.code)));
+        // What the title may take: the rest of the row is the mark, the code and the tail.
+        let tail = tw::width(&also) + tw::width(&date) + 1;
+        let room = (list.width as usize).saturating_sub(codes + 9 + tail);
+        let text = clip(&c.title, room);
+        let gap = " ".repeat(room.saturating_sub(tw::width(&text)) + 1);
+        let bg = if here { Style::default().bg(SELECTED_BG) } else { Style::default() };
+        lines.push(Line::from(vec![
+            Span::styled(if here { " ▸ " } else { "   " }, bg),
+            Span::styled(if picked { "[x] " } else { "[ ] " }, bg.fg(if picked { Color::Yellow } else { DIM })),
+            Span::styled(format!("{code}  "), bg.fg(ACCENT)),
+            Span::styled(text, if here { bg.add_modifier(Modifier::BOLD) } else { bg }),
+            Span::styled(format!("{gap}{also}{date} "), bg.fg(DIM)),
+        ]));
+        hits.line(list, i - offset, Target::Row(i));
+    }
+    frame.render_widget(Paragraph::new(lines), list);
+}
+
 // --- agent sessions --------------------------------------------------------------------
 
 /// The Background jobs screen (PLAN-32 32.3.9): failed jobs first, then running, then
@@ -2968,6 +3113,51 @@ mod tests {
         term.draw(|f| hits = draw(f, app)).unwrap();
         let buf = term.backend().buffer();
         ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect(), hits)
+    }
+
+    /// PLAN-39: the two ways to archive, the picks on the board, and the archive view.
+    #[test]
+    fn archive_screens() {
+        use tasktrail_client::keys::{Key, KeyCode};
+        let mut p = tasktrail_client::board::fixtures::sample(6);
+        let dev = "dest:financfy-dev".to_string();
+        for id in ["TT-1", "TT-3"] {
+            let mut card = p.cards[id].clone();
+            card.home_board = dev.clone();
+            p.put_card(card);
+            for b in &mut p.boards {
+                b.card_ids.retain(|c| c != id);
+                if b.id == dev {
+                    b.card_ids.push(id.to_string());
+                }
+            }
+        }
+        let mut app = App::new(Some("/r".into()), None);
+        let cards = p.cards.values().cloned().collect();
+        app.on_daemon(tasktrail_proto::DaemonMsg::ProjectOpened { project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards } });
+        app.col = app.columns().iter().position(|c| c.board_id == dev).unwrap();
+        app.on_key(Key::ctrl('a'));
+        let menu = screen(&app, 110, 30);
+        assert!(menu.contains("Bulk archive") && menu.contains("Choose cards") && menu.contains("2 cards can be archived"), "{menu}");
+        app.on_key(Key::plain(KeyCode::Char('2')));
+        app.on_key(Key::plain(KeyCode::Enter));
+        let picking = screen(&app, 110, 30);
+        assert!(picking.contains("✓ 1 to archive") && picking.contains("✓ TT-1"), "{picking}");
+        app.on_key(Key::plain(KeyCode::Char('a')));
+        let confirm = screen(&app, 110, 30);
+        assert!(confirm.contains("Archive 1 card from financfy-dev?") && confirm.contains("TT-1  Task number 0"), "{confirm}");
+        app.on_key(Key::plain(KeyCode::Char('n')));
+        app.on_key(Key::plain(KeyCode::Esc));
+
+        app.on_key(Key::ctrl('o'));
+        let card = tasktrail_proto::ArchivedCard { id: "TT-118".into(), code: "TT-118".into(), title: "Fix the login redirect".into(), tags: vec![], branches: vec!["financfy-dev".into(), "main".into()], git_branch: None, worktree: false, tracker: None, archived_at: 1_797_000_000 };
+        app.on_daemon(tasktrail_proto::DaemonMsg::ArchivePage { project: p.meta.id.clone(), branch: Some("financfy-dev".into()), query: String::new(), page: 0, pages: 3, total: 42, cards: vec![card] });
+        app.on_key(Key::plain(KeyCode::Enter));
+        let archive = screen(&app, 100, 14);
+        println!("{menu}{picking}{confirm}{archive}");
+        for text in ["Archive · financfy-dev", "42 cards · page 1 of 3 · 1 selected", "▸ [x] TT-118  Fix the login redirect", "also: main", "u  unarchive", "Esc  back"] {
+            assert!(archive.contains(text), "{text}: {archive}");
+        }
     }
 
     /// PLAN-34 34.5: a 6,000-card column builds only the tiles that fit, and the selection

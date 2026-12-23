@@ -171,10 +171,21 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     let moving = ctx.app.moving.as_ref().is_some_and(|m| m.has(&card.id));
     // Picked to move with others (PLAN-37 37.2): one ✓ beside the code, in place of the bar there.
     let picked = moving && ctx.app.moving.as_ref().is_some_and(|m| m.from.is_some());
+    // Picking cards to archive (PLAN-39): ✓ on the picked, ⊘ on those that can't be.
+    let archiving = ctx.app.archiving.as_ref().filter(|a| a.board == ctx.col.board_id);
+    let chosen = archiving.is_some_and(|a| a.has(&card.id));
+    let barred = archiving.is_some() && ctx.app.archive_reason(&card.id).is_some();
+    let (moving, picked) = (moving || chosen, picked || chosen);
     let bg = if selected { Style::default().bg(TILE_BG) } else { Style::default() };
     let tones = Tones::new(selected);
     let bar = Span::styled(if selected { "▌" } else { " " }, bg.fg(ctx.color));
-    let mark = if picked { Span::styled("✓", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD)) } else { bar.clone() };
+    let mark = if picked {
+        Span::styled("✓", bg.fg(Color::Yellow).add_modifier(Modifier::BOLD))
+    } else if barred {
+        Span::styled("⊘", bg.fg(tones.label))
+    } else {
+        bar.clone()
+    };
     // The bar and a space on the left, a margin on the right.
     let inner = width.saturating_sub(3);
 

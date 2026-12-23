@@ -355,6 +355,9 @@ pub struct CardMeta {
     /// Its Commit & log runs by Claude's skill.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commit_log: Vec<CommitRun>,
+    /// When it was archived (PLAN-39): set only while its folder is in `archive/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<u64>,
 }
 
 /// An editor window on a card's worktree.
