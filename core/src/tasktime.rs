@@ -207,10 +207,11 @@ pub fn wait_reason(card: &CardMeta) -> Option<&'static str> {
 }
 
 /// When the task started: the stored start, else (an older card) its first Planner run,
-/// else its first agent run.
+/// else its first agent run. An agent the user gave the card on a board without one (To
+/// do) doesn't start it.
 pub fn start_of(card: &CardMeta) -> Option<u64> {
     card.started_at.or_else(|| {
-        let first = |role: Option<AgentRole>| card.sessions.iter().filter(|s| role.is_none_or(|r| s.role == r)).map(|s| s.started_at).min();
+        let first = |role: Option<AgentRole>| card.sessions.iter().filter(|s| s.guest.is_none() && role.is_none_or(|r| s.role == r)).map(|s| s.started_at).min();
         first(Some(AgentRole::Planner)).or_else(|| first(None))
     })
 }

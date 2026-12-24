@@ -165,6 +165,10 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
     if launch.guard.is_some() {
         b.env("TASKTRAIL_GUARD", "1");
     }
+    if launch.workdir.is_some() {
+        // `tasktrail hook` answers this agent's permission requests.
+        b.env("TASKTRAIL_ANSWERS", "1");
+    }
     for a in args(launch, session)? {
         b.arg(a);
     }
@@ -307,6 +311,10 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
             }
             if let Some(d) = &launch.workdir {
                 a.extend(["-c".into(), codex_trust(d).into()]);
+                // What Codex asks comes to `tasktrail hook` (`PermissionRequest`), which answers
+                // by the rules. In the sandbox the user turned on, nothing may ask to leave it.
+                let policy = if launch.sandbox { "never" } else { "on-request" };
+                a.extend(["-c".into(), format!("approval_policy=\"{policy}\"").into()]);
             }
             if launch.sandbox {
                 a.extend(["-c".into(), "sandbox_mode=\"workspace-write\"".into()]);
@@ -540,7 +548,10 @@ mod tests {
     fn codex_args_resume_by_its_own_id() {
         let a = strings(args(&launch(Provider::Codex, false), "s1").unwrap());
         assert!(!a.contains(&"resume".to_string()));
-        assert_eq!(a.iter().filter(|x| *x == "-c").count(), 7, "{a:?}");
+        assert_eq!(a.iter().filter(|x| *x == "-c").count(), 8, "{a:?}");
+        assert!(a.contains(&"approval_policy=\"on-request\"".to_string()), "what it asks goes to the hook");
+        let boxed = AgentLaunch { sandbox: true, ..launch(Provider::Codex, false) };
+        assert!(strings(args(&boxed, "s1").unwrap()).contains(&"approval_policy=\"never\"".to_string()), "nothing leaves the sandbox");
         assert!(a.contains(&r#"projects."C:/work/TT-1".trust_level="trusted""#.to_string()), "{a:?}");
         assert_eq!(&a[a.len() - 5..], ["-m", "m", "--add-dir", "C:/cards/TT-1", "do it & more"]);
         let a = strings(args(&launch(Provider::Codex, true), "s1").unwrap());

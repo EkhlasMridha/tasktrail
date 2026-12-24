@@ -44,6 +44,18 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
     )
 }
 
+/// As [`prompt_line`], for an agent the user gave the card on a board without one: the card
+/// stays there.
+pub fn guest_line(exe: &str) -> String {
+    format!(
+        "When you are finished: send what you found or did as your report, `{exe} agent send` ({}), then run `{exe} agent done` and end your turn. \
+         The user reads the report on the card, and so do the agents that work on it later. The card stays on its board.\n\
+         If you need the user first (a question, or something blocks you), run `{exe} agent stay --reason \"<why>\"`, then end your turn.\n\
+         `{exe} channel` shows what the card's other agents sent, and `{exe} team` who they are and what they did.",
+        channel::on_stdin()
+    )
+}
+
 /// The line that tells an agent whom it may ask, when the user's settings let it ask anyone.
 pub fn ask_line(exe: &str, targets: &[AgentRole]) -> Option<String> {
     let first = targets.first()?;
@@ -104,7 +116,10 @@ pub fn after_compaction(exe: &str, role: AgentRole, card: &CardMeta, dir: &Path)
         _ => {}
     }
     out.push('\n');
-    out.push_str(&prompt_line(exe, role));
+    match card.guest_here().filter(|g| g.role == role) {
+        Some(_) => out.push_str(&guest_line(exe)),
+        None => out.push_str(&prompt_line(exe, role)),
+    }
     out
 }
 
@@ -128,7 +143,7 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
     roles.extend(rules::agents(global, own).iter().map(|a| a.role()));
     for role in roles {
         let merged = rules::merge(global, own, role);
-        let board = board_of(state, role).unwrap_or("(no such board)");
+        let board = board_of(state, role).unwrap_or(if role.is_custom() { "none: the user gives it cards" } else { "(no such board)" });
         let _ = writeln!(out, "\n{} · board {board}", role.name());
         let job = merged.job.trim();
         if job.is_empty() {
@@ -143,7 +158,9 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
         let moves = merged.moves(role);
         let back: Vec<String> = moves.back.iter().map(|b| state.board(b).map(|x| x.name.clone()).unwrap_or_else(|| b.clone())).collect();
         let next = next_board_of(state, role).unwrap_or("the next board");
-        let _ = writeln!(
+        let own_board = board_of(state, role).is_some();
+        if own_board {
+            let _ = writeln!(
             out,
             "  Moves: {} · {} · {}",
             if moves.next { format!("moves the card on to {next} when done") } else { "may not move the card on: it waits for the user".into() },
@@ -152,7 +169,8 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
                 rules::Arrival::Start => "starts by itself when a card arrives",
                 rules::Arrival::Wait => "the user starts it",
             }
-        );
+            );
+        }
         let rules: Vec<String> = merged.rules.iter().map(|r| r.label()).collect();
         if !rules.is_empty() {
             let _ = writeln!(out, "  Rules: {}", rules.join(", "));
@@ -174,6 +192,9 @@ pub fn render(store: &Store, state: &ProjectState, card: &CardMeta, global: &Rul
             if card.review_rounds > 0 {
                 let _ = writeln!(out, "  Sent back {} time(s) since the last approval.", card.review_rounds);
             }
+        }
+        if role.is_custom() && channel::reports(&dir).iter().any(|m| m.from == role.name()) {
+            let _ = writeln!(out, "  Report: `tasktrail channel {} --only report`", card.id);
         }
         let runs: Vec<&SessionRecord> = card.sessions.iter().filter(|s| Some(s.role) == agent).collect();
         if runs.is_empty() {
@@ -279,6 +300,7 @@ mod tests {
         let mut card = state.create_card_with_id("TT-1", "the task", 1, None).unwrap();
         card.sessions.push(SessionRecord {
             n: 1,
+            guest: None,
             role: AgentRole::Planner,
             provider: Provider::Claude,
             model: "opus".into(),

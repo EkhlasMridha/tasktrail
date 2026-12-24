@@ -20,6 +20,8 @@ pub mod permissions;
 pub mod proc;
 pub mod project;
 pub mod repo;
+pub mod cardwork;
+pub mod readymade;
 pub mod review;
 pub mod rules;
 pub mod tasktime;

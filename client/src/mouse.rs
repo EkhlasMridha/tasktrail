@@ -71,13 +71,15 @@ pub enum Target {
     CardKey { col: usize, row: usize, key: Key },
     /// A column's minimize button, or a minimized column (which it opens).
     Minimize(usize),
+    /// The agent named in a column's title: what `@` does there.
+    BoardAgent(usize),
     /// A row of the list the screen or the dialog shows.
     Row(usize),
     /// A tab of the screen or the dialog.
     Tab(usize),
     /// A field of a form; `step` is -1 or 1 on its ‹ › arrows. On the settings screen's
     /// Rules tab, a row's choice; `step` 0 there is its checkbox, and from [`CELL`] on the
-    /// checkboxes of a row in the access table.
+    /// checkboxes of a file in the access list.
     Field { index: usize, step: i8 },
     /// One of the agents on the Rules tab, by its place in the row of chips.
     Agent(usize),

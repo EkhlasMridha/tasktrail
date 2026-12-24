@@ -22,7 +22,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -61,7 +61,17 @@ pub enum ClientKind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ClientMsg {
-    Hello { kind: ClientKind, name: String, version: u32 },
+    Hello {
+        kind: ClientKind,
+        name: String,
+        version: u32,
+        /// The TaskTrail session it runs in: an agent's own commands do what its rules let it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session: Option<SessionId>,
+        /// The session is an agent's: said here too, for one that is over.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        agent: bool,
+    },
     ListSessions,
     StartSession {
         /// Program and arguments. `None` runs `claude` with TaskTrail's hooks.
@@ -228,6 +238,42 @@ pub enum ClientMsg {
     /// (answered with SessionStarted, which opens it). A Worker over the "agents at once"
     /// limit waits in the queue instead (answered with AgentQueued; PLAN.md, section 22).
     StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
+    /// Give the card to one of the user's agents, on a board with no agent of its own
+    /// (PLAN.md, 45): it starts there (answered as StartAgent), and the card stays. `agent`:
+    /// its name, or a ready-made one's, which is added to the rules. `note`: for this run.
+    GiveAgent {
+        project: ProjectId,
+        card: CardId,
+        agent: String,
+        #[serde(default)]
+        note: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Makes a card a part of `parent` (`""`: of none), and says which cards it needs done
+    /// first. One left out stays as it is.
+    LinkCard {
+        project: ProjectId,
+        card: CardId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<CardId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs: Option<Vec<CardId>>,
+    },
+    /// What the card's agents propose (PLAN.md, 45.6): answered with `Changes`, as the three
+    /// after it are.
+    GetChanges { project: ProjectId, card: CardId },
+    /// Applies these, in this order. What doesn't fit any more stays, and says why.
+    ApplyChanges { project: ProjectId, card: CardId, ids: Vec<u32> },
+    /// The user's own words for a proposed card or story.
+    EditChange { project: ProjectId, card: CardId, id: u32, title: Option<String>, story: Option<String> },
+    /// Empty `ids`: all of them.
+    DropChanges { project: ProjectId, card: CardId, ids: Vec<u32> },
+    /// The list goes back to its agent, which starts again with the comment.
+    SendBackChanges { project: ProjectId, card: CardId, comment: String, cols: u16, rows: u16 },
+    /// The agent of a board that has none of its own; `None` takes it away. `on_arrival`: it
+    /// starts when a card arrives there.
+    SetBoardAgent { project: ProjectId, board: BoardId, agent: Option<String>, on_arrival: bool },
     /// Go back to one of the card's earlier agent sessions (`n`, PLAN.md 23.5): the card
     /// takes that session's CLI and model for its role, then it starts as StartAgent does.
     ResumeSession { project: ProjectId, card: CardId, n: u32, cols: u16, rows: u16 },
@@ -369,6 +415,27 @@ pub enum DeletedAction {
 }
 
 /// Daemon → client.
+/// A change to cards that an agent proposes (PLAN.md, 45.6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Change {
+    pub id: u32,
+    /// The agent's name.
+    pub from: String,
+    /// `new-1`: the card it makes, until it is made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// What it does, in a few words.
+    pub text: String,
+    /// What is done when it is applied.
+    pub msg: ClientMsg,
+    /// The story (or the board) as it was when it was proposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    /// Why it couldn't be applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum DaemonMsg {
@@ -459,13 +526,26 @@ pub enum DaemonMsg {
     /// window that asked).
     CardCreated { project: ProjectId, request: String, card: CardId },
     CardRemoved { project: ProjectId, card: CardId },
+    /// What an agent asked for waits on `card`'s list for the user. `name`: its new card.
+    Proposed { card: CardId, name: Option<String>, text: String },
+    /// The card's list of proposed changes.
+    Changes { project: ProjectId, card: CardId, list: Vec<Change> },
     /// The answer to ListArchive. `page` (from 0) is within `pages`; `total`: the matches.
     ArchivePage { project: ProjectId, branch: Option<String>, query: String, page: u32, pages: u32, total: u32, cards: Vec<ArchivedCard> },
     /// Cards went into the archive or came back: a window showing it asks again.
     ArchiveChanged { project: ProjectId },
     /// The card's addresses (`GetDevUrl`); `why` it has none (PLAN-29, 29.10).
     DevUrl { project: ProjectId, card: CardId, urls: Option<tasktrail_core::urls::TaskUrls>, why: Option<String> },
-    CardDetail { project: ProjectId, card: CardMeta, story: String, plan: Option<String>, timeline: Vec<TimelineEvent> },
+    CardDetail {
+        project: ProjectId,
+        card: CardMeta,
+        story: String,
+        plan: Option<String>,
+        timeline: Vec<TimelineEvent>,
+        /// The last report of each of the user's agents.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reports: Vec<tasktrail_core::channel::Message>,
+    },
     /// What TaskTrail did with an agent's event, as the agent is told it.
     AgentAnswer { ok: bool, text: String },
     /// `tasktrail agent`'s message was read: TaskTrail has it, and answers once the event

@@ -173,6 +173,17 @@ impl Permissions {
 
 // --- the rules they make ---------------------------------------------------------------
 
+/// What an agent given a card on a board without one may do at most with the code there
+/// (PLAN.md, 45): read it, and run read and test commands. Its own rules come on top.
+pub fn reading_only(role: AgentRole) -> Vec<Rule> {
+    let mut out = generated(role, &Permissions::for_new_agent().resolve());
+    for r in &mut out {
+        r.name = format!("read-only here: {}", r.name);
+        r.message = format!("You are the {}, and on this board the code is only read. Put what you would change into your report (`tasktrail agent send`).", role.name());
+    }
+    out
+}
+
 const READ_CMDS: &[&str] = &[
     "cd *", "pwd", "ls *", "dir *", "tree *", "cat *", "type *", "head *", "tail *", "wc *", "nl *", "sort *", "uniq *", "cut *", "diff *", "file *",
     "stat *", "du *", "echo *", "printf *", "which *", "where *", "realpath *", "basename *", "dirname *", "true", "sed -n *", "jq *", "rg *",
@@ -235,7 +246,7 @@ fn write_rule(role: AgentRole, level: WriteLevel) -> Option<Rule> {
             RuleKind::Write,
             vec![],
             strings(&["{temp}/**"]),
-            format!("You are the {who} and don't change code: write your findings to a file in {{temp}} and send the card back with them."),
+            format!("You are the {who} and don't change code: put what you found into what you send (your report, or your findings)."),
         ),
         (WriteLevel::Worktree, _) => rule(
             "stay in the worktree",
@@ -404,7 +415,10 @@ pub fn choice_of(rule: &str) -> Option<&'static str> {
         "no web" => "the Web choice (off)",
         crate::access::GIT_RULE => "the Git choice (with an access list: look and commit)",
         crate::access::LIST_RULE => "the access list (it isn't on it)",
+        crate::access::READ_ONLY_RULE => "a read-only file of the access list",
         crate::access::BLOCK_RULE => "a blocked row of the access list",
+        crate::rules::CARDS_RULE => "the Work on cards choice",
+        crate::rules::REMOVAL_RULE => "TaskTrail (it isn't clear what it removes)",
         crate::browser::OFF_RULE => "the browser setting (off)",
         crate::browser::TURN_RULE => "the browser's turns",
         crate::browser::SITES_RULE => "the test hosts setting",
@@ -494,7 +508,7 @@ mod tests {
     #[test]
     fn the_rules_they_make_stop_what_they_say() {
         use crate::rules::{check, test_payload, Places};
-        let places = Places { curl: false, worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] };
+        let places = Places { reads_only: false, curl: false, worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] };
         let p = Resolved { write: WriteLevel::Worktree, read: ReadLevel::Project, secrets: false, shell: ShellLevel::Any, git: GitLevel::Commit, web: false };
         let rules = generated(AgentRole::Worker, &p);
         let stops = |call: &str| check(&rules, &places, "/ws/task", &test_payload(call)).map(|b| b.rule);
@@ -506,6 +520,20 @@ mod tests {
         assert_eq!(stops("git merge main").as_deref(), Some("no pushing or merging"));
         assert_eq!(stops("write /ws/task/src/a.rs"), None);
         assert_eq!(stops("write /ws/repo/src/a.rs").as_deref(), Some("stay in the worktree"));
+    }
+
+    #[test]
+    fn code_that_is_only_read_stops_an_agent_that_may_change_anything() {
+        use crate::rules::{check, test_payload, Places};
+        let places = Places { worktree: "/ws/repo".into(), repo: "/ws/repo".into(), temp: "/tmp".into(), ..Default::default() };
+        let rules = reading_only(AgentRole::custom("Helper"));
+        let stops = |call: &str| check(&rules, &places, "/ws/repo", &test_payload(call));
+        for call in ["write /ws/repo/src/a.rs", "git commit -m x", "git checkout main", "rm src/a.rs"] {
+            assert!(stops(call).is_some_and(|b| b.message.contains("only read")), "{call}");
+        }
+        for call in ["read /ws/repo/src/a.rs", "git log", "write /tmp/notes.md"] {
+            assert!(stops(call).is_none(), "{call}");
+        }
     }
 
     #[test]

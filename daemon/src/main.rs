@@ -7,6 +7,8 @@ mod archive;
 mod grid;
 mod gate;
 mod guard;
+mod guests;
+mod changes;
 mod history;
 mod hooks;
 mod mem;

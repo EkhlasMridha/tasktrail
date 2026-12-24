@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::access::{self, Access, Act, Doings, Run, Touch};
+use crate::cardwork::CardWork;
 use crate::commands;
 
 use crate::model::{AgentRole, Board};
@@ -129,6 +130,9 @@ pub struct RoleRules {
     /// project's file, the global setting).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub moves: Option<Moves>,
+    /// What it may do to cards (PLAN.md, 45.5).
+    #[serde(skip_serializing_if = "CardWork::is_empty")]
+    pub cards: CardWork,
 }
 
 impl RoleRules {
@@ -226,7 +230,8 @@ pub struct CustomAgent {
     /// The board's name; empty: the agent's name.
     pub column: String,
     /// `wip`: its board comes after Work in Progress (it checks the Worker's turn before
-    /// the Reviewer); `review` (the default): after Review, before Ready to merge.
+    /// the Reviewer); `review` (the default): after Review, before Ready to merge;
+    /// `none`: no board of its own, the user gives it cards on boards without an agent.
     pub after: String,
     /// In a project's file: this project goes without the agent from the file for all projects.
     pub off: bool,
@@ -254,19 +259,24 @@ struct AgentEntry {
     rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     moves: Option<Moves>,
+    #[serde(default, skip_serializing_if = "CardWork::is_empty")]
+    cards: CardWork,
 }
 
 impl From<AgentEntry> for CustomAgent {
     fn from(e: AgentEntry) -> CustomAgent {
-        CustomAgent { name: e.name, column: e.column, after: e.after, off: e.off, rules: RoleRules { job: e.job, permissions: e.permissions, access: e.access, rules: e.rules, moves: e.moves } }
+        CustomAgent { name: e.name, column: e.column, after: e.after, off: e.off, rules: RoleRules { job: e.job, permissions: e.permissions, access: e.access, rules: e.rules, moves: e.moves, cards: e.cards } }
     }
 }
 
 impl From<CustomAgent> for AgentEntry {
     fn from(a: CustomAgent) -> AgentEntry {
-        AgentEntry { name: a.name, column: a.column, after: a.after, off: a.off, job: a.rules.job, permissions: a.rules.permissions, access: a.rules.access, rules: a.rules.rules, moves: a.rules.moves }
+        AgentEntry { name: a.name, column: a.column, after: a.after, off: a.off, job: a.rules.job, permissions: a.rules.permissions, access: a.rules.access, rules: a.rules.rules, moves: a.rules.moves, cards: a.rules.cards }
     }
 }
+
+/// `after` of an agent with no board of its own.
+pub const NO_COLUMN: &str = "none";
 
 fn after_review() -> String {
     "review".into()
@@ -284,7 +294,7 @@ impl CustomAgent {
         CustomAgent {
             name: name.trim().to_string(),
             column: String::new(),
-            after: if after.trim() == "wip" { "wip".into() } else { "review".into() },
+            after: if ["wip", NO_COLUMN].contains(&after.trim()) { after.trim().into() } else { "review".into() },
             off: false,
             rules: RoleRules { permissions: Permissions::for_new_agent(), ..Default::default() },
         }
@@ -292,6 +302,10 @@ impl CustomAgent {
 
     pub fn role(&self) -> AgentRole {
         AgentRole::custom(&self.name)
+    }
+
+    pub fn has_column(&self) -> bool {
+        self.after.trim() != NO_COLUMN
     }
 
     /// The board's name.
@@ -322,6 +336,7 @@ static NO_RULES: RoleRules = RoleRules {
     access: None,
     rules: Vec::new(),
     moves: None,
+    cards: CardWork::NONE,
 };
 
 impl RulesFile {
@@ -394,8 +409,8 @@ impl RulesFile {
                 out.push(format!("agent \"{name}\" is there twice"));
             }
             names.push(name.to_string());
-            if !["wip", "review"].contains(&a.after.trim()) {
-                out.push(format!("agent \"{name}\": after is \"wip\" or \"review\", not \"{}\"", a.after));
+            if !["wip", "review", NO_COLUMN].contains(&a.after.trim()) {
+                out.push(format!("agent \"{name}\": after is \"wip\", \"review\" or \"none\", not \"{}\"", a.after));
             }
         }
         for role in self.roles() {
@@ -511,6 +526,7 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
     };
     let own = project.role(role);
     out.permissions = own.permissions.over(&out.permissions);
+    out.cards = own.cards.over(&out.cards);
     if own.access.is_some() {
         out.access = own.access.clone();
     }
@@ -541,6 +557,10 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
 fn with_permissions(mut out: RoleRules, role: RulesRole, off: &[String]) -> RoleRules {
     let mut p = out.permissions.resolve();
     let mut git = None;
+    if out.access.as_ref().is_some_and(|a| a.mode == access::Mode::Everything) {
+        // One left out is no limit.
+        p = Permissions::default().resolve();
+    }
     if out.access.as_ref().is_some_and(Access::listed) {
         // The list says which files and commands.
         (p.write, p.read, p.shell) = (WriteLevel::Anywhere, ReadLevel::Anywhere, ShellLevel::Any);
@@ -624,6 +644,9 @@ pub struct Places {
     /// passes "no web" (PLAN-29, 29.10).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub apps: Vec<String>,
+    /// The code is only read: `agent done` is refused when files of the worktree changed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_only: bool,
     /// `curl` to the task's own app runs, even where only listed commands do.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub curl: bool,
@@ -891,7 +914,38 @@ pub fn check(rules: &[Rule], places: &Places, cwd: &str, payload: &Value) -> Opt
 pub fn check_role(role_rules: &RoleRules, role: RulesRole, places: &Places, cwd: &str, payload: &Value) -> Option<Block> {
     let calls = calls(payload);
     let look = Look::at(places, cwd, &calls);
-    check_look(&role_rules.rules, places, &calls, &look).or_else(|| role_rules.access.as_ref()?.check(role, places, &look.doings))
+    check_look(&role_rules.rules, places, &calls, &look)
+        .or_else(|| role_rules.access.as_ref()?.check(role, places, &look.doings))
+        .or_else(|| check_cards(role_rules, role, &calls, &look))
+}
+
+/// The name of TaskTrail's rule for what an agent does to cards.
+pub const CARDS_RULE: &str = "work on cards";
+
+/// `tasktrail task …`, whatever else the agent may run (PLAN.md, 45.5). The daemon decides
+/// by the session that asks, so a command that hides its session is refused.
+fn check_cards(rules: &RoleRules, role: RulesRole, calls: &[Call], look: &Look) -> Option<Block> {
+    let block = |subject: String, message: String| Some(Block { rule: CARDS_RULE.into(), kind: RuleKind::Shell, subject, message });
+    if let Some(line) = calls.iter().find_map(|c| if let Call::Shell(c) = c { hides_session(c).then_some(c) } else { None }) {
+        return block(collapse(line), "TaskTrail has to know which agent runs its commands: leave TASKTRAIL_SESSION and TASKTRAIL_ROLE as they are.".into());
+    }
+    look.tasks.iter().find_map(|args| {
+        let why = crate::cardwork::refused(&rules.cards, role, args)?;
+        block(format!("tasktrail task {}", args.join(" ")), why)
+    })
+}
+
+/// It runs something without the session TaskTrail knows the agent by.
+fn hides_session(line: &str) -> bool {
+    let line = collapse(line).to_lowercase();
+    let names = line.match_indices("tasktrail_session").chain(line.match_indices("tasktrail_role"));
+    let set = names.into_iter().any(|(i, m)| {
+        let after = line[i + m.len()..].trim_start_matches(['}', '"', '\'']).trim_start();
+        let before = line[..i].trim_end_matches(['"', '\'']);
+        after.starts_with('=') && !after.starts_with("==") || ["-u ", "-u", "--unset=", "--unset ", "unset ", "-n "].iter().any(|b| before.ends_with(b)) || before.ends_with("env:") && line.contains("remove-item") || before.contains("unset ")
+    });
+    let emptied = ["env -i", "env - ", "env --ignore-environment"].iter().any(|e| line.contains(e));
+    set || emptied && line.contains("tasktrail")
 }
 
 pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -> Option<Block> {
@@ -904,7 +958,7 @@ impl Look<'_> {
         // As the CLI spells it (`D:\app`), made one of the rules' own paths.
         let cwd = if cwd.trim().is_empty() { places.worktree.as_str() } else { cwd };
         let cwd = &if is_absolute(cwd) { normalize(&slashes(cwd)) } else { cwd.to_string() };
-        let mut look = Look { places, subjects: vec![], vars: vec![], doings: Doings::default() };
+        let mut look = Look { places, subjects: vec![], vars: vec![], doings: Doings::default(), tasks: vec![] };
         for call in calls {
             match call {
                 Call::Tool(t) => {
@@ -986,6 +1040,8 @@ struct Look<'a> {
     vars: Vec<(String, String)>,
     /// The same, for the access list.
     doings: Doings,
+    /// What `tasktrail task` is run with, each time.
+    tasks: Vec<Vec<String>>,
 }
 
 impl Look<'_> {
@@ -1121,7 +1177,17 @@ impl Look<'_> {
         }
         // TaskTrail's own agent directory and card events always run: the
         // card's moves are checked by TaskTrail itself (PLAN.md, 23.4).
-        if is_own_command(words, &self.places.tasktrail) {
+        // Also as `T=…/tasktrail; $T task list`.
+        let mut named = words.to_vec();
+        named[0] = self.expand(&words[0]);
+        if is_own_command(&named, &self.places.tasktrail) {
+            let words = &named;
+            if words[1] == "task" {
+                // Checked on its own; a rule written by hand can still refuse it.
+                self.tasks.push(words[2..].to_vec());
+                let text = collapse(&words.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" "));
+                self.subjects.push(Subject { kind: RuleKind::Shell, text, shown: None, denied_only: true, folder: false });
+            }
             return;
         }
         // PowerShell's here-string piped into a command, its text left out: it runs nothing.
@@ -1661,11 +1727,11 @@ pub fn git_subcommand(words: &[String]) -> Option<String> {
     Some(rest.join(" "))
 }
 
-/// `tasktrail team …`, `context …`, `channel …`, `agent …` or `dev …`, by name or by TaskTrail's own path (with no
+/// `tasktrail team …`, `context …`, `channel …`, `agent …`, `dev …` or `task …`, by name or by TaskTrail's own path (with no
 /// redirection: that is checked as a write on its own).
 fn is_own_command(words: &[String], own_exe: &str) -> bool {
     let [program, sub, ..] = words else { return false };
-    if !matches!(sub.as_str(), "team" | "context" | "channel" | "agent" | "dev") {
+    if !matches!(sub.as_str(), "team" | "context" | "channel" | "agent" | "dev" | "task") {
         return false;
     }
     let p = slashes(program);
@@ -1937,6 +2003,11 @@ impl GuardSession {
         Ok(r)
     }
 
+    /// Answers the CLI's permission request: `Ok(None)` allows it.
+    pub fn answer(&self, payload: &Value) -> Result<Option<Block>> {
+        Ok(self.check(payload)?.or_else(|| unclear_removal(&self.places, payload)))
+    }
+
     /// Checks a hook payload: `Ok(None)` when it may run.
     pub fn check(&self, payload: &Value) -> Result<Option<Block>> {
         let rules = self.rules()?;
@@ -1946,6 +2017,52 @@ impl GuardSession {
         let cwd = payload["cwd"].as_str().unwrap_or("");
         Ok(check_role(&rules, self.role, &self.places, cwd, payload))
     }
+}
+
+/// Tools whose permission request is a question to the user: its answer is theirs.
+const ASKS_THE_USER: [&str; 3] = ["AskUserQuestion", "ExitPlanMode", "question"];
+
+/// The request is a question to the user, not a permission TaskTrail decides.
+pub fn is_users_question(payload: &Value) -> bool {
+    payload["tool_name"].as_str().is_some_and(|t| ASKS_THE_USER.contains(&t))
+}
+
+/// The name of TaskTrail's rule for a removal no one looked at.
+pub const REMOVAL_RULE: &str = "unclear removal";
+
+/// The CLIs ask about a removal that could take a drive, a home folder or a whole checkout,
+/// or whose target can't be told. TaskTrail answers for the user, so it refuses those: only
+/// a removal that names what goes is let through. `None`: it removes nothing, or that.
+pub fn unclear_removal(places: &Places, payload: &Value) -> Option<Block> {
+    let calls = calls(payload);
+    let line = calls.iter().find_map(|c| match c {
+        Call::Shell(line) => Some(line.clone()),
+        _ => None,
+    })?;
+    let cwd = payload["cwd"].as_str().unwrap_or("");
+    let look = Look::at(places, cwd, &calls);
+    let removed: Vec<&str> = look.doings.touches.iter().filter(|t| t.act == Act::Delete).map(|t| t.path.as_str()).collect();
+    let bare = |p: &str| slashes(p).trim_end_matches('/').to_lowercase();
+    let kept: Vec<String> = [&places.worktree, &places.repo, &places.home, &places.temp].into_iter().map(|p| bare(p)).chain([bare(cwd), bare(&absolute("~", ""))]).filter(|p| !p.is_empty()).collect();
+    let unclear = |path: &str| {
+        // `x/*` is all of x.
+        let all = bare(path.trim_end_matches(['*', '.']));
+        let root = all.is_empty() || all.ends_with(':') || (all.len() == 2 && all.starts_with('/'));
+        root || path.contains(['$', '%', '`']) || kept.iter().any(|k| *k == all || k.starts_with(&format!("{all}/")))
+    };
+    // One that is named but wasn't understood counts too.
+    let names_one = line
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .any(|w| matches!(w.to_lowercase().as_str(), "rm" | "rmdir" | "rd" | "del" | "erase" | "remove-item"));
+    // What another command puts in isn't known here.
+    let filled = line.contains("$(") || line.contains('`') || line.contains("xargs");
+    let refused = if removed.is_empty() { names_one } else { filled || removed.iter().any(|p| unclear(p)) };
+    refused.then(|| Block {
+        rule: REMOVAL_RULE.into(),
+        kind: RuleKind::Shell,
+        subject: line,
+        message: "It could remove more than you mean. Name each file or folder to remove by its full path, without variables, and not a whole checkout, home folder or drive. If that isn't possible, tell the user.".into(),
+    })
 }
 
 /// The one line about rules an agent's first prompt carries, and the job the user wrote.
@@ -1997,7 +2114,8 @@ const HEADER: &str = r#"# TaskTrail agent rules (PLAN.md, section 23).
 # Planning waits and the other boards start.
 #
 # Your own agents: each [[agent]] gets a board of its own, after Work in Progress
-# (after = "wip") or after Review (after = "review", the default), and runs there like
+# (after = "wip") or after Review (after = "review", the default; "none": no board, you give
+# it cards with @ on boards that have no agent), and runs there like
 # the Reviewer: in the card's worktree, starting when a card arrives. `tasktrail agent done`
 # moves the card on; send-back gives the Worker its findings. Its job, rules and moves are
 # written as for the agents above ([[agent.rule]], [agent.moves]), e.g.
@@ -2028,10 +2146,12 @@ const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, sections 23 and
 #     web     = true | false   (may fetch and search the web)
 #   One left out: no limit here; in a project's file, as for all projects.
 # - access: a list of what the agent may do, e.g. [worker.access]. mode = "listed" stops
-#   everything that isn't on it; "choices" (the default) goes by the permissions:
+#   everything that isn't on it; "everything" allows all but pushing, whatever the permissions
+#   say; "choices" (the default) goes by the permissions:
 #     [[worker.access.allow]] path = "src", can = ["read", "change", "create", "delete"]
 #     commands = ["npm test *"]   tools = ["mcp__github__*"]
-#     block = ["src/generated"]   block_commands = ["npm install"]   (in either mode)
+#     block = ["src/generated"]   read_only = ["docs"]   block_commands = ["npm install"]
+#     (these three count in every mode)
 #   A project's [worker.access] takes the place of the one here.
 # - rules: advanced rules, for what the permissions can't say:
 #   name    = a short name, shown when it stops something; a project rule with the same
@@ -2103,7 +2223,7 @@ mod tests {
     use super::*;
 
     fn places() -> Places {
-        Places { curl: false, worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] }
+        Places { reads_only: false, curl: false, worktree: "/ws/task".into(), repo: "/ws/repo".into(), card: "/data/cards/TT-1".into(), temp: "/tmp".into(), home: "/home/u".into(), tasktrail: String::new(), apps: vec![] }
     }
 
     fn bash(c: &str) -> Value {
@@ -2393,6 +2513,23 @@ mod tests {
     }
 
     #[test]
+    fn a_permission_request_allows_only_a_clear_removal() {
+        let p = Places { worktree: "/ws/task".into(), repo: "/ws/repo".into(), temp: "/scratch/tmp".into(), home: "/home/u".into(), ..places() };
+        let ask = |c: &str| unclear_removal(&p, &json!({"tool_name": "Bash", "cwd": "/ws/task", "tool_input": {"command": c}}));
+        for c in ["cargo test", "rm -rf target/debug", "rm src/old.rs && git status", "D=/ws/task/out; rm -rf $D", "rm -rf /ws/task/dist/*"] {
+            assert_eq!(ask(c), None, "{c}");
+        }
+        let risky = [
+            "rm -rf /", "rm -rf /*", "rm -rf ~", "rm -rf $HOME", "rm -rf \"$BUILD\"", "rm -rf \"$BUILD\"/out", "rm -rf .", "rm -rf *", "rm -rf ..", "rm -rf /ws", "rm -rf /ws/repo",
+            "cargo test && rm -rf /", "bash -c 'rm -rf $X'", "find / -delete", "Remove-Item -Recurse -Force $dir", "rm -rf $(cat list)", "rm -rf `cat list`", "rm a.txt; cat list | xargs rm", "rm -rf ~/*",
+        ];
+        let through: Vec<_> = risky.into_iter().filter(|c| ask(c).is_none()).collect();
+        assert!(through.is_empty(), "let through: {through:?}");
+        assert_eq!(unclear_removal(&p, &json!({"tool_name": "WebFetch", "tool_input": {"url": "https://x.dev"}})), None);
+        assert!(is_users_question(&json!({"tool_name": "AskUserQuestion"})) && !is_users_question(&json!({"tool_name": "Bash"})));
+    }
+
+    #[test]
     fn a_windows_folder_is_the_same_folder() {
         let r = rules(RulesRole::Worker);
         let p = Places { worktree: "D:\\ws\\task".into(), repo: "D:\\ws\\repo".into(), temp: "C:\\Temp\\".into(), ..places() };
@@ -2623,4 +2760,42 @@ deny = ["curl *"]
         assert!(b.message.contains("tasktrail deps run -- yarn add zod"), "{b:?}");
     }
 
+
+    #[test]
+    fn work_on_cards_is_checked_whatever_else_an_agent_may_run() {
+        let access = |mode| Some(Access { mode, ..Default::default() });
+        let mut role_rules = RoleRules { access: access(crate::access::Mode::Listed), ..Default::default() };
+        let check = |r: &RoleRules, role, c: &str| check_role(r, role, &places(), "/ws/task", &bash(c)).map(|b| (b.rule, b.message));
+        let splitter = RulesRole::custom("Splitter");
+        // Not listed, and still allowed: the card rules decide.
+        for ok in ["tasktrail task list", "tasktrail task add 'x y' --story z", "tasktrail.exe task link new-2 --needs new-1", "TASKTRAIL_X=1 tasktrail task show TT-1"] {
+            assert_eq!(check(&role_rules, splitter, ok), None, "{ok}");
+        }
+        for no in ["tasktrail task delete TT-1 --yes", "tasktrail task list && tasktrail task gate TT-1 off"] {
+            assert_eq!(check(&role_rules, splitter, no).map(|b| b.0).as_deref(), Some(CARDS_RULE), "{no}");
+        }
+        assert_eq!(check(&role_rules, RulesRole::Worker, "tasktrail task add x").map(|b| b.0).as_deref(), Some(CARDS_RULE));
+        // "Everything" doesn't mean the user's cards.
+        role_rules.access = access(crate::access::Mode::Everything);
+        for no in ["tasktrail task delete TT-1", "bash -c 'tasktrail task delete TT-1'", "cd /x; tasktrail task import TK-1", "echo $(tasktrail task delete TT-1)", "T=tasktrail; $T task delete TT-1"] {
+            assert_eq!(check(&role_rules, RulesRole::Worker, no).map(|b| b.0).as_deref(), Some(CARDS_RULE), "{no}");
+        }
+        for hides in ["TASKTRAIL_SESSION= tasktrail task add x", "env -u TASKTRAIL_SESSION tasktrail task add x", "unset TASKTRAIL_SESSION; tasktrail task add x", "$env:TASKTRAIL_SESSION = ''; tasktrail task add x", "Remove-Item Env:TASKTRAIL_SESSION", "env -i tasktrail task add x"] {
+            assert!(check(&role_rules, splitter, hides).is_some(), "{hides}");
+        }
+        for reads in ["echo $TASKTRAIL_SESSION", "[ \"$TASKTRAIL_SESSION\" == x ]"] {
+            assert_eq!(check(&role_rules, splitter, reads), None, "{reads}");
+        }
+        // The program in a variable is the same command, for an agent that may only read.
+        let reads = RoleRules { rules: crate::permissions::generated(splitter, &crate::permissions::Permissions::for_new_agent().resolve()), ..Default::default() };
+        assert_eq!(check(&reads, splitter, "T=\"tasktrail.exe\"; $T task list; $T channel; ${T} team"), None);
+        assert!(check(&reads, splitter, "T=/elsewhere/tasktrail; $T task list").is_some(), "another program of that name");
+        assert!(check(&reads, splitter, "T=node; $T task list").is_some());
+        // Written out and read back, and a project's own.
+        let mut file = RulesFile::default();
+        file.role_mut(RulesRole::Worker).cards.create = Some(crate::cardwork::Answer::Ask);
+        let text = file.to_toml().unwrap();
+        assert!(text.contains("[worker.cards]") && text.contains("create = \"ask\""), "{text}");
+        assert_eq!(parse(&text).unwrap(), file);
+    }
 }

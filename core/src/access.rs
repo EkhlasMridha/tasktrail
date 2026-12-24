@@ -25,6 +25,60 @@ pub enum Mode {
     Choices,
     /// Nothing, except what is listed.
     Listed,
+    /// Everything, except what is blocked or read-only: the permission choices don't count.
+    Everything,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 3] = [Mode::Everything, Mode::Choices, Mode::Listed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Everything => "everything, except what I limit",
+            Mode::Choices => "by the permissions below",
+            Mode::Listed => "nothing, except what I allow",
+        }
+    }
+}
+
+/// What an agent may do with a file, as one choice; what the four actions make otherwise
+/// is `None` of these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    NoAccess,
+    ReadOnly,
+    /// It changes what is there, but makes and deletes no files.
+    Change,
+    ReadWrite,
+}
+
+impl Level {
+    /// The ones a file can have in a mode. Beside "everything" and the permissions a file is
+    /// only limited: what they allow needs no row.
+    pub fn of_mode(mode: Mode) -> &'static [Level] {
+        match mode {
+            Mode::Listed => &[Level::NoAccess, Level::ReadOnly, Level::Change, Level::ReadWrite],
+            _ => &[Level::NoAccess, Level::ReadOnly],
+        }
+    }
+
+    pub fn acts(self) -> &'static [Act] {
+        match self {
+            Level::NoAccess => &[],
+            Level::ReadOnly => &[Act::Read],
+            Level::Change => &[Act::Read, Act::Change],
+            Level::ReadWrite => &Act::ALL,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::NoAccess => "no access",
+            Level::ReadOnly => "read only",
+            Level::Change => "read and change",
+            Level::ReadWrite => "read and write",
+        }
+    }
 }
 
 /// What is done with a file.
@@ -70,9 +124,18 @@ pub struct Allow {
 }
 
 impl Allow {
-    /// A row as it starts: reading and changing.
-    pub fn new(path: &str) -> Allow {
-        Allow { path: path.trim().to_string(), can: vec![Act::Read, Act::Change] }
+    pub fn level(&self) -> Option<Level> {
+        Level::of_mode(Mode::Listed).iter().copied().find(|l| Act::ALL.iter().all(|a| self.may(*a) == l.acts().contains(a)))
+    }
+
+    /// Its level's name, or its actions when they make none.
+    pub fn label(&self) -> String {
+        let acts = || Act::ALL.into_iter().filter(|a| self.may(*a)).map(Act::key).collect::<Vec<_>>().join(", ");
+        self.level().map_or_else(acts, |l| l.label().to_string())
+    }
+
+    pub fn new(path: &str, level: Level) -> Allow {
+        Allow { path: path.trim().to_string(), can: level.acts().to_vec() }
     }
 
     /// The agents' edit tools read a file before they change it, so change includes read.
@@ -109,6 +172,9 @@ pub struct Access {
     /// Files and folders the agent never touches, in either mode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub block: Vec<String>,
+    /// Files and folders the agent reads but never changes, in every mode.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_only: Vec<String>,
     /// Commands that never run, in either mode.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub block_commands: Vec<String>,
@@ -120,6 +186,7 @@ pub struct Access {
 /// The names the stopped calls are listed under.
 pub const LIST_RULE: &str = "only what is listed";
 pub const BLOCK_RULE: &str = "blocked";
+pub const READ_ONLY_RULE: &str = "read-only file";
 pub const GIT_RULE: &str = "git: look and commit only";
 
 /// One thing done with a file.
@@ -168,7 +235,46 @@ impl Access {
 
     /// It changes nothing: the choices alone count.
     pub fn is_plain(&self) -> bool {
-        !self.listed() && self.block.is_empty() && self.block_commands.is_empty()
+        !self.listed() && self.block.is_empty() && self.read_only.is_empty() && self.block_commands.is_empty()
+    }
+
+    /// The files that count in this mode, by name, each with what may be done with it: one
+    /// list of the blocked, the read-only and the allowed ones. A path is there once, as
+    /// the strictest list has it.
+    pub fn files(&self) -> Vec<Allow> {
+        let row = |level: Level| move |p: &String| Allow { path: p.clone(), can: level.acts().to_vec() };
+        let mut out: Vec<Allow> = self.block.iter().map(row(Level::NoAccess)).chain(self.read_only.iter().map(row(Level::ReadOnly))).collect();
+        if self.listed() {
+            out.extend(self.allow.iter().cloned());
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|a| seen.insert(a.path.clone()));
+        out.sort_by_key(|a| (a.path.to_lowercase(), a.path.clone()));
+        out
+    }
+
+    pub fn remove_file(&mut self, path: &str) {
+        self.block.retain(|p| p != path);
+        self.read_only.retain(|p| p != path);
+        self.allow.retain(|a| a.path != path);
+    }
+
+    /// Says what may be done with a file, whatever it was before.
+    pub fn set_file(&mut self, file: Allow) {
+        self.remove_file(&file.path);
+        match file.level() {
+            Some(Level::NoAccess) => self.block.push(file.path),
+            // Beside a list, "read only" is a row of it, so a file in that folder can have more.
+            Some(Level::ReadOnly) if !self.listed() => self.read_only.push(file.path),
+            _ => self.allow.push(file),
+        }
+    }
+
+    /// Changes the mode; the files that are read-only stay so.
+    pub fn set_mode(&mut self, mode: Mode) {
+        let read_only: Vec<Allow> = self.files().into_iter().filter(|a| a.level() == Some(Level::ReadOnly)).collect();
+        self.mode = mode;
+        read_only.into_iter().for_each(|a| self.set_file(a));
     }
 
     pub fn may_change_files(&self) -> bool {
@@ -178,7 +284,7 @@ impl Access {
     /// What is wrong with it, one line each.
     pub fn problems(&self, who: &str) -> Vec<String> {
         let mut out = vec![];
-        for path in self.allow.iter().map(|a| &a.path).chain(&self.block) {
+        for path in self.allow.iter().map(|a| &a.path).chain(&self.block).chain(&self.read_only) {
             if let Some(why) = path_problem(path) {
                 out.push(format!("{who} access: {why}"));
             }
@@ -191,11 +297,28 @@ impl Access {
         out
     }
 
-    /// In one sentence, for the rules screen.
+    /// What it limits, for after "can do everything" or the permissions: "never touch x;
+    /// only read y; never run z". Empty: nothing.
+    pub fn limits(&self) -> String {
+        [("never touch", &self.block), ("only read", &self.read_only), ("never run", &self.block_commands)]
+            .into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .map(|(what, list)| format!("{what} {}", list.join(", ")))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    /// In one sentence, for the rules screen; empty when the permissions say it.
     pub fn summary(&self, role: AgentRole) -> String {
         let who = role.name();
-        if !self.listed() {
-            return String::new();
+        match self.mode {
+            Mode::Listed => {}
+            Mode::Choices => return String::new(),
+            Mode::Everything => {
+                let limits = self.limits();
+                let but = if limits.is_empty() { String::new() } else { format!(". Its limits: {limits}") };
+                return format!("The {who} can do everything but push{but}.");
+            }
         }
         let of = |act: Act| self.allow.iter().filter(|a| a.may(act)).map(|a| a.path.as_str()).collect::<Vec<_>>().join(", ");
         let mut parts: Vec<String> = Act::ALL.into_iter().map(|a| (a, of(a))).filter(|(_, p)| !p.is_empty()).map(|(a, p)| format!("{} {p}", a.key())).collect();
@@ -241,9 +364,17 @@ impl Access {
         };
         let kind = |act| if act == Act::Read { RuleKind::Read } else { RuleKind::Write };
         for t in doings.touches.iter().filter(|t| t.sure || Path::new(&t.path).exists()) {
-            if let Some(row) = self.blocks(places, &real, t) {
+            if let Some(row) = hit(&self.block, places, &real, t) {
                 let inside = if t.tree { " (it is in that folder: name what you need more closely)" } else { "" };
                 return Some(blocked(kind(t.act), &t.path, format!("{row}{inside}")));
+            }
+            if let Some(row) = hit(&self.read_only, places, &real, t).filter(|_| t.act != Act::Read) {
+                return Some(Block {
+                    rule: READ_ONLY_RULE.into(),
+                    kind: RuleKind::Write,
+                    subject: t.path.clone(),
+                    message: format!("You are the {}, and the user made {row} read-only for you: read it, but don't change it. If it has to change, tell the user.", role.name()),
+                });
             }
         }
         for r in &doings.runs {
@@ -279,20 +410,6 @@ impl Access {
         Some(unlisted(RuleKind::Tool, tool, "that tool".into()))
     }
 
-    /// The blocked row a touch runs into.
-    fn blocks(&self, places: &Places, real: &Real, t: &Touch) -> Option<&str> {
-        let paths = [Some(t.path.clone()), real.of(&t.path)];
-        self.block
-            .iter()
-            .find(|row| {
-                patterns(row, places, true).iter().any(|p| {
-                    let fixed = fixed_part(p);
-                    paths.iter().flatten().any(|path| rules::path_matches(p, path) || t.tree && t.act != Act::Create && is_under(fixed, path))
-                })
-            })
-            .map(String::as_str)
-    }
-
     fn allows(&self, places: &Places, real: &Real, t: &Touch) -> bool {
         // An NTFS stream (`a.txt:x`) is another file than its name says.
         if cfg!(windows) && t.path.get(2..).is_some_and(|p| p.contains(':')) {
@@ -301,7 +418,8 @@ impl Access {
         if t.act == Act::Read && is_under(&t.path, &places.fill("{card}")) {
             return true;
         }
-        let rows: Vec<String> = self.allow.iter().filter(|a| a.may(t.act)).flat_map(|a| patterns(&a.path, places, false)).collect();
+        let read_only = self.read_only.iter().filter(|_| t.act == Act::Read);
+        let rows: Vec<String> = self.allow.iter().filter(|a| a.may(t.act)).map(|a| &a.path).chain(read_only).flat_map(|p| patterns(p, places, false)).collect();
         let ok = |path: &str| {
             // A whole folder needs a row that takes in all that is in it.
             let path = if t.tree { format!("{path}/_/_") } else { path.to_string() };
@@ -310,6 +428,22 @@ impl Access {
         // What is written goes where a link on the way leads.
         ok(&t.path) && (t.act == Act::Read || real.of(&t.path).is_none_or(|p| ok(&p)))
     }
+}
+
+/// The row of a list of limits that a touch runs into.
+fn hit<'a>(rows: &'a [String], places: &Places, real: &Real, t: &Touch) -> Option<&'a str> {
+    if rows.is_empty() {
+        return None;
+    }
+    let paths = [Some(t.path.clone()), real.of(&t.path)];
+    rows.iter()
+        .find(|row| {
+            patterns(row, places, true).iter().any(|p| {
+                let fixed = fixed_part(p);
+                paths.iter().flatten().any(|path| rules::path_matches(p, path) || t.tree && t.act != Act::Create && is_under(fixed, path))
+            })
+        })
+        .map(String::as_str)
 }
 
 /// Whether a command is the one of a row. A blocked one is blocked with any arguments; an
@@ -534,7 +668,7 @@ pub fn stray(access: &Access, places: &Places, top: &Path, changes: &[(Act, Stri
         .iter()
         .filter(|(act, file)| {
             let t = Touch { act: *act, path: rules::absolute(file, &top), tree: false, sure: true };
-            access.blocks(places, &real, &t).is_some() || access.listed() && !access.allows(places, &real, &t)
+            hit(&access.block, places, &real, &t).or_else(|| hit(&access.read_only, places, &real, &t)).is_some() || access.listed() && !access.allows(places, &real, &t)
         })
         .map(|(act, file)| format!("{} {file}", act.key()))
         .collect()
@@ -749,6 +883,46 @@ mod tests {
     }
 
     #[test]
+    fn everything_is_allowed_but_the_files_that_are_limited() {
+        let t = Tree::new("everything");
+        let mut a = Access { mode: Mode::Everything, ..Default::default() };
+        assert!(a.is_plain());
+        let free = worker(a.clone());
+        let out = t.0.join("outside.txt").display().to_string();
+        // The Worker's own choices (its worktree, no merging) don't count.
+        t.expect(&free, &["write src/a.rs", &format!("write {out}"), "git merge main", "npm install", "read .env", "tool WebFetch", "tool mcp__x__y"], &[]);
+        a.set_file(Allow::new("secret.txt", Level::NoAccess));
+        a.set_file(Allow::new("docs", Level::ReadOnly));
+        assert_eq!((a.block.clone(), a.read_only.clone(), a.allow.len()), (vec!["secret.txt".to_string()], vec!["docs".to_string()], 0));
+        t.expect(
+            &worker(a.clone()),
+            &["read docs/api.md", "cat docs/api.md", "rg x docs", "cp docs/api.md src/api.md", "write src/a.rs", "rm -rf src"],
+            &["write docs/api.md", "write docs/new.md", "delete docs/api.md", "rm -rf docs", "echo x > docs/api.md", "sed -i s/x/y/ docs/api.md", "mv docs/api.md src/api.md", "read secret.txt", "cat secret.txt", "write secret.txt"],
+        );
+        let b = t.stopped(&worker(a.clone()), &test_payload("write docs/api.md")).unwrap();
+        assert!(b.rule == READ_ONLY_RULE && b.message.contains("made docs read-only"), "{b:?}");
+        assert_eq!(stray(&a, &t.places(), &t.wt(), &[(Act::Change, "docs/api.md".into()), (Act::Change, "src/a.rs".into())]), ["change docs/api.md"]);
+        assert_eq!(a.summary(AgentRole::Worker), "The Worker can do everything but push. Its limits: never touch secret.txt; only read docs.");
+
+        // With the permissions, the same rows limit them further.
+        a.set_mode(Mode::Choices);
+        t.expect(&worker(a.clone()), &["read docs/api.md", "write src/a.rs"], &["write docs/api.md", "read secret.txt", "git merge main"]);
+        // Beside a list they stay what they were, and going back changes nothing.
+        let before = a.clone();
+        a.set_mode(Mode::Listed);
+        assert_eq!(a.files().iter().map(|f| (f.path.as_str(), f.label())).collect::<Vec<_>>(), [("docs", "read only".to_string()), ("secret.txt", "no access".to_string())]);
+        t.expect(&worker(a.clone()), &["read docs/api.md"], &["write docs/api.md", "read src/a.rs", "read secret.txt"]);
+        a.set_file(Allow::new("docs/api.md", Level::ReadWrite));
+        t.expect(&worker(a.clone()), &["write docs/api.md"], &["write docs/other.md"]);
+        a.remove_file("docs/api.md");
+        a.set_mode(Mode::Choices);
+        assert_eq!(a, before);
+        // Written by hand beside a list, a read-only file can be read too.
+        let by_hand = Access { mode: Mode::Listed, read_only: vec!["docs".into()], ..Default::default() };
+        t.expect(&worker(by_hand), &["read docs/api.md"], &["write docs/api.md"]);
+    }
+
+    #[test]
     fn a_link_out_of_the_list_isnt_written_through() {
         let t = Tree::new("link");
         let link = t.wt().join("src").join("out");
@@ -772,7 +946,7 @@ mod tests {
         t.expect(&r, &["git add .", "git commit -m x", "tool Task"], &["read .env", "tool WebFetch", "git push", "git merge main", "git restore ."]);
         // Any folder that is listed, not only the worktree as with the choices.
         let out = t.0.join("outside.txt").display().to_string();
-        file.worker.access.as_mut().unwrap().allow.push(Allow::new(&out));
+        file.worker.access.as_mut().unwrap().allow.push(Allow::new(&out, Level::Change));
         t.expect(&merge(&file, None, AgentRole::Worker), &[&format!("write {out}")], &[]);
         file.worker.permissions.git = Some(GitLevel::Read);
         t.expect(&merge(&file, None, AgentRole::Worker), &["git log"], &["git commit -m x"]);
@@ -796,6 +970,7 @@ mod tests {
         let mut file = RulesFile::defaults();
         let mut a = listed(&[("src/**", &[Act::Read, Act::Create]), ("docs/api.md", &[Act::Read])], &["npm test *"]);
         a.block = vec!["src/gen".into()];
+        a.read_only = vec!["docs".into()];
         a.tools = vec!["mcp__github__*".into()];
         file.worker.access = Some(a);
         file.agents.push(crate::rules::CustomAgent::new("Docs", "review"));
@@ -805,7 +980,7 @@ mod tests {
         assert_eq!(parse(&text).unwrap(), file, "{text}");
         assert!(file.problems().is_empty());
         for bad in ["../x", "", "{nowhere}/x"] {
-            file.worker.access.as_mut().unwrap().allow = vec![Allow::new(bad)];
+            file.worker.access.as_mut().unwrap().allow = vec![Allow::new(bad, Level::Change)];
             assert_eq!(file.problems().len(), 1, "{bad}");
         }
     }

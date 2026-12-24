@@ -13,6 +13,8 @@ const TOOL_TIMEOUT: Duration = Duration::from_secs(3);
 /// plugin). For an agent working under rules (`TASKTRAIL_GUARD`), a `PreToolUse` is first
 /// checked against the rules, and a call that breaks one is refused with the rule's message
 /// (PLAN.md, 23.3). The check fails closed: if the rules can't be read, the call is refused.
+/// A CLI that still asks for a permission (`PermissionRequest`) gets its answer here too, so
+/// no agent waits at a prompt; only its questions to the user stay the user's.
 /// Everything else never fails loudly: a hook that errors would show up in the agent's
 /// session, so problems are only reported on stderr and the exit code stays 0.
 pub fn hook() -> Result<()> {
@@ -43,6 +45,25 @@ pub fn hook() -> Result<()> {
             use std::io::Write;
             let _ = std::io::stdout().flush();
             if payload.is_object() {
+                payload["tasktrail_blocked"] = serde_json::Value::String(short);
+            }
+        }
+    }
+    if event == "PermissionRequest" && std::env::var_os("TASKTRAIL_ANSWERS").is_some() {
+        if tasktrail_core::rules::is_users_question(&payload) {
+            return Ok(()); // Its Notification tells the daemon.
+        }
+        let refused = answer(&session, &payload);
+        let decision = match &refused {
+            Some((reason, _)) => serde_json::json!({"behavior": "deny", "message": reason}),
+            None => serde_json::json!({"behavior": "allow"}),
+        };
+        println!("{}", serde_json::json!({"hookSpecificOutput": {"hookEventName": "PermissionRequest", "decision": decision}}));
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        if payload.is_object() {
+            payload["tasktrail_answered"] = serde_json::Value::Bool(true);
+            if let Some((_, short)) = refused {
                 payload["tasktrail_blocked"] = serde_json::Value::String(short);
             }
         }
@@ -86,12 +107,32 @@ fn after_compaction(session: &str) -> Option<String> {
 /// Checks a tool call against the agent's rules: `None` when it may run, else what the
 /// agent is told and a short line for the card's timeline.
 fn guard(session: &str, payload: &serde_json::Value) -> Option<(String, String)> {
+    checked(session, |guard| guard.check(payload))
+}
+
+/// Decides a permission request: `None` allows it. Commit & log works under no rules, so
+/// there only an unclear removal is refused.
+fn answer(session: &str, payload: &serde_json::Value) -> Option<(String, String)> {
+    if std::env::var_os("TASKTRAIL_GUARD").is_some() {
+        return checked(session, |guard| guard.answer(payload));
+    }
+    if payload["tool_name"].as_str().is_none_or(str::is_empty) {
+        return Some(("Stopped by TaskTrail: it couldn't read what this step does. Tell the user.".into(), "a permission request it couldn't read".into()));
+    }
+    let places = tasktrail_core::rules::Places::default().with_machine();
+    tasktrail_core::rules::unclear_removal(&places, payload).map(|b| (format!("Stopped by TaskTrail: `{}`. {}", b.subject, b.message), b.short()))
+}
+
+fn checked(
+    session: &str,
+    check: impl Fn(&tasktrail_core::rules::GuardSession) -> Result<Option<tasktrail_core::rules::Block>> + std::panic::RefUnwindSafe,
+) -> Option<(String, String)> {
     use tasktrail_core::rules::GuardSession;
     let checked = std::panic::catch_unwind(|| -> Result<Option<(String, String)>> {
         let guard = GuardSession::read(&tasktrail_core::paths::daemon_dir(), session)?
             .context("TaskTrail has no rules for this session")?;
         note_start(session, &guard);
-        Ok(guard.check(payload)?.map(|b| (b.reason(guard.role), b.short())))
+        Ok(check(&guard)?.map(|b| (b.reason(guard.role), b.short())))
     });
     match checked {
         Ok(Ok(verdict)) => verdict,
@@ -114,7 +155,7 @@ fn guard(session: &str, payload: &serde_json::Value) -> Option<(String, String)>
 fn note_start(session: &str, guard: &tasktrail_core::rules::GuardSession) {
     use tasktrail_core::access::{Access, Start};
     let daemon = tasktrail_core::paths::daemon_dir();
-    if Start::path(&daemon, session).exists() || guard.rules().is_ok_and(|r| r.access.as_ref().is_none_or(Access::is_plain)) {
+    if Start::path(&daemon, session).exists() || !guard.places.reads_only && guard.rules().is_ok_and(|r| r.access.as_ref().is_none_or(Access::is_plain)) {
         return;
     }
     if let Err(e) = Start::note(&daemon, session, std::path::Path::new(&guard.places.worktree)) {
@@ -131,7 +172,10 @@ fn check_done() -> Result<()> {
     let Ok(session) = std::env::var("TASKTRAIL_SESSION") else { return Ok(()) };
     let daemon = tasktrail_core::paths::daemon_dir();
     let Some(guard) = GuardSession::read(&daemon, &session)? else { return Ok(()) };
-    let Some(list) = guard.rules()?.access.filter(|a| !Access::is_plain(a)) else { return Ok(()) };
+    let list = guard.rules()?.access.filter(|a| !Access::is_plain(a));
+    if list.is_none() && !guard.places.reads_only {
+        return Ok(());
+    }
     let Some(start) = Start::read(&daemon, &session) else { return Ok(()) };
     let same = |a: &str, b: &str| a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
     let tree = &guard.places.worktree;
@@ -143,7 +187,12 @@ fn check_done() -> Result<()> {
     let top = tasktrail_core::proc::git(std::path::Path::new(tree), &["rev-parse", "--show-toplevel"])?;
     let top = std::path::Path::new(top.trim());
     let changes = start.changes(top).context("TaskTrail couldn't compare your changes with the user's access list")?;
-    let stray = access::stray(&list, &guard.places, top, &changes);
+    let stray = match list {
+        // Where the code is only read, any change is one too many.
+        _ if guard.places.reads_only => access::stray(&Access { mode: access::Mode::Listed, ..Default::default() }, &guard.places, top, &changes),
+        Some(list) => access::stray(&list, &guard.places, top, &changes),
+        None => vec![],
+    };
     if stray.is_empty() {
         return Ok(());
     }
@@ -437,12 +486,13 @@ pub fn rules_show() -> Result<()> {
         if !merged.job.trim().is_empty() {
             println!("  job: {}", merged.job.trim().lines().next().unwrap_or(""));
         }
-        if let Some(a) = merged.access.as_ref().filter(|a| !a.is_plain()) {
-            if a.listed() {
-                println!("  access: {}", a.summary(role));
+        if let Some(a) = &merged.access {
+            let summary = a.summary(role);
+            if !summary.is_empty() {
+                println!("  access: {summary}");
             }
-            if !a.block.is_empty() || !a.block_commands.is_empty() {
-                println!("  blocked: {}", [a.block.clone(), a.block_commands.clone()].concat().join(", "));
+            if !a.limits().is_empty() {
+                println!("  limits: {}", a.limits());
             }
         }
         if merged.rules.is_empty() {

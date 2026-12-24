@@ -57,6 +57,10 @@ pub struct ProjectSettings {
     /// together. Cards share a worktree by sharing a card's worktree, or by working in the
     /// main checkout.
     pub worktree_agents: u32,
+    /// The user's agents that work on boards with no agent of their own, by the board's id
+    /// (PLAN.md, 45).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub board_agents: BTreeMap<String, BoardAgent>,
     /// What TaskTrail does when a card moves from one board to another (PLAN.md 26).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub move_events: Vec<MoveEvent>,
@@ -68,6 +72,15 @@ pub struct ProjectSettings {
     pub delete: DeleteDefaults,
     /// What each agent starts with, over the global settings.
     pub capabilities: crate::capabilities::RoleCapabilities,
+}
+
+/// The agent of a board that has none of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardAgent {
+    pub agent: String,
+    /// It starts when a card arrives; else the user starts it.
+    #[serde(default)]
+    pub on_arrival: bool,
 }
 
 /// "When a card is deleted: start with these ticked" (PLAN-32 32.3.10). A part with a
@@ -467,6 +480,7 @@ impl Default for ProjectSettings {
             review_rounds: 3,
             review_gate: ReviewGate::default(),
             worktree_agents: 1,
+            board_agents: BTreeMap::new(),
             move_events: vec![],
             worklog: WorklogSettings::default(),
             deps: DepsSettings::default(),
@@ -686,7 +700,7 @@ pub struct AgentLimits {
     /// Reviewers that test in the browser at once; 0: no limit. They share its login.
     pub max_browser: u32,
     /// Codex agents also run in Codex's own `workspace-write` sandbox. It keeps git's
-    /// folder read-only, so they can't commit in it.
+    /// folder read-only, so they can't commit in it. They can't ask to leave it either.
     pub codex_sandbox: bool,
     /// Agents that were running when the daemon stopped (a crash, a restart, the machine
     /// going down) start again when it starts, in their own conversation.

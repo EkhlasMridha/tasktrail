@@ -59,6 +59,7 @@ impl GuardWatch {
                     self.blocks += 1;
                 }
             }
+            "PermissionRequest" if blocked => self.blocks += 1,
             // A tool ran, but its check hasn't come: it may still be on its way (each hook is
             // its own process, and they can arrive out of order). The daemon looks again in
             // 2 s, and stops the agent only if it still hasn't (PLAN-34 34.3.5 item 3).

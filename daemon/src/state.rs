@@ -158,6 +158,10 @@ pub(crate) struct Client {
     outbox: Outbox,
     kind: ClientKind,
     name: String,
+    /// The session its program runs in.
+    session: Option<SessionId>,
+    /// That session is an agent's, as the program says.
+    agent: bool,
     focus: Option<SessionId>,
     attached: HashSet<SessionId>,
     last_active: Instant,
@@ -326,6 +330,12 @@ pub struct Daemon {
     pub(crate) contexts: HashMap<SessionId, std::sync::Arc<std::sync::Mutex<crate::context::RunContext>>>,
     /// Agents the user starts on a finished card, until they start (PLAN-30.md, 30.15b).
     pub(crate) finished_starts: HashSet<(tasktrail_proto::ProjectId, tasktrail_proto::CardId, tasktrail_core::model::AgentRole)>,
+    /// What happens now is an agent's doing: no board's agent starts from it (PLAN.md, 45).
+    pub(crate) agent_acts: bool,
+    /// Why the change being applied didn't go through.
+    pub(crate) apply_problem: Option<String>,
+    /// One is being applied right now.
+    pub(crate) applying: bool,
     /// Switches that wait for the agent's turn to end (PLAN-30.md, 30.17a).
     pub(crate) pending_switches: HashMap<SessionId, crate::switch::PendingSwitch>,
     /// Agents stopped for a switch: they start again on the new CLI once they have ended.
@@ -408,6 +418,9 @@ impl Daemon {
             followups: HashMap::new(),
             contexts: HashMap::new(),
             finished_starts: Default::default(),
+            agent_acts: false,
+            apply_problem: None,
+            applying: false,
             pending_switches: HashMap::new(),
             switch_restarts: HashMap::new(),
             limits: HashMap::new(),
@@ -509,6 +522,8 @@ impl Daemon {
                         outbox,
                         kind: ClientKind::Tool,
                         name: String::new(),
+                        session: None,
+                        agent: false,
                         focus: None,
                         attached: HashSet::new(),
                         last_active: Instant::now(),
@@ -637,13 +652,33 @@ impl Daemon {
         Continue(())
     }
 
-    fn on_message(&mut self, client: ClientId, msg: ClientMsg) -> std::ops::ControlFlow<()> {
+    pub(crate) fn client_is_agent(&self, client: ClientId) -> bool {
+        self.clients.get(&client).is_some_and(|c| c.agent)
+    }
+
+    pub(crate) fn client_session(&self, client: ClientId) -> Option<SessionId> {
+        self.clients.get(&client)?.session.clone()
+    }
+
+    pub(crate) fn on_message(&mut self, client: ClientId, msg: ClientMsg) -> std::ops::ControlFlow<()> {
+        // An agent's own commands do what its rules let it (PLAN.md, 45.5).
+        let Some(msg) = self.agent_may(client, msg) else { return std::ops::ControlFlow::Continue(()) };
+        let flow = self.dispatch(client, msg);
+        if client != crate::changes::APPLYING {
+            self.agent_acts = false;
+        }
+        flow
+    }
+
+    fn dispatch(&mut self, client: ClientId, msg: ClientMsg) -> std::ops::ControlFlow<()> {
         use std::ops::ControlFlow::*;
         match msg {
-            ClientMsg::Hello { kind, name, version } => {
+            ClientMsg::Hello { kind, name, version, session, agent } => {
                 if let Some(c) = self.clients.get_mut(&client) {
                     c.kind = kind;
                     c.name = name;
+                    c.session = session;
+                    c.agent = agent;
                 }
                 if version != proto::PROTOCOL_VERSION {
                     self.send(client, &DaemonMsg::Error {
@@ -999,6 +1034,13 @@ impl Daemon {
                     None => what,
                 });
             }
+            // `tasktrail hook` answered it: nobody waits.
+            "PermissionRequest" if payload["tasktrail_answered"] == true => {
+                s.info.status = AgentStatus::Working;
+                if let Some(what) = &blocked {
+                    s.info.last_event = Some(format!("Stopped: {what}"));
+                }
+            }
             // Codex asks before a tool runs (it has no Notification event).
             "PermissionRequest" => {
                 s.info.status = AgentStatus::WaitingForInput;
@@ -1117,6 +1159,9 @@ impl Daemon {
     // --- clients ---------------------------------------------------------------------
 
     pub(crate) fn send(&mut self, client: ClientId, msg: &DaemonMsg) {
+        if client == crate::changes::APPLYING {
+            return self.note_apply(msg);
+        }
         let bytes: Arc<[u8]> = proto::encode(msg).into();
         if tasktrail_core::metrics::on() {
             if let DaemonMsg::ProjectOpened { project } = msg {

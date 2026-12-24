@@ -44,6 +44,11 @@ fn settings(command: &str, guarded: bool, auto: bool, stop_failure: bool) -> Val
         }
         hooks.insert(event.to_string(), json!([entry]));
     }
+    if auto {
+        // What still asks in that mode (the user's own `ask` rules, a removal it finds
+        // dangerous) is answered by the hook, not by a prompt in the terminal.
+        hooks.insert("PermissionRequest".into(), json!([{ "matcher": "*", "hooks": [{ "type": "command", "command": command, "timeout": 10 }] }]));
+    }
     if guarded {
         // An agent whose conversation was compacted is told who it is again.
         hooks.insert("SessionStart".into(), json!([{ "matcher": "compact", "hooks": [{ "type": "command", "command": command, "timeout": 5 }] }]));
@@ -92,6 +97,8 @@ mod tests {
         assert_eq!(g["hooks"]["PreToolUse"][0]["hooks"][0]["onFailure"], "block");
         assert!(g["hooks"]["PostToolUse"][0]["hooks"][0].get("onFailure").is_none());
         assert_eq!(g["permissions"]["defaultMode"], "bypassPermissions");
+        assert_eq!(g["hooks"]["PermissionRequest"][0]["hooks"][0]["command"], "x", "the hook answers what still asks");
+        assert!(s["hooks"].get("PermissionRequest").is_none(), "your own session asks you");
         assert_eq!(g["hooks"]["SessionStart"][0]["matcher"], "compact");
         assert!(s["hooks"].get("SessionStart").is_none(), "only for agents");
         assert!(settings("x", true, false, false).get("permissions").is_none());

@@ -138,6 +138,36 @@ impl BoardKind {
     pub fn is_work(&self) -> bool {
         matches!(self, BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge | BoardKind::Agent { .. })
     }
+
+    /// No agent works here by itself, so the user can give its cards one of theirs
+    /// (PLAN.md, 45).
+    pub fn takes_guests(&self) -> bool {
+        matches!(self, BoardKind::Todo | BoardKind::ReadyToMerge | BoardKind::Regular | BoardKind::Destination { .. })
+    }
+}
+
+/// One of the user's agents, given to a card on a board that has no agent of its own
+/// (PLAN.md, 45): it works on the card there, and the card stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub role: AgentRole,
+    /// The board it was given the card on: elsewhere it doesn't work.
+    pub board: BoardId,
+    /// What the user wrote for this run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// It is the board's agent and started as the card arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arrived: bool,
+    /// It said it is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    /// It sent a report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report: bool,
+    /// It only reads the code there, so it takes no turn in a shared worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_only: bool,
 }
 
 impl Board {
@@ -303,6 +333,21 @@ pub struct CardMeta {
     /// to look at the commits after it (PLAN-30.md, 30.5). Cleared with the rounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_head: Option<String>,
+    /// The user's agent working on the card where it is now, or that did last there
+    /// (PLAN.md, 45). Gone when the card moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
+    /// Changes to cards its agents propose and the user hasn't looked at (PLAN.md, 45.6).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub changes: u32,
+    /// The card this one is a part of, and the ones that are parts of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<CardId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<CardId>,
+    /// Cards to be done before this one. Shown; they hold no agent back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<CardId>,
     /// The last switch of each agent to another CLI (PLAN-30.md, 30.17a): where it came
     /// from, so switching back resumes that conversation, and whether its next start still
     /// gets the hand-over.
@@ -497,6 +542,10 @@ pub struct SessionRecord {
     /// conversation is told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The board it was given the card on, when that wasn't its own (PLAN.md, 45): such a
+    /// run isn't the task's time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<BoardId>,
 }
 
 /// How an agent's run started.
@@ -996,6 +1045,22 @@ impl CardMeta {
 
     pub fn agent(&self, role: AgentRole) -> Option<&AgentRecord> {
         self.agents.iter().find(|a| a.role == role)
+    }
+
+    /// The user's agent given to the card on the board it is on now.
+    pub fn guest_here(&self) -> Option<&Guest> {
+        self.guest.as_ref().filter(|g| g.board == self.home_board)
+    }
+
+    /// Whether the card is where this agent works on it: its own board, or the one it was
+    /// given the card on.
+    pub fn works_here(&self, role: AgentRole) -> bool {
+        self.home_board == role.board() || self.guest_here().is_some_and(|g| g.role == role)
+    }
+
+    /// An agent given the card that only reads its code.
+    pub fn only_reads(&self, role: AgentRole) -> bool {
+        self.guest_here().is_some_and(|g| g.role == role && g.reads_only)
     }
 
     /// The built-in roles, then the user's agents this card has had (PLAN.md 23.7, item 6).

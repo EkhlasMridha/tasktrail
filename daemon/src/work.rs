@@ -773,10 +773,11 @@ impl Daemon {
         let mut moved = None;
         let mut left = None;
         if meta.stage != CardStage::WorkInProgress && !stay {
+            let guest = meta.guest_here().map(|g| g.role);
             let (m, from) = p.state.move_card(card, WIP, None, at)?;
             meta = m;
             if from != WIP {
-                left = p.state.board(&from).and_then(|b| AgentRole::of_kind(&b.kind));
+                left = p.state.board(&from).and_then(|b| AgentRole::of_kind(&b.kind)).or(guest);
             }
             moved = Some(p.state.board(&from).map(|b| b.name.clone()).unwrap_or(from));
         }

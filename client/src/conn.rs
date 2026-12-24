@@ -94,6 +94,8 @@ pub async fn connect(kind: ClientKind, name: &str, start: bool) -> Result<Connec
         kind,
         name: name.to_string(),
         version: proto::PROTOCOL_VERSION,
+        session: std::env::var("TASKTRAIL_SESSION").ok().filter(|s| !s.is_empty() && kind == ClientKind::Tool),
+        agent: kind == ClientKind::Tool && std::env::var("TASKTRAIL_ROLE").is_ok_and(|r| !r.is_empty()),
     });
     Ok(Connected { link, inbox, started_daemon })
 }
@@ -131,6 +133,10 @@ fn spawn_daemon() -> Result<()> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    // Started by an agent's command, it isn't that agent's: nor is what it starts.
+    for name in ["TASKTRAIL_SESSION", "TASKTRAIL_ROLE", "TASKTRAIL_CARD", "TASKTRAIL_PROJECT"] {
+        cmd.env_remove(name);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

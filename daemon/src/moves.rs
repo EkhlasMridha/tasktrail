@@ -118,8 +118,9 @@ impl Daemon {
     /// Gives each of the user's agents its board in the project, and turns the boards of
     /// agents that are gone into regular columns. Windows hear of a change.
     pub(crate) fn sync_agent_boards(&mut self, project: &str) {
+        self.tidy_board_agents(project);
         let agents: Vec<(String, String, String)> =
-            self.custom_agents(project).iter().map(|a| (a.name.trim().to_string(), a.column().to_string(), a.after.trim().to_string())).collect();
+            self.custom_agents(project).iter().filter(|a| a.has_column()).map(|a| (a.name.trim().to_string(), a.column().to_string(), a.after.trim().to_string())).collect();
         let store = self.store.clone();
         let Some(p) = self.projects.get_mut(project) else { return };
         if !p.state.sync_agent_boards(&agents) {
@@ -169,7 +170,8 @@ impl Daemon {
             return self.agent_set_state(&link.project, &link.card, role, text);
         }
         let own_board = role.board();
-        if meta.home_board != own_board && !link.replan {
+        let guest = meta.guest_here().filter(|g| g.role == role).is_some();
+        if !meta.works_here(role) && !link.replan {
             bail!(
                 "{code} is on {} now, not on {}: only the user moves it from there. End your turn and tell them.",
                 name(&meta.home_board),
@@ -224,6 +226,14 @@ impl Daemon {
                 let first = if checks_first { "runs the project's checks on this code and, when they pass, " } else { "" };
                 format!("Noted: when your turn ends, TaskTrail {first}moves {code} on to {}. End your turn now.", name(&next_board))
             }
+            // It was given the card where it is: that doesn't move it.
+            AgentAction::Done if guest => {
+                timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} is done"));
+                format!("Noted: your work on {code} is finished when your turn ends; it stays on {}. End your turn now.", name(&meta.home_board))
+            }
+            AgentAction::SendBack { .. } if guest => {
+                bail!("There is nothing to send back from {}: put what needs changing into your report (`tasktrail agent send`), then run `tasktrail agent done`.", name(&meta.home_board));
+            }
             AgentAction::Done => {
                 if !moves.next {
                     let why = format!("{who} is done; the rules keep the card here for you");
@@ -261,7 +271,7 @@ impl Daemon {
                 }
                 timeline(&store, &link.project, &link.card, at, "agent", &format!("{who} asks for you: {reason}"));
                 self.set_waits(&link.project, &link.card, Some(format!("{who}: {reason}")));
-                format!("Noted: {code} stays on {} and waits for the user. End your turn now and ask them.", name(own_board))
+                format!("Noted: {code} stays on {} and waits for the user. End your turn now and ask them.", name(if guest { &meta.home_board } else { own_board }))
             }
             AgentAction::SendBack { to, findings } => {
                 let target = self.board_id(&link.project, to).with_context(|| format!("There is no board \"{to}\" in this project. {team}"))?;
@@ -381,6 +391,10 @@ impl Daemon {
         };
         channel::post(&dir, who, topic, &text)?;
         Ok(match topic {
+            Topic::Report => {
+                self.edit_card(&link.project, &link.card, |c| c.guest.as_mut().filter(|g| g.role == link.role).is_some_and(|g| !std::mem::replace(&mut g.report, true)));
+                format!("Your report is on the card's channel ({} characters). When your work is finished, run `tasktrail agent done`.", text.chars().count())
+            }
             Topic::Plan => format!("The plan is on the card's channel ({} characters). When it is complete and right, run `tasktrail agent done`.", text.chars().count()),
             _ => format!("The review is on the card's channel ({} characters). Now give your verdict: `tasktrail agent approve`, or `tasktrail agent send-back --to wip`.", text.chars().count()),
         })
@@ -458,9 +472,13 @@ impl Daemon {
 
     /// Does what an agent asked for. Returns as `carry_out_event`.
     fn carry_out(&mut self, link: &AgentLink, action: AgentAction) -> bool {
-        let home = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).map(|c| c.home_board.clone());
-        if home.as_deref() != Some(link.role.board()) && !link.replan {
+        let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card));
+        if !card.is_some_and(|c| c.works_here(link.role)) && !link.replan {
             // The user moved it meanwhile: their move stands.
+            return true;
+        }
+        if action == AgentAction::Done && card.and_then(|c| c.guest_here()).is_some_and(|g| g.role == link.role) {
+            self.guest_done(link);
             return true;
         }
         if action == AgentAction::Done && link.role.is_custom() {
@@ -696,7 +714,7 @@ impl Daemon {
     /// works in the card's worktree, so a card without one only moves.
     pub(crate) fn arrived_by_hand(&mut self, project: &str, card: &str, board: &str) {
         let Some(role) = self.role_of_board(project, board) else { return };
-        if role == AgentRole::Planner {
+        if role == AgentRole::Planner || self.agent_acts {
             return;
         }
         let has_ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.workspace.is_some());
@@ -707,7 +725,7 @@ impl Daemon {
 
     /// As `arrived_with`; `start`: the board's agent starts by itself.
     pub(crate) fn arrive(&mut self, project: &str, card: &str, board: &str, followup: Option<String>, start: bool) {
-        let Some(role) = self.role_of_board(project, board) else { return };
+        let Some(role) = self.role_on(project, card, board) else { return };
         if let Some(text) = &followup {
             self.keep_step(project, card, role, text);
         }
@@ -748,7 +766,7 @@ impl Daemon {
     /// the card has a story to plan from.
     pub(crate) fn created(&mut self, project: &str, card: &str) {
         let has_story = !self.store.read_story(project, card).trim().is_empty();
-        if has_story {
+        if has_story && !self.agent_acts {
             self.arrived(project, card, PLANNING);
         }
     }

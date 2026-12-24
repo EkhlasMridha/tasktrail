@@ -114,6 +114,10 @@ impl Daemon {
         let store = self.store.clone();
         let Ok(p) = self.project_mut(&link.project) else { return };
         let Some(c) = p.state.cards.get_mut(&link.card) else { return };
+        // One given the card on a board without an agent isn't the task's time.
+        if c.sessions.iter().any(|s| s.n == link.run && s.guest.is_some()) {
+            return;
+        }
         c.worked_secs += secs;
         let meta = c.clone();
         if let Err(e) = store.save_card(&link.project, &meta) {

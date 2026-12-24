@@ -402,7 +402,7 @@ impl App {
                 let name = text.trim().to_string();
                 self.change_groups(|g, defaults| g.add_project(&group, &name, repo, defaults))
             }
-            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::NewAgent | InputPurpose::AgentBoard | InputPurpose::Access(..)) => {
+            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::NewAgent { .. } | InputPurpose::AgentBoard | InputPurpose::Access(..)) => {
                 self.finish_rules_input(purpose, text)
             }
         }

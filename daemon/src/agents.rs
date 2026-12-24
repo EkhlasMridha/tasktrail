@@ -176,6 +176,12 @@ impl Daemon {
                     }
                 })
             }
+            ClientMsg::GiveAgent { project, card, agent, note, cols, rows } => match self.give_card(&project, &card, &agent, &note, false) {
+                Ok(role) => {
+                    return self.on_agent_message(client, ClientMsg::StartAgent { project, card, role, cols, rows });
+                }
+                Err(e) => Err(e),
+            },
             ClientMsg::Replan { project, card, cols, rows } => {
                 self.note_finished(&project, &card, AgentRole::Planner);
                 let started = self.begin_replan(&project, &card).and_then(|()| self.start_agent(&project, &card, AgentRole::Planner, cols, rows, false));
@@ -242,12 +248,13 @@ impl Daemon {
 
     /// Every agent works on its own board and nowhere else (PLAN.md 27): the Planner on
     /// Planning, the Worker on Work in Progress, the Reviewer on Review, the user's agents
-    /// on their own columns. Every path that starts an agent checks this.
+    /// on their own columns, or on a card the user gave them where no agent works (PLAN.md
+    /// 45). Every path that starts an agent checks this.
     pub(crate) fn agent_may_run(&self, project: &str, card: &str, role: AgentRole) -> Result<()> {
         let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
         let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
         let own = role.board();
-        if c.home_board == own {
+        if c.works_here(role) {
             return Ok(());
         }
         let name = |id: &str| p.state.board(id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string());
@@ -261,8 +268,11 @@ impl Daemon {
         let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
         let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
         let own = role.board();
-        if c.home_board == own {
+        if c.works_here(role) {
             return Ok(());
+        }
+        if p.state.board(own).is_none() && role.is_custom() {
+            bail!("the {} has no board of its own: give it a card with @ on a board without an agent", role.name());
         }
         if p.state.board(own).is_none() {
             bail!("there is no board for the {} in this project", role.name());
@@ -307,9 +317,12 @@ impl Daemon {
                 return self.make_then_plan(project, card, cols, rows);
             }
         }
+        // An agent the user gave the card, on a board without one.
+        let guest = self.guest(project, card).filter(|g| g.role == role);
         // Every agent but the Planner works in the card's worktree: a folder that went
-        // missing is made again from the card's branch first, then the agent starts.
-        if role != AgentRole::Planner {
+        // missing is made again from the card's branch first, then the agent starts. (One
+        // given the card reads the main checkout then.)
+        if role != AgentRole::Planner && guest.is_none() {
             let ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.workspace.clone());
             if let Some(ws) = ws.filter(|w| !w.in_primary && !std::path::Path::new(&w.worktree).exists()) {
                 return self.remake_then_start(project, card, role, cols, rows, &ws.branch);
@@ -333,21 +346,27 @@ impl Daemon {
         if let Some(why) = tasktrail_core::settings::model_problem(&model) {
             anyhow::bail!("the {}'s model: {why}; pick another in the Run agent panel (p)", role.name());
         }
-        let previous = meta.agent(role).cloned();
+        // One that worked on another board has its conversation about something else.
+        let previous = meta.agent(role).filter(|_| match &guest {
+            Some(g) => crate::guests::goes_on(&meta, role, &g.board),
+            None => !role.is_custom() || meta.sessions.iter().rev().find(|s| s.role == role).is_none_or(|s| s.guest.is_none()),
+        }).cloned();
         // Decide first, cheaply (PLAN-34 34.3.3 item 1): an agent that waits builds nothing
         // until it leaves the queue.
         // Over the Worker limit, others already waiting, or another card's agent in its
         // shared worktree (PLAN.md, 23.6): it joins the queue, and the queue starts what it
         // can (closing an idle Worker if that makes room).
-        let blocked = if role.uses_slot() && !from_queue {
+        let blocked = if role.uses_slot() && !from_queue && !meta.only_reads(role) {
             self.worktree_block(project, card).or_else(|| self.sharer_waiting(project, card))
         } else {
             None
         };
+        // One the user gives the card starts at once; a board's agent waits its turn.
+        let limited = guest.as_ref().is_none_or(|g| g.arrived) && self.worker_limit().is_some();
         let browser = if from_queue { None } else { self.browser_wait(project, card, role) };
-        if role.uses_slot() && !from_queue && (blocked.is_some() || browser.is_some() || self.worker_limit().is_some()) {
-            let full = self.worker_limit().is_some_and(|limit| self.workers_running() >= limit);
-            let others_wait = self.worker_limit().is_some() && !self.queue.is_empty();
+        if role.uses_slot() && !from_queue && (blocked.is_some() || browser.is_some() || limited) {
+            let full = limited && self.worker_limit().is_some_and(|limit| self.workers_running() >= limit);
+            let others_wait = limited && !self.queue.is_empty();
             if blocked.is_some() || browser.is_some() || full || others_wait {
                 let record = match previous.clone() {
                     Some(a) => a,
@@ -477,6 +496,24 @@ impl Daemon {
                 let prompt = crate::review::reviewer_prompt(&meta, &ws, &tracker_part(&meta, false), &shared, own.is_some(), &facts);
                 (ws.worktree.clone(), format!("{}\n\n---\n\n{prompt}", brief()), own)
             }
+            AgentRole::Custom(name) if guest.is_some() => {
+                let guest = guest.as_ref().expect("checked");
+                let Some(agent) = self.custom_agents(project).into_iter().find(|a| a.role() == role) else {
+                    bail!("there is no agent called {name} in the rules any more (Settings → Agent rules)");
+                };
+                let ws = crate::guests::worktree_of(&meta);
+                let cwd = ws.map_or(repo, |w| w.worktree.clone());
+                let own = own_job(own_raw.as_deref(), role, &meta, &cwd, &checkout, &dir);
+                let changes = ws.filter(|_| !meta.commits.is_empty()).map(|w| {
+                    let base = crate::checks::base_of(w);
+                    let facts = prepared.facts.clone().unwrap_or_else(|| crate::review::ReviewFacts::of(&meta, w, &base, None, None));
+                    let range = format!("{base}...HEAD");
+                    format!(" The task's changes: `git log --oneline {base}..HEAD` and `{}`.{}", facts.diff(&range), facts.locks_line(&range))
+                });
+                let board = self.board_name(project, &guest.board);
+                let prompt = crate::guests::prompt(agent.role().name(), &board, &meta, guest, &tracker_part(&meta, false), changes.as_deref().unwrap_or_default());
+                (cwd, format!("{}\n\n---\n\n{prompt}", brief()), own)
+            }
             AgentRole::Custom(name) => {
                 if !self.custom_agents(project).iter().any(|a| a.role() == role) {
                     bail!("there is no agent called {name} in the rules any more (Settings → Agent rules)");
@@ -530,12 +567,30 @@ impl Daemon {
         if role == AgentRole::Reviewer && self.holds_diff(project, card, provider) {
             guard.set_testing(true);
         }
+        if meta.only_reads(role) {
+            guard.places.reads_only = true;
+            guard.builtin.extend(tasktrail_core::permissions::reading_only(role));
+        }
         // The user's file is the whole job: the rules' job text gives way (their rules stay).
         if own_raw.is_some() {
             rules.job.clear();
         }
         // The agent directory is there when it asks (PLAN.md, 23.5): one line, nothing more.
-        let team = tasktrail_core::team::prompt_line(&guard.places.tasktrail.replace('\\', "/"), role);
+        let own_exe = guard.places.tasktrail.replace('\\', "/");
+        let team = match &guest {
+            Some(_) => tasktrail_core::team::guest_line(&own_exe),
+            None => tasktrail_core::team::prompt_line(&own_exe, role),
+        };
+        // What it may do to cards.
+        let team = match tasktrail_core::cardwork::prompt_line(&own_exe, &rules.cards, role) {
+            Some(cards) => format!("{team}\n{cards}"),
+            None => team,
+        };
+        // What the user's agents found out before.
+        let team = match tasktrail_core::channel::reports_line(&dir, &own_exe, role) {
+            Some(reports) => format!("{team}\n{reports}"),
+            None => team,
+        };
         // Whom it may ask, as the user's settings say now.
         let own_id = if continues { planner.as_ref() } else { previous.as_ref().filter(|_| resume) }.map(|a| a.session_id.clone());
         let ask = tasktrail_core::team::ask_line(&guard.places.tasktrail.replace('\\', "/"), &crate::ask::may_ask(&global.ask, &self.agents_of(project), &meta, role, own_id.as_deref()));
@@ -720,7 +775,11 @@ impl Daemon {
             self.step_given(project, card, role);
         }
         self.clear_worktree_wait(project, card);
-        if role.uses_slot() {
+        if let Some(g) = &guest {
+            let board = g.board.clone();
+            self.edit_card(project, card, |c| c.guest.as_mut().filter(|g| g.board == board).is_some_and(|g| std::mem::take(&mut g.done)));
+        }
+        if role.uses_slot() && !meta.only_reads(role) {
             self.note_worktree_start(project, card);
         }
         self.write_dev_json(project, card);
@@ -735,7 +794,7 @@ impl Daemon {
             (false, true) => RunStart::Resumed,
             (false, false) => RunStart::Fresh,
         };
-        let began = crate::history::Began { start, start_reason: start_reason.clone(), instructions: had, capabilities: Some(capabilities).filter(|c| !c.is_default()) };
+        let began = crate::history::Began { start, start_reason: start_reason.clone(), instructions: had, guest: guest.as_ref().map(|g| g.board.clone()), capabilities: Some(capabilities).filter(|c| !c.is_default()) };
         let run = self.begin_run(project, card, &id, &record, began);
         if let Some(old) = Some(provider).filter(|p| *p == Provider::Claude).and_then(|_| tasktrail_core::rules::old_claude(crate::slim::claude_version())) {
             timeline(&store, project, card, record.started_at, "rule", &old);
@@ -1194,7 +1253,7 @@ impl Daemon {
             }
             self.set_pending(session, None);
             let waits = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.waits.is_some());
-            if waits && self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.home_board == link.role.board()) {
+            if waits && self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).is_some_and(|c| c.works_here(link.role)) {
                 self.set_waits(&link.project, &link.card, None);
             }
             return;
@@ -1208,7 +1267,7 @@ impl Daemon {
         }
         // Ended its turn with no verdict: the card waits for the user on the agent's board.
         let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card));
-        if card.is_some_and(|c| c.home_board == link.role.board() && c.waits.is_none()) {
+        if card.is_some_and(|c| c.works_here(link.role) && c.waits.is_none() && !c.guest_here().is_some_and(|g| g.done)) {
             let who = link.role.name();
             info!(card = link.card, role = who, "the agent stopped without a verdict");
             let (why, toast) = match link.role {
@@ -1580,7 +1639,7 @@ fn tracker_part(card: &CardMeta, first: bool) -> String {
         return format!(
             " The task is VivaOS card {code} (project \"{project}\"). The VivaOS card's description and comments, as they were \
              {when}, are in the story. If you need its screenshots or later comments, read it with vivaos_get_item \
-             (include [\"images\"]). Change nothing in VivaOS.",
+             (include [\"images\"]).",
             code = t.code,
             project = t.project.replace('"', "'"),
         );
@@ -1588,8 +1647,7 @@ fn tracker_part(card: &CardMeta, first: bool) -> String {
     format!(
         " The task is VivaOS card {code} (project \"{project}\"). If you have the VivaOS tools, first read the card with \
          vivaos_get_item and include [\"images\"] to see its screenshots and attachments, and read its latest comments: \
-         they show what the result should look like and may add requirements made after the brief was written. \
-         Change nothing in VivaOS.",
+         they show what the result should look like and may add requirements made after the brief was written.",
         code = t.code,
         project = t.project.replace('"', "'"),
     )
@@ -1679,14 +1737,14 @@ fn planner_prompt(card: &CardMeta, dir: &std::path::Path, exe: &str, own: bool, 
     if own {
         return format!(
             "{THIS_TASK}\n\nThis is task {id} \"{title}\". On TaskTrail's board you are this card's Planner. The story above is \
-             also in {story} (leave that file unchanged). {send}{handover}{tracker}",
+             also in {story}. {send}{handover}{tracker}",
             id = card.id,
             title = card.title.replace('"', "'"),
             story = story.display(),
         );
     }
     format!(
-        "You are the Planner for task {id} \"{title}\". The story above is also in {story} (leave that file unchanged). \
+        "You are the Planner for task {id} \"{title}\". The story above is also in {story}. \
          Rewrite it into a clear plan of what will actually be done: scope, steps, files likely touched, open questions. \
          Read the code to make the plan concrete. \
          {send}{handover} \
@@ -1719,8 +1777,8 @@ fn replan_prompt(card: &CardMeta, dir: &std::path::Path, exe: &str, own: bool) -
     if own {
         return format!(
             "{THIS_TASK}\n\nThis is task {id} \"{title}\", planned again: the work has already begun.{work} On TaskTrail's board \
-             you are this card's Planner. `{show}` shows the current plan (the story is in {story}; leave that file unchanged). \
-             Don't change any code. {send} When the updated plan is sent, run \
+             you are this card's Planner. `{show}` shows the current plan (the story is in {story}). \
+             {send} When the updated plan is sent, run \
              `tasktrail agent done`: the Worker is then told to read it.{tracker}",
             id = card.id,
             title = card.title.replace('"', "'"),
@@ -1730,9 +1788,9 @@ fn replan_prompt(card: &CardMeta, dir: &std::path::Path, exe: &str, own: bool) -
     }
     format!(
         "You are the Planner for task {id} \"{title}\", planning again: the work has already begun.{work} \
-         `{show}` shows the current plan (the story is in {story}; leave that file unchanged). \
+         `{show}` shows the current plan (the story is in {story}). \
          Read the plan and what was done, then ask the user what they want changed if they haven't said. \
-         Don't change any code. The updated plan says what is done, what remains, and what changed and why. {send} \
+         The updated plan says what is done, what remains, and what changed and why. {send} \
          When it is sent, run `tasktrail agent done`: the Worker is then told to read it.{tracker}",
         id = card.id,
         title = card.title.replace('"', "'"),
@@ -1866,7 +1924,7 @@ mod tests {
         assert_eq!(tracker_part(&card, true), "", "a local card has no tracker");
         card.tracker = Some(tasktrail_core::model::Tracker { adapter: "vivaos".into(), code: "TK-0084".into(), project: "Garments".into(), kind: Default::default(), id: None, fetched_at: None });
         let t = tracker_part(&card, true);
-        assert!(t.contains("VivaOS card TK-0084") && t.contains("[\"images\"]") && t.contains("Change nothing"), "{t}");
+        assert!(t.contains("VivaOS card TK-0084") && t.contains("[\"images\"]") && !t.contains("Change nothing"), "the rules say so, not the prompt: {t}");
         assert!(t.contains("first read the card"), "the Planner reads it: {t}");
         // The agents after the Planner: the story has it, as of the import.
         let later = tracker_part(&card, false);
@@ -1874,7 +1932,7 @@ mod tests {
         card.tracker.as_mut().unwrap().fetched_at = Some(1_797_283_126);
         let later = tracker_part(&card, false);
         assert!(later.contains("as they were on 2026-12-14, are in the story"), "{later}");
-        assert!(later.contains("Change nothing in VivaOS."), "{later}");
+        assert!(!later.contains("Change nothing"), "{later}");
     }
 
     pub(crate) fn test_ws(branch: &str) -> tasktrail_core::model::Workspace {
@@ -1927,7 +1985,7 @@ mod tests {
         // Each role's prompt, without the user's file and with it, and what it must still hold.
         let parts: Vec<(&str, Box<dyn Fn(bool) -> String>, Vec<&str>)> = vec![
             ("Planner", Box::new(|own| super::planner_prompt(&card, dir, "tt", own, true)), vec!["/cards/TK-7/story.md", "`tt agent send`", "replaces the whole plan", "## Handover", "VivaOS card TK-7"]),
-            ("Planner", Box::new(|own| super::replan_prompt(&card, dir, "tt", own)), vec!["`tt channel --only plan`", "`tt agent send`", "/cards/TK-7/story.md", "feature/TK-7", "tasktrail agent done", "Don't change any code", "VivaOS card TK-7"]),
+            ("Planner", Box::new(|own| super::replan_prompt(&card, dir, "tt", own)), vec!["`tt channel --only plan`", "`tt agent send`", "/cards/TK-7/story.md", "feature/TK-7", "tasktrail agent done", "VivaOS card TK-7"]),
             ("Worker", Box::new(|own| super::worker_prompt(&card, &ws, "tt", &commit, &shared, own, None)), vec!["Your brief is above", "feature/TK-7", "TK-8 share this branch", "Commit your work", "VivaOS card TK-7"]),
             ("Reviewer", Box::new(|own| crate::review::reviewer_prompt(&card, &ws, &tracker, &[], own, &facts)), vec![
                 "feature/TK-7", "the brief above", "src/a.rs", "checks passed", "Don't run that command again",
@@ -1945,6 +2003,14 @@ mod tests {
             assert!(mine.contains("This is task TK-7") && mine.contains(&format!("On TaskTrail's board you are this card's {role}")), "{mine}");
             for n in needed {
                 assert!(theirs.contains(n) && mine.contains(n), "{role}: {n} missing\n{theirs}\n---\n{mine}");
+            }
+        }
+        // What an agent may do is the rules', which `tasktrail hook` checks: no prompt says it.
+        for (role, prompt, _) in &parts {
+            for text in [prompt(false), prompt(true)] {
+                for limit in ["Don't change", "unchanged", "Change nothing"] {
+                    assert!(!text.contains(limit), "{role}: {limit}\n{text}");
+                }
             }
         }
         // The file opens the prompt, ahead of the card's instruction and template.
@@ -2006,6 +2072,7 @@ mod tests {
         assert_eq!(super::earlier_part(&c, AgentRole::Worker, false, "tt"), None, "nothing ran before");
         c.sessions.push(SessionRecord {
             n: 1,
+            guest: None,
             role: AgentRole::Worker,
             provider: Default::default(),
             model: String::new(),
@@ -2072,6 +2139,7 @@ mod tests {
         o.workspace = Some(ws("feature/client-a@tt-1", "client-a", Some("abc123")));
         let run = |n: u32, role| SessionRecord {
             n,
+            guest: None,
             role,
             provider: Default::default(),
             model: String::new(),

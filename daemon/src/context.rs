@@ -687,6 +687,7 @@ mod tests {
     fn record(n: u32, role: AgentRole, started: &str, path: &Path) -> SessionRecord {
         SessionRecord {
             n,
+            guest: None,
             role,
             provider: Provider::Claude,
             model: "opus".into(),

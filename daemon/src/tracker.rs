@@ -661,12 +661,14 @@ impl Daemon {
             }
         };
         let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
+        let id = card.id.clone();
         store.save_card(project, &card)?;
         store.write_story(project, &card.id, story)?;
         store.save_boards(&p.state)?;
         timeline(&store, project, &card.id, at, "created", what);
         let boards = p.state.boards.clone();
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card }, DaemonMsg::BoardsChanged { project: project.into(), boards }]);
+        self.guest_arrives(project, &id);
         Ok(())
     }
 

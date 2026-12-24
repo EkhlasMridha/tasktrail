@@ -737,6 +737,7 @@ impl Daemon {
     fn move_home(&mut self, project: &str, card: &str, board: &str) -> Result<()> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
+        let guest = p.state.cards.get(card).and_then(|c| c.guest_here()).map(|g| g.role);
         let (meta, from) = p.state.move_card(card, board, None, now())?;
         store.save_card(project, &meta)?;
         store.save_boards(&p.state)?;
@@ -747,7 +748,11 @@ impl Daemon {
             DaemonMsg::BoardsChanged { project: project.into(), boards },
         ]);
         if from != home {
+            if let Some(role) = guest {
+                self.leave_board(project, card, role);
+            }
             self.on_moved(project, card, &from, &home);
+            self.guest_arrives(project, card);
         }
         Ok(())
     }

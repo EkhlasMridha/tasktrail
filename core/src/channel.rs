@@ -25,16 +25,18 @@ pub enum Topic {
     Review,
     Question,
     Answer,
+    /// What one of the user's agents found or did; the last of each agent counts.
+    Report,
 }
 
 impl Topic {
-    /// What an agent hands over. The Worker's work is its commits, and the user's own agents
-    /// send findings with `send-back`.
+    /// What an agent hands over. The Worker's work is its commits.
     pub fn of(role: AgentRole) -> Option<Topic> {
         match role {
             AgentRole::Planner => Some(Topic::Plan),
             AgentRole::Reviewer => Some(Topic::Review),
-            _ => None,
+            AgentRole::Custom(_) => Some(Topic::Report),
+            AgentRole::Worker => None,
         }
     }
 
@@ -44,6 +46,7 @@ impl Topic {
             Topic::Review => "review",
             Topic::Question => "question",
             Topic::Answer => "answer",
+            Topic::Report => "report",
         }
     }
 
@@ -61,7 +64,7 @@ impl Topic {
         match self {
             Topic::Plan => Some("plan.md"),
             Topic::Review => Some("review.md"),
-            Topic::Question | Topic::Answer => None,
+            Topic::Question | Topic::Answer | Topic::Report => None,
         }
     }
 }
@@ -111,6 +114,22 @@ pub fn latest(dir: &Path, topic: Topic) -> Option<(String, u64)> {
     }
 }
 
+/// The last report of each of the user's agents, oldest first.
+pub fn reports(dir: &Path) -> Vec<Message> {
+    let mut out: Vec<Message> = Vec::new();
+    for m in read(dir).into_iter().filter(|m| m.topic == Topic::Report) {
+        out.retain(|o| o.from != m.from);
+        out.push(m);
+    }
+    out
+}
+
+/// The line that tells an agent whose reports there are, when others sent some.
+pub fn reports_line(dir: &Path, exe: &str, me: AgentRole) -> Option<String> {
+    let from: Vec<String> = reports(dir).into_iter().map(|m| m.from).filter(|f| f != me.name()).collect();
+    (!from.is_empty()).then(|| format!("There is a report on this card from {}: read it with `{}` before you start.", from.join(" and "), show(exe, "report")))
+}
+
 /// How an agent gives a command its text, for a prompt.
 pub fn on_stdin() -> &'static str {
     if cfg!(windows) {
@@ -145,6 +164,11 @@ pub fn print(store: &Store, project: &str, card: &str, only: Option<&str>, all: 
                     let _ = writeln!(out, "# The {}, {} UTC\n", topic.label(), utc_time(at / 1000));
                 }
                 let _ = writeln!(out, "{}\n", text.trim());
+            }
+        }
+        if wants("report") {
+            for m in reports(&dir) {
+                let _ = writeln!(out, "# The {}'s report, {} UTC\n\n{}\n", m.from, utc_time(m.at / 1000), m.text.trim());
             }
         }
         if wants("findings") {

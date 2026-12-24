@@ -158,6 +158,11 @@ impl ProjectState {
             sessions: Vec::new(),
             commits: Vec::new(),
             waits: None,
+            guest: None,
+            changes: 0,
+            parent: None,
+            parts: Vec::new(),
+            needs: Vec::new(),
             review_rounds: 0,
             cloned_from: None,
             has_story: false,
@@ -292,6 +297,7 @@ impl ProjectState {
         let card = self.card_mut(id)?;
         if card.home_board != to {
             card.waits = None;
+            card.guest = None;
             // A request from its old board isn't for this one.
             card.verdict = None;
             if to == REVIEW {
