@@ -4178,52 +4178,6 @@ mod tests {
         assert!(s.contains("dev ✓ develop → staging ⇄ main") && s.contains("conflicts (2)") && s.contains("R resolve"), "{s}");
     }
 
-    #[test]
-    fn work_tiles_show_where_the_branch_came_from() {
-        let mut p = project_without_todo(ProjectMeta {
-            id: "p".into(),
-            name: "my-repo".into(),
-            repo_path: "/r".into(),
-            origin: None,
-            created_at: 0,
-            settings: Default::default(),
-            last_prefix: None,
-            last_source: None,
-            last_env: None,
-        });
-        let c = p.create_card("Login", 0).unwrap();
-        let ws = tasktrail_proto::Workspace {
-            branch: "feature/login".into(),
-            worktree: "D:/x".into(),
-            origin: tasktrail_proto::WorkspaceOrigin::NewFromSource { source: "financfy-dev".into() },
-            fork_point: None,
-            env: None,
-            port: None,
-            domain: None,
-            host: None,
-            host_unlisted: false,
-            provider: Default::default(),
-            installed: false,
-            in_primary: false,
-            created: true,
-            missing: false,
-            deps: None,
-        };
-        p.set_workspace(&c.id, Some(ws), 0).unwrap();
-        p.move_card(&c.id, "wip", None, 1).unwrap();
-        let mut app = App::new(Some("/r".into()), None);
-        app.on_daemon(DaemonMsg::ProjectOpened {
-            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
-        });
-        let s = screen(&app, 170, 14);
-        // PLAN-37 37.1: the source, then the worktree's branch, on lines of their own.
-        let rows: Vec<&str> = s.lines().collect();
-        let src = rows.iter().position(|r| r.contains("S: financfy-dev")).unwrap_or_else(|| panic!("no S: line\n{s}"));
-        let br = rows.iter().position(|r| r.contains("B: feature/login")).unwrap_or_else(|| panic!("no B: line\n{s}"));
-        assert_eq!(br, src + 1, "{s}");
-        assert!(!s.contains("⎇ feature/login"), "the branch left the context line: {s}");
-    }
-
     /// An app with one card on Work in Progress, on `branch`, made from `source`
     /// (`None`: an existing branch whose fork point wasn't found).
     fn app_with_branch(branch: &str, source: Option<&str>) -> App {

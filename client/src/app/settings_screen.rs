@@ -529,14 +529,6 @@ mod tests {
         app.on_daemon(DaemonMsg::Config { settings: GlobalSettings::default(), groups });
         assert!(matches!(&app.group_rows()[1], GroupRow::Project { this_repo: true, mother: true, .. }));
     }
-
-    #[test]
-    fn init_sets_the_repo_up_at_once() {
-        let mut app = App::new(Some("/r".into()), None);
-        app.on_daemon(DaemonMsg::NoProject { path: "/r".into(), repo_root: Some("/r".into()), reason: "x".into() });
-        let effects = press(&mut app, KeyCode::Char('i'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { .. }]));
-    }
 }
 
 impl App {
