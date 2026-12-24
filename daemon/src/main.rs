@@ -41,6 +41,7 @@ mod board_events;
 mod editor;
 mod find;
 mod tasktime;
+mod worklog;
 mod restart;
 mod ops;
 mod context;

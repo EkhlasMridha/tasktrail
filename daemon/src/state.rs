@@ -334,6 +334,8 @@ pub struct Daemon {
     pub(crate) limits: HashMap<tasktrail_core::model::Provider, crate::limit::Limit>,
     /// Commit & log runs waiting for Claude's limit to reset (decision 21).
     pub(crate) waiting_commits: Vec<crate::limit::WaitingCommit>,
+    /// Worklogs on their way to VivaOS, or to be tried again, by `project/card`.
+    pub(crate) worklog_tries: HashMap<String, crate::worklog::Try>,
     /// The screen each agent showed when its limit was found, so the same message isn't
     /// taken for a new limit after the reset.
     pub(crate) limit_screens: HashMap<SessionId, u64>,
@@ -410,6 +412,7 @@ impl Daemon {
             switch_restarts: HashMap::new(),
             limits: HashMap::new(),
             waiting_commits: Vec::new(),
+            worklog_tries: HashMap::new(),
             limit_screens: HashMap::new(),
             pending_input: HashMap::new(),
             review_after_commit: HashMap::new(),

@@ -522,7 +522,7 @@ TaskTrail runs agents through the CLI of your choice:
 
 ### The task's time
 
-The card view shows a **Time** panel on the right (at the top on a narrow window): when the task started (its first Planner session), when it reached **Ready to merge**, the time on the clock with the waits for you and for the Worker queue taken out, the task's size and the buffer added for it, the total, what was logged and what is left to log. The Planner rates the size (`tasktrail agent size`); **`z`** sets it yourself and **`b`** types the buffer. **`U`** suggests what is left to log, and Commit & log passes it to the log action as `--time` (or `--no-time`). `tasktrail task time <task>` prints the same.
+The card view shows a **Time** panel on the right (at the top on a narrow window): when the task started (its first Planner session), when it reached **Ready to merge**, the time on the clock with the waits for you and for the Worker queue taken out, the task's size and the buffer added for it, the total, what was logged and what is left to log. The Planner rates the size (`tasktrail agent size`); **`z`** sets it yourself and **`b`** types the buffer. **`U`** suggests what is left to log. At **Ready to merge** TaskTrail logs the total itself (see [the worklog](#the-worklog)). A log action of a project without VivaOS gets it as `--time` (or `--no-time`). `tasktrail task time <task>` prints the same.
 
 ### Branches, worktrees and dev servers
 
@@ -678,6 +678,15 @@ Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos
   - When the task's merge into its **source branch** (the branch its own branch was made from) is **pushed**, or TaskTrail finds its commits on that branch on origin, it goes to **ready for test**: the status the `S` rule of that branch gives (for example *Test ready-Dev*, with its fallback), or else the status after *In progress* in the project's workflow. A merge that is only local moves nothing yet.
   - Only cards loaded from or made in VivaOS move; local tasks don't. The card's history says what was set, or why it wasn't, and the board shows a notice.
 - **`U`** logs time on the card's VivaOS task. TaskTrail adds up the time the card's agents spent working and suggests what isn't logged yet, rounded up to 5 minutes. Change the time or the note, then **Enter** logs it. The card view shows the agent time and how much is logged.
+
+#### The worklog
+
+- **Each time a card reaches Ready to merge**, its VivaOS worklog is set to the task's total: moved by the Reviewer or by you, with or without a test or review recorded, and with nothing to commit. TaskTrail writes it itself; Commit & log isn't needed.
+- **One entry per task.** With an entry of yours on the card since the task started, that entry is edited; else one is made. With several, the newest is changed so that they add up to the total. Other people's entries are never touched.
+- **Your own figure is never lowered.** An entry you typed or changed is raised when the task took longer, and left as it is when it has as much or more.
+- **Back to Review or Work in Progress:** the entry is updated when the card comes to Ready to merge again. The time it lay there isn't counted.
+- **VivaOS out of reach** (for example, the browser extension isn't connected): the card's history says so, and TaskTrail tries again by itself after 5, 15 and 30 minutes, then every hour, also after a restart.
+- Clones and local tasks aren't logged. A task done with no agent counts from when it came to Work in Progress.
 
 ## Keyboard reference
 

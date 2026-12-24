@@ -2,7 +2,8 @@
 //! is a local bridge program that Claude Code starts and talks to over stdio; TaskTrail
 //! starts the same command (from the vivaos entry in Claude Code's config) and talks to it
 //! itself: `initialize`, then `tools/call` for `vivaos_get_item`, `vivaos_list_items`,
-//! `vivaos_create_story`, `vivaos_update_item` and `vivaos_log_work`. One copy is kept
+//! `vivaos_create_story`, `vivaos_update_item`, `vivaos_log_work` and
+//! `vivaos_update_worklog`. One copy is kept
 //! running for all of TaskTrail's calls, and started again once when it went away.
 //!
 //! The tools' arguments are taken from their own schemas (`tools/list`) and their answers

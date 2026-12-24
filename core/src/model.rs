@@ -248,6 +248,12 @@ pub struct CardMeta {
     /// Of those, the seconds already logged in the tracker.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub logged_secs: u64,
+    /// The VivaOS worklog entry TaskTrail wrote for the task (PLAN.md, 42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worklog: Option<WorklogEntry>,
+    /// The task ended and VivaOS doesn't have its time yet: it is tried until it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worklog_due: bool,
     /// How soon its Worker gets a free slot when the "agents at once" limit is reached:
     /// higher first, then first come, first served (PLAN.md, section 22).
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
@@ -303,10 +309,10 @@ pub struct CardMeta {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub switches: BTreeMap<AgentRole, CliSwitch>,
     /// When the task started: the Planner's first run, else its first agent's (PLAN-29,
-    /// 29.8). Set once.
+    /// 29.8), else its arrival at Work in Progress. Set once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
-    /// When it first reached Ready to merge; cleared when it goes back to Work in Progress.
+    /// When it reached Ready to merge; cleared when it goes back to be worked on or reviewed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     /// The times it waited on the user or the Worker queue: taken out of its span.
@@ -778,6 +784,13 @@ pub fn duration_text(secs: u64) -> String {
         (h, 0) => format!("{h}h"),
         (h, m) => format!("{h}h {m}m"),
     }
+}
+
+/// A worklog entry in the tracker, and the minutes TaskTrail gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorklogEntry {
+    pub entry: String,
+    pub minutes: u32,
 }
 
 impl CardMeta {

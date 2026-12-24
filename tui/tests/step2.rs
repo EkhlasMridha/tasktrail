@@ -186,7 +186,7 @@ fn boards_and_local_tasks_round_trip_through_the_daemon() {
         };
         assert_eq!((card.title.as_str(), story.as_str()), ("Login page v2", "New story"));
         let kinds: Vec<&str> = timeline.iter().map(|e| e.kind.as_str()).collect();
-        assert_eq!(kinds, ["created", "moved", "moved", "moved", "renamed", "story edited"]);
+        assert_eq!(kinds, ["created", "moved", "time", "moved", "moved", "renamed", "story edited"]);
         assert_eq!(timeline[1].detail, "To do → Work in Progress");
 
         // A new column: the branch list leaves out branches with a column already.

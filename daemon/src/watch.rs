@@ -84,6 +84,8 @@ impl Daemon {
         self.pump_queue();
         // A Reviewer waiting for Commit & log isn't left waiting.
         self.check_review_waits();
+        // The times VivaOS didn't take yet.
+        self.retry_worklogs();
         if self.watch_ticks % FOLDER_EVERY == 1 {
             let projects: Vec<String> = self.projects.keys().cloned().collect();
             for p in projects {

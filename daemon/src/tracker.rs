@@ -30,6 +30,10 @@ pub enum TrackerEvent {
     RulesSaved { client: ClientId, project: ProjectId, result: Result<Vec<String>, String> },
     /// Time was logged on the card's VivaOS task (or not).
     Logged { client: ClientId, project: ProjectId, card: CardId, minutes: u32, result: Result<(), String> },
+    /// The task's time (minutes) was put on its VivaOS card, or not (worklog.rs).
+    TimeLogged { project: ProjectId, card: CardId, minutes: u32, result: Result<tasktrail_vivaos::worklog::Logged, String> },
+    /// A card came to Ready to merge with changes in its worktree.
+    Leftovers { project: ProjectId, card: CardId },
     /// Something done in the background has a note for the user.
     Notes { client: Option<ClientId>, notes: Vec<String> },
     /// The card's VivaOS status was set (to this status), or not.
@@ -340,7 +344,8 @@ impl Daemon {
         let (project, card) = (project.to_string(), card.to_string());
         self.send(client, &DaemonMsg::Notice { text: format!("Logging {} on {} in VivaOS…", crate::watch::duration_text(u64::from(minutes) * 60), t.code) });
         tokio::task::spawn_blocking(move || {
-            let result = tracker::log_work(crate::slim::vivaos_claude(&repo), &repo, &t.code, minutes, &note, &model).map_err(|e| format!("{e:#}"));
+            let item = tasktrail_vivaos::ItemRef { code: t.code.clone(), project: t.project.clone(), id: t.id.clone().unwrap_or_default() };
+            let result = tracker::log_work(crate::slim::vivaos_claude(&repo), &repo, &item, minutes, &note, &model).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::Tracker(TrackerEvent::Logged { client, project, card, minutes, result }));
         });
         Ok(())
@@ -589,6 +594,8 @@ impl Daemon {
                 });
                 (Some(client), r)
             }
+            TrackerEvent::TimeLogged { project, card, minutes, result } => return self.on_time_logged(&project, &card, minutes, result),
+            TrackerEvent::Leftovers { project, card } => return self.on_leftovers(&project, &card),
             TrackerEvent::Notes { client, notes } => (client, Ok(notes)),
             TrackerEvent::StatusSet { project, card, code, why, result } => {
                 let (detail, text) = match &result {
