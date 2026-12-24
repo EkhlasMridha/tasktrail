@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AgentRole, AgentStatus, CardMeta, READY, WIP};
+use crate::model::{AgentRole, AgentStatus, CardMeta, PLANNING, READY, REVIEW, TODO, WIP};
 
 /// The agent's (or the user's) rating of the task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -207,10 +207,11 @@ pub fn wait_reason(card: &CardMeta) -> Option<&'static str> {
 }
 
 /// When the task started: the stored start, else (an older card) its first Planner run,
-/// else its first agent run.
+/// else its first agent run. An agent the user gave the card on a board without one (To
+/// do) doesn't start it.
 pub fn start_of(card: &CardMeta) -> Option<u64> {
     card.started_at.or_else(|| {
-        let first = |role: Option<AgentRole>| card.sessions.iter().filter(|s| role.is_none_or(|r| s.role == r)).map(|s| s.started_at).min();
+        let first = |role: Option<AgentRole>| card.sessions.iter().filter(|s| s.guest.is_none() && role.is_none_or(|r| s.role == r)).map(|s| s.started_at).min();
         first(Some(AgentRole::Planner)).or_else(|| first(None))
     })
 }
@@ -224,12 +225,18 @@ pub struct Tracked {
     pub ended: bool,
 }
 
+/// The boards a card is worked on or reviewed at: an agent's column too.
+fn before_ready(board: &str) -> bool {
+    [TODO, PLANNING, WIP, REVIEW].contains(&board) || board.starts_with("agent:")
+}
+
 /// Brings the card's start, end and waits up to date with what it is now (the daemon calls
 /// it whenever a card changes).
 pub fn track(card: &mut CardMeta, now: u64) -> Tracked {
     let mut t = Tracked::default();
     if card.started_at.is_none() {
-        if let Some(at) = start_of(card) {
+        // Worked on by hand, with no agent yet: from when it came to Work in Progress.
+        if let Some(at) = start_of(card).or_else(|| (card.home_board == WIP).then_some(now)) {
             card.started_at = Some(at);
             t.changed = true;
             t.started = true;
@@ -239,9 +246,13 @@ pub fn track(card: &mut CardMeta, now: u64) -> Tracked {
         card.ended_at = Some(now);
         t.changed = true;
         t.ended = true;
-    } else if card.home_board == WIP && card.ended_at.is_some() {
-        // Sent back: it ends again on its next arrival (T1).
+    } else if let Some(ended) = card.ended_at.filter(|_| before_ready(&card.home_board)) {
+        // Sent back: it ends again on its next arrival (T1). The time it lay at Ready to
+        // merge was a wait on the user.
         card.ended_at = None;
+        let lay = Wait { from: ended, to: Some(now), why: "you".into() };
+        let at = card.waits_log.len() - usize::from(card.waits_log.last().is_some_and(|w| w.to.is_none()));
+        card.waits_log.insert(at, lay);
         t.changed = true;
     }
     let reason = wait_reason(card);
@@ -514,6 +525,24 @@ mod tests {
         c.home_board = READY.into();
         assert!(track(&mut c, 1300).ended);
         assert_eq!(c.ended_at, Some(1300));
+        // Back to Review only: one more round counts too, the time at Ready to merge doesn't.
+        for (board, at) in [(crate::model::REVIEW, 5300), (READY, 5400)] {
+            c.home_board = board.into();
+            track(&mut c, at);
+        }
+        assert_eq!(c.ended_at, Some(5400));
+        let t = TaskTime::of(&c, &BufferTable::default(), 9000).unwrap();
+        assert_eq!((t.clock, t.waits, t.span), (5300, 4200, 1100));
+    }
+
+    #[test]
+    fn a_task_done_by_hand_has_a_time_too() {
+        let mut c = card();
+        c.home_board = WIP.into();
+        assert!(track(&mut c, 1000).started);
+        c.home_board = READY.into();
+        assert!(track(&mut c, 4600).ended);
+        assert_eq!((c.started_at, c.ended_at), (Some(1000), Some(4600)));
     }
 
     #[test]

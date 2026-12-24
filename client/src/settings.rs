@@ -139,14 +139,6 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Worker's first start", "/agents/worker_start", Kind::Choice(&tasktrail_core::settings::WorkerStart::KEYS), "always: it carries on the Planner's conversation (same provider), so it knows how the plan was worked out. never: a conversation of its own, with the brief. adaptive: carries on only on the same model, with the plan unchanged and the Planner's context within the limit below"),
     adv("Largest Planner context to carry on", "/agents/continue_below", Kind::Number, "for adaptive: in tokens. A Planner whose last call read more than this isn't carried on"),
     f("At a usage limit", "/agents/at_limit", Kind::Choice(&tasktrail_core::settings::AtLimit::KEYS), "when an agent's CLI hits its usage limit: ask (a banner, and O switches it), switch to another CLI by itself, or wait for the reset"),
-    f("Planner may ask the Worker", "/ask/planner_worker", Kind::Bool, "when you plan again: a question about the other agent's work; a copy of its conversation answers, without tools: the card doesn't move and no slot is used"),
-    f("Planner may ask the Reviewer", "/ask/planner_reviewer", Kind::Bool, "when you plan again: a question about its review; a copy of its conversation answers, without tools: the card doesn't move and no slot is used"),
-    f("Worker may ask the Planner", "/ask/worker_planner", Kind::Bool, "a question about the plan; a copy of its conversation answers, without tools: the card doesn't move and no slot is used. A Worker that carries on the Planner's conversation knows it already"),
-    f("Worker may ask the Reviewer", "/ask/worker_reviewer", Kind::Bool, "a question about a finding, from the second round on; a copy of its conversation answers, without tools: the card doesn't move and no slot is used"),
-    f("Reviewer may ask the Planner", "/ask/reviewer_planner", Kind::Bool, "a question about what was meant or left out; a copy of its conversation answers, without tools: the card doesn't move and no slot is used"),
-    f("Reviewer may ask the Worker", "/ask/reviewer_worker", Kind::Bool, "a question about why the code is as it is; a copy of its conversation answers, without tools: the card doesn't move and no slot is used"),
-    f("Your own agents may ask all three", "/ask/own_agents", Kind::Bool, "the agents you added may ask the Planner, the Worker and the Reviewer; a copy of its conversation answers, without tools: the card doesn't move and no slot is used"),
-    f("Questions per session", "/ask/per_run", Kind::Number, "how many questions an agent may ask in one session, which is one round of its work (0: no limit). Each one reads the other agent's conversation again"),
     f("Open an agent when you start it", "/agents/open_on_start", Kind::Bool, "c or W opens the agent's terminal in this window (off: the board stays in front; Enter or a opens it)"),
     f("Back after the reset", "/agents/back_after_reset", Kind::Bool, "agents switched away at a usage limit go back to their CLI by themselves after the reset, between turns (off: TaskTrail offers it)"),
     adv("Planner: browser", "/capabilities/planner/browser", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
@@ -274,6 +266,8 @@ pub enum Tab {
     Project,
     Global,
     Groups,
+    /// Which agent may ask which (PLAN.md, 41.1).
+    Links,
     /// The agents' jobs and permissions (PLAN.md, section 23).
     Rules,
     /// What TaskTrail does when a card moves between boards (PLAN.md 26).
@@ -281,13 +275,14 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Project, Tab::Global, Tab::Groups, Tab::Rules, Tab::Events];
+    pub const ALL: [Tab; 6] = [Tab::Project, Tab::Global, Tab::Groups, Tab::Links, Tab::Rules, Tab::Events];
 
     pub fn label(self) -> &'static str {
         match self {
             Tab::Project => "This project",
             Tab::Global => "All projects",
             Tab::Groups => "Linked groups",
+            Tab::Links => "Agent links",
             Tab::Rules => "Agent rules",
             Tab::Events => "Board events",
         }

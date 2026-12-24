@@ -3,6 +3,10 @@
 //! source branch is pushed it gets that branch's "ready for test" status, whatever its
 //! status was before.
 //!
+//! Its worklog too (PLAN.md, 42): moved to Ready to merge by hand, with no review and no
+//! Commit & log action, the task's time is logged; a VivaOS out of reach is tried again; and
+//! coming there a second time edits that entry.
+//!
 //! `origin` is a bare repo next to the project; Claude is a fake that keeps the prompts
 //! it gets and answers as the VivaOS tools would.
 
@@ -104,6 +108,8 @@ fn the_vivaos_status_follows_the_task() {
         "@echo off\r\n\
          echo %* | findstr /c:\"--output-format\" >nul || exit /b 0\r\n\
          more >>\"%~dp0prompts.txt\"\r\n\
+         echo %* | findstr /c:\"spent_on\" >nul && (type \"%~dp0worklog.json\"& exit /b 0)\r\n\
+         echo %* | findstr /c:\"vivaos_log_work\" /c:\"vivaos_update_worklog\" >nul && (echo {\"is_error\":false,\"result\":\"\",\"structured_output\":{\"logged\":true}}& exit /b 0)\r\n\
          echo %* | findstr /c:\"vivaos_update_item\" >nul && (echo {\"is_error\":false,\"result\":\"\",\"structured_output\":{\"moved\":true,\"status\":\"set\"}}& exit /b 0)\r\n\
          echo {\"is_error\":false,\"result\":\"\",\"structured_output\":{\"code\":\"ST-0050\",\"title\":\"GRN filter\",\"story\":\"Filter GRNs\",\"kind\":\"task\",\"project\":\"Financfy\",\"status\":\"Done\"}}\r\n",
     )
@@ -151,6 +157,22 @@ fn the_vivaos_status_follows_the_task() {
         next(&mut c, "In progress", |m| matches!(m, DaemonMsg::Notice { text } if text.contains("ST-0050 is now"))).await;
         assert!(prompts().contains("ST-0050 (project \"Financfy\") to \"In progress\""), "{}", prompts());
         assert!(prompts().contains("whatever its current status"), "{}", prompts());
+
+        // To Ready to merge by hand, nobody reviewed it: its time is logged (a moment, and
+        // the 10 minutes' buffer, rounded up).
+        let worklog = |entries: &str| std::fs::write(root.join("worklog.json"), format!("{{\"is_error\":false,\"result\":\"\",\"structured_output\":{{\"me\":\"Dana\",\"entries\":[{entries}]}}}}\r\n")).unwrap();
+        worklog("");
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: "ST-0050".into(), board: "ready".into(), index: None });
+        next(&mut c, "logged", |m| matches!(m, DaemonMsg::Notice { text } if text == "ST-0050: 15m logged in VivaOS")).await;
+        assert!(prompts().contains("Log 15 minutes of work for today on the VivaOS card ST-0050 in the project \"Financfy\""), "{}", prompts());
+        // Back, and there again: the user's entry is edited, no second one is made.
+        worklog("{\"id\":\"77\",\"author\":\"Dana\",\"minutes\":5,\"spent_on\":\"2999-01-01\"}");
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: "ST-0050".into(), board: "review".into(), index: None });
+        next(&mut c, "back on Review", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.home_board == "review")).await;
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: "ST-0050".into(), board: "ready".into(), index: None });
+        next(&mut c, "edited", |m| matches!(m, DaemonMsg::Notice { text } if text == "ST-0050: VivaOS worklog updated: 5m → 15m")).await;
+        assert!(prompts().contains("Set the time of worklog entry 77 on the VivaOS card ST-0050"), "{}", prompts());
+        assert_eq!(prompts().matches("Log 15 minutes").count(), 1, "{}", prompts());
 
         // Merged into dev, its source branch: nothing yet, it is not pushed.
         let tree = root.join("app.feature-st-0050");

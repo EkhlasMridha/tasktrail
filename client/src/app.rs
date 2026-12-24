@@ -11,6 +11,7 @@ use tasktrail_proto::{
 
 mod settings_screen;
 pub mod rules_screen;
+pub mod links_screen;
 pub mod agents;
 pub mod board_events;
 pub mod card_agents;
@@ -34,6 +35,8 @@ mod text_select;
 pub mod log_view;
 pub mod model_pick;
 pub mod switch;
+pub mod changes;
+pub mod give;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
 use crate::columns::{ColumnChoice, ColumnResult};
@@ -200,6 +203,10 @@ pub enum Dialog {
     LeaveQueue { card: CardId, position: u32 },
     /// Switching one of the card's agents to another CLI (`O`, PLAN-30.md 30.17a).
     Switch(Box<switch::SwitchForm>),
+    /// Giving a card, or a board's cards, to one of the user's agents (`@`, PLAN.md 45).
+    Give(Box<give::GiveForm>),
+    /// The changes an agent proposes for cards.
+    Changes(Box<changes::ChangesForm>),
     /// The card's agents (`c`): the running ones first; empty says none ran yet.
     CardAgents { card: CardId, index: usize },
     /// Stop the card's running agent (`Q`, ■ on its tile, `x` in its agents)?
@@ -238,7 +245,9 @@ pub enum InputPurpose {
     /// A call to check against the shown agent's rules.
     RuleTest,
     /// The name of a new agent with a board of its own.
-    NewAgent,
+    NewAgent { column: bool },
+    /// A row of the shown agent's access list: a new one (`None`), or the one at this place.
+    Access(rules_screen::ListKind, Option<usize>),
     /// The branch a task is heading to; empty clears it.
     Target(CardId),
     /// How many tasks from the top of To do to plan at once (Ctrl+P).
@@ -256,6 +265,8 @@ pub struct SettingsView {
     pub row: usize,
     /// The Rules tab shows this project's rules file (else all projects').
     pub rules_here: bool,
+    /// The Rules tab shows the single settings under "Work on cards".
+    pub cards_open: bool,
     /// The agent the Rules tab shows.
     pub rules_role: tasktrail_proto::RulesRole,
     /// The project and global tabs also list the rarely used settings (`a`).
@@ -293,6 +304,8 @@ pub struct CardView {
     pub id: CardId,
     pub story: Option<String>,
     pub plan: Option<String>,
+    /// The last report of each of the user's agents.
+    pub reports: Vec<tasktrail_core::channel::Message>,
     pub timeline: Vec<TimelineEvent>,
     pub scroll: u16,
 }
@@ -557,7 +570,13 @@ impl App {
         let Some(model) = self.model() else { return false };
         let timed = tasktrail_core::metrics::start();
         let cols = std::sync::Arc::make_mut(&mut v.cols);
+        // A tile says whether its parts, and what it needs, are done: those go along.
+        let mut all = cards.to_vec();
         for id in cards {
+            all.extend(model.cards.get(id).and_then(|c| c.parent.clone()));
+            all.extend(model.cards.values().filter(|c| c.needs.contains(id)).map(|c| c.id.clone()));
+        }
+        for id in &all {
             let Some(card) = model.cards.get(id) else { return false };
             let Some(at) = v.index.get(id) else {
                 // Not shown: fine while no board lists it (it may be on its way).
@@ -788,13 +807,15 @@ impl App {
                     o.placements == new.placements && m.keeps(&filter, o) == new_keeps && o.code() == new.code() && o.waits == new.waits
                 });
                 if in_place {
-                    self.view_patch.borrow_mut().push(id);
+                    self.view_patch.borrow_mut().push(id.clone());
                 } else {
                     self.view_changed();
                 }
+                effects.extend(self.refresh_changes(&id));
             }
             // Its tile went in settle_busy; the card itself comes as CardChanged.
-            DaemonMsg::CardCreated { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } | DaemonMsg::EditorCard { .. } => {}
+            DaemonMsg::Changes { card, list, .. } => self.on_changes(card, list),
+            DaemonMsg::CardCreated { .. } | DaemonMsg::Proposed { .. } | DaemonMsg::DevUrl { .. } | DaemonMsg::Found { .. } | DaemonMsg::EditorCard { .. } => {}
             DaemonMsg::CardRemoved { project, card } => {
                 let Some(m) = self.model_mut(&project) else { return (effects, false) };
                 m.remove_card(&card);
@@ -814,10 +835,11 @@ impl App {
                 }
             }
             DaemonMsg::SessionLog { card, n, text, .. } => self.on_session_log(card, n, text),
-            DaemonMsg::CardDetail { card, story, plan, timeline, .. } => {
+            DaemonMsg::CardDetail { card, story, plan, timeline, reports, .. } => {
                 if let Some(view) = self.card.as_mut().filter(|v| v.id == card.id) {
                     view.story = Some(story.clone());
                     view.plan = plan;
+                    view.reports = reports;
                     view.timeline = timeline;
                 }
                 if let Some(Dialog::Task(form)) = &mut self.dialog {
@@ -1222,6 +1244,8 @@ impl App {
                 self.fix_selection();
             }
             KeyCode::Char('b' | '+') => return self.open_add_column(),
+            // On a column with no card selected: its own agent.
+            KeyCode::Char('@') => return self.open_give(None, self.col),
             KeyCode::Char('B') => {
                 let col = &cols[self.col];
                 if matches!(col.kind, ColumnKind::Destination | ColumnKind::Regular | ColumnKind::Agent) {
@@ -1339,7 +1363,7 @@ impl App {
         if c.home_board == board {
             return None;
         }
-        let role = m.boards.iter().find(|b| b.id == c.home_board).and_then(|b| tasktrail_proto::AgentRole::of_kind(&b.kind))?;
+        let role = m.boards.iter().find(|b| b.id == c.home_board).and_then(|b| tasktrail_proto::AgentRole::of_kind(&b.kind)).or_else(|| c.guest_here().map(|g| g.role))?;
         self.agent_sessions(card).iter().any(|s| s.role == Some(role) && s.status == tasktrail_proto::AgentStatus::Working).then_some(role)
     }
 
@@ -1406,7 +1430,12 @@ impl App {
         self.card = Some(CardView { id: card.clone(), ..CardView::default() });
         self.select = None;
         self.screen = Screen::Card;
-        vec![Effect::Send(ClientMsg::GetCard { project, card })]
+        let mut out = vec![Effect::Send(ClientMsg::GetCard { project, card: card.clone() })];
+        // What waits for the user comes first; Esc leaves it for later.
+        if self.changes_on(&card) > 0 {
+            out.extend(self.open_changes(card));
+        }
+        out
     }
 
     /// The card the board was opened on: selected, and its card view open.
@@ -1476,13 +1505,15 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpwWrxovVREXCADTU!QYtO".contains(c) {
+        if !"cpwWrxovVREXCADTU!QYtO@".contains(c) {
             return None;
         }
         let card = self.current_card()?;
         Some(match c {
             'c' => self.open_card_agents(card),
             'O' => self.open_switch(card),
+            '@' if self.changes_on(&card) > 0 => self.open_changes(card),
+            '@' => self.open_give(Some(card), self.col),
             'Q' => self.stop_key(card),
             'Y' => self.open_clone(card),
             't' => self.open_target(card),
@@ -1633,6 +1664,12 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Switch(_))) {
             return self.on_key_switch(key);
         }
+        if matches!(self.dialog, Some(Dialog::Give(_))) {
+            return self.on_key_give(key);
+        }
+        if matches!(self.dialog, Some(Dialog::Changes(_))) {
+            return self.on_key_changes(key);
+        }
         if matches!(self.dialog, Some(Dialog::StopAgent { .. })) {
             return self.on_key_stop_agent(key);
         }
@@ -1659,7 +1696,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -1906,6 +1943,11 @@ impl App {
                 }
             },
             Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
+            Some(Dialog::Changes(_)) => self.paste_changes(&text),
+            Some(Dialog::Give(f)) if f.what == give::GiveFor::Card => {
+                f.field = give::GiveField::Note;
+                f.note.insert_str(&text.replace(['\r', '\n'], " "));
+            }
             _ if self.filtering => {
                 self.filter.insert_str(&text);
                 self.fix_selection();
@@ -2089,6 +2131,10 @@ impl App {
             }
             Some(Dialog::Help { .. }) => return "↑↓ PgUp PgDn scroll · Tab next section · Esc close",
             Some(Dialog::Sessions { .. }) => return "↑↓ choose · Enter show its output · c go back to it · Esc close",
+            Some(Dialog::Changes(f)) => return App::changes_hint(f),
+            Some(Dialog::Give(f)) if f.field == give::GiveField::Note => return "type a note · Enter start · Tab next field · Esc cancel",
+            Some(Dialog::Give(f)) if f.field == give::GiveField::For => return "←→ change · Enter save · Tab next field · Esc cancel",
+            Some(Dialog::Give(_)) => return "↑↓ choose · Enter start · Tab next field · e its rules · Esc cancel",
             Some(Dialog::Switch(_)) => return "↑↓ choose · Enter switch · any other key cancels",
             Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · p plan again · x stop it · H every session · Esc close",
             Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. }) => return "y yes · any other key no",
@@ -2124,23 +2170,21 @@ impl App {
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROVIDER => return "←→ Claude · opencode · Codex · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
-                let envs = !f.environments().is_empty();
+                use crate::work::{NewField, WorkTab};
                 return match f.tab {
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs && f.clone => "type to filter · ↑↓ pick the start · ←→ env · Enter clone onto Planning with this branch · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs && f.plan => "type to filter · ↑↓ pick the start · ←→ env · Enter create the worktree, then the Planner · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs => "type to filter · ↑↓ pick the start · ←→ env · Enter create the branch and start · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.clone => "type to filter · ↑↓ pick the start · Enter clone onto Planning with this branch · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.plan => "type to filter · ↑↓ pick the start · Enter create the worktree, then the Planner · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter create the branch and start · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Feature => "type the clone's feature · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.clone => "←→ env · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::New if f.plan => "←→ env · Enter create the worktree, then the Planner starts there · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::New => "←→ env · Enter create the worktree (c then starts the Worker) · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::Existing if !f.shares.is_empty() => "Tab share a worktree · type to filter · ↑↓ select · Enter use it · Esc cancel",
-                    crate::work::WorkTab::Existing if f.clone => "Tab new branch · type to filter · ↑↓ select · Enter clone onto Planning on it · Esc cancel",
-                    crate::work::WorkTab::Existing => "Tab new branch · type to filter · ↑↓ select · Enter use it · Esc cancel",
-                    crate::work::WorkTab::Share => "↑↓ select · Enter share its worktree (one agent works there at a time) · Tab new branch · Esc cancel",
+                    _ if f.on_tabs => "←→ choose · Tab next section · Enter go in · Esc cancel",
+                    WorkTab::New => match f.field {
+                        NewField::Source if f.clone => "Tab next section · ↑↓ pick the start · type to filter · Enter clone onto Planning with this branch · Esc cancel",
+                        NewField::Source if f.plan => "Tab next section · ↑↓ pick the start · type to filter · Enter create the worktree, then the Planner · Esc cancel",
+                        NewField::Source => "Tab next section · ↑↓ pick the start · type to filter · Enter create the branch · Esc cancel",
+                        NewField::Env => "Tab next section · ←→ choose the environment · Enter create · Esc cancel",
+                        NewField::Prefix => "Tab next section · type the prefix · Enter create · Esc cancel",
+                        NewField::Feature => "Tab next section · type the clone's feature · Enter create · Esc cancel",
+                    },
+                    WorkTab::Existing if f.clone => "↑↓ select · type to filter · Enter clone onto Planning on it · Tab the tabs above · Esc cancel",
+                    WorkTab::Existing => "↑↓ select · type to filter · Enter use it · Tab the tabs above · Esc cancel",
+                    WorkTab::Share if f.keep.is_some() => "↑↓ select · Enter choose (one agent works there at a time) · Esc cancel",
+                    WorkTab::Share => "↑↓ select · Enter share its worktree (one agent works there at a time) · Tab the tabs above · Esc cancel",
                 }
             }
             None => {}
@@ -2168,6 +2212,7 @@ impl App {
                 Tab::Project | Tab::Global if self.settings.advanced => "←→ tab · ↑↓ field · Enter change · a show fewer settings · Esc back",
                 Tab::Project | Tab::Global => "←→ tab · ↑↓ field · Enter change · a show all settings · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
+                Tab::Links => self.links_hints(),
                 Tab::Rules => self.rules_hints(),
                 Tab::Events => "↑↓ select · n new event · Enter change · Space on/off · d remove · ←→ tab · Esc back",
             },
@@ -2233,6 +2278,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("$", "everything TaskTrail ran for the task (git commands and their output), for when something goes wrong"),
         ("p", "write what the agent is told: your own words, a template and the story. Ctrl+S saves it (the task shows ● ready); Ctrl+T / Ctrl+E write templates"),
         ("c  (again)", "once a task has had an agent, c lists them: Enter opens one (a stopped one carries on), n opens the run panel to change provider or model, p plans again once the work has started (stop the Worker first), x stops one, H lists earlier runs"),
+        ("@", "give the task to one of your own agents, for a job of its own (To do, Ready to merge, your columns and branch columns): it reads the code, does its job and leaves a report; the task stays. It can also take every card that comes to the column. Where an agent proposes changes to cards (new parts, stories, priorities), the same key lists them for you to apply"),
         ("O", "switch the card's agent to another CLI (Claude, opencode, Codex) and carry its work over: between turns at once, else when the turn ends (O again: now); the first choice goes back to the CLI it came from"),
         ("Q", "stop the card's running agent (asks first; c resumes it later); with the mouse: ■ next to the agent on the tile"),
         ("!", "the task's priority: normal → high (▲) → low (▼); a high one is first in the queue"),
@@ -3035,7 +3081,7 @@ pub(crate) mod tests {
         let effects = app.on_key(key('e'));
         assert!(matches!(sent(&effects)[..], [ClientMsg::GetCard { .. }]));
         let card = p.cards.values().next().unwrap().clone();
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "old".into(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "old".into(), plan: None, timeline: vec![], reports: vec![] });
         let Some(Dialog::Task(form)) = &app.dialog else { panic!() };
         assert!(!form.loading);
         assert_eq!(form.story.text(), "old");

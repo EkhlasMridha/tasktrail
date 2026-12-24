@@ -8,6 +8,8 @@ mod deleted;
 mod deps;
 mod editor;
 mod find;
+mod changes;
+mod give;
 mod hits;
 mod input;
 mod markdown;
@@ -141,7 +143,7 @@ approve → wait --until review (or idle) → checks → move to the branch.")]
         /// The card (default: the agent's own card, from TASKTRAIL_CARD).
         card: Option<String>,
         /// Only this one.
-        #[arg(long, value_parser = ["plan", "review", "findings", "questions"])]
+        #[arg(long, value_parser = ["plan", "review", "report", "findings", "questions"])]
         only: Option<String>,
         /// Every plan and review that was sent, oldest first.
         #[arg(long)]
@@ -360,8 +362,7 @@ enum AgentCmd {
     /// Ask another of the card's agents about its work, where the user's settings allow it.
     /// Waits for the answer and prints it.
     Ask {
-        /// planner, worker or reviewer.
-        #[arg(value_parser = ["planner", "worker", "reviewer"])]
+        /// planner, worker, reviewer, or the name of an agent the user added.
         to: String,
         /// The question; `-` reads it from standard input.
         #[arg(required = true)]
@@ -481,6 +482,17 @@ enum BoardAction {
         #[arg(long)]
         stage: Option<String>,
     },
+    /// The agent that takes the cards of a board with none of its own: To do, Ready to
+    /// merge, your columns and branch columns.
+    Agent {
+        /// The board's name.
+        board: String,
+        /// One of your agents (or Researcher, Helper), or `none`.
+        agent: String,
+        /// `arrival`: it starts when a card comes there; `hand`: only when you give it one.
+        #[arg(long, default_value = "arrival", value_parser = ["arrival", "hand"])]
+        start: String,
+    },
     /// Remove a destination branch's board (it must be empty).
     Remove { branch: String },
 }
@@ -494,7 +506,7 @@ enum RulesAction {
     /// Whether an agent may make a call: `write src/a.rs`, `read .env`, `tool WebFetch`,
     /// or a shell command such as `git push origin main`.
     Test {
-        /// planner, worker or reviewer.
+        /// planner, worker, reviewer, or the name of an agent the user added.
         #[arg(long, default_value = "worker")]
         role: String,
         #[arg(required = true, num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true)]
@@ -589,6 +601,7 @@ fn main() {
         Some(Command::Rename { name }) => project::rename(name),
         Some(Command::Board { action: BoardAction::List }) => project::board_list(),
         Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, stage.as_deref()),
+        Some(Command::Board { action: BoardAction::Agent { board, agent, start } }) => project::board_agent(&board, &agent, start == "arrival"),
         Some(Command::Board { action: BoardAction::Remove { branch } }) => project::board_remove(branch),
         Some(Command::Version) => {
             println!("tasktrail {}", tasktrail_core::version());

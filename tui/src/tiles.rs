@@ -235,6 +235,13 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar.clone(), context, vec![], inner, bg));
     }
 
+    // Its parts and what it needs first, with the changes that wait behind another line.
+    let waiting = (card.changes > 0 && card.waits.is_some()).then(|| format!("{} to look at", card.changes));
+    let links: Vec<String> = waiting.into_iter().chain(card.links.clone()).collect();
+    if !links.is_empty() {
+        lines.push(row(bar.clone(), vec![Span::styled(links.join(" · "), bg.fg(tones.text))], vec![], inner, bg));
+    }
+
     // Its VivaOS project (PLAN-38), on a line of its own on every column, so a mixed
     // batch can be told apart (PLAN-29, 29.2) and the name is never dropped for the status.
     let (label, dim) = (bg.fg(tones.label), bg.fg(tones.text));
@@ -317,6 +324,13 @@ fn context_line(ctx: &TileCtx, card: &CardRow, selected: bool, bg: Style, inner:
             return Some(vec![Span::styled("plan ready · ", warn), Span::styled("W", warn.add_modifier(Modifier::BOLD)), Span::styled(end, warn)]);
         }
         return Some(vec![Span::styled(format!("⏸ {why}"), bg.fg(Color::Yellow))]);
+    }
+    if card.changes > 0 {
+        let head = if inner >= 27 { format!("{} change{} to look at", card.changes, if card.changes == 1 { "" } else { "s" }) } else { format!("{} to look at", card.changes) };
+        return Some(with_key(head, "↵", "", inner, bg.fg(Color::Yellow)));
+    }
+    if card.report {
+        return Some(with_key("report ready".into(), "↵", " reads it", inner, bg.fg(GOOD)));
     }
     if card.missing {
         let warn = bg.fg(Color::Yellow);
@@ -523,7 +537,7 @@ fn row(bar: Span<'static>, left: Vec<Span<'static>>, right: Vec<Span<'static>>, 
 }
 
 /// Word-wraps `text` into at most `max` lines of `width` cells, the last clipped with "…".
-fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize, max: usize) -> Vec<String> {
     let width = width.max(1);
     let mut lines: Vec<String> = Vec::new();
     let mut cur = String::new();

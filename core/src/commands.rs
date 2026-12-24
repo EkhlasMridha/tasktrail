@@ -168,7 +168,125 @@ pub fn writes(ws: &[String]) -> Vec<String> {
     found.into_iter().filter(|p| !matches!(p.as_str(), "" | "-") && !crate::rules::is_null_device(p) && !is_drive(p)).collect()
 }
 
-/// Written with PowerShell's named parameters: `cp a -Destination b`.
+/// The files a command shows, when showing them is all it does: every option is one known
+/// to do nothing else, and no path needs the shell to fill it in. `None`: it may do more, or
+/// it isn't clear. A search that names no folder is in `.`.
+pub fn shows(ws: &[String]) -> Option<Vec<String>> {
+    /// What an option takes: nothing, a value, or the text to look for.
+    const TEXT: &str = "e";
+    let (first, rest) = ws.split_first()?;
+    // `./cat` is a program of its own.
+    if first.contains(['/', '\\']) {
+        return None;
+    }
+    let prog = program(first);
+    // Letters without a value, letters with one, long options without, with one.
+    let (flags, valued, long, long_valued): (&str, &str, &[&str], &[&str]) = match prog.as_str() {
+        "cd" | "chdir" | "pushd" | "popd" | "set-location" | "sl" | "pwd" | "get-location" | "true" | ":" | "echo" | "printf" | "write-output" | "write-host" => return Some(vec![]),
+        "cat" => ("nAbsetTvEu", "", &["--number", "--show-all"], &[]),
+        "nl" => ("", "bnwsv", &[], &[]),
+        "wc" => ("lwcmL", "", &["--lines", "--words", "--bytes", "--chars"], &[]),
+        "head" | "tail" => ("qvfF0123456789", "nc", &[], &["--lines", "--bytes"]),
+        "ls" => ("lahrtSRF1dAsicgGopX", "", &["--all", "--recursive", "--human-readable", "--color"], &["--color", "--time-style"]),
+        "sed" => ("nE", "", &[], &[]),
+        "grep" | "egrep" | "fgrep" => (
+            "rRniIlLcvwxEFGPHhoqsabT",
+            "ABCmed",
+            &["--recursive", "--line-number", "--ignore-case", "--files-with-matches", "--files-without-match", "--count", "--invert-match", "--word-regexp", "--extended-regexp", "--fixed-strings", "--only-matching", "--with-filename", "--no-filename", "--color", "--text"],
+            &["--include", "--exclude", "--exclude-dir", "--context", "--after-context", "--before-context", "--max-count", "--regexp", "--color", "--binary-files"],
+        ),
+        "rg" => (
+            "niIlcvwxFSsoNHuUPpa0",
+            "ABCmetTgMjr",
+            &["--files", "--hidden", "--no-ignore", "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive", "--files-with-matches", "--count", "--count-matches", "--invert-match", "--word-regexp", "--fixed-strings", "--only-matching", "--multiline", "--heading", "--no-heading", "--with-filename", "--no-filename", "--json", "--stats", "--vimgrep", "--pcre2", "--text", "--trim"],
+            &["--glob", "--iglob", "--type", "--type-not", "--context", "--after-context", "--before-context", "--max-count", "--max-columns", "--regexp", "--color", "--sort", "--max-depth", "--replace"],
+        ),
+        "get-content" | "gc" | "get-childitem" | "gci" => return powershell_shows(&prog, rest),
+        _ => return None,
+    };
+    let (mut files, mut given, mut i, mut ended) = (vec![], false, 0, false);
+    let mut recursive = false;
+    while i < rest.len() {
+        let w = rest[i].as_str();
+        i += 1;
+        if ended || w == "-" || !w.starts_with('-') {
+            files.push(w);
+        } else if w == "--" {
+            ended = true;
+        } else if w.starts_with("--") {
+            let (name, value) = w.split_once('=').map_or((w, None), |(n, v)| (n, Some(v)));
+            given |= matches!(name, "--regexp" | "--files");
+            recursive |= name == "--recursive";
+            match value {
+                Some(_) if long_valued.contains(&name) => {}
+                None if long.contains(&name) => {}
+                None if long_valued.contains(&name) => i += 1,
+                _ => return None,
+            }
+        } else {
+            for (at, c) in w.char_indices().skip(1) {
+                recursive |= matches!(c, 'r' | 'R');
+                if valued.contains(c) {
+                    given |= TEXT.contains(c);
+                    if w[at + c.len_utf8()..].is_empty() {
+                        i += 1;
+                    }
+                    break;
+                }
+                if !flags.contains(c) {
+                    return None;
+                }
+            }
+        }
+    }
+    let searches = matches!(prog.as_str(), "grep" | "egrep" | "fgrep" | "rg");
+    if (searches && !given) || prog == "sed" {
+        if files.is_empty() {
+            return None;
+        }
+        let text = files.remove(0);
+        // Printing lines is all this script does.
+        if prog == "sed" && !text.chars().all(|c| c.is_ascii_digit() || matches!(c, ',' | '$' | 'p' | ';' | ' ')) {
+            return None;
+        }
+    }
+    if files.is_empty() && (matches!(prog.as_str(), "ls" | "rg") || searches && recursive) {
+        files.push(".");
+    }
+    plain_paths(files)
+}
+
+/// Paths the shell doesn't change; `-` is what comes in.
+fn plain_paths(files: Vec<&str>) -> Option<Vec<String>> {
+    let odd = |f: &&str| f.contains(['*', '?', '[', ']', '{', '}', '$', '%', '`', '(', ')', ',', '@', '<', '>', '|']);
+    if files.iter().any(odd) {
+        return None;
+    }
+    Some(files.into_iter().filter(|f| *f != "-" && !crate::rules::is_null_device(f)).map(str::to_string).collect())
+}
+
+fn powershell_shows(prog: &str, rest: &[String]) -> Option<Vec<String>> {
+    let (mut files, mut i) = (vec![], 0);
+    while i < rest.len() {
+        let w = rest[i].to_lowercase();
+        i += 1;
+        match w.as_str() {
+            "-path" | "-literalpath" => {
+                files.push(rest.get(i)?.as_str());
+                i += 1;
+            }
+            "-totalcount" | "-head" | "-first" | "-tail" | "-last" | "-encoding" | "-depth" | "-filter" => i += 1,
+            "-raw" | "-recurse" | "-force" | "-name" | "-file" | "-directory" => {}
+            w if w.starts_with('-') => return None,
+            _ => files.push(rest[i - 1].as_str()),
+        }
+    }
+    if files.is_empty() && matches!(prog, "get-childitem" | "gci") {
+        return Some(vec![".".into()]);
+    }
+    plain_paths(files)
+}
+
 /// The files a command shows, copies or sends. Only for what a rule denies: a word that is no
 /// file does no harm there, but the text a `grep` looks for isn't one of them.
 pub fn reads(ws: &[String]) -> Vec<String> {

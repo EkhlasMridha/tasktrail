@@ -4,6 +4,8 @@
 // forwards to the daemon, so a card follows its opencode agent as it follows Claude.
 // For an agent under the user's rules (TASKTRAIL_GUARD), every tool call is checked first
 // and a call that breaks a rule is refused with the rule's message (PLAN.md, 23.3).
+// What opencode would ask the user (its `ask` rules, `.env` files) is answered by
+// `tasktrail hook` too; its own `deny` rules have refused before that.
 // Outside a TaskTrail session it does nothing.
 import { spawn, spawnSync } from "node:child_process"
 
@@ -40,6 +42,27 @@ function check(payload) {
   return null
 }
 
+// The calls that passed the check and haven't ended, by id: what a permission is asked for.
+const running = new Map()
+
+// Answers a permission opencode would ask the user for; returns the reason when it is
+// refused. Fails closed, as `check` does.
+function answer(payload) {
+  const failed = "Stopped by TaskTrail: it couldn't check this step against the user's rules. Tell the user."
+  try {
+    const r = spawnSync(exe, ["hook"], { input: JSON.stringify(payload), encoding: "utf8", windowsHide: true, timeout: 15000 })
+    if (r.error || r.status !== 0) return failed
+    for (const line of String(r.stdout || "").split(/\r?\n/)) {
+      try {
+        const d = JSON.parse(line).hookSpecificOutput.decision
+        if (d.behavior === "allow") return null
+        if (d.behavior === "deny") return d.message || failed
+      } catch {}
+    }
+  } catch {}
+  return failed
+}
+
 // Only the agent's own session moves the card (not a subagent's).
 const mine = (id) => !own || !id || id === own
 
@@ -73,12 +96,21 @@ export default {
           // Subagents are checked too; only the agent's own calls show on the card.
           const reason = check({ ...payload, tasktrail_forward: mine(e.sessionID) })
           if (reason) throw new Error(reason)
+          if (e.id) running.set(e.id, payload)
         } else if (mine(e.sessionID)) {
           send(payload)
         }
       })
     } catch {}
+    await hook("permission", "evaluate", (e) => {
+      if (e.effect !== "ask" || e.action === "question" || !process.env.TASKTRAIL_ANSWERS || !process.env.TASKTRAIL_SESSION) return
+      const call = running.get(e.source?.id) || { tool_name: e.action, tool_input: {}, cwd: process.cwd() }
+      const reason = answer({ ...call, hook_event_name: "PermissionRequest", tasktrail_forward: mine(e.sessionID) })
+      e.effect = reason ? "deny" : "allow"
+      if (reason) e.message = reason
+    })
     await hook("tool", "execute.after", (e) => {
+      running.delete(e.id)
       if (mine(e.sessionID)) send({ hook_event_name: "PostToolUse", tool_name: e.tool })
     })
     await hook("session", "prompt", (e) => {

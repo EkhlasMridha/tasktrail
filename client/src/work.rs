@@ -1,9 +1,11 @@
 //! The workspace dialog (PLAN.md, Step 2, "Choosing the branch"): a new branch from a
 //! source branch (option B), or an existing branch (option A).
 //!
-//! The new-branch side reads top to bottom: pick what to start from in a list (your own
-//! checkout among them, tagged), then the prefix and environment; the part after them is
-//! the task number, so the branch names the task. Enter steps on until the last field.
+//! The dialog is made of sections: the tabs, then on the new-branch side where the branch
+//! starts, its environment and its prefix (a clone's feature too), and on the others one
+//! list. Tab and Shift+Tab go from section to section, and every other key acts only on the
+//! section it is in; Enter makes the branch from any of them. The part of the name after
+//! the prefix and environment is the task number, so the branch names the task.
 
 use tasktrail_core::naming::{self, BranchParts};
 use tasktrail_proto::{BranchEntry, BranchList, CardId, WorkChoice};
@@ -38,10 +40,10 @@ pub enum NewField {
     Feature,
 }
 
-/// The fields the user sets, in order; the feature is the task number, not typed (a
-/// clone's can be: see `WorkForm::fields`).
-const FIELDS: [NewField; 3] = [NewField::Source, NewField::Prefix, NewField::Env];
-const CLONE_FIELDS: [NewField; 4] = [NewField::Source, NewField::Prefix, NewField::Env, NewField::Feature];
+/// The fields the user sets, in the order they are shown; the feature is the task number,
+/// not typed (a clone's can be: see `WorkForm::fields`).
+const FIELDS: [NewField; 3] = [NewField::Source, NewField::Env, NewField::Prefix];
+const CLONE_FIELDS: [NewField; 4] = [NewField::Source, NewField::Env, NewField::Prefix, NewField::Feature];
 
 #[derive(Debug, Clone)]
 pub struct WorkForm {
@@ -51,10 +53,9 @@ pub struct WorkForm {
     pub list: Option<BranchList>,
     pub pattern: String,
     pub field: NewField,
-    /// The prefix and environment rows are open (↓ from the source list). Closed, the
-    /// dialog asks one thing: where the branch starts; the name follows last time's choices.
-    pub more: bool,
-    /// Typing narrows the source branches; ←→ there change the environment.
+    /// The keys are on the tabs, not in the section below them.
+    pub on_tabs: bool,
+    /// Typing narrows the source branches.
     pub source_filter: TextInput,
     pub source: usize,
     pub prefix: TextInput,
@@ -115,7 +116,7 @@ impl WorkForm {
             list: None,
             pattern: pattern.to_string(),
             field: NewField::Source,
-            more: false,
+            on_tabs: false,
             source_filter: TextInput::default(),
             source: 0,
             prefix: TextInput::new(last.prefix.unwrap_or("feature")),
@@ -269,9 +270,9 @@ impl WorkForm {
         }
         if list.branches.iter().any(|b| b.name == name) {
             if self.clone {
-                return Some(format!("{name} already exists: change the feature or the prefix (or Tab to use it under Existing branch)"));
+                return Some(format!("{name} already exists: change the feature or the prefix, or use it under Existing branch"));
             }
-            return Some(format!("{name} already exists: Tab, then pick it under Existing branch"));
+            return Some(format!("{name} already exists: change the prefix, or pick it under Existing branch"));
         }
         if self.clone && self.feature_text().trim().is_empty() {
             return Some("type the feature part of the clone's branch name".into());
@@ -284,11 +285,18 @@ impl WorkForm {
         match key.code {
             KeyCode::Esc => return FormResult::Cancel,
             KeyCode::Tab | KeyCode::BackTab => {
+                self.next_section(key.code == KeyCode::BackTab);
+                return FormResult::Stay;
+            }
+            _ if self.on_tabs => {
                 let tabs = self.tabs();
                 let at = tabs.iter().position(|t| *t == self.tab).unwrap_or(0);
-                let next = if key.code == KeyCode::Tab { at + 1 } else { at + tabs.len() - 1 };
-                self.tab = tabs[next % tabs.len()];
-                self.confirm_primary = false;
+                match key.code {
+                    KeyCode::Left => self.pick_tab(tabs[(at + tabs.len() - 1) % tabs.len()]),
+                    KeyCode::Right => self.pick_tab(tabs[(at + 1) % tabs.len()]),
+                    KeyCode::Down | KeyCode::Enter => self.next_section(false),
+                    _ => {}
+                }
                 return FormResult::Stay;
             }
             _ => {}
@@ -303,6 +311,44 @@ impl WorkForm {
             WorkTab::New => self.on_key_new(key),
             WorkTab::Existing => self.on_key_existing(key),
             WorkTab::Share => FormResult::Stay,
+        }
+    }
+
+    /// Shows another tab; the keys stay where they are (on the tabs, or in its section).
+    pub fn pick_tab(&mut self, tab: WorkTab) {
+        self.tab = tab;
+        self.confirm_primary = false;
+        self.problem = None;
+    }
+
+    /// Puts the keys in a section of the new-branch side. An environment can't be picked
+    /// when there are none.
+    pub fn go_to(&mut self, field: NewField) {
+        if self.sections().contains(&field) {
+            self.field = field;
+            self.on_tabs = false;
+        }
+    }
+
+    /// The sections of the new-branch side that the keys can be in.
+    fn sections(&self) -> Vec<NewField> {
+        let has_env = !self.environments().is_empty();
+        self.fields().iter().copied().filter(|f| *f != NewField::Env || has_env).collect()
+    }
+
+    /// Tab, and Shift+Tab (`back`): the next section, round through the tabs.
+    fn next_section(&mut self, back: bool) {
+        self.confirm_primary = false;
+        // The other tabs have one section: their list.
+        let sections = if self.tab == WorkTab::New { self.sections() } else { vec![self.field] };
+        // The tabs are a stop when there is another one to go to.
+        let tabs = usize::from(self.tabs().len() > 1);
+        let count = sections.len() + tabs;
+        let at = if self.on_tabs { 0 } else { sections.iter().position(|f| *f == self.field).unwrap_or(0) + tabs };
+        let next = if back { at + count - 1 } else { at + 1 } % count;
+        self.on_tabs = next < tabs;
+        if !self.on_tabs {
+            self.field = sections[next - tabs];
         }
     }
 
@@ -344,53 +390,29 @@ impl WorkForm {
     }
 
     fn on_key_new(&mut self, key: &Key) -> FormResult {
-        let fields = self.fields();
-        let at = fields.iter().position(|f| *f == self.field).unwrap_or(0);
-        let sources = self.source_matches().len();
         match key.code {
-            // In the list ↑↓ move the pick; past its end ↓ goes on to the name.
-            KeyCode::Up if self.field == NewField::Source => self.source = self.source.saturating_sub(1),
-            KeyCode::Down if self.field == NewField::Source && self.source + 1 < sources => self.source += 1,
-            KeyCode::Up => self.field = fields[at.saturating_sub(1)],
-            // Past the end of the source list, ↓ opens the name's prefix and environment.
-            KeyCode::Down => {
-                self.more = true;
-                self.field = fields[(at + 1).min(fields.len() - 1)];
-            }
-            KeyCode::Enter if self.field == NewField::Source && sources == 0 => {
-                self.problem = Some("no branch matches: Backspace widens the filter".into());
-            }
-            // With the name closed, Enter on the source makes the branch. Only a name that
-            // can't be used (it exists already) opens the prefix, to be changed.
-            KeyCode::Enter if self.field == NewField::Source && !self.more => match self.new_problem() {
-                None => return FormResult::Submit(self.new_choice()),
-                Some(p) => {
-                    self.more = true;
+            // Enter makes the branch from any section. When it can't, the keys go where
+            // that can be put right.
+            KeyCode::Enter => {
+                let Some(p) = self.new_problem() else { return FormResult::Submit(self.new_choice()) };
+                if self.chosen_source().is_none() {
+                    self.field = NewField::Source;
+                } else if self.prefix.text().trim().is_empty() {
+                    self.field = NewField::Prefix;
+                } else if matches!(self.field, NewField::Source | NewField::Env) {
                     // A clone changes its feature; another task its prefix.
                     self.field = if self.clone { NewField::Feature } else { NewField::Prefix };
-                    if self.clone && !self.feature_typed {
-                        // What it showed is what gets edited.
-                        self.feature = TextInput::new(&self.feature_text());
-                        self.feature_typed = true;
-                    }
-                    self.problem = Some(p);
                 }
-            },
-            // Enter steps on to the next field (past Env when there are no env files to
-            // choose from); on the last one it creates the branch.
-            KeyCode::Enter if self.next_field(at).is_some() => {
-                self.field = self.next_field(at).unwrap_or(self.field);
+                self.problem = Some(p);
             }
-            KeyCode::Enter => {
-                if let Some(p) = self.new_problem() {
-                    self.problem = Some(p);
-                    return FormResult::Stay;
-                }
-                return FormResult::Submit(self.new_choice());
-            }
-            // ←→ change the environment on the source list too, so the whole name can be
-            // set without leaving it.
-            KeyCode::Left | KeyCode::Right if matches!(self.field, NewField::Env | NewField::Source) => {
+            // In the list ↑↓ move the pick, and stop at its ends; the other sections are one
+            // line each, so there they go to the one above or below.
+            KeyCode::Up if self.field == NewField::Source => self.source = self.source.saturating_sub(1),
+            KeyCode::Down if self.field == NewField::Source => self.source = (self.source + 1).min(self.source_matches().len().saturating_sub(1)),
+            KeyCode::Up => self.next_section(true),
+            KeyCode::Down if self.sections().last() != Some(&self.field) => self.next_section(false),
+            KeyCode::Down => {}
+            KeyCode::Left | KeyCode::Right if self.field == NewField::Env => {
                 let count = self.environments().len();
                 if count > 0 {
                     self.env = if key.code == KeyCode::Left { (self.env + count - 1) % count } else { (self.env + 1) % count };
@@ -398,7 +420,9 @@ impl WorkForm {
             }
             _ => match self.field {
                 NewField::Source => {
-                    if self.source_filter.on_key(key) {
+                    let before = self.source_filter.text();
+                    self.source_filter.on_key(key);
+                    if self.source_filter.text() != before {
                         self.source = 0;
                     }
                 }
@@ -407,6 +431,7 @@ impl WorkForm {
                 }
                 NewField::Feature if self.clone => {
                     if !self.feature_typed {
+                        // What it showed is what gets edited.
                         self.feature = TextInput::new(&self.feature_text());
                         self.feature_typed = true;
                     }
@@ -416,13 +441,6 @@ impl WorkForm {
             },
         }
         FormResult::Stay
-    }
-
-    /// The field after `at` that Enter steps to, if any: Env only when there are env
-    /// files to pick from.
-    fn next_field(&self, at: usize) -> Option<NewField> {
-        let has_env = !self.environments().is_empty();
-        self.fields().iter().skip(at + 1).copied().find(|f| *f != NewField::Env || has_env)
     }
 
     fn on_key_existing(&mut self, key: &Key) -> FormResult {
@@ -446,7 +464,9 @@ impl WorkForm {
                 return FormResult::Submit(WorkChoice::Existing { branch: b.name, use_primary: b.in_primary });
             }
             _ => {
-                if self.filter.on_key(key) {
+                let before = self.filter.text();
+                self.filter.on_key(key);
+                if self.filter.text() != before {
                     self.selected = 0;
                     self.confirm_primary = false;
                 }
@@ -515,10 +535,11 @@ mod tests {
     fn a_clones_feature_can_be_typed_and_never_the_originals_branch() {
         let mut f = clone_form();
         f.source = 1;
-        // The clone's fields end with the feature, after Env.
-        f.more = true;
-        f.field = NewField::Env;
-        press(&mut f, KeyCode::Down);
+        // The clone's sections end with the feature, after the prefix; there are no
+        // environments to stop at.
+        press(&mut f, KeyCode::Tab);
+        assert_eq!(f.field, NewField::Prefix);
+        press(&mut f, KeyCode::Tab);
         assert_eq!(f.field, NewField::Feature);
         for _ in 0.."client-b-2".len() + 1 {
             press(&mut f, KeyCode::Backspace);
@@ -534,7 +555,7 @@ mod tests {
         assert_eq!(branch, "feature/tt-1-b");
         // Under Existing branch, the original's is refused.
         let mut f = clone_form();
-        press(&mut f, KeyCode::Tab);
+        f.pick_tab(WorkTab::Existing);
         for c in "feature/tt-1".chars() {
             press(&mut f, KeyCode::Char(c));
         }
@@ -553,49 +574,76 @@ mod tests {
         // ↓ picks the next source, the user's own checkout.
         press(&mut f, KeyCode::Down);
         assert_eq!(f.chosen_source().as_deref(), Some("main"));
-        // The source is the only question: Enter makes the branch with the prefix and
-        // the first environment, and the dialog shows only that name.
-        assert!(!f.more);
+        // Enter makes the branch, with the prefix and the first environment.
         let FormResult::Submit(WorkChoice::New { source, branch, prefix }) = press(&mut f, KeyCode::Enter) else { panic!() };
         assert_eq!((source.as_str(), branch.as_str(), prefix.as_str()), ("main", "fix/dev@tk-0084", "fix"));
 
-        // ↓ past the end of the list opens the prefix and environment, to change them.
+        // Set in any section, in any order, and made from the one the keys are in.
         let mut f = WorkForm::new("TT-1".into(), "TK-0084", LastChoice { prefix: Some("fix"), ..Default::default() }, "{prefix}/{env}@{feature}");
         f.list = Some(list());
-        f.source = 2;
-        press(&mut f, KeyCode::Down);
-        assert!(f.more && f.field == NewField::Prefix);
-        // Enter steps Prefix → Env; it doesn't create before the last field.
-        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
-        assert_eq!(f.field, NewField::Env);
+        press(&mut f, KeyCode::Tab);
         press(&mut f, KeyCode::Right);
         let FormResult::Submit(WorkChoice::New { branch, .. }) = press(&mut f, KeyCode::Enter) else { panic!() };
         assert_eq!(branch, "fix/stylent@tk-0084");
 
-        // ←→ on the source list change the environment, without leaving the list.
-        let mut f = WorkForm::new("TT-1".into(), "TK-0084", LastChoice { prefix: Some("feature"), ..Default::default() }, "{prefix}/{env}@{feature}");
-        f.list = Some(list());
-        press(&mut f, KeyCode::Right);
-        assert_eq!((f.field, f.more), (NewField::Source, false));
-        assert_eq!(f.branch_name(), "feature/stylent@tk-0084");
-        press(&mut f, KeyCode::Right);
-        assert_eq!(f.branch_name(), "feature/dev@tk-0084", "→ goes round");
-        press(&mut f, KeyCode::Left);
-        let FormResult::Submit(WorkChoice::New { branch, .. }) = press(&mut f, KeyCode::Enter) else { panic!() };
-        assert_eq!(branch, "feature/stylent@tk-0084");
-
-        // A name that exists already opens the prefix instead of making the branch.
+        // A name that exists already goes to the prefix instead of making the branch.
         let mut f = WorkForm::new("TT-1".into(), "old", LastChoice { prefix: Some("feature"), ..Default::default() }, "{prefix}/{env}@{feature}");
         f.list = Some(list());
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
-        assert!(f.more && f.field == NewField::Prefix && f.problem.as_deref().is_some_and(|p| p.contains("already exists")), "{:?}", f.problem);
+        assert!(f.field == NewField::Prefix && f.problem.as_deref().is_some_and(|p| p.contains("already exists")), "{:?}", f.problem);
+    }
+
+    #[test]
+    fn each_section_is_reached_and_changed_on_its_own() {
+        let mut f = WorkForm::new("TT-1".into(), "TK-0084", LastChoice { prefix: Some("fix"), ..Default::default() }, "{prefix}/{env}@{feature}");
+        f.list = Some(list());
+        let at = |f: &WorkForm| (f.on_tabs, f.field);
+        // Tab goes through them and round; Shift+Tab the other way.
+        let round = [(false, NewField::Env), (false, NewField::Prefix), (true, NewField::Prefix), (false, NewField::Source)];
+        for want in round {
+            press(&mut f, KeyCode::Tab);
+            assert_eq!(at(&f), want);
+        }
+        for want in [(true, NewField::Source), (false, NewField::Prefix), (false, NewField::Env), (false, NewField::Source)] {
+            press(&mut f, KeyCode::BackTab);
+            assert_eq!(at(&f), want);
+        }
+        assert_eq!(f.tab, WorkTab::New, "Tab doesn't leave the new branch");
+        // The list keeps ↑↓ and ←→ to itself: no other section changes under them.
+        for _ in 0..5 {
+            press(&mut f, KeyCode::Down);
+        }
+        press(&mut f, KeyCode::Right);
+        assert_eq!((at(&f), f.source, f.env), ((false, NewField::Source), 2, 0));
+        // A long list needn't be walked to get past it, and its pick stays.
+        press(&mut f, KeyCode::Tab);
+        press(&mut f, KeyCode::Left);
+        assert_eq!((f.source, f.chosen_env().as_deref()), (2, Some("stylent")));
+        // The one-line sections also go up and down.
+        press(&mut f, KeyCode::Down);
+        press(&mut f, KeyCode::Down);
+        assert_eq!(at(&f), (false, NewField::Prefix));
+        press(&mut f, KeyCode::Up);
+        press(&mut f, KeyCode::Up);
+        assert_eq!(at(&f), (false, NewField::Source));
+        // Without environments there is nothing to stop at.
+        f.list.as_mut().unwrap().environments.clear();
+        press(&mut f, KeyCode::Tab);
+        assert_eq!(at(&f), (false, NewField::Prefix));
+        f.go_to(NewField::Env);
+        assert_eq!(at(&f), (false, NewField::Prefix));
+        // Moving a card that has a worktree offers one list: Tab has nowhere to go.
+        f.keep = Some("feature/x".into());
+        f.tab = WorkTab::Share;
+        press(&mut f, KeyCode::Tab);
+        assert!(!f.on_tabs);
     }
 
     #[test]
     fn existing_branch_asks_before_the_primary_checkout() {
         let mut f = WorkForm::new("TT-1".into(), "x", LastChoice::default(), "{prefix}/{env}@{feature}");
         f.list = Some(list());
-        press(&mut f, KeyCode::Tab);
+        f.pick_tab(WorkTab::Existing);
         assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
         assert!(f.confirm_primary);
         let FormResult::Submit(WorkChoice::Existing { branch, use_primary }) = press(&mut f, KeyCode::Enter) else { panic!() };
@@ -603,7 +651,7 @@ mod tests {
 
         let mut f = WorkForm::new("TT-1".into(), "x", LastChoice::default(), "{prefix}/{env}@{feature}");
         f.list = Some(list());
-        press(&mut f, KeyCode::Tab);
+        f.pick_tab(WorkTab::Existing);
         for c in "old".chars() {
             press(&mut f, KeyCode::Char(c));
         }
@@ -667,11 +715,14 @@ mod tests {
         assert_eq!(f.tabs(), [WorkTab::New, WorkTab::Existing], "nothing to share: no Share tab");
         f.shares = vec![ShareOption { card: "TT-1".into(), code: "TT-1".into(), title: "Login".into(), branch: "feature/dev@tt-1".into(), with: vec![] }];
         press(&mut f, KeyCode::BackTab);
-        assert_eq!(f.tab, WorkTab::Share, "BackTab goes round to the last tab");
-        // It needs no branch list.
+        press(&mut f, KeyCode::Left);
+        assert_eq!((f.tab, f.on_tabs), (WorkTab::Share, true), "← goes round to the last tab");
+        // It needs no branch list. Enter on the tabs only goes into the list.
+        assert!(matches!(press(&mut f, KeyCode::Enter), FormResult::Stay));
         let FormResult::Submit(WorkChoice::Share { card }) = press(&mut f, KeyCode::Enter) else { panic!() };
         assert_eq!(card, "TT-1");
         press(&mut f, KeyCode::Tab);
+        press(&mut f, KeyCode::Right);
         assert_eq!(f.tab, WorkTab::New);
     }
 }

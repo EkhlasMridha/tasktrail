@@ -282,7 +282,7 @@ fn findings_keep_their_ids_until_they_are_fixed_or_accepted() {
         let ask = |to: &str| AgentAction::Ask { to: to.into(), question: "Which total does F2 mean?".into() };
         let (ok, text) = say(&mut c, &worker, ask("reviewer")).await;
         assert!(!ok && text.contains("don't let the Worker ask the Reviewer") && text.contains("nobody"), "{text}");
-        for (key, value) in [("ask.worker_reviewer", "true"), ("ask.per_run", "1")] {
+        for (key, value) in [("ask.links", "[\"worker > reviewer\"]"), ("ask.per_run", "1")] {
             let set = Command::new(exe("tasktrail")).current_dir(&repo).args(["config", "set", "--global", key, value]).output().unwrap();
             assert!(set.status.success(), "{}", String::from_utf8_lossy(&set.stderr));
         }

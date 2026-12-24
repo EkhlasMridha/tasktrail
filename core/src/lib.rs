@@ -1,5 +1,6 @@
 //! Projects, boards, cards, storage. No UI code, no adapters (PLAN.md, section 3).
 
+pub mod access;
 pub mod agent_cli;
 pub mod agent_files;
 pub mod archive;
@@ -19,6 +20,8 @@ pub mod permissions;
 pub mod proc;
 pub mod project;
 pub mod repo;
+pub mod cardwork;
+pub mod readymade;
 pub mod review;
 pub mod rules;
 pub mod tasktime;

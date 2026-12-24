@@ -135,6 +135,12 @@ pub struct CardRow {
     pub queued: Option<u32>,
     /// Why it waits for the user where it is (an agent asked, or may not move it on).
     pub waits: Option<String>,
+    /// The agent it was given is done and left a report.
+    pub report: bool,
+    /// Changes to cards its agent proposes, for the user to look at.
+    pub changes: u32,
+    /// Its parts and what it needs first: "2/5 parts done · needs TT-3".
+    pub links: Option<String>,
     /// Its Commit & log run, while it runs: what it is doing (filled in by the app).
     pub committing: Option<tasktrail_proto::AgentStatus>,
     /// Sent back by the Reviewer: this round, of at most that many (PLAN-29, 29.9).
@@ -205,6 +211,12 @@ impl ProjectModel {
         (waiting > limit).then(|| format!("{waiting} plans wait for you"))
     }
 
+    /// Whether a linked card is done: on a branch column, or archived.
+    pub fn is_done(&self, id: &str) -> bool {
+        let Some(c) = self.cards.get(id) else { return true };
+        self.boards.iter().any(|b| b.id == c.home_board && matches!(b.kind, BoardKind::Destination { .. }))
+    }
+
     fn make_row(&self, c: &CardMeta, branch: Option<&str>, placed_only: bool) -> CardRow {
         CardRow {
             id: c.id.clone(),
@@ -238,6 +250,9 @@ impl ProjectModel {
             priority: c.priority,
             queued: None,
             waits: c.waits.clone(),
+            report: c.guest_here().is_some_and(|g| g.done && g.report),
+            changes: c.changes,
+            links: tasktrail_core::cardwork::links_line(c, |id| self.is_done(id)),
             committing: None,
             round: (c.review_rounds > 0).then(|| (c.review_rounds, self.meta.settings.review_rounds + c.extra_rounds)),
             unreviewed: tasktrail_core::review::warning(c),

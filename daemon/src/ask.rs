@@ -110,13 +110,43 @@ fn last_conversation(card: &CardMeta, role: AgentRole) -> Option<(Provider, Stri
     card.sessions.iter().rev().find(|s| s.role == role && !s.session_id.is_empty()).map(|s| (s.provider, s.model.clone(), s.session_id.clone()))
 }
 
-/// Whom an agent may ask now: the ones the settings allow that worked on the card, in a
-/// conversation other than its own (`own`).
-pub(crate) fn may_ask(settings: &tasktrail_core::settings::AskSettings, card: &CardMeta, role: AgentRole, own: Option<&str>) -> Vec<AgentRole> {
-    settings.targets(role).into_iter().filter(|t| last_conversation(card, *t).is_some_and(|(_, _, id)| Some(id.as_str()) != own)).collect()
+/// Whom of the project's `agents` one may ask now: the ones the settings allow that worked
+/// on the card, in a conversation other than its own (`own`).
+pub(crate) fn may_ask(settings: &tasktrail_core::settings::AskSettings, agents: &[AgentRole], card: &CardMeta, role: AgentRole, own: Option<&str>) -> Vec<AgentRole> {
+    settings.targets(role, agents).into_iter().filter(|t| last_conversation(card, *t).is_some_and(|(_, _, id)| Some(id.as_str()) != own)).collect()
 }
 
 impl Daemon {
+    /// The agents that work in a project: TaskTrail's three, then the user's.
+    pub(crate) fn agents_of(&self, project: &str) -> Vec<AgentRole> {
+        AgentRole::BUILT_IN.into_iter().chain(self.custom_agents(project).iter().map(|a| a.role())).collect()
+    }
+
+    /// Fits the links to the agents the rules files have now (`AskSettings::settle`). A file
+    /// that doesn't read leaves them as they are: its agents aren't known. Returns whether
+    /// the settings changed.
+    pub(crate) fn settle_links(&self) -> bool {
+        use tasktrail_core::rules;
+        let data = self.store.data_dir();
+        let mut files = vec![rules::global_path(data)];
+        files.extend(std::fs::read_dir(data.join("projects")).into_iter().flatten().flatten().map(|d| d.path().join("rules.toml")));
+        let mut own = vec![];
+        for file in files {
+            match rules::read(&file) {
+                Ok(r) => own.extend(r.iter().flat_map(|r| &r.agents).filter(|a| !a.off && !a.name.trim().is_empty()).map(|a| a.role())),
+                Err(e) => {
+                    warn!("the links between agents stay as they are: {e:#}");
+                    return false;
+                }
+            }
+        }
+        let mut settings = self.store.global_settings();
+        if !settings.ask.settle(&own) {
+            return false;
+        }
+        self.store.save_global_settings(&settings).map_err(|e| warn!("the links between agents weren't saved: {e:#}")).is_ok()
+    }
+
     /// An agent's question. Refused at once, or answered when the answer is there.
     pub(crate) fn on_ask(&mut self, client: ClientId, session: &SessionId, to: &str, question: &str) {
         if let Err(e) = self.ask(client, session, to, question) {
@@ -128,17 +158,20 @@ impl Daemon {
         let link = self.agent_links.get(session).cloned().context("this session isn't one of a card's agents")?;
         let card = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).cloned().with_context(|| format!("the card {} is gone", link.card))?;
         let who = link.role.name();
-        let target = AgentRole::from_key(to).with_context(|| format!("There is no agent \"{to}\" to ask: planner, worker or reviewer."))?;
+        let agents = self.agents_of(&link.project);
+        let target = agents.iter().copied().find(|r| r.key().eq_ignore_ascii_case(to.trim())).with_context(|| {
+            format!("There is no agent \"{to}\" to ask: {}.", agents.iter().map(|r| r.key()).collect::<Vec<_>>().join(", "))
+        })?;
         let question = question.trim();
         if question.is_empty() {
-            bail!("Say what you want to know: `tasktrail agent ask {} \"<question>\"`.", target.key());
+            bail!("Say what you want to know: `tasktrail agent ask {} \"<question>\"`.", tasktrail_core::team::ask_name(target));
         }
         if question.chars().count() > QUESTION_MAX {
             bail!("The question is too long: at most {QUESTION_MAX} characters.");
         }
         let global = self.store.global_settings();
         if target == link.role || !global.ask.allows(link.role, target) {
-            let allowed = global.ask.targets(link.role);
+            let allowed = global.ask.targets(link.role, &agents);
             let allowed = if allowed.is_empty() { "nobody".to_string() } else { allowed.iter().map(|r| r.key()).collect::<Vec<_>>().join(", ") };
             bail!("Not asked: the user's settings don't let the {who} ask the {}. It may ask: {allowed}. Go on without it.", target.name());
         }

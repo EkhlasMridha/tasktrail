@@ -80,7 +80,7 @@ pub(crate) fn is_dirty(worktree: &str) -> bool {
 pub(crate) fn last_agent_card(cards: &[CardMeta]) -> Option<&str> {
     cards
         .iter()
-        .flat_map(|c| c.agents.iter().filter(|a| a.role.uses_slot() && a.status != AgentStatus::Queued).map(move |a| (a.started_at, c.id.as_str())))
+        .flat_map(|c| c.agents.iter().filter(|a| a.role.uses_slot() && !c.only_reads(a.role) && a.status != AgentStatus::Queued).map(move |a| (a.started_at, c.id.as_str())))
         .max_by_key(|(at, _)| *at)
         .map(|(_, id)| id)
 }
@@ -145,19 +145,20 @@ impl Daemon {
     pub(crate) fn worktree_block(&self, project: &str, card: &str) -> Option<Block> {
         let limit = self.worktree_limit(project)?;
         let mates = self.mates(project, card);
-        if mates.is_empty() {
+        let me = self.projects.get(project)?.state.cards.get(card)?;
+        if mates.is_empty() || me.guest_here().is_some_and(|g| g.reads_only) {
             return None;
         }
         // Every agent of another card working there now: running, being prepared (its
         // start reads git first and holds its place meanwhile), or its Commit & log.
         let mut busy = Vec::new();
         for other in &mates {
-            for role in other.agent_roles().into_iter().filter(|r| r.uses_slot()) {
+            for role in other.agent_roles().into_iter().filter(|r| r.uses_slot() && !other.only_reads(*r)) {
                 if let Some(id) = self.agent_session(&other.id, role).filter(|id| !self.stopped_agents.contains(id)) {
                     busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: Some(id) });
                 }
             }
-            for (_, _, role) in self.preparing.keys().filter(|(p, c, r)| p == project && *c == other.id && r.uses_slot()) {
+            for (_, _, role) in self.preparing.keys().filter(|(p, c, r)| p == project && *c == other.id && r.uses_slot() && !other.only_reads(*r)) {
                 busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: None });
             }
             let key = format!("{project}/{}", other.id);

@@ -81,7 +81,7 @@ impl Daemon {
                 warn!(card = c.id, "time not saved: {e:#}");
             }
             if t.started {
-                let first = c.sessions.iter().min_by_key(|s| s.started_at).map(|s| s.role.name()).unwrap_or_else(|| "an agent".into());
+                let first = c.sessions.iter().min_by_key(|s| s.started_at).map(|s| s.role.name()).unwrap_or_else(|| "Work in Progress".into());
                 timeline(&store, project, &c.id, c.started_at.unwrap_or(at), "time", &format!("task started ({first})"));
             }
             if t.ended {
@@ -94,9 +94,13 @@ impl Daemon {
         (out, ended)
     }
 
-    /// The card reached Ready to merge: Commit & log logs its time, if there is any to log
-    /// and this is the card that logs it.
+    /// The card reached Ready to merge: its time goes to VivaOS (worklog.rs). For a project
+    /// without the adapter its log action gets the time, if there is any to log and this is
+    /// the card that logs it.
     pub(crate) fn on_task_ended(&mut self, project: &str, card: &str) {
+        if self.log_task_time(project, card) {
+            return;
+        }
         let Some(p) = self.projects.get(project) else { return };
         let Some(meta) = p.state.cards.get(card) else { return };
         if p.state.meta.settings.commit.action().is_none() {

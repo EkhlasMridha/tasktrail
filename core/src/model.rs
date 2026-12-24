@@ -138,6 +138,36 @@ impl BoardKind {
     pub fn is_work(&self) -> bool {
         matches!(self, BoardKind::WorkInProgress | BoardKind::Review | BoardKind::ReadyToMerge | BoardKind::Agent { .. })
     }
+
+    /// No agent works here by itself, so the user can give its cards one of theirs
+    /// (PLAN.md, 45).
+    pub fn takes_guests(&self) -> bool {
+        matches!(self, BoardKind::Todo | BoardKind::ReadyToMerge | BoardKind::Regular | BoardKind::Destination { .. })
+    }
+}
+
+/// One of the user's agents, given to a card on a board that has no agent of its own
+/// (PLAN.md, 45): it works on the card there, and the card stays.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub role: AgentRole,
+    /// The board it was given the card on: elsewhere it doesn't work.
+    pub board: BoardId,
+    /// What the user wrote for this run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// It is the board's agent and started as the card arrived.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arrived: bool,
+    /// It said it is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    /// It sent a report.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub report: bool,
+    /// It only reads the code there, so it takes no turn in a shared worktree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads_only: bool,
 }
 
 impl Board {
@@ -248,6 +278,12 @@ pub struct CardMeta {
     /// Of those, the seconds already logged in the tracker.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub logged_secs: u64,
+    /// The VivaOS worklog entry TaskTrail wrote for the task (PLAN.md, 42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worklog: Option<WorklogEntry>,
+    /// The task ended and VivaOS doesn't have its time yet: it is tried until it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub worklog_due: bool,
     /// How soon its Worker gets a free slot when the "agents at once" limit is reached:
     /// higher first, then first come, first served (PLAN.md, section 22).
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
@@ -297,16 +333,31 @@ pub struct CardMeta {
     /// to look at the commits after it (PLAN-30.md, 30.5). Cleared with the rounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewed_head: Option<String>,
+    /// The user's agent working on the card where it is now, or that did last there
+    /// (PLAN.md, 45). Gone when the card moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<Guest>,
+    /// Changes to cards its agents propose and the user hasn't looked at (PLAN.md, 45.6).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub changes: u32,
+    /// The card this one is a part of, and the ones that are parts of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<CardId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<CardId>,
+    /// Cards to be done before this one. Shown; they hold no agent back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<CardId>,
     /// The last switch of each agent to another CLI (PLAN-30.md, 30.17a): where it came
     /// from, so switching back resumes that conversation, and whether its next start still
     /// gets the hand-over.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub switches: BTreeMap<AgentRole, CliSwitch>,
     /// When the task started: the Planner's first run, else its first agent's (PLAN-29,
-    /// 29.8). Set once.
+    /// 29.8), else its arrival at Work in Progress. Set once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
-    /// When it first reached Ready to merge; cleared when it goes back to Work in Progress.
+    /// When it reached Ready to merge; cleared when it goes back to be worked on or reviewed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<u64>,
     /// The times it waited on the user or the Worker queue: taken out of its span.
@@ -491,6 +542,10 @@ pub struct SessionRecord {
     /// conversation is told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// The board it was given the card on, when that wasn't its own (PLAN.md, 45): such a
+    /// run isn't the task's time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest: Option<BoardId>,
 }
 
 /// How an agent's run started.
@@ -780,6 +835,13 @@ pub fn duration_text(secs: u64) -> String {
     }
 }
 
+/// A worklog entry in the tracker, and the minutes TaskTrail gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorklogEntry {
+    pub entry: String,
+    pub minutes: u32,
+}
+
 impl CardMeta {
     /// Agent time not logged yet.
     pub fn unlogged_secs(&self) -> u64 {
@@ -983,6 +1045,22 @@ impl CardMeta {
 
     pub fn agent(&self, role: AgentRole) -> Option<&AgentRecord> {
         self.agents.iter().find(|a| a.role == role)
+    }
+
+    /// The user's agent given to the card on the board it is on now.
+    pub fn guest_here(&self) -> Option<&Guest> {
+        self.guest.as_ref().filter(|g| g.board == self.home_board)
+    }
+
+    /// Whether the card is where this agent works on it: its own board, or the one it was
+    /// given the card on.
+    pub fn works_here(&self, role: AgentRole) -> bool {
+        self.home_board == role.board() || self.guest_here().is_some_and(|g| g.role == role)
+    }
+
+    /// An agent given the card that only reads its code.
+    pub fn only_reads(&self, role: AgentRole) -> bool {
+        self.guest_here().is_some_and(|g| g.role == role && g.reads_only)
     }
 
     /// The built-in roles, then the user's agents this card has had (PLAN.md 23.7, item 6).

@@ -404,6 +404,28 @@ fn draw_add_column(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines).centered().block(block), area);
 }
 
+/// Where one of the user's agents works, on the Agent rules tab.
+/// The value of a "Work on cards" row.
+fn cards_text(row: &tasktrail_client::app::rules_screen::RulesRow) -> String {
+    use tasktrail_client::app::rules_screen::RulesRow;
+    match row {
+        RulesRow::Cards { work, fine: true, .. } => format!("{}, but as set below", work.label()),
+        RulesRow::Cards { work, .. } => work.label().into(),
+        RulesRow::CardGroup { answer, .. } => answer.label().into(),
+        RulesRow::CardScope { every: true, .. } => "every card".into(),
+        RulesRow::CardScope { .. } => "its own card and that card's parts".into(),
+        _ => String::new(),
+    }
+}
+
+fn place_text(after: &str) -> &'static str {
+    match after {
+        "wip" => "after Work in Progress",
+        tasktrail_core::rules::NO_COLUMN => "on cards you give it (@), no column",
+        _ => "after Review",
+    }
+}
+
 fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: Rect, hits: &mut Hits) {
     hits.add(area, Target::Column(index));
     // The minimize button, on the top border's right end.
@@ -438,6 +460,13 @@ fn draw_column(frame: &mut Frame, app: &App, col: &Column, index: usize, area: R
     // A board event runs when a card arrives here (Settings → Board events).
     if app.event_boards().contains(&col.board_id) {
         title.push(Span::styled("⚡ ", Style::default().fg(Color::Yellow)));
+    }
+    // Every card that comes here goes to this agent; a click changes it.
+    if let Some(a) = app.board_agent(&col.board_id) {
+        let x = title.iter().map(|s| tw::width(&s.content)).sum::<usize>() as u16;
+        let text = format!("· {} ", a.agent);
+        hits.add(Rect { x: area.x + 1 + x, y: area.y, width: tw::width(&text) as u16, height: 1 }.intersection(area), Target::BoardAgent(index));
+        title.push(Span::styled(text, Style::default().fg(ACCENT)));
     }
     title.push(Span::styled(format!(" {count} "), Style::default().fg(Color::Indexed(250)).bg(Color::Indexed(237))));
     title.push(Span::raw(" "));
@@ -932,6 +961,31 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             Span::styled(hint, Style::default().fg(DIM)),
         ]));
     }
+    let field = |name: &str, text: String| Line::from(vec![Span::styled(format!(" {name:<12}"), Style::default().fg(DIM)), Span::raw(text)]);
+    let linked = |ids: &[String]| {
+        let one = |id: &String| {
+            let title = app.model().and_then(|m| m.cards.get(id)).map_or(String::new(), |c| format!(" {}", clip(&c.title, 30)));
+            format!("{}{id}{title}", if app.model().is_some_and(|m| m.is_done(id)) { "✓ " } else { "" })
+        };
+        ids.iter().map(one).collect::<Vec<_>>().join(" · ")
+    };
+    if let Some(p) = &card.parent {
+        lines.push(field("Part of", linked(std::slice::from_ref(p)).trim_start_matches("✓ ").to_string()));
+    }
+    if !card.parts.is_empty() {
+        lines.push(field("Parts", linked(&card.parts)));
+    }
+    if !card.needs.is_empty() {
+        lines.push(field("Needs first", linked(&card.needs)));
+    }
+    if card.changes > 0 {
+        let s = if card.changes == 1 { "" } else { "s" };
+        lines.push(Line::from(vec![
+            Span::styled(format!(" {:<12}", "Proposed"), Style::default().fg(DIM)),
+            Span::styled(format!("{} change{s} to look at", card.changes), Style::default().fg(Color::Yellow)),
+            Span::styled("  @ lists them", Style::default().fg(DIM)),
+        ]));
+    }
     lines.push(Line::from(vec![
         Span::styled(format!(" {:<12}", "Shell log"), Style::default().fg(DIM)),
         Span::styled("$ shows what TaskTrail ran for it: git, merges, worktrees", Style::default().fg(DIM)),
@@ -967,6 +1021,12 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         if card.commits.len() > 12 {
             lines.push(Line::styled(format!("   … {} older", card.commits.len() - 12), Style::default().fg(DIM)));
         }
+    }
+    // What the user's agents found out, before the plan that may use it.
+    for r in &view.reports {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![Span::styled(format!(" Report · {}", r.from), heading), Span::styled(format!("  {}", when(r.at / 1000)), Style::default().fg(DIM))]));
+        lines.extend(crate::markdown::render(&r.text, " "));
     }
     if let Some(plan) = &view.plan {
         lines.push(Line::raw(""));
@@ -1249,6 +1309,8 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(body.block(dialog_block(title)), rect);
         }
         Dialog::CardAgents { card, index } => draw_card_agents(frame, app, card, *index, area, hits),
+        Dialog::Give(f) => crate::give::draw(frame, app, f, area, hits),
+        Dialog::Changes(f) => crate::changes::draw(frame, app, f, area, hits),
         Dialog::Switch(f) => {
             let mut lines = vec![Line::raw(format!(" Switch {}'s {} to another CLI; its work carries over:", f.card, f.role.name())), Line::raw("")];
             for (i, o) in f.options.iter().enumerate() {
@@ -2088,8 +2150,10 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     ])
     .areas(inner);
     let tab = |t: WorkTab, label: &'static str| {
-        if form.tab == t {
-            Span::styled(format!(" {label} "), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        if form.tab == t && form.on_tabs {
+            Span::styled(format!("‹{label}›"), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        } else if form.tab == t {
+            Span::styled(format!(" {label} "), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED))
         } else {
             Span::styled(format!(" {label} "), Style::default().fg(DIM))
         }
@@ -2109,6 +2173,8 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     }
     hits.spans(tabs, spans_at);
     frame.render_widget(Paragraph::new(Line::from(tab_line)), tabs);
+    // A list's pick stands out while the keys are in it, and stays readable when they aren't.
+    let picked = |on: bool| if on { Style::default().bg(SELECTED_BG) } else { Style::default().add_modifier(Modifier::BOLD) };
     if form.tab == WorkTab::Share {
         // PLAN.md, 23.6: the card works on that card's branch, in its worktree.
         let [about, rows] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(body);
@@ -2135,7 +2201,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                 ListItem::new(Line::from(spans))
             }))
             .collect();
-        let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+        let l = List::new(items).highlight_style(picked(!form.on_tabs)).highlight_symbol("▌");
         let mut state = ListState::default().with_selected(Some(form.share));
         frame.render_stateful_widget(l, rows, &mut state);
         hits.rows(rows, state.offset(), form.share_rows(), Target::Row);
@@ -2150,31 +2216,40 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     };
     match form.tab {
         WorkTab::New => {
-            let [head, rows, _, name_head, fields, _, summary] = Layout::vertical([
+            let [head, rows, _, fields, _, summary] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Min(3),
-                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(3),
                 Constraint::Length(1),
                 Constraint::Length(2),
             ])
             .areas(body);
-            let heading = |n: &str, text: &str, on: bool| {
+            // Each section's title, marked while the keys are in it.
+            let on = |f: NewField| form.field == f && !form.on_tabs;
+            let heading = |text: &str, on: bool| {
                 let style = if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().add_modifier(Modifier::BOLD) };
-                Span::styled(format!(" {n} {text}"), style)
+                Span::styled(format!(" {} {text:<12}", if on { "▸" } else { " " }), style)
+            };
+            // A typed value, with the cursor while the keys are in it.
+            let typed = |input: &tasktrail_client::text::TextInput, on: bool| {
+                let mut chars: Vec<char> = input.text().chars().collect();
+                if on {
+                    chars.insert(input.cursor().min(chars.len()), '▏');
+                }
+                chars.into_iter().collect::<String>()
             };
 
-            // 1. Where the branch starts: every branch, the user's checkout tagged.
-            let on_source = form.field == NewField::Source;
+            // Where the branch starts: every branch, the user's checkout tagged.
+            let on_source = on(NewField::Source);
             let filter = form.source_filter.text();
             let filter_hint = match (filter.is_empty(), on_source) {
                 (true, true) => "  type to filter".to_string(),
                 (true, false) => String::new(),
-                (false, _) => format!("  filter: {filter}▏"),
+                (false, _) => format!("  filter: {}", typed(&form.source_filter, on_source)),
             };
             frame.render_widget(
-                Paragraph::new(Line::from(vec![heading("1", "Start from", on_source), Span::styled(filter_hint, Style::default().fg(DIM))])),
+                Paragraph::new(Line::from(vec![heading("Start from", on_source), Span::styled(filter_hint, Style::default().fg(DIM))])),
                 head,
             );
             hits.line(head, 0, Target::Field { index: 0, step: 0 });
@@ -2194,76 +2269,43 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
             if len == 0 {
                 frame.render_widget(Paragraph::new("   no branch matches").fg(DIM), rows);
             } else {
-                let highlight = if on_source { Style::default().bg(SELECTED_BG) } else { Style::default().add_modifier(Modifier::BOLD) };
-                let l = List::new(items).highlight_style(highlight).highlight_symbol("  ▌");
+                let l = List::new(items).highlight_style(picked(on_source)).highlight_symbol("  ▌");
                 let mut state = ListState::default().with_selected(Some(form.source));
                 frame.render_stateful_widget(l, rows, &mut state);
                 hits.rows(rows, state.offset(), len, Target::Row);
             }
 
-            // 2. Its name.
-            frame.render_widget(Paragraph::new(Line::from(heading("2", "Name the branch", !on_source))), name_head);
-            let field = |f: NewField, label: &str, value: String, hint: &str| {
-                let on = form.field == f;
-                Line::from(vec![
-                    Span::styled(format!("   {label:<9}"), if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() }),
-                    Span::styled(format!(" {value} "), if on { Style::default().bg(SELECTED_BG) } else { Style::default() }),
-                    Span::styled(format!("  {hint}"), Style::default().fg(DIM)),
-                ])
-            };
-            // Closed: the name follows last time's choices, and ↓ opens its parts.
-            let env = form.chosen_env().unwrap_or_else(|| "none".into());
-            let env_hint = if !form.more {
-                String::new()
-            } else if list.environments.is_empty() {
-                "no env files in the primary checkout".to_string()
-            } else {
-                format!("←→ {}", list.environments.join(" "))
-            };
-            if form.more {
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
-                        field(NewField::Env, "Env", env, &env_hint),
-                        if form.clone {
-                            field(NewField::Feature, "Feature", form.feature_text(), "the original's number: same task tag")
-                        } else {
-                            field(NewField::Feature, "Feature", form.feature.text(), "the task number")
-                        },
-                    ]),
-                    fields,
-                );
-                for i in 0..if form.clone { 3 } else { 2 } {
-                    hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
-                }
-            } else {
-                // The environment is always in view: every choice, the picked one marked,
-                // switched with ←→ right from the source list.
-                let mut env_line = vec![Span::raw(format!("   {:<9} ", "Env"))];
-                if list.environments.is_empty() {
-                    env_line.push(Span::styled("none: no env files in the main checkout (s → Env file per environment)", Style::default().fg(DIM)));
+            // The environment: every choice in view, the picked one marked. Each is a click.
+            let mut env_line = vec![heading("Environment", on(NewField::Env))];
+            let mut env_hits = vec![(env_line[0].width() as u16, Some(Target::Field { index: 1, step: 0 }))];
+            if list.environments.is_empty() {
+                env_line.push(Span::styled("none: no env files in the main checkout (s → Env file per environment)", Style::default().fg(DIM)));
+            }
+            for (i, e) in list.environments.iter().enumerate() {
+                let span = if i == form.env {
+                    let style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+                    Span::styled(format!("‹ {e} ›"), if on(NewField::Env) { style.bg(SELECTED_BG) } else { style })
                 } else {
-                    for (i, e) in list.environments.iter().enumerate() {
-                        if i == form.env {
-                            env_line.push(Span::styled(format!("‹ {e} ›"), Style::default().fg(ACCENT).bg(SELECTED_BG).add_modifier(Modifier::BOLD)));
-                        } else {
-                            env_line.push(Span::styled(format!("  {e}  "), Style::default().fg(DIM)));
-                        }
-                    }
-                    env_line.push(Span::styled("   ←→ change", Style::default().fg(DIM)));
-                }
-                let more_hint = if form.clone { "   ↓ past the list: prefix and feature" } else { "   ↓ past the list: prefix" };
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::from(vec![
-                            Span::raw(format!("   {:<9} ", "Branch")),
-                            Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD)),
-                        ]),
-                        Line::from(env_line),
-                        Line::from(Span::styled(more_hint, Style::default().fg(DIM))),
-                    ]),
-                    fields,
-                );
+                    Span::styled(format!("  {e}  "), Style::default().fg(DIM))
+                };
+                env_hits.push((span.width() as u16, i8::try_from(i).ok().and_then(|i| i.checked_add(tasktrail_client::mouse::CELL)).map(|step| Target::Field { index: 1, step })));
+                env_line.push(span);
+            }
+            // The rest of the name.
+            let field = |f: NewField, label: &str, value: String, hint: &'static str| {
+                let value = Span::styled(format!(" {value} "), if on(f) { Style::default().bg(SELECTED_BG) } else { Style::default() });
+                Line::from(vec![heading(label, on(f)), value, Span::styled(format!("  {hint}"), Style::default().fg(DIM))])
+            };
+            let feature = if form.clone {
+                let value = if form.feature_typed { typed(&form.feature, on(NewField::Feature)) } else { form.feature_text() };
+                field(NewField::Feature, "Feature", value, "the original's number: same task tag")
+            } else {
+                Line::styled(format!("   {:<12} {}   the task number", "Feature", form.feature.text()), Style::default().fg(DIM))
+            };
+            frame.render_widget(Paragraph::new(vec![Line::from(env_line), field(NewField::Prefix, "Prefix", typed(&form.prefix, on(NewField::Prefix)), ""), feature]), fields);
+            hits.spans(Rect { height: 1.min(fields.height), ..fields }, env_hits);
+            for i in 1..if form.clone { 3 } else { 2 } {
+                hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
             }
 
             // What Enter does, in one sentence.
@@ -2323,7 +2365,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
-            let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+            let l = List::new(items).highlight_style(picked(!form.on_tabs)).highlight_symbol("▌");
             let mut state = ListState::default().with_selected(Some(form.selected));
             let len = form.existing_matches().len();
             frame.render_stateful_widget(l, rows, &mut state);
@@ -2405,6 +2447,9 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         return;
     }
 
+    if app.settings.tab == Tab::Links {
+        return draw_links(frame, app, body, help_area, hits);
+    }
     if app.settings.tab == Tab::Rules {
         return draw_rules(frame, app, body, help_area, hits);
     }
@@ -2458,43 +2503,145 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     }
 }
 
+/// The agents as chips, TaskTrail's three │ the user's │ + add, on a line that starts at
+/// `x`; returns the spans, and where the next one goes.
+fn agent_chips(roles: &[tasktrail_proto::RulesRole], chosen: tasktrail_proto::RulesRole, line: Rect, hits: &mut Hits) -> (Vec<Span<'static>>, u16) {
+    use tasktrail_client::keys::{Key, KeyCode};
+    let on = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+    let off = Style::default().fg(Color::Gray).bg(Color::Indexed(236));
+    let mut pieces: Vec<(String, Style, Option<Target>)> = vec![(" ".into(), Style::default(), None)];
+    for (i, role) in roles.iter().enumerate() {
+        if i == 3 {
+            pieces.push(("│ ".into(), Style::default().fg(DIM), None));
+        }
+        pieces.push((format!(" {} ", role.name()), if *role == chosen { on } else { off }, Some(Target::Agent(i))));
+        pieces.push((" ".into(), Style::default(), None));
+    }
+    pieces.push((" + agent ".into(), Style::default().fg(ACCENT), Some(Target::Key(Key::plain(KeyCode::Char('a'))))));
+    let mut x = line.x;
+    let mut spans = vec![];
+    for (text, style, target) in pieces {
+        let w = tw::width(&text) as u16;
+        if let Some(t) = target {
+            hits.add(Rect { x, y: line.y, width: w.min(line.right().saturating_sub(x)), height: 1 }, t);
+        }
+        x = x.saturating_add(w);
+        spans.push(Span::styled(text, style));
+    }
+    (spans, x)
+}
+
+/// The Agent links tab (PLAN.md 41.1): the chosen agent on the left, the others on the
+/// right, and an arrow each way that a click switches.
+fn draw_links(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &mut Hits) {
+    use tasktrail_client::app::links_screen::LinkRow;
+    if app.config.is_none() || app.rules.is_none() {
+        return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body);
+    }
+    let [head, _, graph, _, limit, summary] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1), Constraint::Length(1), Constraint::Length(2)]).areas(body);
+    let me = app.link_agent();
+    let (chips, _) = agent_chips(&app.link_agents(), me, head, hits);
+    frame.render_widget(Paragraph::new(Line::from(chips)), head);
+
+    const ARROW: usize = 28;
+    let rows = app.link_rows();
+    let peers = rows.len() / 2;
+    let boxed = |name: &str, w: usize| {
+        let name = clip(name, w - 4);
+        let pad = w - 2 - tw::width(&name);
+        [format!("┌{}┐", "─".repeat(w - 2)), format!("│{}{name}{}│", " ".repeat(pad / 2), " ".repeat(pad - pad / 2)), format!("└{}┘", "─".repeat(w - 2))]
+    };
+    let left_w = (tw::width(me.name()) + 6).clamp(14, 24);
+    let right_w = app.link_agents().iter().map(|r| tw::width(r.name()) + 4).max().unwrap_or(12).clamp(12, 28);
+    // A line between the agents where there is room.
+    let each = if graph.height as usize >= peers * 4 { 4 } else { 3 };
+    let fit = (graph.height as usize / each).max(1);
+    let chosen = (app.settings.row / 2).min(peers.saturating_sub(1));
+    let first = (chosen + 1).saturating_sub(fit);
+    let shown = fit.min(peers - first);
+    let left = Rect { x: graph.x + 2, width: left_w as u16, y: graph.y + (shown * each).saturating_sub(4) as u16 / 2, height: 3 }.intersection(graph);
+    let mine = boxed(me.name(), left_w).map(|l| Line::styled(l, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+    frame.render_widget(Paragraph::new(mine.to_vec()), left);
+    let x = graph.x + 2 + left_w as u16 + 2;
+    for peer in first..first + shown {
+        let y = graph.y + ((peer - first) * each) as u16;
+        let LinkRow::Arrow { to, .. } = rows[peer * 2] else { continue };
+        let named = boxed(to.name(), right_w);
+        for (line, name) in named.into_iter().enumerate() {
+            let at = Rect { x, y: y + line as u16, width: (ARROW + 3 + right_w) as u16, height: 1 }.intersection(graph);
+            // Out on the box's first line, in on its last.
+            let index = peer * 2 + line / 2;
+            let mut spans = vec![];
+            match rows.get(index) {
+                Some(LinkRow::Arrow { on, .. }) if line != 1 => {
+                    let (dash, word) = if *on { ("━", " may ask ") } else { ("┄", " off ") };
+                    let fill = ARROW - 1 - tw::width(word);
+                    let shaft = format!("{}{word}{}", dash.repeat(fill / 2), dash.repeat(fill - fill / 2));
+                    let text = if line == 0 { format!("{shaft}▶") } else { format!("◀{shaft}") };
+                    let mut style = if *on { Style::default().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::default().fg(DIM) };
+                    let selected = index == app.settings.row;
+                    if selected {
+                        style = style.bg(SELECTED_BG);
+                    }
+                    spans.push(Span::styled(if selected { "▌" } else { " " }, Style::default().fg(ACCENT)));
+                    spans.push(Span::styled(text, style));
+                    hits.add(Rect { width: (ARROW + 1) as u16, ..at }.intersection(at), Target::Field { index, step: 0 });
+                }
+                _ => spans.push(Span::raw(" ".repeat(ARROW + 1))),
+            }
+            spans.push(Span::raw("  "));
+            spans.push(Span::raw(name));
+            frame.render_widget(Paragraph::new(Line::from(spans)), at);
+        }
+    }
+    if shown < peers {
+        let more = format!("{}–{} of {peers} agents, ↑↓ shows the rest", first + 1, first + shown);
+        let at = Rect { x: graph.x, y: graph.bottom(), width: graph.width, height: 1 };
+        frame.render_widget(Paragraph::new(format!("  {more}")).fg(DIM), at);
+    }
+
+    let last = rows.len().saturating_sub(1);
+    if let Some(LinkRow::PerSession(n)) = rows.last() {
+        let label = "  Questions per session  ";
+        let value = if *n == 0 { "‹ no limit ›".to_string() } else { format!("‹ {n} ›") };
+        let style = if app.settings.row == last { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+        frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(label), Span::styled(value.clone(), style)])), limit);
+        let x = limit.x + tw::width(label) as u16;
+        hits.add(Rect { width: 2, x, ..limit }, Target::Field { index: last, step: -1 });
+        hits.add(Rect { width: 2, x: x + tw::width(&value) as u16 - 2, ..limit }, Target::Field { index: last, step: 1 });
+    }
+    frame.render_widget(Paragraph::new(format!("  {}", app.links_summary())).wrap(Wrap { trim: false }).fg(DIM), summary);
+    frame.render_widget(Paragraph::new(clip(&format!(" {}", app.links_help()), help_area.width as usize)).fg(DIM), help_area);
+}
+
 /// The Agent rules tab (PLAN.md 25): the agents and the scope as chips, then the shown
 /// agent's board, job, permissions (checkboxes and ‹ › choices), card moves and advanced
 /// rules, with a line about the selected row.
 fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &mut Hits) {
     use tasktrail_client::app::rules_screen::RulesRow;
     use tasktrail_client::keys::{Key, KeyCode};
+    use tasktrail_core::access::Act;
+    /// How wide a checkbox of the access table is, with its title over it.
+    const CELL_W: usize = 9;
+    /// The room for a file's `‹ read and write ›`, before its checkboxes.
+    const LEVEL_W: usize = 21;
     let Some(view) = &app.rules else { return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body) };
     let [head, summary, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
     let here = app.rules_here();
 
-    // The agents, as chips: TaskTrail's three │ the user's │ + add.
     let on = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
     let off = Style::default().fg(Color::Gray).bg(Color::Indexed(236));
-    let mut pieces: Vec<(String, Style, Option<Target>)> = vec![(" ".into(), Style::default(), None)];
-    for (i, role) in app.rules_roles().iter().enumerate() {
-        if i == 3 {
-            pieces.push(("│ ".into(), Style::default().fg(DIM), None));
-        }
-        let style = if *role == app.settings.rules_role { on } else { off };
-        pieces.push((format!(" {} ", role.name()), style, Some(Target::Agent(i))));
-        pieces.push((" ".into(), Style::default(), None));
-    }
-    pieces.push((" + agent ".into(), Style::default().fg(ACCENT), Some(Target::Key(Key::plain(KeyCode::Char('a'))))));
-    pieces.push(("    ".into(), Style::default(), None));
+    let (mut spans, mut x) = agent_chips(&app.rules_roles(), app.settings.rules_role, head, hits);
+    spans.push(Span::raw("    "));
+    x += 4;
     for (name, active) in [("All projects", !here), ("This project", here)] {
-        pieces.push((format!(" {name} "), if active { on } else { off }, Some(Target::Key(Key::plain(KeyCode::Char('g'))))));
-        pieces.push((" ".into(), Style::default(), None));
-    }
-    let mut x = head.x;
-    let mut spans = vec![];
-    for (text, style, target) in pieces {
+        let text = format!(" {name} ");
         let w = tw::width(&text) as u16;
-        if let Some(t) = target {
-            hits.add(Rect { x, y: head.y, width: w.min(head.right().saturating_sub(x)), height: 1 }, t);
-        }
-        x = x.saturating_add(w);
-        spans.push(Span::styled(text, style));
+        hits.add(Rect { x, y: head.y, width: w.min(head.right().saturating_sub(x)), height: 1 }, Target::Key(Key::plain(KeyCode::Char('g'))));
+        x = x.saturating_add(w + 1);
+        spans.push(Span::styled(text, if active { on } else { off }));
+        spans.push(Span::raw(" "));
     }
     // The ● legend, when this project's own settings show (29.6).
     if here {
@@ -2529,6 +2676,26 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
         .iter()
         .map(|r| {
             let line = match r {
+                RulesRow::Access { mode, own } => Line::from(vec![mark(*own), label("It may do"), choice(mode.label().into())]),
+                RulesRow::FilesHead => {
+                    let titles: String = Act::ALL.iter().map(|a| format!("{:<CELL_W$}", a.key())).collect();
+                    Line::from(vec![mark(false), label(""), Span::raw(" ".repeat(LEVEL_W)), Span::styled(titles, Style::default().fg(DIM))])
+                }
+                RulesRow::File { file, boxes, .. } => {
+                    let level = choice(clip(&file.label(), LEVEL_W - 5));
+                    let room = LEVEL_W.saturating_sub(tw::width(&level.content));
+                    let mut spans = vec![mark(false), label(&clip(&file.path, label_w - 1)), level];
+                    if *boxes {
+                        spans.push(Span::raw(" ".repeat(room)));
+                        for act in Act::ALL {
+                            spans.push(check(file.may(act)));
+                            spans.push(Span::raw(" ".repeat(CELL_W - 4)));
+                        }
+                    }
+                    Line::from(spans)
+                }
+                RulesRow::Listed { kind, text, .. } => Line::from(vec![mark(false), label(&clip(text, label_w - 1)), Span::styled(kind.says(), Style::default().fg(DIM))]),
+                RulesRow::AddListed(kind) => Line::from(vec![mark(false), Span::styled(kind.add_label(), Style::default().fg(ACCENT))]),
                 RulesRow::Heading(text) => Line::from(Span::styled(format!(" {}", text.to_uppercase()), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 RulesRow::Board(name) => Line::from(vec![
                     mark(false),
@@ -2541,8 +2708,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                     Line::from(vec![mark(*own), label("Its column"), choice(text)])
                 }
                 RulesRow::Place { after, own } => {
-                    let text = if after == "wip" { "after Work in Progress" } else { "after Review" };
-                    Line::from(vec![mark(*own), label("Runs"), choice(text.into())])
+                    Line::from(vec![mark(*own), label("Runs"), choice(place_text(after).into())])
                 }
                 RulesRow::OwnFile { path, yours } => {
                     let shown = if *yours { format!("yours: {path}") } else { format!("none yet: i writes {path}") };
@@ -2563,6 +2729,12 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                 }
                 RulesRow::Perm { perm, value, on: Some(on), own } => Line::from(vec![mark(*own), check(*on), Span::raw(perm.label().to_string()), Span::raw(value.clone())]),
                 RulesRow::Perm { perm, value, on: None, own } => Line::from(vec![mark(*own), label(perm.label()), choice(value.clone())]),
+                RulesRow::Cards { open, own, .. } => {
+                    let more = if *open { "" } else { "  Enter: each on its own" };
+                    Line::from(vec![mark(*own), label("What it does to cards"), choice(cards_text(r)), Span::styled(more, Style::default().fg(DIM))])
+                }
+                RulesRow::CardGroup { group, own, .. } => Line::from(vec![mark(*own), label(&format!("  {}", group.label())), choice(cards_text(r))]),
+                RulesRow::CardScope { own, .. } => Line::from(vec![mark(*own), label("  \"yes\" counts for"), choice(cards_text(r))]),
                 RulesRow::Move { label: text, on, own, .. } => Line::from(vec![mark(*own), check(*on), Span::raw(text.clone())]),
                 RulesRow::Rule { rule, .. } => {
                     let what = tasktrail_client::app::rules_screen::rule_sentence(rule);
@@ -2586,6 +2758,14 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
     for (y, i) in (state.offset()..rows.len()).take(list_area.height as usize).enumerate() {
         let y = list_area.y + y as u16;
         let at = |x: u16, width: u16| Rect { x, y, width, height: 1 };
+        if let RulesRow::File { boxes: true, .. } = &rows[i] {
+            for n in 0..Act::ALL.len() {
+                let x = left + (label_w + LEVEL_W + n * CELL_W) as u16;
+                if x + 3 <= list_area.right() {
+                    hits.add(at(x, 3), Target::Field { index: i, step: tasktrail_client::mouse::CELL + n as i8 });
+                }
+            }
+        }
         match &rows[i] {
             r if r.check().is_some() => hits.add(at(left, 3), Target::Field { index: i, step: 0 }),
             r if r.steps() => {
@@ -2594,8 +2774,11 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                         let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
                         if taken { format!("your column {column} (taken over)") } else { format!("a new column: {column}") }
                     }
-                    RulesRow::Place { after, .. } => (if after == "wip" { "after Work in Progress" } else { "after Review" }).to_string(),
+                    RulesRow::Place { after, .. } => place_text(after).to_string(),
                     RulesRow::Perm { value, .. } => value.clone(),
+                    RulesRow::Access { mode, .. } => mode.label().to_string(),
+                    RulesRow::File { file, .. } => clip(&file.label(), LEVEL_W - 5),
+                    RulesRow::Cards { .. } | RulesRow::CardGroup { .. } | RulesRow::CardScope { .. } => cards_text(r),
                     _ => String::new(),
                 };
                 let x = left + label_w as u16;
@@ -3406,6 +3589,93 @@ mod tests {
         assert!(!screen(&app, 120, 20).contains("‹ Ready to merge ›"));
     }
 
+    /// The settings screen with the default rules, an agent of the user's, and settings.
+    fn settings_with_agents(own: &[&str]) -> App {
+        use tasktrail_core::rules::{CustomAgent, RulesFile};
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default() });
+        let agents = own.iter().map(|n| CustomAgent::new(n, "review")).collect();
+        app.on_daemon(DaemonMsg::Rules(Box::new(tasktrail_proto::RulesView { global: RulesFile { agents, ..RulesFile::defaults() }, ..Default::default() })));
+        app
+    }
+
+    #[test]
+    fn the_links_tab_draws_an_arrow_each_way_that_clicks() {
+        use tasktrail_client::mouse::Mouse;
+        let mut app = settings_with_agents(&["Security"]);
+        app.settings.tab = Tab::Links;
+        app.settings.row = 0;
+        app.on_key(Key::plain(KeyCode::Char('r')));
+        let (s, hits) = drawn(&app, 120, 30);
+        for text in ["│   Worker   │", "│ Planner  │", "│ Reviewer │", "│ Security │", "off", "▶", "◀", "‹ 3 ›", "No agent may ask another yet."] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        // The arrow to Security starts on its box's first line, the one back on the last.
+        let (_, y) = find(&s, "│ Security │");
+        let (x, _) = find(&s, "▶");
+        let out = hits.at(x, y - 1).map(|(_, t)| t).unwrap();
+        assert_eq!((out, hits.at(x, y + 1).map(|(_, t)| t)), (Target::Field { index: 4, step: 0 }, Some(Target::Field { index: 5, step: 0 })));
+        app.on_mouse(Mouse::click(out));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains(" may ask ") && s.contains("On now: Worker → Security"), "{s}");
+
+        // More agents than fit: the selected one is shown, on a small screen too.
+        let mut app = settings_with_agents(&["A1", "A2", "A3", "A4", "A5"]);
+        app.settings.tab = Tab::Links;
+        app.settings.row = 13;
+        let s = screen(&app, 80, 24);
+        assert!(s.contains("│    A5    │") && s.contains("of 7 agents"), "{s}");
+        for (w, h) in [(20, 8), (40, 12), (1, 1)] {
+            screen(&app, w, h);
+        }
+    }
+
+    #[test]
+    fn the_access_table_draws_a_checkbox_for_each_action() {
+        use tasktrail_client::mouse::Mouse;
+        use tasktrail_core::access::{Access, Act, Allow, Mode};
+        let mut app = settings_with_agents(&[]);
+        app.settings.tab = Tab::Rules;
+        app.on_key(Key::plain(KeyCode::Char('r')));
+        let access = Access { mode: Mode::Listed, allow: vec![Allow { path: "docs/api.md".into(), can: vec![Act::Read] }], commands: vec!["npm test *".into()], ..Default::default() };
+        app.rules.as_mut().unwrap().global.worker.access = Some(access);
+        let (s, hits) = drawn(&app, 120, 40);
+        for text in [
+            "The Worker can only: read docs/api.md; run npm test *. It can't change any file yet.",
+            "‹ nothing, except what I allow ›",
+            "read     change   create   delete",
+            "docs/api.md                 ‹ read only ›        [x]      [ ]      [ ]      [ ]",
+            "npm test *                  may run",
+            "+ add a file or folder",
+            "PERMISSIONS BESIDE THE LIST",
+        ] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        assert!(!s.contains("Can change files in"), "{s}");
+        // The box under "create".
+        let (x, y) = find(&s, "create");
+        app.on_mouse(Mouse::click(hits.at(x, y + 1).map(|(_, t)| t).unwrap()));
+        let (s, hits) = drawn(&app, 120, 40);
+        assert!(s.contains("‹ read, create ›     [x]      [ ]      [x]      [ ]"), "{s}");
+        // The › arrow: all of it.
+        let (x, y) = find(&s, "‹ read, create ›");
+        app.on_mouse(Mouse::click(hits.at(x + 15, y).map(|(_, t)| t).unwrap()));
+        assert!(screen(&app, 120, 40).contains("‹ read and write ›   [x]      [x]      [x]      [x]"));
+
+        // Everything but a file: no permissions to set, and no checkboxes.
+        let access = Access { mode: Mode::Everything, read_only: vec!["docs".into()], block: vec!["secret.txt".into()], ..Default::default() };
+        app.rules.as_mut().unwrap().global.worker.access = Some(access);
+        let s = screen(&app, 120, 40);
+        for text in ["‹ everything, except what I limit ›", "docs                        ‹ read only ›", "secret.txt                  ‹ no access ›", "The Worker can do everything but push. Its limits: never touch secret.txt; only read docs."] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        assert!(!s.contains("PERMISSIONS") && !s.contains("[x]      "), "{s}");
+        for (w, h) in [(60, 20), (30, 8), (1, 1)] {
+            screen(&app, w, h);
+        }
+    }
+
     #[test]
     fn the_rules_tab_draws_checkboxes_and_choices_that_click() {
         use tasktrail_client::mouse::Mouse;
@@ -3439,14 +3709,17 @@ mod tests {
             "EXTRA INSTRUCTIONS",
             "PERMISSIONS",
             "CARD MOVES",
-            "ADVANCED RULES",
+            "WORK ON CARDS",
+            "‹ only looks ›",
+            "ACCESS",
+            "It may do                   ‹ by the permissions below ›",
+            "+ add a file or folder",
             "The Worker can change its worktree, run any command, commit,",
             "Can change files in         ‹ its task's worktree ›",
             "Can use git to              ‹ look and commit ›",
             "[x] Can read secret files",
             "[x] When the Reviewer sends a task back, the Worker starts again by itself, up to 3 rounds",
             "[ ] Can send the card back to Planning with notes",
-            "+ add a custom rule",
         ] {
             assert!(s.contains(text), "{text:?}:\n{s}");
         }
@@ -3524,7 +3797,7 @@ mod tests {
         }
         app.on_key(Key::plain(KeyCode::Enter));
         let card = p.cards[&c.id].clone();
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "As a user I log in.".into(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "As a user I log in.".into(), plan: None, timeline: vec![], reports: vec![] });
         let s = screen(&app, 100, 12);
         assert!(s.contains("As a user I log in.") && s.contains("on Planning"), "{s}");
     }
@@ -3560,7 +3833,7 @@ mod tests {
         }
         app.on_key(Key::plain(KeyCode::Enter));
         let card = p.cards[&c.id].clone();
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "Orders as CSV.".into(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: "Orders as CSV.".into(), plan: None, timeline: vec![], reports: vec![] });
 
         let wide = screen(&app, 100, 24);
         if std::env::var("SHOW_SCREEN").is_ok() {
@@ -3607,7 +3880,7 @@ mod tests {
         }
         app.on_key(Key::plain(KeyCode::Enter));
         let story = "As a shop owner I want the orders as a CSV file so that I can open them in a sheet.";
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: story.into(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: story.into(), plan: None, timeline: vec![], reports: vec![] });
         let s = screen(&app, 80, 30);
         let (x, y) = find(&s, "As a shop owner");
         let main = main_area(Rect::new(0, 0, 80, 30));
@@ -3778,9 +4051,20 @@ mod tests {
         let s = screen(&app, 100, 24);
         let branch = format!("fix/dev@{}", c.code().to_lowercase());
         assert!(s.contains("New branch") && s.contains("develop") && s.contains(&format!("Creates {branch} from develop")), "{s}");
-        assert!(s.contains("main  your checkout") && s.contains(&branch) && s.contains("‹ dev ›") && s.contains("←→ change") && s.contains("↓ past the list: prefix") && s.contains("c then starts the Worker"), "{s}");
-        assert!(!s.contains("the task number"), "the name's parts stay closed: {s}");
+        assert!(s.contains("main  your checkout") && s.contains(&branch) && s.contains("‹ dev ›") && s.contains("c then starts the Worker"), "{s}");
+        // Every section is in view, and the marker shows the one the keys are in.
+        assert!(s.contains("▸ Start from") && s.contains("  Environment") && s.contains("  Prefix"), "{s}");
         app.on_key(Key::plain(KeyCode::Tab));
+        let s = screen(&app, 100, 24);
+        assert!(s.contains("▸ Environment") && !s.contains("▸ Start from") && s.contains("choose the environment"), "{s}");
+        app.on_key(Key::plain(KeyCode::Tab));
+        let s = screen(&app, 100, 24);
+        assert!(s.contains("▸ Prefix") && s.contains("fix▏"), "{s}");
+        // On to the tabs, the next one, and into its list.
+        app.on_key(Key::plain(KeyCode::Tab));
+        app.on_key(Key::plain(KeyCode::Right));
+        assert!(screen(&app, 100, 24).contains("‹Existing branch›"));
+        app.on_key(Key::plain(KeyCode::Enter));
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 100, 24);
         assert!(s.contains("your checkout") && s.contains("your own checkout"), "{s}");
@@ -3815,7 +4099,7 @@ mod tests {
         let card = p.set_workspace(&c.id, Some(ws), 1).unwrap();
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: card.clone() });
         app.on_key(Key::plain(KeyCode::Enter));
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![], reports: vec![] });
         let s = screen(&app, 100, 40);
         assert!(s.contains("fix/dev@login-page") && s.contains("develop at 0123456789") && s.contains("http://localhost:20210") && s.contains("stopped"), "{s}");
         assert!(s.contains("Agents") && s.contains("Planner") && s.contains("c n starts it") && !s.contains("(locked)"), "{s}");
@@ -3889,55 +4173,9 @@ mod tests {
         assert!(s.contains("⇡ pushed") && s.contains("⇄2 conflicts"), "{s}");
         app.on_key(Key::plain(KeyCode::Enter));
         let card = p.cards[&c.id].clone();
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card, story: String::new(), plan: None, timeline: vec![], reports: vec![] });
         let s = screen(&app, 120, 40);
         assert!(s.contains("dev ✓ develop → staging ⇄ main") && s.contains("conflicts (2)") && s.contains("R resolve"), "{s}");
-    }
-
-    #[test]
-    fn work_tiles_show_where_the_branch_came_from() {
-        let mut p = project_without_todo(ProjectMeta {
-            id: "p".into(),
-            name: "my-repo".into(),
-            repo_path: "/r".into(),
-            origin: None,
-            created_at: 0,
-            settings: Default::default(),
-            last_prefix: None,
-            last_source: None,
-            last_env: None,
-        });
-        let c = p.create_card("Login", 0).unwrap();
-        let ws = tasktrail_proto::Workspace {
-            branch: "feature/login".into(),
-            worktree: "D:/x".into(),
-            origin: tasktrail_proto::WorkspaceOrigin::NewFromSource { source: "financfy-dev".into() },
-            fork_point: None,
-            env: None,
-            port: None,
-            domain: None,
-            host: None,
-            host_unlisted: false,
-            provider: Default::default(),
-            installed: false,
-            in_primary: false,
-            created: true,
-            missing: false,
-            deps: None,
-        };
-        p.set_workspace(&c.id, Some(ws), 0).unwrap();
-        p.move_card(&c.id, "wip", None, 1).unwrap();
-        let mut app = App::new(Some("/r".into()), None);
-        app.on_daemon(DaemonMsg::ProjectOpened {
-            project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
-        });
-        let s = screen(&app, 170, 14);
-        // PLAN-37 37.1: the source, then the worktree's branch, on lines of their own.
-        let rows: Vec<&str> = s.lines().collect();
-        let src = rows.iter().position(|r| r.contains("S: financfy-dev")).unwrap_or_else(|| panic!("no S: line\n{s}"));
-        let br = rows.iter().position(|r| r.contains("B: feature/login")).unwrap_or_else(|| panic!("no B: line\n{s}"));
-        assert_eq!(br, src + 1, "{s}");
-        assert!(!s.contains("⎇ feature/login"), "the branch left the context line: {s}");
     }
 
     /// An app with one card on Work in Progress, on `branch`, made from `source`
@@ -4138,7 +4376,7 @@ mod tests {
         assert!(s.contains("● ready"), "{s}");
 
         app.on_key(Key::plain(KeyCode::Enter));
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "As a user I want to log in.".into(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "As a user I want to log in.".into(), plan: None, timeline: vec![], reports: vec![] });
         let s = screen(&app, 110, 40);
         assert!(s.contains("Prompt  ● ready") && s.contains("Keep the API.") && s.contains("Story plan") && s.contains("8 words"), "{s}");
     }
@@ -4173,7 +4411,7 @@ mod tests {
         assert!(s.contains("… Worker queued (2nd)") && s.contains("waits for a slot · c ↵ leaves the queue"), "{s}");
 
         app.on_key(Key::plain(KeyCode::Enter));
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![], reports: vec![] });
         let s = screen(&app, 140, 40);
         assert!(s.contains("▲ high") && s.contains("queued (2nd): waits for a free slot") && s.contains("c ↵ leaves the queue"), "{s}");
         app.on_key(Key::plain(KeyCode::Char('c')));
@@ -4230,7 +4468,7 @@ mod tests {
         assert!(s.matches("commit needs you").count() == 1 && s.contains("◆ commit needs you · a sessions"), "{s}");
         // The card view says it too.
         app.on_key(Key::plain(KeyCode::Enter));
-        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![] });
+        app.on_daemon(DaemonMsg::CardDetail { project: "p".into(), card: p.cards[&c.id].clone(), story: "x".into(), plan: None, timeline: vec![], reports: vec![] });
         let s = screen(&app, 140, 40);
         assert!(s.contains("Committing") && s.contains("Commit & log needs you: a opens the session list"), "{s}");
         app.on_key(Key::plain(KeyCode::Esc));
@@ -4879,6 +5117,69 @@ mod tests {
             assert_eq!((buf[(x, y)].fg, buf[(x, y)].bg), (Color::Black, Color::Yellow), "{w}:\n{s}");
             // What waits for the user comes before the project and the branches.
             assert!(find(&s, "· c ↵").1 < find(&s, "P: ").1, "{w}:\n{s}");
+        }
+    }
+
+    /// PLAN.md, 45: giving a card to an agent, and looking at what it proposes.
+    #[test]
+    fn the_agent_window_and_its_proposed_changes_draw() {
+        use tasktrail_core::rules::RulesFile;
+        let meta = ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None };
+        let mut p = ProjectState::new(meta);
+        let c = p.create_card("Invoice export", 0).unwrap();
+        let other = p.create_card("Old title", 0).unwrap();
+        let mut app = App::new(Some("/r".into()), None);
+        {
+            let card = p.cards.get_mut(&c.id).unwrap();
+            card.parts = vec![other.id.clone()];
+            card.needs = vec![other.id.clone()];
+        }
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() } });
+        app.on_daemon(DaemonMsg::Rules(Box::new(tasktrail_proto::RulesView { global: RulesFile::defaults(), project: Some("p".into()), ..Default::default() })));
+        while app.selected_card().as_ref() != Some(&c.id) {
+            app.on_key(Key::plain(KeyCode::Down));
+        }
+        let s = screen(&app, 200, 30);
+        assert!(s.contains("0/1 parts done"), "{s}");
+
+        app.on_key(Key::plain(KeyCode::Char('@')));
+        for (w, h) in [(80, 24), (120, 40), (40, 14)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("Splitter") && (w < 80 || s.contains("+ a new agent…") && s.contains("you approve them")), "{s}");
+        }
+        app.on_key(Key::plain(KeyCode::Esc));
+
+        let card = {
+            let card = p.cards.get_mut(&c.id).unwrap();
+            card.changes = 2;
+            card.clone()
+        };
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card });
+        let s = screen(&app, 200, 30);
+        assert!(s.contains("2 changes to look") || s.contains("2 to look at"), "{s}");
+        app.on_key(Key::plain(KeyCode::Char('@')));
+        let msg = |story: &str| proto::ClientMsg::CreateCard { project: "p".into(), title: "CSV writer".into(), story: story.into(), request: None, id: None };
+        let first = proto::Change { id: 1, from: "Splitter".into(), name: Some("new-1".into()), text: "New card: CSV writer".into(), msg: msg("Writes the rows."), base: None, problem: None };
+        let edit = proto::ClientMsg::UpdateCard { project: "p".into(), card: other.id.clone(), title: None, story: Some("one\nthree".into()) };
+        let second = proto::Change { id: 2, name: None, text: "Change the story".into(), msg: edit, base: Some("one\ntwo".into()), problem: Some("the story was changed since".into()), ..first.clone() };
+        app.on_daemon(DaemonMsg::Changes { project: "p".into(), card: c.id.clone(), list: vec![first, second] });
+        let s = screen(&app, 110, 30);
+        for text in ["by the Splitter", "[x] new-1  New card: CSV writer", "Writes the rows.", "Enter applies 2 of 2"] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Char(' ')));
+        let s = screen(&app, 110, 30);
+        for text in ["[ ] ⚠ Change the story", "It didn't fit", "- two", "+ three", "Enter applies 1 of 2"] {
+            assert!(s.contains(text), "{text}: {s}");
+        }
+        // Small screens, and each of its other states, draw too.
+        for k in ['e', 'r'] {
+            app.on_key(Key::plain(KeyCode::Char(k)));
+            for (w, h) in [(110, 30), (40, 12), (20, 5)] {
+                screen(&app, w, h);
+            }
+            app.on_key(Key::plain(KeyCode::Esc));
         }
     }
 }

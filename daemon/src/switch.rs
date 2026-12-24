@@ -29,6 +29,9 @@ pub(crate) fn next_role(meta: &CardMeta, running: &[AgentRole], board_roles: &[A
     if let Some(r) = running.first() {
         return *r;
     }
+    if let Some(g) = meta.guest_here().filter(|g| !g.done) {
+        return g.role;
+    }
     if let Some(r) = board_roles.iter().find(|r| r.board() == meta.home_board) {
         return *r;
     }
@@ -258,6 +261,7 @@ mod tests {
     fn run(n: u32, role: AgentRole) -> SessionRecord {
         SessionRecord {
             n,
+            guest: None,
             role,
             provider: Provider::Claude,
             model: String::new(),

@@ -25,6 +25,8 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
   - [Agent moves](#agent-moves)
   - [The Reviewer](#the-reviewer)
   - [Your own agent boards](#your-own-agent-boards)
+  - [Giving a card to an agent](#giving-a-card-to-an-agent)
+  - [Work on cards](#work-on-cards)
   - [Agent sessions, commits and the team](#agent-sessions-commits-and-the-team)
   - [AI providers](#ai-providers)
   - [Branches, worktrees and dev servers](#branches-worktrees-and-dev-servers)
@@ -53,6 +55,7 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
 - **Structured prompts.** Each card's prompt is built as `[your instruction][template][story]`, from reusable templates for stories and issues. Cards whose prompt is prepared show **● ready**.
 - **One board for each agent.** Every agent works only on its own column: the Planner on Planning, the Worker on Work in Progress, the Reviewer on Review. When a card leaves a column, that column's agent stops.
 - **Automatic Review.** When the Worker says it is done and the checks pass, its card moves to Review and the Reviewer reviews it. It sends the card back with its findings, or approves it to Ready to merge.
+- **Any agent on any card.** **`@`** gives a card to one of your agents where the card is: split it, research it, write its story. The agent proposes changes to cards, and you apply them from one list.
 - **Your own agent boards.** Add an agent of your own, such as a security check, with a board between the built-in ones and its own job, rules and moves.
 - **Merging on the board.** Moving a card onto a branch column merges its branch there, locally. A built-in resolver handles conflicts, with optional help from Claude.
 - **Sessions that outlive the window.** The `tasktraild` daemon owns every agent and dev server. Close the board, open it again, and everything is still running.
@@ -175,11 +178,14 @@ tasktrail uninstall
 | `task find <tasks>` | Where tasks are across every project: project, board, branch and the branches they were merged into. `--project` keeps it to those projects. Exit 3 when some were not found, 2 for an unknown project. The same as `tasktrail -f`. |
 | `task time <task>` | The task's time: start, end, span (waits taken out), size, buffer, total, logged and what is left to log. |
 | `task logged <task> <minutes>` | Count time the tracker took as logged, so it isn't logged again. The Commit & log skill runs it. |
-| `task edit <task> [--title T] [--story S \| --story-file F]` | Change the title or story. |
+| `task edit <task> [--title T] [--story S \| --story-file F]` | Change the title or story. `--size S\|M\|L\|XL`, on its own, sets the size. |
+| `task link <task> [--parent TASK\|none] [--needs A,B\|none]` | Make it a part of another task, and say which tasks have to be done first. Shown on the board; it holds no agent back. |
+| `task changes <task> [--apply N,N\|all] [--drop N,N\|all]` | What an agent proposes on the task (see [Work on cards](#work-on-cards)): list it, apply it or drop it. Exit 1 when one didn't fit. |
+| `task archive <tasks>` | Archive finished tasks of a branch column. |
 | `task move <task> <board> [--index N] [--merge whole\|own] [--with TASK] [--yes]` | Move it. Into a branch column it merges locally (never pushed). `--yes` allows stopping a working agent; `--merge` answers "whole branch or own commits". A task with no branch can't go to Work in Progress or Review: approve it first. |
 | `task plan <task> [--from B] [--branch N] [--prefix P] [--existing B]` | Make the branch and worktree if the task has none (it stays on Planning), then start the Planner there. The source is `--from`, else the project's default source branch, else last time's, else the checkout's branch. |
 | `task approve <task> [--from B] [--branch N] [--prefix P] [--existing B]` | The Worker starts in the task's worktree. A task planned without one gets it now, from these options. |
-| `task agent <task> planner\|worker\|reviewer` | Start or resume an agent. |
+| `task agent <task> <agent> [--note TEXT]` | Start or resume an agent: `planner`, `worker`, `reviewer`, or one of yours, which gets the note for this run (see [Giving a card to an agent](#giving-a-card-to-an-agent)). |
 | `task switch <task> claude\|opencode\|codex [--role R \| --all] [--model M] [--now]` | Switch one of the task's agents (the running one, else its next one) to another CLI and carry its work over, as `O` does on the board; prints what it did. `--now` switches in the middle of a turn. |
 | `task checks <task>` | Run the checks and wait; exit 1 if they fail. |
 | `task dev <task> start\|stop` | The task's dev server. |
@@ -261,8 +267,8 @@ To do ──► Planning ──► Work in Progress ◄──► Review ──�
 
 1. **Plan.** New and imported tasks wait on **To do**. Press **`c`** on one and it moves to Planning and runs the **Planner**. Moving a To do card onto Planning by hand (drag, **`m`**, **Shift+→**) asks first: **`y`** moves it and starts the Planner, **`m`** only moves it. Preparing the card's prompt (**`p`**) is optional. **The worktree comes first:** the Planner plans from the code as it is, so a card with no worktree gets its branch and worktree before the Planner starts, and the card stays on Planning. With a **Default source branch** set, TaskTrail makes it by itself (the tile says *making the worktree, then the Planner…*). Without one, **`c`** opens the branch dialog (see step 2 for its choices) and **Enter** makes the worktree, then starts the Planner there. When TaskTrail starts a Planner by itself (an arrival rule, **`Ctrl+P`**) and no default source is set, the worktree starts from the source you used last time, else from your checkout's branch. The Planner reads the code and writes a plan without changing anything. Talk to it to refine the plan. To plan several tasks in a row, press **`Ctrl+P`** on the board: it asks how many tasks from the top of To do to plan (up to 10), and each gets its own Planner. When more plans wait for your approval than the **Plans waiting before a warning** setting allows (3 by default), the Planning column title shows a yellow warning. Cards show **no story** when they have only a title, and **→ branch** when you set where they are heading with **`t`**. New tasks get short numbers (`TT-1`, `TT-2`, …) that are never used twice. **`m`** on a Ready to merge card starts on the column of the branch it is heading to.
 2. **Approve the plan and start the work.** When the Planner is done, the card stays on Planning marked **plan ready** and waits for you. Press **`W`** to approve it: the card goes to Work in Progress and the Worker starts in the worktree the Planner used. The branch dialog has these choices (it opens before the plan, or here for a card planned without a worktree):
-   - **New branch + worktree:** pick the branch to start from (your own checked-out branch is tagged *your checkout*) and press **Enter**. Under the list the dialog shows the branch name and every environment (one per `.env.local.{env}` file in your main checkout, then the ones added under **Environments** in Settings → This project), the picked one marked `‹ pathao ›`: press **← / →** to change it right there, without leaving the list. The prefix and environment start as last time's. Press **↓** past the end of the list to change the prefix. The part after `@` is the task number, so TK-0084 becomes `feature/dev@tk-0084`. TaskTrail creates the branch and a worktree; your checkout is left as it is.
-   - **Existing branch:** pick a branch that already exists.
+   - **New branch + worktree:** pick the branch to start from (your own checked-out branch is tagged *your checkout*) and press **Enter**. Under the list are the **Environment** (one per `.env.local.{env}` file in your main checkout, then the ones added under **Environments** in Settings → This project), the picked one marked `‹ pathao ›`) and the **Prefix**; both start as last time's. **Tab** and **Shift+Tab** go from section to section (▸ marks the one you are in), and the other keys act only there: **↑ / ↓** and typing in the branch list, **← / →** on the environment. A click works too. **Enter** creates the branch from any section. The part after `@` is the task number, so TK-0084 becomes `feature/dev@tk-0084`. TaskTrail creates the branch and a worktree; your checkout is left as it is.
+   - **Existing branch:** pick a branch that already exists. The tabs at the top are a section too: **Shift+Tab** from the list, then **← / →**.
 
    The Planner stops and the **Worker** starts by itself on the plan, inside the worktree. The card shows each step: creating the worktree, then *starting* until the Worker shows its first sign of work, then working.
 
@@ -316,7 +322,7 @@ A card is **● ready** once its prompt has been saved with a template and the c
 
   With `never` and `adaptive`, and when the Worker runs on another provider, the Planner is asked to end its plan with a **Handover** section: what was decided, which files matter, what was ruled out and how to test. The choice and its reason are on the timeline and in the session's record. It is made once, at the Worker's first start: after a review, the Worker always resumes its own session.
 - **Progress and restarts.** TaskTrail keeps its own note of each agent's last 10 steps and its last to-do list, from the agent's hooks, in the card's folder (`worker.auto-state.md`). An agent can also record where it is when it finishes a large part of the work, with `tasktrail agent state "<done, doing, next>"`; TaskTrail keeps that note in the card's folder (`worker.state.md`) and on its timeline. When the daemon starts, it starts again every agent that was running when it stopped (a crash, `tasktrail daemon stop`, the PC shutting down), in its own conversation, opening their projects if needed. An agent that was in the middle of its work is told it was restarted, with its own last note and then TaskTrail's, and carries on. One that was waiting for you just waits again. An agent whose card has moved off its board since then stays stopped, and the timeline says why. What was under way is kept on the card: a request an agent had made (`done`, `approve`, `send-back`) is carried out, checks that were running run again, and findings or a review round not given yet are given. Turn the agents' restart off with **Settings → All projects → Resume agents after a restart** (`agents.resume_after_restart`).
-- When an agent needs you (a question or a permission), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
+- When an agent needs you (a question), its card shows **? waiting** and a Windows notification appears. Click it to open that session.
 - **Honest statuses.** An agent shows **◌ starting** until its first hook event, not *working*. If it shows nothing within 90 seconds (for example, it never got its prompt), or a working agent shows nothing for 15 minutes, the card shows **⚠ no activity** and a notification appears. **`c`** opens the agent to see why.
 - **The card's channel.** The agents of a card hand over through its channel, not through files they write and read. The Planner sends its plan with `tasktrail agent send`, and the Reviewer sends its review together with its verdict. TaskTrail puts the plan and the story into the first prompt of the Worker, the Reviewer and your own agents, and keeps the open findings for the Worker. Only these go on the channel: an agent with nothing to hand over (the Worker's work is its commits) can't send. `tasktrail channel` shows it, to you and to the agents.
 - **Changing a plan by hand.** `tasktrail channel <card> --only plan > plan.md` gives you its text. Edit it and save it as `plan.md` in the card's folder: a file there that is newer than the last plan sent counts as the plan. Plans and reviews of older cards, which are such files, keep working.
@@ -366,18 +372,33 @@ Each agent has a **job** and **rules** that you write: **`s`** → **Agent rules
 
 - **The job** is what the agent should do, in your words. It goes into the agent's first prompt.
 - **The rules** say what the agent may do. They are never sent in a prompt. TaskTrail checks every tool call the agent makes (file edits, commands, git) and stops a call that breaks a rule. Only then is the agent told that rule's message.
+- **No permission prompts.** The rules decide everything, so an agent never waits for you to allow a step. When Claude Code, Codex or opencode still asks (one of your own `ask` rules, a `.env` file, leaving Codex's sandbox), `tasktrail hook` answers: allowed when your rules allow it, refused with the reason when they don't. Your `ask` rules in those programs therefore don't stop TaskTrail's agents; their `deny` rules still do. A removal that could take a drive, your home folder or a whole checkout, or whose target isn't clear (`rm -rf $DIR`), is refused. With `agents.codex_sandbox` on, Codex can't leave its sandbox at all. Commit & log works without rules: its requests are allowed, except such a removal. A question an agent asks you still waits for you, and so do the prompts of a Claude session you start yourself.
 - **Defaults.** The Planner may not write files (its plan goes to the card's channel), and may run only commands that read (`ls`, `rg`, `git log`, …). The Worker may write only inside its worktree (and the temp folder), and may not push, merge, rebase, reset `--hard`, clean or switch branches. The Reviewer may write only in the temp folder (its review goes to the card's channel), may run only commands that read or run tests and checks (`cargo test`, `npm test`, `pytest`, `go test`, …), and may use only read-only git.
 - **Kinds of rule.** `write` and `read` (file paths, `**` for any folders), `shell` (commands, `*` for any text), `git` (the git command after git's own options, so `git -C x push -f` is `push -f`) and `tool` (tool names such as `WebFetch` or `mcp__*`). A rule has `deny` patterns, which are always stopped, and/or `only` patterns, outside which everything is stopped. Command lines are split at `&&`, `||`, `;` and `|`, and each part is checked. `> file` counts as a write.
 - **What a command really does.** TaskTrail looks inside `env`, `command`, `time`, `xargs`, `find -exec` and the like, follows `cd` and the variables a line sets, and leaves out comments and the text of here-documents. The files that `cp`, `mv`, `rm`, `tee`, `sed -i`, `sort -o`, `Set-Content`, `Copy-Item` and similar commands change count as writes. Git by another name counts as what it does: an alias for `push`, `checkout main` (a switch) or `update-ref`. A git command that changes another repo, or your own checkout, counts as a write there. To take back a file, agents use `git checkout -- <file>`.
 - **Always on.** Agents can't change TaskTrail's own files (the rules, the settings, the cards' records), run `tasktrail config set`, or write to the tracker: they can read it, and TaskTrail and Commit & log write there. To let a project's agent write to the tracker, add a rule named `tracker is read-only` with `off = true` for that agent. It counts from the agent's next start.
 - **For all projects, or one.** **`g`** switches between the rules for all projects and this project's own. A project's rules add to the others. A project rule with the same name replaces the global rule, and `off = yes` turns it off.
-- **Keys:** **`r`** next agent · **Enter** change the job or a rule · **`n`** new rule · **`d`** remove · **`i`** open the agent's instructions file · **`o`** open the shown `rules.toml` in your editor · **`t`** test a call, for example `git push` or `write src/main.rs` · **`a`** add an agent with a board of its own · **`x`** remove that agent.
+- **Keys:** **`r`** next agent · **Enter** change the job or a row · **`n`** new rule written by hand (advanced) · **`d`** remove · **`i`** open the agent's instructions file · **`o`** open the shown `rules.toml` in your editor · **`t`** test a call, for example `git push` or `write src/main.rs` · **`a`** add an agent with a board of its own · **`x`** remove that agent.
 - **Live.** Changed rules apply at a running agent's next step.
 - **Safe when broken.** If the rules files don't read, agents don't start, and a running agent's calls are stopped until they are fixed. An agent whose calls run without the check (for example, Codex before you trust its hooks) is stopped.
 - **No pushing.** TaskTrail also adds a `pre-push` git hook that refuses any push made from an agent's session. Your own pushes are not affected.
 - **After each turn.** A script can do what no command shows. So TaskTrail compares git before and after a turn, and writes on the timeline when the worktree is on another branch, the task's branch changed on the remote, a branch nobody has checked out moved, or the code changed during the Reviewer's turn. With the review gate on `enforce`, an approval is refused while the worktree is on another branch or the code isn't what the Reviewer's turn began with. If you changed the code yourself during that turn, move the card on with **`m`**.
 - **What this is not.** The rules check an agent's tool calls. They are not a sandbox of the operating system, and don't stop what a script does. `read` rules, such as the one for secret files, cover the agent's file tools, uploads to a page and, for what they `deny`, the files that commands name (`cat`, `grep`, `Get-Content`, `cp`, `source`, `< file`, …). A search through a whole folder (`grep -r`) or a script can still show one. Codex has a sandbox of its own that you can turn on (`agents.codex_sandbox`). Git's folder is read-only in it, so Codex agents can't commit: keep **Commit & log** on.
 - **Older Claude Code.** Before 2.1.295, Claude Code runs a step when the check itself fails. The Run agent panel and the timeline say so.
+- **Access: start from everything or from nothing.** Under **Access**, **←→** on **It may do** picks where the agent starts:
+  - *everything, except what I limit*: no limits but the ones you add. It still can't push or change TaskTrail's own files, and your own advanced rules still count. The permissions don't count, so they aren't shown.
+  - *by the permissions below*: as before. What you add under Access limits it further.
+  - *nothing, except what I allow*: only what you list runs (see below).
+- **One row for each file or folder.** **+ add a file or folder**, type its path, then **←→** picks what the agent may do with it: **no access** or **read only**, and beside *nothing, except what I allow* also **read and change** (it makes and deletes no files) or **read and write**. `src` is the folder with all in it, `.` the whole project; `*` and `**` work too. **Enter** edits the path, **d** removes the row. *No access* wins over any other row. Files that are read only or have no access keep that when you switch **It may do**.
+- **Nothing, except what you allow.** Then only these run:
+  - **Files and folders** you add. Besides **←→**, each has a checkbox for **read**, **change**, **create** and **delete** (keys **1** to **4**, or a click), for a mix the four choices don't have. Changing needs reading, so the two are ticked together.
+  - **Commands** you add. `npm test` is only that; `npm test *` takes any arguments. Commands that only show files (`cat`, `head`, `ls`, `rg`, `grep`) run on the files it may read. Git only looks or commits.
+  - **Other tools** you add, such as `mcp__github__*`. Secret files, git, the web and the browser keep their own switches.
+  - Always allowed: reading the card's folder, and TaskTrail's own commands.
+- **Blocking a command.** **+ block a command** counts whatever **It may do** says, and wins over everything allowed.
+- **What the list can't see.** TaskTrail checks the command, not what the program then does: an allowed `npm test` could write elsewhere, and `git diff` can show files that aren't listed. So when the agent says it is done, TaskTrail compares what changed in the worktree since the agent's first step with the list, and refuses if anything else did. It doesn't look at files git ignores, at anything outside the worktree, or at a folder that several tasks share.
+- **For one project.** A project's access list takes the place of the one for all projects (it starts as a copy); **`u`** goes back.
+- An older TaskTrail doesn't read a rules file with an access list in it.
 - The rules are kept in `data\rules.toml` (all projects) and `data\projects\<id>\rules.toml`. You can also edit them by hand (**`o`** opens the one you are looking at); the file explains the format. If a file was changed by hand while the screen was open, the screen's next change isn't saved: it shows the file as it is now, so nothing you wrote is lost. `tasktrail rules show` checks them.
 
 ### Your instructions for each agent
@@ -435,7 +456,7 @@ Agents move cards between boards themselves, through TaskTrail, and your rules d
 
 #### Agents asking each other
 
-An agent can ask another of the card's agents about its work, for example the Worker asks the Reviewer what a finding means. You decide who may ask whom, and nobody may until you turn it on: **Settings → All projects** has one on/off row for each direction (**Worker may ask the Reviewer**, …). **Space** or **Enter** switches it, and it counts at once.
+An agent can ask another of the card's agents about its work, for example the Worker asks the Reviewer what a finding means. You decide who may ask whom, and nobody may until you turn it on: **Settings → Agent links**. The chosen agent (**`r`**, or a click on its name) is on the left and the others are on the right, with an arrow each way: a click or **Space** switches an arrow, and it counts at once. Your own agents are there too: any agent can be linked to any other, each way on its own. When you remove an agent, its links go with it.
 
 - **What happens.** The agent runs `tasktrail agent ask reviewer "…"` and waits. A copy of the Reviewer's conversation answers, on the Reviewer's model, with no tools. The card doesn't move, no slot is used, and the Reviewer's own conversation stays as it was. For an agent that ran on opencode or Codex, Claude answers from its session notes (`tasktrail context`).
 - **Limits.** An agent may ask 3 questions per session (**Questions per session**). It can ask only an agent that has worked on the card. A Worker that carries on the Planner's conversation can't ask the Planner, as it has that conversation itself.
@@ -465,6 +486,56 @@ Besides the Planner, Worker and Reviewer, you can add agents of your own, each w
 - **Removing one:** **`x`**. Its board stays as a regular column, with its cards on it. An agent's board can't be removed with **`B`** while the agent exists.
 - **In files:** each agent is an `[[agent]]` entry in `rules.toml`, with `name`, `column`, `after`, `job`, `[[agent.rule]]` and `[agent.moves]`. The file explains the format. An agent without rules may do anything, so give it some.
 - `tasktrail team` lists your agents with the others, and the card view shows their state.
+
+### Giving a card to an agent
+
+An agent of yours doesn't need a board. On any card whose column has no agent of its own (To do, Ready to merge, your own columns, branch columns), press **`@`**, choose the agent, type a note for this run if you like, and press **Enter**. The window says in words what the agent may do there.
+
+- **Ready-made agents** are in the list from the start; giving one adds it to your Agent rules, where you can change it:
+
+  | Agent | What it does |
+  |---|---|
+  | Splitter | Splits a task into smaller ones that can each be planned, built and merged alone |
+  | Story writer | Writes the task's story: what, why, and when it is done |
+  | Estimator | Sets the size, and says why |
+  | Board tidier | Finds doubles, old cards and wrong priorities |
+  | Researcher | Finds out how it could be done, and reports |
+  | Helper | Does what your note says |
+
+- **Your own:** **+ a new agent…** at the end of the list, or **`a`** in Agent rules. On its **Runs** row, *on cards you give it (@), no column* leaves it without a board.
+- **What it leaves:** a **report**, shown in the card view and named to the agents that come later, so what the Researcher finds on To do reaches the Planner. The card stays where it is; its tile says **report ready**.
+- **Your code:** it reads the card's worktree if there is one, else the main checkout, and can't change either. Only on a column of your own, on a card with its own worktree, do its own permissions count.
+- **Every card of a column:** set **For** to *every card that comes to …*. The column's title then names the agent. Cards already there are left alone, and so are cards an agent made or moved. **`@`** on the column's title changes it or takes it off.
+- One agent works on a card at a time. Moving the card away stops it. **`c`** opens or resumes it. Its time isn't part of the task's logged time.
+- Where the Planner, Worker, Reviewer or an agent with a board of its own works, **`c`** starts that one, and **`@`** says so.
+
+### Work on cards
+
+Agents work on cards with the same `tasktrail task` commands you have. **`s`** → **Agent rules** → **What it does to cards** says how far that goes:
+
+| | only looks | proposes, I approve | does it itself |
+|---|---|---|---|
+| New cards, changes, moves | no | you approve | at once, on its own card and that card's parts; you approve the rest |
+| Starting agents, merging, archiving, deleting | no | no | you approve |
+
+- Your own agents start with *proposes*; the Planner, Worker and Reviewer only look. **Enter** on the row opens each action on its own.
+- Listing, showing and finding cards is always allowed. The review gate, accepting findings, forced deletes, logged time, imports and settings are always yours alone.
+- This counts whatever **It may do** says, *everything* too.
+- **The list.** What an agent proposes changes nothing yet. The card's tile says **5 changes to look at**; **Enter** or **`@`** opens the list, with the selected change in full and a changed story line by line:
+
+  | Key | Action |
+  |---|---|
+  | `Enter` | Apply the ticked ones, from the top down |
+  | `Space`, `a` | Tick one, all or none |
+  | `e` | Edit the proposed title and story |
+  | `Shift+↑ ↓` / `K J` | Change the order |
+  | `d`, `D` | Drop the selected one, or all |
+  | `r` | Send the list back to the agent with what should be different |
+  | `Esc` | Leave it for later |
+
+- A change that no longer fits (you edited the story since, or moved the card) stays on the list and says why, with those that need it. The rest goes through.
+- **New cards** become **parts** of the card the agent works on. They take its target branch and priority, land at the top of To do in order, and start no agent. With VivaOS they are local cards. A run makes 20 at most.
+- **Parts and needs** show on the tile (*2/5 parts done · needs TT-13*) and in the card view. They hold no agent back. A card on a branch column, or archived, counts as done.
 
 ### Agent sessions, commits and the team
 
@@ -513,7 +584,7 @@ TaskTrail runs agents through the CLI of your choice:
 
 ### The task's time
 
-The card view shows a **Time** panel on the right (at the top on a narrow window): when the task started (its first Planner session), when it reached **Ready to merge**, the time on the clock with the waits for you and for the Worker queue taken out, the task's size and the buffer added for it, the total, what was logged and what is left to log. The Planner rates the size (`tasktrail agent size`); **`z`** sets it yourself and **`b`** types the buffer. **`U`** suggests what is left to log, and Commit & log passes it to the log action as `--time` (or `--no-time`). `tasktrail task time <task>` prints the same.
+The card view shows a **Time** panel on the right (at the top on a narrow window): when the task started (its first Planner session), when it reached **Ready to merge**, the time on the clock with the waits for you and for the Worker queue taken out, the task's size and the buffer added for it, the total, what was logged and what is left to log. The Planner rates the size (`tasktrail agent size`); **`z`** sets it yourself and **`b`** types the buffer. **`U`** suggests what is left to log. At **Ready to merge** TaskTrail logs the total itself (see [the worklog](#the-worklog)). A log action of a project without VivaOS gets it as `--time` (or `--no-time`). `tasktrail task time <task>` prints the same.
 
 ### Branches, worktrees and dev servers
 
@@ -648,8 +719,8 @@ Ten worktrees of a Node project normally hold ten copies of nearly the same `nod
 Some projects keep a version of the code per client or per release, so a change done on one branch can't simply be merged or cherry-picked into another. **`Y`** clones the task to have it done again there, with the same workflow.
 
 - **Any card can be cloned**, also one already merged into a branch column.
-- **`Y`** opens the branch dialog titled *Clone … onto Planning*. Pick the **source branch** the clone's worktree starts from (for example the other client's branch), or an existing branch under **Tab**. The original's own branch can't be used.
-- **The branch name** keeps the original's task number, so commits on it are tagged with the same task. While the original's branch still exists, the source branch is added to make the name unique: `feature/tt-1-client-b` (then `-2`, `-3`). **↓** opens the prefix, environment and feature to change it.
+- **`Y`** opens the branch dialog titled *Clone … onto Planning*. Pick the **source branch** the clone's worktree starts from (for example the other client's branch), or one that exists under **Existing branch**. The original's own branch can't be used.
+- **The branch name** keeps the original's task number, so commits on it are tagged with the same task. While the original's branch still exists, the source branch is added to make the name unique: `feature/tt-1-client-b` (then `-2`, `-3`). **Tab** goes to the environment, prefix and feature to change it.
 - **The clone** is a new card on **Planning**, right away with its worktree, and with the original's title, story, prompt, models and priority. The original's plan is its first draft. Its tile shows `⧉ TT-1`, and both timelines note the clone.
 - **The same workflow follows:** **`c`** runs its Planner, **`W`** approves the plan and starts the Worker, then Review, Ready to merge and a branch column to merge it.
 - **Its agents redo the change** to fit that branch: TaskTrail doesn't copy the original's commits. Each agent is told how the original was done: its branch and source, `git log` and `git diff` of its changes (or its tagged commits once its branch is gone), its plan and its agent sessions.
@@ -669,6 +740,15 @@ Projects that use VivaOS can connect their board to it. Set `adapter` to `vivaos
   - When the task's merge into its **source branch** (the branch its own branch was made from) is **pushed**, or TaskTrail finds its commits on that branch on origin, it goes to **ready for test**: the status the `S` rule of that branch gives (for example *Test ready-Dev*, with its fallback), or else the status after *In progress* in the project's workflow. A merge that is only local moves nothing yet.
   - Only cards loaded from or made in VivaOS move; local tasks don't. The card's history says what was set, or why it wasn't, and the board shows a notice.
 - **`U`** logs time on the card's VivaOS task. TaskTrail adds up the time the card's agents spent working and suggests what isn't logged yet, rounded up to 5 minutes. Change the time or the note, then **Enter** logs it. The card view shows the agent time and how much is logged.
+
+#### The worklog
+
+- **Each time a card reaches Ready to merge**, its VivaOS worklog is set to the task's total: moved by the Reviewer or by you, with or without a test or review recorded, and with nothing to commit. TaskTrail writes it itself; Commit & log isn't needed.
+- **One entry per task.** With an entry of yours on the card since the task started, that entry is edited; else one is made. With several, the newest is changed so that they add up to the total. Other people's entries are never touched.
+- **Your own figure is never lowered.** An entry you typed or changed is raised when the task took longer, and left as it is when it has as much or more.
+- **Back to Review or Work in Progress:** the entry is updated when the card comes to Ready to merge again. The time it lay there isn't counted.
+- **VivaOS out of reach** (for example, the browser extension isn't connected): the card's history says so, and TaskTrail tries again by itself after 5, 15 and 30 minutes, then every hour, also after a restart.
+- Clones and local tasks aren't logged. A task done with no agent counts from when it came to Work in Progress.
 
 ## Keyboard reference
 
@@ -711,6 +791,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 |---|---|
 | `p` | Prepare the card's prompt |
 | `c` | Open the card's agent, or the Run agent panel |
+| `@` | Give the card to one of your agents, or a column's cards (see [Giving a card to an agent](#giving-a-card-to-an-agent)); on a card with proposed changes, look at them |
 | `O` | Switch the card's agent to another CLI (Claude, opencode, Codex) and carry its work over; again while it waits for the turn's end: switch now |
 | `M` | Change the model of the card's agent |
 | `!` | Change the card's priority: normal → high → low (waiting Workers start by priority, then first come) |
@@ -802,6 +883,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail board list` | List the board's columns. |
 | `tasktrail board add <branch> [--stage dev\|staging\|production\|other]` | Add a destination branch column. The stage is guessed from the name when left out. |
 | `tasktrail board remove <branch>` | Remove an empty destination column. |
+| `tasktrail board agent <board> <agent\|none> [--start arrival\|hand]` | The agent that takes the cards of a board with none of its own. |
 | `tasktrail config show` | Print the project's and the global settings. |
 | `tasktrail config set <key> <value> [--global]` | Change a setting (see [Configuration](#configuration)). |
 | `tasktrail config group …` | Manage linked groups: `list`, `add`, `remove`, `mother`, `add-project`, `remove-project`, `link`, `unlink`, `ports`. |
@@ -809,7 +891,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail rules path` | Show where the agent rules files are. |
 | `tasktrail rules test [--role planner\|worker\|reviewer] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |
 | `tasktrail team [<card>] [--project <id>]` | The agent directory for a card: each agent's board, job and rules, its allowed moves, and its sessions, plan and commits there. In an agent's session, its own card is the default. |
-| `tasktrail channel [<card>] [--only plan\|review\|findings\|questions] [--all] [--project <id>]` | What the card's agents handed to each other: the plan, the last review and the open findings, or one of them. `--all` shows every plan and review that was sent. In an agent's session, the card is its own. |
+| `tasktrail channel [<card>] [--only plan\|review\|findings\|questions\|report] [--all] [--project <id>]` | What the card's agents handed to each other: the plan, the last review and the open findings, or one of them. `--all` shows every plan and review that was sent. In an agent's session, the card is its own. |
 | `tasktrail context [<card>] [--role <agent>] [--session <n>] [--project <id>] [--kept]` | The card's session context files in order: what each session was asked, said and changed, without its tool calls. In an agent's session, its own card is the default. `--kept`: a deleted card's kept session history. |
 | `tasktrail jobs [--json]` / `jobs retry <id>` / `jobs dismiss <id>` | The Background jobs screen on its own (for a window of its own); `--json` prints the list once; retry a failed job, or take one off the list. |
 | `tasktrail deleted list` / `restore <card> [--as <branch>]` / `forget <card>` | Backups of work a delete removed: a branch with commits only here and uncommitted changes, kept `delete.backup_days` days. `restore` makes the branch again (kept changes become a stash entry). Takes `--project <id>` and `--json`. |
@@ -817,7 +899,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail agent tested --result passed\|failed\|blocked [--why <why>]` | In the Reviewer's session: how testing went, before it reviews the code. |
 | `tasktrail agent send [--add]` | The Planner hands over its plan, or the Reviewer its review, on the card's channel. The text is read from standard input; `--add` sends the next part of a long one. |
 | `tasktrail agent approve [--review <file>]` | In the Reviewer's session: the work is approved, move the card on to Ready to merge when the turn ends (see [what an approval needs](#the-reviewer)). |
-| `tasktrail agent ask planner\|worker\|reviewer <question>` | In an agent's session: ask another of the card's agents about its work, where your settings allow it (see [agents asking each other](#agents-asking-each-other)). Waits for the answer and prints it; `-` reads the question from standard input. |
+| `tasktrail agent ask <agent> <question>` | In an agent's session: ask another of the card's agents (`planner`, `worker`, `reviewer`, or one you added, by its name) about its work, where your settings allow it (see [agents asking each other](#agents-asking-each-other)). Waits for the answer and prints it; `-` reads the question from standard input. |
 | `tasktrail agent stay --reason <why>` | In an agent's session: keep the card here and wait for you. |
 | `tasktrail agent send-back --to <board> [--findings <file>]` | In an agent's session: send the card back to a board the rules allow, with findings (`-` reads them from standard input). |
 | `tasktrail agent size <s\|m\|l\|xl> [why]` | In an agent's session: rate the task's size, for the buffer of its logged time. |
@@ -918,8 +1000,7 @@ tasktrail config show
 | `agents.resume_after_restart` | `true` | Start the agents that were running when the daemon stopped again when it starts. |
 | `agents.worker_start` | `always` | The Worker's first start: `always` carries on the Planner's conversation on the Worker's model (same provider only), `never` starts one of its own, `adaptive` decides per task. `agents.worker_continues_planner` is saved with it for older versions, and is read when this is missing. |
 | `agents.continue_below` | `100000` | For `adaptive`: the largest Planner context, in tokens, that the Worker carries on. A provisional value. |
-| `ask.<asker>_<asked>` | `false` | Which agent may ask which: `ask.worker_reviewer`, `ask.worker_planner`, `ask.reviewer_worker`, `ask.reviewer_planner`, `ask.planner_worker`, `ask.planner_reviewer`. |
-| `ask.own_agents` | `false` | The agents you added may ask the Planner, the Worker and the Reviewer. |
+| `ask.links` | `[]` | Which agent may ask which, your own agents too, e.g. `["worker > reviewer", "Security > worker"]`. The on/off switches of older versions are turned into links. |
 | `ask.per_run` | `3` | Questions an agent may ask in one session (one round of its work). `0` means no limit. |
 | `agents.at_limit` | `ask` | What happens when an agent's CLI hits its usage limit: `ask` (the banner, and **`O`** switches it), `switch` (to another CLI by itself, and you're told) or `wait` (for the reset). |
 | `agents.back_after_reset` | `false` | After the reset, agents switched away at a usage limit go back to their CLI by themselves, between turns. Off: TaskTrail offers it. |

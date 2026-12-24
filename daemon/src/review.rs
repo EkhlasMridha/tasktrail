@@ -380,7 +380,7 @@ pub(crate) fn reviewer_prompt(card: &CardMeta, ws: &Workspace, tracker: &str, sh
     }
     format!(
         "You are the Reviewer for task {id} \"{title}\". Review the Worker's work in this worktree (branch {branch}) against \
-         the brief above.{tracker}{changes}{checks} {run}Don't change code.\n\n{steps}\n\nYour review is Markdown and goes to the card's channel with your verdict, not to a file: first a line \
+         the brief above.{tracker}{changes}{checks} {run}\n\n{steps}\n\nYour review is Markdown and goes to the card's channel with your verdict, not to a file: first a line \
          `Verdict: approve` or `Verdict: changes needed`, then what you checked, and for changes, each problem with where it \
          is and what to do.",
         id = card.code(),
@@ -765,13 +765,13 @@ impl Daemon {
         let Some(l) = self.agent_links.get(session).cloned() else { return };
         self.keep_step(&l.project, &l.card, l.role, &text);
         self.followups.insert((l.card.clone(), l.role), text);
-        let home = self.projects.get(&l.project).and_then(|p| p.state.cards.get(&l.card)).map(|c| c.home_board.clone());
-        if home.as_deref() != Some(l.role.board()) || self.agent_session(&l.card, l.role).is_some() {
+        let home = self.projects.get(&l.project).and_then(|p| p.state.cards.get(&l.card)).filter(|c| c.works_here(l.role)).map(|c| c.home_board.clone());
+        let Some(board) = home else { return };
+        if self.agent_session(&l.card, l.role).is_some() {
             return;
         }
         info!(card = l.card, role = l.role.name(), "the session ended before its next step: it starts again with it");
         timeline(&self.store.clone(), &l.project, &l.card, now(), "agent", &format!("the {} stopped before TaskTrail could give it its next step: it starts again with it", l.role.name()));
-        let board = l.role.board().to_string();
         self.arrive(&l.project, &l.card, &board, None, true);
     }
 }

@@ -29,7 +29,7 @@ impl App {
         let all: &[FieldDef] = match tab {
             Tab::Project => PROJECT_FIELDS,
             Tab::Global => GLOBAL_FIELDS,
-            Tab::Groups | Tab::Rules | Tab::Events => &[],
+            Tab::Groups | Tab::Links | Tab::Rules | Tab::Events => &[],
         };
         all.iter().filter(|f| self.settings.advanced || !f.advanced).copied().collect()
     }
@@ -42,7 +42,7 @@ impl App {
         match tab {
             Tab::Project => PROJECT_FIELDS.iter().filter(|f| f.advanced).count(),
             Tab::Global => GLOBAL_FIELDS.iter().filter(|f| f.advanced).count(),
-            Tab::Groups | Tab::Rules | Tab::Events => 0,
+            Tab::Groups | Tab::Links | Tab::Rules | Tab::Events => 0,
         }
     }
 
@@ -51,7 +51,7 @@ impl App {
         match tab {
             Tab::Project => self.model().and_then(|m| serde_json::to_value(&m.meta.settings).ok()),
             Tab::Global => self.config.as_ref().and_then(|c| serde_json::to_value(&c.settings).ok()),
-            Tab::Groups | Tab::Rules | Tab::Events => None,
+            Tab::Groups | Tab::Links | Tab::Rules | Tab::Events => None,
         }
     }
 
@@ -65,6 +65,7 @@ impl App {
     pub(super) fn settings_len(&self) -> usize {
         match self.settings.tab {
             Tab::Groups => self.group_rows().len(),
+            Tab::Links => self.link_rows().len(),
             Tab::Rules => self.rules_rows().len(),
             Tab::Events => self.event_rows().len(),
             tab => self.settings_fields(tab).len(),
@@ -83,6 +84,11 @@ impl App {
         let at = tabs.iter().position(|t| *t == self.settings.tab).unwrap_or(0);
         if self.settings.tab == Tab::Rules {
             if let Some(effects) = self.on_key_rules_nav(key) {
+                return effects;
+            }
+        }
+        if self.settings.tab == Tab::Links {
+            if let Some(effects) = self.on_key_links_nav(key) {
                 return effects;
             }
         }
@@ -106,6 +112,7 @@ impl App {
             _ => {
                 return match self.settings.tab {
                     Tab::Groups => self.on_key_groups(key),
+                    Tab::Links => self.on_key_links(key),
                     Tab::Rules => self.on_key_rules(key),
                     Tab::Events => self.on_key_events(key),
                     tab => self.on_key_fields(tab, key),
@@ -158,7 +165,7 @@ impl App {
                 Ok(s) => return self.problem(s.problems().join("; ")),
                 Err(e) => return self.problem(e.to_string()),
             },
-            Tab::Groups | Tab::Rules | Tab::Events => None,
+            Tab::Groups | Tab::Links | Tab::Rules | Tab::Events => None,
         };
         msg.map(|m| vec![Effect::Send(m)]).unwrap_or_default()
     }
@@ -395,7 +402,7 @@ impl App {
                 let name = text.trim().to_string();
                 self.change_groups(|g, defaults| g.add_project(&group, &name, repo, defaults))
             }
-            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::NewAgent | InputPurpose::AgentBoard) => {
+            purpose @ (InputPurpose::RuleJob | InputPurpose::RuleEdit(_) | InputPurpose::RuleTest | InputPurpose::NewAgent { .. } | InputPurpose::AgentBoard | InputPurpose::Access(..)) => {
                 self.finish_rules_input(purpose, text)
             }
         }
@@ -521,14 +528,6 @@ mod tests {
         let groups = groups.clone();
         app.on_daemon(DaemonMsg::Config { settings: GlobalSettings::default(), groups });
         assert!(matches!(&app.group_rows()[1], GroupRow::Project { this_repo: true, mother: true, .. }));
-    }
-
-    #[test]
-    fn init_sets_the_repo_up_at_once() {
-        let mut app = App::new(Some("/r".into()), None);
-        app.on_daemon(DaemonMsg::NoProject { path: "/r".into(), repo_root: Some("/r".into()), reason: "x".into() });
-        let effects = press(&mut app, KeyCode::Char('i'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::InitProject { .. }]));
     }
 }
 

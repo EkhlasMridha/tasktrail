@@ -209,7 +209,7 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
             }
         };
         let prompt = std::fs::read_to_string(data.join("daemon").join("sessions").join(&planner.id).join("prompt.md")).unwrap();
-        assert!(prompt.contains("planning again") && prompt.contains("Don't change any code"), "{prompt}");
+        assert!(prompt.contains("planning again") && !prompt.contains("Don't change"), "{prompt}");
         c.link.send(ClientMsg::GetCard { project: p.clone(), card: id.clone() });
         let DaemonMsg::CardDetail { card, .. } = next(&mut c, "CardDetail", |m| matches!(m, DaemonMsg::CardDetail { .. })).await else { unreachable!() };
         assert_eq!(card.home_board, "wip", "re-planning doesn't move the card");

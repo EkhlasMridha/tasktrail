@@ -4,7 +4,7 @@
 
 use super::{App, Dialog, Effect, Field, Moving, ProjectStatus, Screen};
 use crate::keys::{terminal_bytes, Key, KeyCode};
-use crate::mouse::{terminal_mouse, Mouse, MouseKind, Target};
+use crate::mouse::{terminal_mouse, Mouse, MouseKind, Target, CELL};
 use crate::settings::Tab;
 use crate::work::{NewField, WorkTab};
 
@@ -119,6 +119,8 @@ impl App {
             }
             Target::Dialog => {}
             Target::Column(col) => return self.click_column(col),
+            Target::BoardAgent(col) if self.moving.is_none() && self.dialog.is_none() => return self.open_give(None, col),
+            Target::BoardAgent(col) => return self.click_column(col),
             Target::Minimize(col) => {
                 if self.moving.is_some() {
                     return self.click_column(col);
@@ -166,11 +168,14 @@ impl App {
                 }
             }
             Target::Tab(i) => self.select_tab(i),
+            Target::Agent(i) if self.settings.tab == Tab::Links => self.pick_link_agent(i),
             Target::Agent(i) => self.pick_rules_agent(i),
             Target::Field { index, step } if self.dialog.is_none() && self.screen == Screen::Settings => {
                 self.settings.row = index.min(self.settings_len().saturating_sub(1));
                 self.clamp_settings_row();
                 match step {
+                    // A file's checkbox: 1 to 4 tick them.
+                    s if s >= CELL => return self.press(KeyCode::Char((b'1' + (s - CELL) as u8) as char)),
                     s if s < 0 => return self.press(KeyCode::Left),
                     s if s > 0 => return self.press(KeyCode::Right),
                     _ => return self.press(KeyCode::Char(' ')),
@@ -179,6 +184,12 @@ impl App {
             Target::Field { index, step } => {
                 self.select_field(index);
                 match step {
+                    // One of the environments in the branch dialog.
+                    s if s >= CELL => {
+                        if let Some(Dialog::Work(f)) = &mut self.dialog {
+                            f.env = ((s - CELL) as usize).min(f.environments().len().saturating_sub(1));
+                        }
+                    }
                     s if s < 0 => return self.press(KeyCode::Left),
                     s if s > 0 => return self.press(KeyCode::Right),
                     _ if double && matches!(self.dialog, Some(Dialog::StatusRule(_))) && index == 3 => return self.press(KeyCode::Char(' ')),
@@ -291,9 +302,28 @@ impl App {
             }
             return;
         }
+        let rows: Vec<String> = match &self.dialog {
+            Some(Dialog::Give(f)) => self.give_choices(&f.board).into_iter().map(|c| c.name).collect(),
+            _ => vec![],
+        };
         match &mut self.dialog {
             Some(Dialog::ArchiveMenu { index, .. }) => *index = i.min(1),
             Some(Dialog::AlsoOpen { index, .. }) => *index = i,
+            Some(Dialog::Give(f)) => {
+                f.field = super::give::GiveField::Agent;
+                f.picked = Some(rows.get(i).cloned().unwrap_or_else(|| super::give::NEW_AGENT.into()));
+            }
+            Some(Dialog::Changes(f)) if f.edit.is_none() => {
+                // A click on the selected one ticks it.
+                if f.index == i {
+                    if let Some(id) = f.selected().map(|c| c.id) {
+                        if !f.off.remove(&id) {
+                            f.off.insert(id);
+                        }
+                    }
+                }
+                (f.index, f.scroll) = (i, 0);
+            }
             Some(Dialog::Switch(f)) => f.index = i.min(f.options.len().saturating_sub(1)),
             // Clicking a row ticks it (PLAN-32 32.3.2).
             Some(Dialog::Delete(d)) => d.toggle(i),
@@ -302,10 +332,15 @@ impl App {
             Some(Dialog::Projects { list, index }) => *index = i.min(list.as_ref().map_or(0, Vec::len).saturating_sub(1)),
             Some(Dialog::Work(f)) if f.tab == WorkTab::New => {
                 f.source = i.min(f.source_matches().len().saturating_sub(1));
-                f.field = NewField::Source;
+                f.go_to(NewField::Source);
             }
-            Some(Dialog::Work(f)) if f.tab == WorkTab::Share => f.share = i.min(f.share_rows().saturating_sub(1)),
-            Some(Dialog::Work(f)) => f.selected = i,
+            Some(Dialog::Work(f)) => {
+                f.on_tabs = false;
+                match f.tab {
+                    WorkTab::Share => f.share = i.min(f.share_rows().saturating_sub(1)),
+                    _ => f.selected = i,
+                }
+            }
             Some(Dialog::Fetch(f)) => {
                 if f.hits.as_ref().is_some_and(|h| i < h.len()) {
                     f.selected = i;
@@ -336,9 +371,7 @@ impl App {
             }
             Some(Dialog::Work(f)) => {
                 if let Some(&tab) = f.tabs().get(i) {
-                    while f.tab != tab {
-                        f.on_key(&Key::plain(KeyCode::Tab));
-                    }
+                    f.pick_tab(tab);
                 }
             }
             Some(_) => {}
@@ -362,7 +395,7 @@ impl App {
                 _ => Field::Story,
             },
             Some(Dialog::Work(f)) => {
-                f.field = f.fields()[i.min(f.fields().len() - 1)];
+                f.go_to(f.fields()[i.min(f.fields().len() - 1)]);
             }
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
             Some(Dialog::MoveEvent(f)) => f.field = i.min(f.fields() - 1),
@@ -414,7 +447,10 @@ impl App {
 
 /// Dialogs a click outside closes; ones with typed text stay, so nothing typed is lost.
 fn closes_on_outside_click(d: &Dialog) -> bool {
-    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_) | Dialog::ArchiveCount { .. })
+    if let Dialog::Changes(f) = d {
+        return f.edit.is_none() && f.comment.is_none();
+    }
+    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::Give(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_) | Dialog::ArchiveCount { .. })
 }
 
 #[cfg(test)]

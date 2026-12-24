@@ -248,7 +248,7 @@ impl Daemon {
                 }
             }
             let waiting: Vec<String> = state.cards.values().filter(|c| c.waits.as_deref().is_some_and(crate::review::waits_for_commit)).map(|c| c.id.clone()).collect();
-            let on_board = |c: &tasktrail_core::model::CardMeta, role: AgentRole| c.home_board == role.board();
+            let on_board = |c: &tasktrail_core::model::CardMeta, role: AgentRole| c.works_here(role);
             // The checks of an approved card run again when its approval is carried out.
             let approving = |c: &tasktrail_core::model::CardMeta| c.verdict.as_ref().is_some_and(|v| v.request == AgentAction::Approve);
             let pending: Vec<String> = state.cards.values().filter(|c| c.verdict.is_some()).map(|c| c.id.clone()).collect();
@@ -281,13 +281,13 @@ impl Daemon {
         // An agent that was to be told something and isn't back by now.
         for (project, card) in steps {
             let Some(c) = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)) else { continue };
-            let Some((role, text)) = c.next_steps.iter().find(|(r, _)| c.home_board == r.board()).map(|(r, t)| (*r, t.clone())) else { continue };
+            let Some((role, text)) = c.next_steps.iter().find(|(r, _)| c.works_here(**r)).map(|(r, t)| (*r, t.clone())) else { continue };
             let queued = self.queue.iter().any(|w| w.project == project && w.card == card);
             if queued || c.waits.is_some() || self.agent_session(&card, role).is_some() {
                 continue;
             }
             timeline(&self.store.clone(), &project, &card, now(), "agent", &format!("TaskTrail stopped before it could give the {} its next step", role.name()));
-            let board = role.board().to_string();
+            let board = c.home_board.clone();
             self.arrive(&project, &card, &board, Some(text), resume);
         }
         for (project, card) in reviews {
@@ -304,7 +304,7 @@ impl Daemon {
             timeline(&me.store, project, card, now(), "agent", &format!("the {} was running when TaskTrail stopped; not started again: {why}", role.name()));
         };
         // Starting it elsewhere would move the card: the user's last move stands.
-        if c.home_board != role.board() {
+        if !c.works_here(role) {
             return skip(self, "the card is on another board now");
         }
         if role == AgentRole::Planner && c.stage != CardStage::Planning {

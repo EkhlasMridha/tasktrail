@@ -124,7 +124,9 @@ impl Daemon {
                 self.on_tracker_message(client, msg);
                 Ok(())
             }
+            ClientMsg::SetBoardAgent { project, board, agent, on_arrival } => self.set_board_agent(&project, &board, agent.as_deref(), on_arrival),
             msg @ (ClientMsg::StartAgent { .. }
+            | ClientMsg::GiveAgent { .. }
             | ClientMsg::ResumeSession { .. }
             | ClientMsg::GetSessionLog { .. }
             | ClientMsg::SetCardModel { .. }
@@ -193,6 +195,10 @@ impl Daemon {
             }
             ClientMsg::UpdateCard { project, card, title, story } => {
                 self.update_card(&project, &card, title.as_deref(), story.as_deref())
+            }
+            ClientMsg::LinkCard { project, card, parent, needs } => self.link_card(&project, &card, parent.as_deref(), needs.as_deref()),
+            msg @ (ClientMsg::GetChanges { .. } | ClientMsg::ApplyChanges { .. } | ClientMsg::EditChange { .. } | ClientMsg::DropChanges { .. } | ClientMsg::SendBackChanges { .. }) => {
+                self.on_changes_message(client, msg)
             }
             ClientMsg::SetCardTarget { project, card, target } => self.set_card_target(&project, &card, target.as_deref()),
             ClientMsg::MoveCard { project, card, board, index } => self.move_one(client, &project, &card, &board, index.map(|i| i as usize), true),
@@ -445,7 +451,7 @@ impl Daemon {
         }
     }
 
-    fn create_card(&mut self, project: &str, title: &str, story: &str, typed: Option<&str>) -> Result<CardId> {
+    pub(crate) fn create_card(&mut self, project: &str, title: &str, story: &str, typed: Option<&str>) -> Result<CardId> {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
@@ -469,6 +475,7 @@ impl Daemon {
         ]);
         // Planning may start its Planner by itself (PLAN.md, 23.1).
         self.created(project, &id);
+        self.guest_arrives(project, &id);
         Ok(id)
     }
 
@@ -598,6 +605,7 @@ impl Daemon {
         let store = self.store.clone();
         let p = self.project_mut(project)?;
         let at = now();
+        let guest = p.state.cards.get(card).and_then(|c| c.guest_here()).map(|g| g.role);
         let was_merged = p.state.cards.get(card).is_some_and(|c| c.stage == tasktrail_core::model::CardStage::Merged);
         let (meta, from) = p.state.move_card(card, board, index, at)?;
         store.save_card(project, &meta)?;
@@ -620,7 +628,7 @@ impl Daemon {
         }
         // Every agent works on its own board only (PLAN.md 27): the agent of the board the
         // card leaves stops (c resumes it once the card is back), or stops waiting for a slot.
-        let left = (from != home).then(|| p.state.board(&from).and_then(|b| tasktrail_core::model::AgentRole::of_kind(&b.kind))).flatten();
+        let left = (from != home).then(|| p.state.board(&from).and_then(|b| tasktrail_core::model::AgentRole::of_kind(&b.kind)).or(guest)).flatten();
         let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta }];
         if send_boards {
             msgs.push(DaemonMsg::BoardsChanged { project: project.into(), boards });
@@ -638,6 +646,7 @@ impl Daemon {
             if to_wip {
                 self.sync_tracker_status(project, card, crate::tracker::StatusMove::Working);
             }
+            self.guest_arrives(project, card);
         }
         Ok(())
     }
@@ -742,6 +751,7 @@ impl Daemon {
             job.job.kept.push("kept the session history".into());
         }
         self.add_job(job);
+        self.unlink_deleted(project, card);
         self.notify(project, &[
             DaemonMsg::CardRemoved { project: project.into(), card: card.into() },
             DaemonMsg::BoardsChanged { project: project.into(), boards },
@@ -851,6 +861,7 @@ impl Daemon {
             story: store.read_story(project, card),
             plan: store.read_plan(project, card),
             timeline: store.read_timeline(project, card),
+            reports: tasktrail_core::channel::reports(&store.card_dir(project, card)),
             card: meta,
         };
         self.send(client, &msg);
@@ -894,6 +905,7 @@ impl Daemon {
         store.save_boards(&p.state)?;
         let boards = p.state.boards.clone();
         self.notify(project, &[DaemonMsg::BoardsChanged { project: project.into(), boards }]);
+        self.tidy_board_agents(project);
         Ok(())
     }
 }

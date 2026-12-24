@@ -11,6 +11,8 @@ pub mod tracker;
 pub mod vivasync;
 
 pub use rules::{Rules, StatusRule, Workflow};
+pub mod worklog;
+
 pub use tracker::{Fetched, Hit, ItemRef, NewStory};
 pub use vivasync::Vivasync;
 

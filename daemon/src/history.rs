@@ -138,6 +138,8 @@ pub(crate) struct Began {
     pub(crate) start: RunStart,
     pub(crate) start_reason: Option<String>,
     pub(crate) instructions: Option<String>,
+    /// The board it was given the card on.
+    pub(crate) guest: Option<String>,
     pub(crate) capabilities: Option<tasktrail_core::capabilities::Capabilities>,
 }
 
@@ -160,13 +162,14 @@ impl Daemon {
     /// A new agent run on the card: its record, and where its output goes. Returns its
     /// number.
     pub(crate) fn begin_run(&mut self, project: &str, card: &str, session: &SessionId, record: &AgentRecord, began: Began) -> u32 {
-        let Began { start, start_reason, instructions, capabilities } = began;
+        let Began { start, start_reason, instructions, guest, capabilities } = began;
         let mut n = 0;
         self.edit_card(project, card, |c| {
             n = c.next_session();
             let round = Some(c.review_rounds + 1);
             c.sessions.push(SessionRecord {
                 n,
+                guest,
                 role: record.role,
                 provider: record.provider,
                 model: record.model.clone(),
@@ -721,6 +724,7 @@ mod tests {
         std::fs::write(&path, [line("a", 1), line("a", 4), line("b", 6)].join("\n")).unwrap();
         let mut r = SessionRecord {
             n: 1,
+            guest: None,
             role: AgentRole::Worker,
             provider: Provider::Claude,
             model: String::new(),

@@ -84,6 +84,8 @@ impl Daemon {
         self.pump_queue();
         // A Reviewer waiting for Commit & log isn't left waiting.
         self.check_review_waits();
+        // The times VivaOS didn't take yet.
+        self.retry_worklogs();
         if self.watch_ticks % FOLDER_EVERY == 1 {
             let projects: Vec<String> = self.projects.keys().cloned().collect();
             for p in projects {
@@ -112,6 +114,10 @@ impl Daemon {
         let store = self.store.clone();
         let Ok(p) = self.project_mut(&link.project) else { return };
         let Some(c) = p.state.cards.get_mut(&link.card) else { return };
+        // One given the card on a board without an agent isn't the task's time.
+        if c.sessions.iter().any(|s| s.n == link.run && s.guest.is_some()) {
+            return;
+        }
         c.worked_secs += secs;
         let meta = c.clone();
         if let Err(e) = store.save_card(&link.project, &meta) {

@@ -72,6 +72,27 @@ fn hook(session: &str, json: &str) {
     assert!(child.wait().unwrap().success());
 }
 
+/// The hook's answer to a permission request, as an agent TaskTrail started gets it.
+fn asks(session: &str, guarded: bool, tool: &str, command: &str) -> String {
+    let mut c = Command::new(exe("tasktrail"));
+    c.arg("hook").env("TASKTRAIL_SESSION", session).env("TASKTRAIL_ANSWERS", "1").env_remove("TASKTRAIL_GUARD");
+    if guarded {
+        c.env("TASKTRAIL_GUARD", "1");
+    }
+    let mut child = c.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let payload = serde_json::json!({"hook_event_name": "PermissionRequest", "tool_name": tool, "tool_input": {"command": command}});
+    child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8(out.stdout).unwrap();
+    if text.trim().is_empty() {
+        return "no answer".into();
+    }
+    let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+    assert_eq!(v["hookSpecificOutput"]["hookEventName"], "PermissionRequest");
+    v["hookSpecificOutput"]["decision"]["behavior"].as_str().unwrap().to_string()
+}
+
 async fn wait_log(log: &Path, has: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
@@ -206,6 +227,20 @@ fn cards_run_their_agents_on_opencode_and_codex() {
         let line = text.lines().find(|l| l.starts_with("CODEX")).unwrap();
         assert!(line.contains("-c \"hooks.SessionStart=") && line.contains("-c \"hooks.Stop=") && line.contains("-m gpt-5 --add-dir"), "{line}");
         assert!(!line.contains("resume"), "{line}");
+        assert!(line.contains("approval_policy=") && line.contains("on-request"), "what it asks goes to the hook: {line}");
+
+        // The hook answers by the Planner's rules; nobody waits at a prompt.
+        assert_eq!(asks(&info.id, true, "Bash", "git status"), "allow");
+        assert_eq!(asks(&info.id, true, "Bash", "npm install left-pad"), "deny");
+        next(&mut c, "the refusal", |m| {
+            matches!(m, DaemonMsg::SessionChanged { info: i } if i.id == info.id && i.status == AgentStatus::Working && i.last_event.as_deref().is_some_and(|e| e.starts_with("Stopped: npm install")))
+        })
+        .await;
+        assert_eq!(asks(&info.id, true, "AskUserQuestion", ""), "no answer", "a question is the user's");
+        assert_eq!(asks("no-such-session", true, "Bash", "git status"), "deny", "rules it can't read allow nothing");
+        // Commit & log has no rules: only a removal that isn't clear is refused.
+        assert_eq!(asks(&info.id, false, "Bash", "git commit -m x"), "allow");
+        assert_eq!(asks(&info.id, false, "Bash", "rm -rf /"), "deny");
 
         hook(&info.id, r#"{"hook_event_name":"SessionStart","session_id":"019a-codex-thread","source":"startup"}"#);
         next(&mut c, "Codex's session id", |m| {

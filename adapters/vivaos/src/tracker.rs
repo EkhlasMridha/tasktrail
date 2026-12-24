@@ -72,7 +72,7 @@ impl ItemRef {
     }
 
     /// How a prompt names it.
-    fn said(&self) -> String {
+    pub(crate) fn said(&self) -> String {
         let mut t = self.code.clone();
         if !self.project.trim().is_empty() {
             t.push_str(&format!(" in the project \"{}\"", self.project.trim()));
@@ -122,7 +122,7 @@ const FETCH_MANY_SCHEMA: &str = r#"{"type":"object","properties":{"items":{"type
 pub const LOOKUP_LIMIT: usize = 20;
 /// Full stories fetched per Claude run, so one slow answer doesn't hold the whole batch.
 pub const FETCH_RUN: usize = 5;
-const LOG_SCHEMA: &str = r#"{"type":"object","properties":{"logged":{"type":"boolean"},"error":{"type":"string"}},"required":["logged"]}"#;
+pub(crate) const LOG_SCHEMA: &str = r#"{"type":"object","properties":{"logged":{"type":"boolean"},"error":{"type":"string"}},"required":["logged"]}"#;
 const STATUS_SCHEMA: &str = r#"{"type":"object","properties":{"moved":{"type":"boolean"},"status":{"type":"string"},"error":{"type":"string"}},"required":["moved"]}"#;
 const CREATE_SCHEMA: &str = r#"{"type":"object","properties":{"code":{"type":"string"},"error":{"type":"string"}},"required":["code"]}"#;
 
@@ -371,24 +371,30 @@ pub fn create(claude: Command, dir: &Path, story: &NewStory, model: &str) -> Res
 }
 
 /// Logs `minutes` of work today on a VivaOS card, with `note` as its description.
-pub fn log_work(claude: Command, dir: &Path, code: &str, minutes: u32, note: &str, model: &str) -> Result<()> {
-    let code = code.trim().to_uppercase();
-    if !crate::is_code(&code) {
-        bail!("\"{code}\" is not a VivaOS code (like ST-0050)");
+pub fn log_work(claude: Command, dir: &Path, item: &ItemRef, minutes: u32, note: &str, model: &str) -> Result<()> {
+    let item = ItemRef { code: item.code.trim().to_uppercase(), ..item.clone() };
+    if !crate::is_code(&item.code) {
+        bail!("\"{}\" is not a VivaOS code (like ST-0050)", item.code);
     }
     if minutes == 0 {
         bail!("nothing to log: the time is zero");
     }
-    if let Some(r) = crate::mcp::direct(dir, |b| direct_log(b, &code, minutes, note)) {
-        return r;
+    if let Some(r) = crate::mcp::direct(dir, |b| direct_log(b, &item, minutes, note)) {
+        return r.map(|_| ());
     }
+    claude_log(claude, dir, &item, minutes, note, model)
+}
+
+/// As `log_work`, by a Claude run.
+pub(crate) fn claude_log(claude: Command, dir: &Path, item: &ItemRef, minutes: u32, note: &str, model: &str) -> Result<()> {
     let prompt = format!(
-        "Log {minutes} minutes of work for today on the VivaOS card {code} with vivaos_log_work, described as {note:?}. \
-         Log it once and change nothing else. Answer with logged set to true when it was logged."
+        "Log {minutes} minutes of work for today on the VivaOS card {} with vivaos_log_work, described as {note:?}. \
+         Log it once and change nothing else. Answer with logged set to true when it was logged.",
+        item.said()
     );
     let data = headless(claude, dir, &prompt, LOG_SCHEMA, &["mcp__vivaos__vivaos_log_work"], model)?;
     if data.get("logged").and_then(Value::as_bool) != Some(true) {
-        bail!("VivaOS didn't confirm the worklog on {code}");
+        bail!("VivaOS didn't confirm the worklog on {}", item.code);
     }
     Ok(())
 }
@@ -471,23 +477,29 @@ fn include(s: &Schema, full: bool, args: &mut serde_json::Map<String, Value>) {
     args.insert(arg.clone(), if s.is_list(&arg) || choices.is_empty() { json!(wanted) } else { json!(wanted[0]) });
 }
 
+/// The arguments that name a card.
+pub(crate) fn item_args(s: &Schema, item: &ItemRef) -> Result<serde_json::Map<String, Value>> {
+    let mut args = serde_json::Map::new();
+    if let Some(c) = s.name(CODE_ARGS) {
+        args.insert(c, json!(item.code));
+    }
+    // VivaOS's own id, when known: the same code can be in two projects.
+    if let (Some(id), false) = (s.name(ID_ARGS), item.id.trim().is_empty()) {
+        args.insert(id, json!(item.id.trim()));
+    }
+    if args.is_empty() {
+        s.need(CODE_ARGS)?;
+    }
+    if let (Some(p), false) = (s.name(PROJECT_ARGS), item.project.trim().is_empty()) {
+        args.insert(p, json!(item.project.trim()));
+    }
+    Ok(args)
+}
+
 /// `vivaos_get_item` for one card: `None` when VivaOS doesn't know it.
 fn direct_get(b: &mut Bridge, item: &ItemRef, full: bool) -> Direct<Option<Fetched>> {
     let got = b.call("vivaos_get_item", |s| {
-        let mut args = serde_json::Map::new();
-        if let Some(c) = s.name(CODE_ARGS) {
-            args.insert(c, json!(item.code));
-        }
-        // VivaOS's own id, when known: the same code can be in two projects.
-        if let (Some(id), false) = (s.name(ID_ARGS), item.id.trim().is_empty()) {
-            args.insert(id, json!(item.id.trim()));
-        }
-        if args.is_empty() {
-            s.need(CODE_ARGS)?;
-        }
-        if let (Some(p), false) = (s.name(PROJECT_ARGS), item.project.trim().is_empty()) {
-            args.insert(p, json!(item.project.trim()));
-        }
+        let mut args = item_args(s, item)?;
         include(s, full, &mut args);
         Ok(Value::Object(args))
     });
@@ -626,17 +638,16 @@ fn direct_create(b: &mut Bridge, story: &NewStory) -> Direct<String> {
     }
 }
 
-fn direct_log(b: &mut Bridge, code: &str, minutes: u32, note: &str) -> Direct<()> {
+/// Its answer, which may name the new entry.
+pub(crate) fn direct_log(b: &mut Bridge, item: &ItemRef, minutes: u32, note: &str) -> Direct<Value> {
     let got = b.call("vivaos_log_work", |s| {
-        let mut args = serde_json::Map::new();
-        args.insert(s.need(CODE_ARGS)?, json!(code));
-        match s.name(&["minutes", "duration_minutes", "time_minutes", "duration"]) {
-            Some(m) => {
-                args.insert(m, json!(minutes));
-            }
-            None => {
-                args.insert(s.need(&["hours", "time_hours"])?, json!(f64::from(minutes) / 60.0));
-            }
+        let mut args = item_args(s, item)?;
+        if let Some(t) = s.name(&["time_spent"]) {
+            args.insert(t, json!(crate::worklog::time_spent(minutes)));
+        } else if let Some(m) = s.name(&["minutes", "duration_minutes", "time_minutes", "duration"]) {
+            args.insert(m, json!(minutes));
+        } else {
+            args.insert(s.need(&["hours", "time_hours"])?, json!(f64::from(minutes) / 60.0));
         }
         if let Some(d) = s.name(&["description", "note", "comment", "summary", "message"]) {
             args.insert(d, json!(note));
@@ -644,10 +655,8 @@ fn direct_log(b: &mut Bridge, code: &str, minutes: u32, note: &str) -> Direct<()
         Ok(Value::Object(args))
     });
     match got {
-        Direct::Done(Value::Null) => Direct::VivaOs(format!("{code} is not in VivaOS")),
-        Direct::Done(_) => Direct::Done(()),
-        Direct::VivaOs(e) => Direct::VivaOs(e),
-        Direct::Unavailable(e) => Direct::Unavailable(e),
+        Direct::Done(Value::Null) => Direct::VivaOs(format!("{} is not in VivaOS", item.code)),
+        other => other,
     }
 }
 
@@ -672,7 +681,7 @@ const ON_ERROR: &str = "\n\nIf a VivaOS tool fails (for example the extension is
      retry or guess: answer with error set to the tool's message, and leave the other fields empty.";
 
 /// One `claude -p` run with only `tools` allowed; the structured answer.
-fn headless(mut c: Command, dir: &Path, prompt: &str, schema: &str, tools: &[&str], model: &str) -> Result<Value> {
+pub(crate) fn headless(mut c: Command, dir: &Path, prompt: &str, schema: &str, tools: &[&str], model: &str) -> Result<Value> {
     let prompt = format!("{prompt}{ON_ERROR}");
     c.current_dir(dir).args(["-p", "--output-format", "json", "--permission-mode", "dontAsk", "--json-schema", schema]).arg("--allowedTools").args(tools);
     if !model.trim().is_empty() {
@@ -898,7 +907,7 @@ mod tests {
         });
         let story = NewStory { project: "Financfy".into(), status: "To Do".into(), title: "Totals".into(), story: "Show them.".into() };
         assert!(matches!(direct_create(&mut b, &story), Direct::Done(c) if c == "TK-0120"));
-        assert!(matches!(direct_log(&mut b, "TK-0120", 45, "Wired the totals"), Direct::Done(())));
+        assert!(matches!(direct_log(&mut b, &ItemRef::code("TK-0120"), 45, "Wired the totals"), Direct::Done(_)));
         assert!(matches!(direct_status(&mut b, "TK-0120", "Financfy", "Doing", Some("In Progress")), Direct::Done(s) if s == "In Progress"), "the fallback when the status is refused");
         let calls = calls.lock().unwrap();
         assert_eq!(calls[0].1, json!({ "project": "Financfy", "title": "Totals", "description": "Show them." }));
@@ -950,7 +959,7 @@ done
         assert_eq!((f.code.as_str(), f.title.as_str(), f.story.as_str(), f.id.as_str()), ("TK-0084", "Fix GRN filter", "By date.", "7"));
         assert!(fetch(no_claude(), &dir, &ItemRef::code("TK-0999"), "m").unwrap_err().to_string().contains("not in VivaOS"));
         // A tool the bridge lacks goes through Claude (here, none to run).
-        let err = log_work(no_claude(), &dir, "TK-0084", 30, "x", "m").unwrap_err().to_string();
+        let err = log_work(no_claude(), &dir, &ItemRef::code("TK-0084"), 30, "x", "m").unwrap_err().to_string();
         assert!(err.contains("Claude"), "{err}");
 
         // Off: always Claude.

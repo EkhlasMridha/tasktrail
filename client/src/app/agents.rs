@@ -107,6 +107,7 @@ impl App {
         let meta = model.and_then(|m| m.cards.get(card));
         match meta {
             None => AgentRole::Planner,
+            Some(c) if c.guest_here().is_some_and(|g| !g.done) => c.guest_here().expect("checked").role,
             Some(c) if c.stage == CardStage::Planning => AgentRole::Planner,
             Some(c) if c.home_board == tasktrail_core::model::REVIEW => AgentRole::Reviewer,
             Some(c) => model
@@ -246,7 +247,7 @@ impl App {
         let m = self.model()?;
         let c = m.cards.get(card)?;
         let own = role.board();
-        (c.home_board != own).then(|| m.boards.iter().find(|b| b.id == own).map(|b| b.name.clone()).unwrap_or_else(|| own.to_string()))
+        (!c.works_here(role)).then(|| m.boards.iter().find(|b| b.id == own).map(|b| b.name.clone()).unwrap_or_else(|| own.to_string()))
     }
 
     /// Opens the Run agent panel on `field` (the brief for `p`).
@@ -256,7 +257,7 @@ impl App {
         let provider = self.card_provider(&meta, role);
         let model = meta.models.get(&role).cloned().unwrap_or_default();
         let blocked = match role {
-            AgentRole::Worker | AgentRole::Reviewer | AgentRole::Custom(_) if meta.workspace.is_none() => Some("no workspace yet: w picks its branch first".to_string()),
+            AgentRole::Worker | AgentRole::Reviewer | AgentRole::Custom(_) if meta.workspace.is_none() && !meta.works_here(role) => Some("no workspace yet: w picks its branch first".to_string()),
             _ => None,
         };
         // The card's template, else the default one for its kind (saving confirms it).

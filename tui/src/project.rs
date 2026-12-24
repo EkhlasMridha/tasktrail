@@ -109,7 +109,8 @@ pub fn board_list() -> Result<()> {
                 BoardKind::Regular => "regular",
                 BoardKind::Agent { .. } => "agent",
             };
-            println!("  {}. {:<24} {:<18} {} card(s)", i + 1, b.name, kind, b.card_ids.len());
+            let agent = view.meta.settings.board_agents.get(&b.id).map(|a| format!(" · {}{}", a.agent, if a.on_arrival { "" } else { " (by hand)" })).unwrap_or_default();
+            println!("  {}. {:<24} {:<18} {} card(s){agent}", i + 1, b.name, kind, b.card_ids.len());
         }
         Ok(())
     })
@@ -136,6 +137,30 @@ pub fn rename(name: Vec<String>) -> Result<()> {
     let name = name.join(" ");
     change(ClientMsg::RenameProject { project: String::new(), name: name.clone() }, |v| {
         println!("Renamed {} to {name} (the project id {} stays).", v.meta.name, v.meta.id);
+    })
+}
+
+/// `board agent <board> <name|none>`: who takes the cards of a board with no agent of its own.
+pub fn board_agent(board: &str, agent: &str, on_arrival: bool) -> Result<()> {
+    crate::runtime()?.block_on(async {
+        let (mut c, view) = open().await?;
+        let b = view.boards.iter().find(|b| b.id == board || b.name.eq_ignore_ascii_case(board)).with_context(|| {
+            let names: Vec<&str> = view.boards.iter().filter(|b| b.kind.takes_guests()).map(|b| b.name.as_str()).collect();
+            format!("no board called {board} (boards an agent can be given: {})", names.join(", "))
+        })?;
+        let agent = Some(agent.trim().to_string()).filter(|a| !a.eq_ignore_ascii_case("none") && !a.is_empty());
+        c.link.send(ClientMsg::SetBoardAgent { project: view.meta.id.clone(), board: b.id.clone(), agent, on_arrival });
+        let set = wait(&mut c, |m| match m {
+            DaemonMsg::ProjectChanged { project } if project.id == view.meta.id => Some(project.settings.board_agents.get(&b.id).cloned()),
+            _ => None,
+        })
+        .await?;
+        println!("{}", match set {
+            Some(a) if a.on_arrival => format!("The {} takes every card that comes to {}.", a.agent, b.name),
+            Some(a) => format!("The {} works on {}, on the cards you give it (`tasktrail task agent <card> {}`).", a.agent, b.name, a.agent),
+            None => format!("{} has no agent.", b.name),
+        });
+        Ok(())
     })
 }
 
