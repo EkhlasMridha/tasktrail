@@ -185,6 +185,12 @@ impl App {
             Target::Field { index, step } => {
                 self.select_field(index);
                 match step {
+                    // One of the environments in the branch dialog.
+                    s if s >= CELL => {
+                        if let Some(Dialog::Work(f)) = &mut self.dialog {
+                            f.env = ((s - CELL) as usize).min(f.environments().len().saturating_sub(1));
+                        }
+                    }
                     s if s < 0 => return self.press(KeyCode::Left),
                     s if s > 0 => return self.press(KeyCode::Right),
                     _ if double && matches!(self.dialog, Some(Dialog::StatusRule(_))) && index == 3 => return self.press(KeyCode::Char(' ')),
@@ -308,10 +314,15 @@ impl App {
             Some(Dialog::Projects { list, index }) => *index = i.min(list.as_ref().map_or(0, Vec::len).saturating_sub(1)),
             Some(Dialog::Work(f)) if f.tab == WorkTab::New => {
                 f.source = i.min(f.source_matches().len().saturating_sub(1));
-                f.field = NewField::Source;
+                f.go_to(NewField::Source);
             }
-            Some(Dialog::Work(f)) if f.tab == WorkTab::Share => f.share = i.min(f.share_rows().saturating_sub(1)),
-            Some(Dialog::Work(f)) => f.selected = i,
+            Some(Dialog::Work(f)) => {
+                f.on_tabs = false;
+                match f.tab {
+                    WorkTab::Share => f.share = i.min(f.share_rows().saturating_sub(1)),
+                    _ => f.selected = i,
+                }
+            }
             Some(Dialog::Fetch(f)) => {
                 if f.hits.as_ref().is_some_and(|h| i < h.len()) {
                     f.selected = i;
@@ -342,9 +353,7 @@ impl App {
             }
             Some(Dialog::Work(f)) => {
                 if let Some(&tab) = f.tabs().get(i) {
-                    while f.tab != tab {
-                        f.on_key(&Key::plain(KeyCode::Tab));
-                    }
+                    f.pick_tab(tab);
                 }
             }
             Some(_) => {}
@@ -368,7 +377,7 @@ impl App {
                 _ => Field::Story,
             },
             Some(Dialog::Work(f)) => {
-                f.field = f.fields()[i.min(f.fields().len() - 1)];
+                f.go_to(f.fields()[i.min(f.fields().len() - 1)]);
             }
             Some(Dialog::StatusRule(f)) => f.field = i.min(3),
             Some(Dialog::MoveEvent(f)) => f.field = i.min(f.fields() - 1),

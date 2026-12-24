@@ -391,6 +391,32 @@ mod tests {
         assert!(app.dialog.is_none());
     }
 
+    #[test]
+    fn a_click_goes_to_a_section_of_the_branch_dialog() {
+        use crate::mouse::{Mouse, Target, CELL};
+        use crate::work::{NewField, WorkTab};
+        fn form(app: &App) -> &WorkForm {
+            let Some(Dialog::Work(f)) = &app.dialog else { panic!("{:?}", app.dialog) };
+            f
+        }
+        let (mut app, _) = open_app(&["Login page"]);
+        let card = app.selected_card().unwrap();
+        app.on_key(Key::plain(KeyCode::Char('w')));
+        branches(&mut app, &card);
+        if let Some(Dialog::Work(f)) = &mut app.dialog {
+            f.list.as_mut().unwrap().environments.push("stylent".into());
+        }
+        // An environment is picked where it is clicked, not by stepping to it.
+        app.on_mouse(Mouse::click(Target::Field { index: 1, step: CELL + 1 }));
+        assert_eq!((form(&app).field, form(&app).chosen_env().as_deref()), (NewField::Env, Some("stylent")));
+        app.on_mouse(Mouse::click(Target::Field { index: 2, step: 0 }));
+        assert_eq!(form(&app).field, NewField::Prefix);
+        app.on_mouse(Mouse::click(Target::Row(1)));
+        assert_eq!((form(&app).field, form(&app).source, form(&app).env), (NewField::Source, 1, 1));
+        app.on_mouse(Mouse::click(Target::Tab(1)));
+        assert_eq!(form(&app).tab, WorkTab::Existing);
+    }
+
     fn branches(app: &mut App, card: &str) -> Vec<Effect> {
         let entry = |name: &str| BranchEntry { name: name.into(), remote_only: false, worktree: None, in_primary: name == "main", card: None };
         let list = BranchList {

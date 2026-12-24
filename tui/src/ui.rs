@@ -2088,8 +2088,10 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     ])
     .areas(inner);
     let tab = |t: WorkTab, label: &'static str| {
-        if form.tab == t {
-            Span::styled(format!(" {label} "), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        if form.tab == t && form.on_tabs {
+            Span::styled(format!("‹{label}›"), Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD))
+        } else if form.tab == t {
+            Span::styled(format!(" {label} "), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED))
         } else {
             Span::styled(format!(" {label} "), Style::default().fg(DIM))
         }
@@ -2109,6 +2111,8 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     }
     hits.spans(tabs, spans_at);
     frame.render_widget(Paragraph::new(Line::from(tab_line)), tabs);
+    // A list's pick stands out while the keys are in it, and stays readable when they aren't.
+    let picked = |on: bool| if on { Style::default().bg(SELECTED_BG) } else { Style::default().add_modifier(Modifier::BOLD) };
     if form.tab == WorkTab::Share {
         // PLAN.md, 23.6: the card works on that card's branch, in its worktree.
         let [about, rows] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(body);
@@ -2135,7 +2139,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                 ListItem::new(Line::from(spans))
             }))
             .collect();
-        let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+        let l = List::new(items).highlight_style(picked(!form.on_tabs)).highlight_symbol("▌");
         let mut state = ListState::default().with_selected(Some(form.share));
         frame.render_stateful_widget(l, rows, &mut state);
         hits.rows(rows, state.offset(), form.share_rows(), Target::Row);
@@ -2150,31 +2154,40 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     };
     match form.tab {
         WorkTab::New => {
-            let [head, rows, _, name_head, fields, _, summary] = Layout::vertical([
+            let [head, rows, _, fields, _, summary] = Layout::vertical([
                 Constraint::Length(1),
                 Constraint::Min(3),
-                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(3),
                 Constraint::Length(1),
                 Constraint::Length(2),
             ])
             .areas(body);
-            let heading = |n: &str, text: &str, on: bool| {
+            // Each section's title, marked while the keys are in it.
+            let on = |f: NewField| form.field == f && !form.on_tabs;
+            let heading = |text: &str, on: bool| {
                 let style = if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().add_modifier(Modifier::BOLD) };
-                Span::styled(format!(" {n} {text}"), style)
+                Span::styled(format!(" {} {text:<12}", if on { "▸" } else { " " }), style)
+            };
+            // A typed value, with the cursor while the keys are in it.
+            let typed = |input: &tasktrail_client::text::TextInput, on: bool| {
+                let mut chars: Vec<char> = input.text().chars().collect();
+                if on {
+                    chars.insert(input.cursor().min(chars.len()), '▏');
+                }
+                chars.into_iter().collect::<String>()
             };
 
-            // 1. Where the branch starts: every branch, the user's checkout tagged.
-            let on_source = form.field == NewField::Source;
+            // Where the branch starts: every branch, the user's checkout tagged.
+            let on_source = on(NewField::Source);
             let filter = form.source_filter.text();
             let filter_hint = match (filter.is_empty(), on_source) {
                 (true, true) => "  type to filter".to_string(),
                 (true, false) => String::new(),
-                (false, _) => format!("  filter: {filter}▏"),
+                (false, _) => format!("  filter: {}", typed(&form.source_filter, on_source)),
             };
             frame.render_widget(
-                Paragraph::new(Line::from(vec![heading("1", "Start from", on_source), Span::styled(filter_hint, Style::default().fg(DIM))])),
+                Paragraph::new(Line::from(vec![heading("Start from", on_source), Span::styled(filter_hint, Style::default().fg(DIM))])),
                 head,
             );
             hits.line(head, 0, Target::Field { index: 0, step: 0 });
@@ -2194,76 +2207,43 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
             if len == 0 {
                 frame.render_widget(Paragraph::new("   no branch matches").fg(DIM), rows);
             } else {
-                let highlight = if on_source { Style::default().bg(SELECTED_BG) } else { Style::default().add_modifier(Modifier::BOLD) };
-                let l = List::new(items).highlight_style(highlight).highlight_symbol("  ▌");
+                let l = List::new(items).highlight_style(picked(on_source)).highlight_symbol("  ▌");
                 let mut state = ListState::default().with_selected(Some(form.source));
                 frame.render_stateful_widget(l, rows, &mut state);
                 hits.rows(rows, state.offset(), len, Target::Row);
             }
 
-            // 2. Its name.
-            frame.render_widget(Paragraph::new(Line::from(heading("2", "Name the branch", !on_source))), name_head);
-            let field = |f: NewField, label: &str, value: String, hint: &str| {
-                let on = form.field == f;
-                Line::from(vec![
-                    Span::styled(format!("   {label:<9}"), if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default() }),
-                    Span::styled(format!(" {value} "), if on { Style::default().bg(SELECTED_BG) } else { Style::default() }),
-                    Span::styled(format!("  {hint}"), Style::default().fg(DIM)),
-                ])
-            };
-            // Closed: the name follows last time's choices, and ↓ opens its parts.
-            let env = form.chosen_env().unwrap_or_else(|| "none".into());
-            let env_hint = if !form.more {
-                String::new()
-            } else if list.environments.is_empty() {
-                "no env files in the primary checkout".to_string()
-            } else {
-                format!("←→ {}", list.environments.join(" "))
-            };
-            if form.more {
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        field(NewField::Prefix, "Prefix", form.prefix.text(), ""),
-                        field(NewField::Env, "Env", env, &env_hint),
-                        if form.clone {
-                            field(NewField::Feature, "Feature", form.feature_text(), "the original's number: same task tag")
-                        } else {
-                            field(NewField::Feature, "Feature", form.feature.text(), "the task number")
-                        },
-                    ]),
-                    fields,
-                );
-                for i in 0..if form.clone { 3 } else { 2 } {
-                    hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
-                }
-            } else {
-                // The environment is always in view: every choice, the picked one marked,
-                // switched with ←→ right from the source list.
-                let mut env_line = vec![Span::raw(format!("   {:<9} ", "Env"))];
-                if list.environments.is_empty() {
-                    env_line.push(Span::styled("none: no env files in the main checkout (s → Env file per environment)", Style::default().fg(DIM)));
+            // The environment: every choice in view, the picked one marked. Each is a click.
+            let mut env_line = vec![heading("Environment", on(NewField::Env))];
+            let mut env_hits = vec![(env_line[0].width() as u16, Some(Target::Field { index: 1, step: 0 }))];
+            if list.environments.is_empty() {
+                env_line.push(Span::styled("none: no env files in the main checkout (s → Env file per environment)", Style::default().fg(DIM)));
+            }
+            for (i, e) in list.environments.iter().enumerate() {
+                let span = if i == form.env {
+                    let style = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+                    Span::styled(format!("‹ {e} ›"), if on(NewField::Env) { style.bg(SELECTED_BG) } else { style })
                 } else {
-                    for (i, e) in list.environments.iter().enumerate() {
-                        if i == form.env {
-                            env_line.push(Span::styled(format!("‹ {e} ›"), Style::default().fg(ACCENT).bg(SELECTED_BG).add_modifier(Modifier::BOLD)));
-                        } else {
-                            env_line.push(Span::styled(format!("  {e}  "), Style::default().fg(DIM)));
-                        }
-                    }
-                    env_line.push(Span::styled("   ←→ change", Style::default().fg(DIM)));
-                }
-                let more_hint = if form.clone { "   ↓ past the list: prefix and feature" } else { "   ↓ past the list: prefix" };
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::from(vec![
-                            Span::raw(format!("   {:<9} ", "Branch")),
-                            Span::styled(form.branch_name(), Style::default().add_modifier(Modifier::BOLD)),
-                        ]),
-                        Line::from(env_line),
-                        Line::from(Span::styled(more_hint, Style::default().fg(DIM))),
-                    ]),
-                    fields,
-                );
+                    Span::styled(format!("  {e}  "), Style::default().fg(DIM))
+                };
+                env_hits.push((span.width() as u16, i8::try_from(i).ok().and_then(|i| i.checked_add(tasktrail_client::mouse::CELL)).map(|step| Target::Field { index: 1, step })));
+                env_line.push(span);
+            }
+            // The rest of the name.
+            let field = |f: NewField, label: &str, value: String, hint: &'static str| {
+                let value = Span::styled(format!(" {value} "), if on(f) { Style::default().bg(SELECTED_BG) } else { Style::default() });
+                Line::from(vec![heading(label, on(f)), value, Span::styled(format!("  {hint}"), Style::default().fg(DIM))])
+            };
+            let feature = if form.clone {
+                let value = if form.feature_typed { typed(&form.feature, on(NewField::Feature)) } else { form.feature_text() };
+                field(NewField::Feature, "Feature", value, "the original's number: same task tag")
+            } else {
+                Line::styled(format!("   {:<12} {}   the task number", "Feature", form.feature.text()), Style::default().fg(DIM))
+            };
+            frame.render_widget(Paragraph::new(vec![Line::from(env_line), field(NewField::Prefix, "Prefix", typed(&form.prefix, on(NewField::Prefix)), ""), feature]), fields);
+            hits.spans(Rect { height: 1.min(fields.height), ..fields }, env_hits);
+            for i in 1..if form.clone { 3 } else { 2 } {
+                hits.line(fields, i, Target::Field { index: i + 1, step: 0 });
             }
 
             // What Enter does, in one sentence.
@@ -2323,7 +2303,7 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
                     ListItem::new(Line::from(spans))
                 })
                 .collect();
-            let l = List::new(items).highlight_style(Style::default().bg(SELECTED_BG)).highlight_symbol("▌");
+            let l = List::new(items).highlight_style(picked(!form.on_tabs)).highlight_symbol("▌");
             let mut state = ListState::default().with_selected(Some(form.selected));
             let len = form.existing_matches().len();
             frame.render_stateful_widget(l, rows, &mut state);
@@ -3981,9 +3961,20 @@ mod tests {
         let s = screen(&app, 100, 24);
         let branch = format!("fix/dev@{}", c.code().to_lowercase());
         assert!(s.contains("New branch") && s.contains("develop") && s.contains(&format!("Creates {branch} from develop")), "{s}");
-        assert!(s.contains("main  your checkout") && s.contains(&branch) && s.contains("‹ dev ›") && s.contains("←→ change") && s.contains("↓ past the list: prefix") && s.contains("c then starts the Worker"), "{s}");
-        assert!(!s.contains("the task number"), "the name's parts stay closed: {s}");
+        assert!(s.contains("main  your checkout") && s.contains(&branch) && s.contains("‹ dev ›") && s.contains("c then starts the Worker"), "{s}");
+        // Every section is in view, and the marker shows the one the keys are in.
+        assert!(s.contains("▸ Start from") && s.contains("  Environment") && s.contains("  Prefix"), "{s}");
         app.on_key(Key::plain(KeyCode::Tab));
+        let s = screen(&app, 100, 24);
+        assert!(s.contains("▸ Environment") && !s.contains("▸ Start from") && s.contains("choose the environment"), "{s}");
+        app.on_key(Key::plain(KeyCode::Tab));
+        let s = screen(&app, 100, 24);
+        assert!(s.contains("▸ Prefix") && s.contains("fix▏"), "{s}");
+        // On to the tabs, the next one, and into its list.
+        app.on_key(Key::plain(KeyCode::Tab));
+        app.on_key(Key::plain(KeyCode::Right));
+        assert!(screen(&app, 100, 24).contains("‹Existing branch›"));
+        app.on_key(Key::plain(KeyCode::Enter));
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 100, 24);
         assert!(s.contains("your checkout") && s.contains("your own checkout"), "{s}");

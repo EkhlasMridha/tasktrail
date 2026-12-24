@@ -2129,23 +2129,21 @@ impl App {
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROVIDER => return "←→ Claude · opencode · Codex · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
-                let envs = !f.environments().is_empty();
+                use crate::work::{NewField, WorkTab};
                 return match f.tab {
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs && f.clone => "type to filter · ↑↓ pick the start · ←→ env · Enter clone onto Planning with this branch · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs && f.plan => "type to filter · ↑↓ pick the start · ←→ env · Enter create the worktree, then the Planner · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && envs => "type to filter · ↑↓ pick the start · ←→ env · Enter create the branch and start · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.clone => "type to filter · ↑↓ pick the start · Enter clone onto Planning with this branch · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source && f.plan => "type to filter · ↑↓ pick the start · Enter create the worktree, then the Planner · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Source => "type to filter · ↑↓ pick the start · Enter create the branch and start · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Feature => "type the clone's feature · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::New if f.field == crate::work::NewField::Prefix && !f.environments().is_empty() => "type the prefix · Enter next · ↑↓ field · Tab existing branch · Esc cancel",
-                    crate::work::WorkTab::New if f.clone => "←→ env · Enter clone onto Planning and create its worktree · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::New if f.plan => "←→ env · Enter create the worktree, then the Planner starts there · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::New => "←→ env · Enter create the worktree (c then starts the Worker) · ↑↓ field · Esc cancel",
-                    crate::work::WorkTab::Existing if !f.shares.is_empty() => "Tab share a worktree · type to filter · ↑↓ select · Enter use it · Esc cancel",
-                    crate::work::WorkTab::Existing if f.clone => "Tab new branch · type to filter · ↑↓ select · Enter clone onto Planning on it · Esc cancel",
-                    crate::work::WorkTab::Existing => "Tab new branch · type to filter · ↑↓ select · Enter use it · Esc cancel",
-                    crate::work::WorkTab::Share => "↑↓ select · Enter share its worktree (one agent works there at a time) · Tab new branch · Esc cancel",
+                    _ if f.on_tabs => "←→ choose · Tab next section · Enter go in · Esc cancel",
+                    WorkTab::New => match f.field {
+                        NewField::Source if f.clone => "Tab next section · ↑↓ pick the start · type to filter · Enter clone onto Planning with this branch · Esc cancel",
+                        NewField::Source if f.plan => "Tab next section · ↑↓ pick the start · type to filter · Enter create the worktree, then the Planner · Esc cancel",
+                        NewField::Source => "Tab next section · ↑↓ pick the start · type to filter · Enter create the branch · Esc cancel",
+                        NewField::Env => "Tab next section · ←→ choose the environment · Enter create · Esc cancel",
+                        NewField::Prefix => "Tab next section · type the prefix · Enter create · Esc cancel",
+                        NewField::Feature => "Tab next section · type the clone's feature · Enter create · Esc cancel",
+                    },
+                    WorkTab::Existing if f.clone => "↑↓ select · type to filter · Enter clone onto Planning on it · Tab the tabs above · Esc cancel",
+                    WorkTab::Existing => "↑↓ select · type to filter · Enter use it · Tab the tabs above · Esc cancel",
+                    WorkTab::Share if f.keep.is_some() => "↑↓ select · Enter choose (one agent works there at a time) · Esc cancel",
+                    WorkTab::Share => "↑↓ select · Enter share its worktree (one agent works there at a time) · Tab the tabs above · Esc cancel",
                 }
             }
             None => {}
