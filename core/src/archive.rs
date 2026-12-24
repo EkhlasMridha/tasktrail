@@ -214,7 +214,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut store = Store::new(&dir);
         store.write_behind();
-        let mut p = ProjectState::new(crate::model::ProjectMeta { id: "p".into(), name: "p".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let mut p = ProjectState::new(crate::model::ProjectMeta { id: "p".into(), name: "p".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() });
         store.create(&p).unwrap();
         let card = p.create_card("Done work", 1).unwrap();
         store.save_card("p", &card).unwrap();
@@ -232,7 +232,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tt-archive-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let store = Store::new(&dir);
-        let mut p = ProjectState::new(crate::model::ProjectMeta { id: "p".into(), name: "p".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let mut p = ProjectState::new(crate::model::ProjectMeta { id: "p".into(), name: "p".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() });
         store.create(&p).unwrap();
         let mut card = p.create_card("Done work", 1).unwrap();
         store.save_card("p", &card).unwrap();

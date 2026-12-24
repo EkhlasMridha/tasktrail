@@ -9,6 +9,7 @@ use tasktrail_proto::{
     BoardId, CardId, ClientMsg, DaemonMsg, SessionId, SessionInfo, TimelineEvent,
 };
 
+pub mod settings_edit;
 mod settings_screen;
 pub mod rules_screen;
 pub mod links_screen;
@@ -37,6 +38,7 @@ pub mod model_pick;
 pub mod switch;
 pub mod changes;
 pub mod give;
+pub mod worktree;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
 use crate::columns::{ColumnChoice, ColumnResult};
@@ -156,6 +158,10 @@ pub enum Dialog {
         agent: bool,
     },
     RenameProject { name: TextInput },
+    /// `/` on the settings screen: find a setting from any tab.
+    SettingsSearch { input: TextInput, index: usize },
+    /// Enter on a setting: its editor.
+    SettingEdit(Box<settings_edit::SettingEdit>),
     /// Typing a value on the settings screen.
     Input { purpose: InputPurpose, title: String, input: TextInput },
     /// Removing a linked group, or one project from it.
@@ -166,6 +172,8 @@ pub enum Dialog {
     ConfirmAgentRemove { name: String },
     /// Which type the new agent is: 0 a column agent, 1 a card agent.
     NewAgentType { index: usize },
+    /// The cards of one shared worktree (`key`: its folder); `card` is the chosen one.
+    Worktree { key: String, card: CardId, index: usize },
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
     /// Open the card's branch in other projects of the linked group (`A`).
@@ -235,8 +243,6 @@ pub enum Dialog {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputPurpose {
-    /// A settings field: the tab and the field's index.
-    Field(Tab, usize),
     NewGroup,
     /// Add this repo to the group, under the typed name.
     JoinGroup(String),
@@ -273,6 +279,14 @@ pub struct SettingsView {
     pub rules_role: tasktrail_proto::RulesRole,
     /// The project and global tabs also list the rarely used settings (`a`).
     pub advanced: bool,
+    /// The settings changed from this window, and what became of each.
+    pub saves: Vec<settings_edit::Save>,
+    /// Numbers the changes, so an answer finds its own.
+    pub requests: u64,
+    /// The data folder TaskTrail moves to at its next start.
+    pub restart_pending: Option<String>,
+    /// The field last selected on each settings list, to come back to.
+    pub selected: Vec<(Tab, &'static str)>,
 }
 
 /// Picking a board for the selected card (`m`), and on the board the cards that go with
@@ -763,6 +777,7 @@ impl App {
                     effects.extend(self.open_pending_card(card));
                 }
                 self.fix_selection();
+                self.settle_worktree_list();
                 // The board and card view show prompt templates: the settings come now.
                 if self.config.is_none() {
                     effects.push(Effect::Send(ClientMsg::GetConfig));
@@ -790,6 +805,7 @@ impl App {
                 let id = project.id.clone();
                 let Some(m) = self.model_mut(&id) else { return (effects, false) };
                 m.meta = project;
+                self.settle_worktree_list();
                 if self.screen == Screen::Settings {
                     effects.push(Effect::Send(ClientMsg::GetDepsStatus { project: id }));
                 }
@@ -814,6 +830,7 @@ impl App {
                     self.view_changed();
                 }
                 effects.extend(self.refresh_changes(&id));
+                self.settle_worktree_list();
             }
             // Its tile went in settle_busy; the card itself comes as CardChanged.
             DaemonMsg::Changes { card, list, .. } => self.on_changes(card, list),
@@ -829,6 +846,7 @@ impl App {
                     self.focus = None;
                 }
                 self.fix_selection();
+                self.settle_worktree_list();
             }
             DaemonMsg::ArchivePage { project, branch, query, page, pages, total, cards } => self.on_archive_page(&project, branch, query, page, pages, total, cards),
             DaemonMsg::ArchiveChanged { project } => {
@@ -1019,6 +1037,8 @@ impl App {
                     self.deps_status = Some(status);
                 }
             }
+            DaemonMsg::SettingSaved { request, error } => effects.extend(self.on_setting_saved(request, error)),
+            DaemonMsg::RestartPending { data_folder } => self.settings.restart_pending = data_folder,
             DaemonMsg::Config { settings, groups } => {
                 let first = self.config.is_none();
                 self.config = Some(ConfigView { settings, groups });
@@ -1428,7 +1448,13 @@ impl App {
     }
 
     fn open_card(&mut self) -> Vec<Effect> {
-        let (Some(card), Some(project)) = (self.selected_card(), self.project_id()) else { return vec![] };
+        let Some(card) = self.selected_card() else { return vec![] };
+        self.open_card_view(card)
+    }
+
+    /// The card's view, by its id: it may be one the board filter hides.
+    fn open_card_view(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
         self.card = Some(CardView { id: card.clone(), ..CardView::default() });
         self.select = None;
         self.screen = Screen::Card;
@@ -1507,7 +1533,7 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpwWrxovVREXCADTU!QYtO@".contains(c) {
+        if !"cpwWrxovVREXCADTU!QYtO@=".contains(c) {
             return None;
         }
         let card = self.current_card()?;
@@ -1527,6 +1553,7 @@ impl App {
             'A' => self.open_also(card),
             'D' => self.ask_clean_up(card),
             '!' => self.cycle_priority(card),
+            '=' => self.open_worktree(card),
             _ => self.open_make_task(card),
         })
     }
@@ -1631,7 +1658,7 @@ impl App {
         let project = self.project_id();
         if matches!(
             self.dialog,
-            Some(Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. })
+            Some(Dialog::Input { .. } | Dialog::SettingsSearch { .. } | Dialog::SettingEdit(_) | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. })
         ) {
             return self.on_key_settings_dialog(key);
         }
@@ -1669,6 +1696,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Give(_))) {
             return self.on_key_give(key);
         }
+        if matches!(self.dialog, Some(Dialog::Worktree { .. })) {
+            return self.on_key_worktree(key);
+        }
         if matches!(self.dialog, Some(Dialog::Changes(_))) {
             return self.on_key_changes(key);
         }
@@ -1698,7 +1728,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
+            Dialog::Input { .. } | Dialog::SettingsSearch { .. } | Dialog::SettingEdit(_) | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. } | Dialog::Worktree { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -1946,6 +1976,16 @@ impl App {
             },
             Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
             Some(Dialog::Changes(_)) => self.paste_changes(&text),
+            Some(Dialog::SettingEdit(edit)) => {
+                if let settings_edit::Editor::Text(input) = &mut edit.editor {
+                    input.insert_str(&text.replace(['\r', '\n'], " "));
+                    (edit.error, edit.confirm) = (None, false);
+                }
+            }
+            Some(Dialog::SettingsSearch { input, index }) => {
+                input.insert_str(text.trim());
+                *index = 0;
+            }
             Some(Dialog::Give(f)) if f.what == give::GiveFor::Card => {
                 f.field = give::GiveField::Note;
                 f.note.insert_str(&text.replace(['\r', '\n'], " "));
@@ -2151,7 +2191,12 @@ impl App {
             Some(Dialog::Input { purpose: InputPurpose::Target(_), .. }) => return "type a branch (empty clears) · Enter set it · Esc cancel",
             Some(Dialog::Input { purpose: InputPurpose::Buffer(_), .. }) => return "type minutes (empty uses the size's table) · Enter set it · Esc cancel",
             Some(Dialog::Input { .. }) => return "type · Ctrl+U clear · Enter save · Esc cancel",
+            Some(Dialog::SettingsSearch { .. }) => return "type · ↑↓ select · Enter show it · Esc back",
+            Some(Dialog::SettingEdit(e)) if matches!(e.editor, settings_edit::Editor::Choice { .. }) => return "↑↓ choose · Enter save · Esc cancel",
+            Some(Dialog::SettingEdit(e)) if e.confirm => return "Enter save · Esc cancel",
+            Some(Dialog::SettingEdit(_)) => return "type · Ctrl+U clear · Enter save · Esc cancel",
             Some(Dialog::NewAgentType { .. }) => return "↑↓ choose · Enter or 1-2 go on · Esc cancel",
+            Some(Dialog::Worktree { .. }) => return "↑↓ select · Enter open the task · Esc back",
             Some(Dialog::ModelPick(_)) => return "↑↓ choose · type to search · Enter use it · Ctrl+R ask the provider again · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
@@ -2212,14 +2257,17 @@ impl App {
             Screen::Card if self.select.is_some() => "y Enter or right-click copy · Shift+arrows grow · Esc clear",
             Screen::Card => "c agent · p prompt · e edit · m move · s select · z size · b buffer · v editor · ? all keys · Esc back",
             Screen::Settings => match self.settings.tab {
-                Tab::Project | Tab::Global if self.settings.advanced => "←→ tab · ↑↓ field · Enter change · a show fewer settings · Esc back",
-                Tab::Project | Tab::Global => "←→ tab · ↑↓ field · Enter change · a show all settings · Esc back",
+                Tab::Project | Tab::Global if self.settings.advanced => "/ search · ←→ tab · ↑↓ field · Enter change · Space on/off · a show fewer settings · Esc back",
+                Tab::Project | Tab::Global => "/ search · ←→ tab · ↑↓ field · Enter change · Space on/off · a show all settings · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
                 Tab::Links => self.links_hints(),
                 Tab::Rules => self.rules_hints(),
                 Tab::Events => "↑↓ select · n new event · Enter change · Space on/off · d remove · ←→ tab · Esc back",
             },
             Screen::Board => match self.project {
+                ProjectStatus::Open(_) if self.selected_card().is_some_and(|c| self.model().is_some_and(|m| m.group_of(&c).is_some())) => {
+                    "= shared worktree · Enter open · c agent · m move · / filter · ? all keys · q quit"
+                }
                 ProjectStatus::Open(_) if self.columns().get(self.col).is_some_and(|c| c.kind == ColumnKind::Destination) => {
                     "Ctrl+A archive · Ctrl+O archived · Enter open · m move · / filter · ? all keys · q quit"
                 }
@@ -2247,7 +2295,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("W", "approve the plan: makes the task's branch and worktree, and the Worker starts coding"),
         ("m", "move the task to another column (or drag it with the mouse); a branch column merges it there"),
         ("Enter", "open the task to see its plan, changes and status"),
-        ("s", "settings: this project, all projects, linked groups, agent rules, board events. Rarely used settings stay hidden until you press a"),
+        ("s", "settings: this project, all projects, linked groups, agent rules, board events. / searches them all by name, everyday words or CLI key; Enter opens a setting, Space flips an on/off one. Rarely used settings stay hidden until you press a"),
         ("?  /  q", "this help  /  quit (agents keep running)"),
     ]),
     ("Getting around", &[
@@ -2269,6 +2317,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("Ctrl+P", "plan the next few tasks from To do at once (it asks how many; each gets its own Planner)"),
         ("d", "delete the card, with its folder, branch and session history"),
         ("D", "clean up a finished task: worktrees, local branches, port block"),
+        ("=", "on a task with a WT strip: list every task that shares its worktree, also ones in other columns or hidden by the filter (a click on the strip too)"),
         ("Y", "copy the task onto Planning to do it again on another branch; its agents can read how the first one was done"),
     ]),
     ("How the agents work", &[
@@ -2406,7 +2455,7 @@ pub(crate) mod tests {
             settings: tasktrail_core::settings::ProjectSettings { default_source: Some("main".into()), ..Default::default() },
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         // Most tests are about what comes after To do: their project has no To do column
         // (as one made before it was added), so their cards start on Planning.
@@ -2546,7 +2595,7 @@ pub(crate) mod tests {
             settings: tasktrail_core::settings::ProjectSettings { default_source: Some("main".into()), ..Default::default() },
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         for c in cards {
             p.create_card(c, 0).unwrap();
@@ -3188,7 +3237,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_card_link_opens_the_board_on_that_card() {
-        let mut p = ProjectState::new(ProjectMeta { id: "p".into(), name: "repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let mut p = ProjectState::new(ProjectMeta { id: "p".into(), name: "repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() });
         for c in ["a", "b", "c"] {
             p.create_card(c, 0).unwrap();
         }

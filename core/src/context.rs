@@ -127,7 +127,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut card = state.create_card_with_id("TT-1", "the task", 1, None).unwrap();
         card.sessions = vec![record(1, AgentRole::Planner), record(2, AgentRole::Worker), record(3, AgentRole::Worker)];

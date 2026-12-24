@@ -22,6 +22,8 @@ pub struct Loaded {
     /// Since when nobody has it open and no agent runs in it: it stays in memory 10
     /// minutes more, so a run of CLI calls reads it from disk once (PLAN-34 34.3.4, pick 4).
     pub idle_since: Option<std::time::Instant>,
+    /// Each card's folder for sharing, to notice when one changes.
+    pub worktrees: std::collections::HashMap<CardId, String>,
 }
 
 /// How long a project nobody has open stays in memory (PLAN-34 pick 4).
@@ -68,19 +70,11 @@ impl Daemon {
             }
             ClientMsg::SetProjectSettings { project, settings } => self.set_settings(client, &project, *settings),
             ClientMsg::GetConfig => self.send_config(Some(client)),
-            ClientMsg::SetGlobalSettings { mut settings } => {
-                let folder = settings.data_folder.take();
-                let old = self.store.global_settings();
-                tasktrail_setup::deps::check_global_save(&self.store, &settings.deps, &old.deps)
-                    .map_err(|r| anyhow::anyhow!("{r}"))
-                    .map(|()| self.deps_global_change(&mut settings))
-                    .and_then(|()| self.choose_data_folder(client, folder, &mut settings))
-                    .and_then(|()| self.store.save_global_settings(&settings))
-                    .map(|()| tasktrail_vivaos::mcp::set_enabled(settings.integrations.vivaos_bridge))
-                    .and_then(|()| self.send_config(None))
-                    // A higher Worker or browser limit starts waiting agents at once.
-                    .map(|()| self.refresh_browser())
-                    .map(|()| self.pump_queue())
+            ClientMsg::SetGlobalSettings { settings } => self.set_global_settings(client, *settings),
+            ClientMsg::ChangeSetting { project, path, was, value, request } => {
+                let error = self.change_setting(client, project.as_deref(), &path, was, value).err().map(|e| format!("{e:#}"));
+                self.send(client, &DaemonMsg::SettingSaved { request, error });
+                Ok(())
             }
             ClientMsg::SetGroups { groups } => self.store.save_groups(&groups).and_then(|()| self.send_config(None)),
             ClientMsg::GetRules { project } => {
@@ -371,10 +365,16 @@ impl Daemon {
     }
 
     /// Keeps the copy already in memory, if there is one.
-    pub(crate) fn adopt(&mut self, state: ProjectState) -> &Loaded {
+    pub(crate) fn adopt(&mut self, mut state: ProjectState) -> &Loaded {
         let id = state.meta.id.clone();
         if !self.projects.contains_key(&id) {
-            self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new(), idle_since: None });
+            let (worktrees, numbered) = crate::worktree_tags::index(&mut state);
+            if numbered {
+                if let Err(e) = self.store.save_meta(&state.meta) {
+                    tracing::warn!(project = %id, "the shared worktrees' numbers not saved: {e:#}");
+                }
+            }
+            self.projects.insert(id.clone(), Loaded { state, subscribers: HashSet::new(), idle_since: None, worktrees });
             self.mark_interrupted(&id);
             self.clear_lost_editors(&id);
             self.watch_git(&id);
@@ -440,6 +440,8 @@ impl Daemon {
         for m in &msgs {
             self.send_to(&subscribers, m);
         }
+        // A folder two cards share now gets its number.
+        self.tag_worktrees(project, &msgs);
         // An editor window on a changed card hears its new column (29.7 C).
         for m in &msgs {
             if let DaemonMsg::CardChanged { card, .. } = m {
@@ -798,8 +800,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Sends global settings and groups to one client, or to every window
-    /// after a change.
     /// The data folder chosen in the settings, for the next daemon start; empty: the
     /// default. The data moves there then (`paths::pin_data_dir`).
     fn choose_data_folder(&mut self, client: ClientId, folder: Option<String>, settings: &mut tasktrail_core::settings::GlobalSettings) -> Result<()> {
@@ -833,22 +833,77 @@ impl Daemon {
         Ok(())
     }
 
-    pub(crate) fn send_config(&mut self, to: Option<ClientId>) -> Result<()> {
+    fn set_global_settings(&mut self, client: ClientId, mut settings: tasktrail_core::settings::GlobalSettings) -> Result<()> {
+        let folder = settings.data_folder.take();
+        let old = self.store.global_settings();
+        tasktrail_setup::deps::check_global_save(&self.store, &settings.deps, &old.deps).map_err(|r| anyhow::anyhow!("{r}"))?;
+        self.deps_global_change(&mut settings);
+        self.choose_data_folder(client, folder, &mut settings)?;
+        self.store.save_global_settings(&settings)?;
+        tasktrail_vivaos::mcp::set_enabled(settings.integrations.vivaos_bridge);
+        self.send_config(None)?;
+        // A higher Worker or browser limit starts waiting agents at once.
+        self.refresh_browser();
+        self.pump_queue();
+        Ok(())
+    }
+
+    /// Global settings as the windows see them: the data folder is the one chosen for the
+    /// next start, else the one in use, so the setting says where the data is, also when
+    /// nobody has chosen.
+    fn shown_global_settings(&self) -> tasktrail_core::settings::GlobalSettings {
         let mut settings = self.store.global_settings();
-        // The folder chosen for the next start, else the one in use: so the setting says
-        // where the data is, also when nobody has chosen.
         settings.data_folder = Some(tasktrail_core::paths::read_choice().map(|c| c.folder).unwrap_or_else(tasktrail_core::paths::data_dir).display().to_string());
-        let msg = DaemonMsg::Config {
-            settings,
-            groups: self.store.groups()?,
+        settings
+    }
+
+    /// `ChangeSetting`: one field over the settings as they are now, so what another window
+    /// changed meanwhile stays; refused if it changed this field.
+    fn change_setting(&mut self, client: ClientId, project: Option<&str>, path: &str, was: serde_json::Value, value: serde_json::Value) -> Result<()> {
+        let mut now = match project {
+            Some(p) => serde_json::to_value(&self.project_mut(p)?.state.meta.settings)?,
+            None => serde_json::to_value(self.shown_global_settings())?,
         };
-        match to {
-            Some(c) => self.send(c, &msg),
+        let field = now.pointer_mut(path).ok_or_else(|| anyhow::anyhow!("there is no setting {path}"))?;
+        if *field != was && *field != value {
+            let shown = match field {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            anyhow::bail!("it was changed meanwhile, to {shown}");
+        }
+        *field = value;
+        match project {
+            Some(p) => {
+                let settings: tasktrail_core::settings::ProjectSettings = serde_json::from_value(now)?;
+                let problems = settings.problems();
+                anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
+                self.set_settings(client, p, settings)
+            }
             None => {
-                let all: Vec<ClientId> = self.clients.keys().copied().collect();
-                self.send_to(&all, &msg);
+                let settings: tasktrail_core::settings::GlobalSettings = serde_json::from_value(now)?;
+                let problems = settings.problems();
+                anyhow::ensure!(problems.is_empty(), "{}", problems.join("; "));
+                self.set_global_settings(client, settings)
             }
         }
+    }
+
+    /// Sends global settings and groups to one client, or to every window
+    /// after a change.
+    pub(crate) fn send_config(&mut self, to: Option<ClientId>) -> Result<()> {
+        let msg = DaemonMsg::Config {
+            settings: self.shown_global_settings(),
+            groups: self.store.groups()?,
+        };
+        let chosen = tasktrail_core::paths::read_choice().map(|c| c.folder).filter(|f| !tasktrail_core::paths::same_dir(f, self.store.data_dir()));
+        let waiting = DaemonMsg::RestartPending { data_folder: chosen.map(|f| f.display().to_string()) };
+        let to = match to {
+            Some(c) => vec![c],
+            None => self.clients.keys().copied().collect(),
+        };
+        self.send_to(&to, &msg);
+        self.send_to(&to, &waiting);
         Ok(())
     }
 
@@ -920,7 +975,7 @@ fn meta_of(info: &repo::RepoInfo) -> ProjectMeta {
         settings: Default::default(),
         last_prefix: None,
         last_source: None,
-        last_env: None,
+        last_env: None, worktree_tags: Default::default(),
     }
 }
 

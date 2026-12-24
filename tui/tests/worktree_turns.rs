@@ -154,6 +154,9 @@ fn agents_in_one_worktree_take_turns_unless_the_project_says_together() {
         // A has a worktree; B shares it. C and D work in the main checkout.
         let a = make(&mut c, "A", Some(WorkChoice::New { source: "main".into(), branch: "feature/a".into(), prefix: "feature".into() })).await;
         let b = make(&mut c, "B", Some(WorkChoice::Share { card: a.clone() })).await;
+        // Sharing gives the folder its number, kept in the project.
+        let tags = tasktrail_core::store::Store::new(data.clone()).load_meta(&p).unwrap().worktree_tags;
+        assert_eq!((tags.last, tags.by_path.len()), (1, 1), "{tags:?}");
         let cc = make(&mut c, "C", Some(WorkChoice::Existing { branch: "main".into(), use_primary: true })).await;
         let d = make(&mut c, "D", Some(WorkChoice::Existing { branch: "main".into(), use_primary: true })).await;
         let start = |card: &str| ClientMsg::StartAgent { project: p.clone(), card: card.into(), role: AgentRole::Worker, cols: 100, rows: 30 };

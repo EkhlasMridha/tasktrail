@@ -8,6 +8,7 @@ mod grid;
 mod gate;
 mod guard;
 mod guests;
+mod worktree_tags;
 mod changes;
 mod history;
 mod hooks;

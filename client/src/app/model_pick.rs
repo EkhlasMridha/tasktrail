@@ -3,7 +3,8 @@
 
 use tasktrail_proto::{ClientMsg, Provider};
 
-use super::{App, Dialog, Effect, InputPurpose};
+use super::settings_edit::SaveState;
+use super::{App, Dialog, Effect};
 use crate::keys::{Key, KeyCode};
 use crate::settings::{self, Tab};
 use crate::text::TextInput;
@@ -12,8 +13,11 @@ use crate::text::TextInput;
 #[derive(Debug, Clone)]
 pub struct ModelPick {
     pub tab: Tab,
-    /// The field's index in the tab's shown fields.
-    pub index: usize,
+    /// Which setting, and of which project (`None`: all projects).
+    pub path: &'static str,
+    pub project: Option<tasktrail_proto::ProjectId>,
+    /// The value when the picker opened: what the change is made against.
+    pub was: serde_json::Value,
     pub label: String,
     pub provider: Provider,
     /// The field may be empty: the provider's own default.
@@ -38,8 +42,14 @@ pub struct PickRow {
 
 impl App {
     /// Enter on a model field: the picker, with the provider's list asked for if missing.
-    pub(super) fn open_model_pick(&mut self, tab: Tab, index: usize, label: &str, provider: Provider, optional: bool) -> Vec<Effect> {
-        let mut pick = ModelPick { tab, index, label: label.to_string(), provider, optional, query: TextInput::default(), cursor: 0 };
+    pub(super) fn open_model_pick(&mut self, tab: Tab, def: settings::FieldDef, provider: Provider, optional: bool) -> Vec<Effect> {
+        if self.setting_save(tab, def.path) == Some(&SaveState::Saving) {
+            self.message = Some(format!("Still saving {}…", def.label));
+            return vec![];
+        }
+        let Some(was) = self.settings_value(tab).and_then(|v| v.pointer(def.path).cloned()) else { return vec![] };
+        let project = if tab == Tab::Project { self.project_id() } else { None };
+        let mut pick = ModelPick { tab, path: def.path, project, was, label: def.label.to_string(), provider, optional, query: TextInput::default(), cursor: 0 };
         let now = self.model_pick_value(&pick);
         pick.cursor = self.model_pick_rows(&pick).iter().position(|r| r.value.clone().unwrap_or_default() == now).unwrap_or(0);
         self.dialog = Some(Dialog::ModelPick(pick));
@@ -48,7 +58,7 @@ impl App {
 
     /// The field's value now ("" when empty).
     fn model_pick_value(&self, pick: &ModelPick) -> String {
-        let Some(def) = self.settings_fields(pick.tab).get(pick.index).copied() else { return String::new() };
+        let Some(def) = Self::field_def(pick.tab, pick.path) else { return String::new() };
         self.settings_value(pick.tab).map(|v| settings::edit_text(&v, &def)).unwrap_or_default()
     }
 
@@ -92,7 +102,7 @@ impl App {
                     return vec![];
                 };
                 let text = row.value.clone().unwrap_or_default();
-                return self.finish_model_pick(pick.tab, pick.index, &text);
+                return self.finish_model_pick(pick, &text);
             }
             KeyCode::Up => pick.cursor = pick.cursor.saturating_sub(1),
             KeyCode::Down => pick.cursor = (pick.cursor + 1).min(rows.len().saturating_sub(1)),
@@ -117,8 +127,12 @@ impl App {
     }
 
     /// Saves the chosen model, as a typed value would be.
-    fn finish_model_pick(&mut self, tab: Tab, index: usize, text: &str) -> Vec<Effect> {
-        self.finish_input(InputPurpose::Field(tab, index), text)
+    fn finish_model_pick(&mut self, pick: ModelPick, text: &str) -> Vec<Effect> {
+        let Some(def) = Self::field_def(pick.tab, pick.path) else { return vec![] };
+        self.save_text(pick.project, pick.tab, def, pick.was, text).unwrap_or_else(|e| {
+            self.message = Some(format!("Not saved: {e}"));
+            vec![]
+        })
     }
 }
 
@@ -177,8 +191,8 @@ mod tests {
         assert_eq!(rows[0].value.as_deref(), Some("claude-opus-4-8"));
         assert!(rows[1].typed);
         let effects = press(&mut app, KeyCode::Enter);
-        let [ClientMsg::SetGlobalSettings { settings }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert_eq!(settings.models.planner, "claude-opus-4-8");
+        let [ClientMsg::ChangeSetting { project: None, path, value, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!((path.as_str(), value.as_str()), ("/models/planner", Some("claude-opus-4-8")));
         assert!(app.dialog.is_none());
     }
 
@@ -195,7 +209,7 @@ mod tests {
         press(&mut app, KeyCode::Down);
         press(&mut app, KeyCode::Down);
         let effects = press(&mut app, KeyCode::Enter);
-        let [ClientMsg::SetGlobalSettings { settings }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert_eq!(settings.opencode.worker, "opencode-go/glm-5.4");
+        let [ClientMsg::ChangeSetting { path, value, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!((path.as_str(), value.as_str()), ("/opencode/worker", Some("opencode-go/glm-5.4")));
     }
 }

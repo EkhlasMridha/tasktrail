@@ -171,9 +171,172 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     adv("VivaOS through its bridge", "/integrations/vivaos_bridge", Kind::Bool, "VivaOS reads and writes talk to the vivaos bridge directly, without a Claude run; off: always through Claude"),
 ];
 
+/// The headings the settings list is grouped under, in the order they show.
+pub const CATEGORIES: [&str; 8] = [
+    "Agents and workflow",
+    "Worktrees and branches",
+    "Dev and checks",
+    "Dependencies",
+    "Merging and commits",
+    "Models and tools",
+    "App and data",
+    "Integrations",
+];
+
+/// A field's heading, from where it is in the settings.
+pub fn category(def: &FieldDef) -> &'static str {
+    let path = def.path;
+    let first = path.split('/').nth(1).unwrap_or("");
+    let i = match first {
+        "worktree_agents" | "review_rounds" | "review_gate" | "planning_limit" | "auto_approve_plan" | "agents" | "provider" => 0,
+        "branch_pattern" | "default_source" | "env" | "setup" | "ports" | "local_hosts" | "domain" => 1,
+        "delete" if path != "/delete/backup_days" => 1,
+        "dev" | "install" | "checks" => 2,
+        "deps" => 3,
+        "merge" | "commit" => 4,
+        "models" | "opencode" | "codex" | "capabilities" => 5,
+        "adapter" | "integrations" => 7,
+        _ => 6,
+    };
+    CATEGORIES[i]
+}
+
+/// The key `tasktrail config set` takes for a field.
+pub fn dotted_key(def: &FieldDef) -> String {
+    def.path.trim_start_matches('/').replace('/', ".")
+}
+
+/// Everyday words for a field that its label and key don't have.
+fn aliases(path: &str) -> &'static str {
+    match path {
+        "/worktree_agents" => "worker limit parallel concurrent same folder shared together",
+        "/agents/max_workers" => "worker limit parallel concurrent queue how many agents",
+        "/agents/max_browser" => "browser limit reviewer parallel",
+        "/deps/shared" => "node_modules node modules packages disk space",
+        "/deps/store" | "/deps/store_dir" | "/deps/drive_dirs" => "node_modules packages drive location",
+        "/dev/command" => "dev server start run app",
+        "/dev/when_file" => "dev server different run",
+        "/checks/command" => "lint test typecheck ci",
+        "/install" => "npm yarn pnpm setup packages",
+        "/review_rounds" => "send back fixes limit",
+        "/review_gate" => "approval tests pass enforce",
+        "/auto_approve_plan" => "skip planning",
+        "/default_source" => "base branch",
+        "/branch_pattern" => "branch name naming",
+        "/env/copy" => ".env copy",
+        "/ports/enabled" => "port clash",
+        "/provider" => "cli claude opencode codex ai tool",
+        "/capabilities/planner/browser" | "/capabilities/worker/browser" | "/capabilities/reviewer/browser" => "playwright chrome",
+        "/capabilities/planner/effort" | "/capabilities/worker/effort" | "/capabilities/reviewer/effort" => "thinking reasoning",
+        "/capabilities/planner/mcp" | "/capabilities/worker/mcp" | "/capabilities/reviewer/mcp" => "tools servers",
+        "/capabilities/planner/skills" | "/capabilities/worker/skills" | "/capabilities/reviewer/skills" => "slash commands",
+        "/data_folder" => "storage location move drive",
+        "/notifications/needs_you" | "/notifications/finished" | "/notifications/problems" => "alerts toast windows",
+        "/editor" => "vscode ide open",
+        "/delete/backup_days" => "undo restore recover",
+        "/commit/tag" => "commit message prefix",
+        "/copy_on_select" => "clipboard",
+        "/agents/at_limit" => "rate quota",
+        "/agents/resume_after_restart" => "crash reboot",
+        "/adapter" => "vivaos tracker integration",
+        _ => "",
+    }
+}
+
+/// The tabs search can open as a whole, with the words that find them.
+pub const SECTIONS: [(Tab, &str); 4] = [
+    (Tab::Groups, "apps local dev ports mother project"),
+    (Tab::Links, "which agent may ask talk to another"),
+    (Tab::Rules, "permissions jobs allow deny git write instructions worker planner reviewer move card"),
+    (Tab::Events, "cleanup card moves enters ready to merge delete branch automation"),
+];
+
+/// Lower is better; `None`: `query` doesn't find it. Every word must be somewhere in the
+/// label, the other words for it, or its key.
+pub fn match_rank(query: &str, label: &str, more: &str, key: &str) -> Option<u8> {
+    let query = query.trim().to_lowercase();
+    let (label, more, key) = (label.to_lowercase(), more.to_lowercase(), key.to_lowercase());
+    if query.is_empty() {
+        return Some(0);
+    }
+    if query == key {
+        return Some(0);
+    }
+    // One of the other words, typed whole, is as good as the label.
+    if label.contains(&query) || more.split_whitespace().any(|w| w == query) {
+        return Some(1);
+    }
+    let words = || query.split_whitespace();
+    if words().all(|w| label.contains(w)) {
+        return Some(2);
+    }
+    if words().all(|w| label.contains(w) || more.contains(w)) {
+        return Some(3);
+    }
+    words().all(|w| label.contains(w) || more.contains(w) || key.contains(w)).then_some(4)
+}
+
+pub fn field_rank(query: &str, def: &FieldDef) -> Option<u8> {
+    let more = format!("{} {}", aliases(def.path), category(def));
+    match_rank(query, def.label, &more, &dotted_key(def))
+}
+
+/// What `0` or an empty value stands for, where the field's help says so.
+fn special(def: &FieldDef, v: &Value) -> Option<&'static str> {
+    if v.as_u64() == Some(0) {
+        return match def.path {
+            "/worktree_agents" => Some("0 · all at once"),
+            "/agents/max_workers" | "/agents/max_browser" => Some("0 · no limit"),
+            "/planning_limit" => Some("0 · never warns"),
+            "/review_rounds" | "/checks/retries" => Some("0 · never"),
+            _ => None,
+        };
+    }
+    if !is_unset(v) {
+        return None;
+    }
+    Some(match def.path {
+        _ if matches!(def.kind, Kind::Model { optional: true, .. }) => "its own default",
+        "/default_source" => "not set · last used, or asks",
+        "/domain/subdomain" => "automatic · from the env files",
+        "/deps/store" => "automatic · by drive",
+        "/deps/store_dir" => "automatic · data folder",
+        "/deps/paths" => "automatic · found",
+        "/integrations/vivasync_config" => "automatic",
+        "/dev/command" | "/install" | "/checks/command" | "/commit/log_action" | "/setup/script" | "/domain/pattern" => "not set",
+        p if p.starts_with("/capabilities/") => "default",
+        _ if matches!(def.kind, Kind::List | Kind::Map) => "none",
+        _ => return None,
+    })
+}
+
+/// Nothing is chosen: no value, or an empty one.
+pub fn is_unset(v: &Value) -> bool {
+    match v {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    }
+}
+
+/// When a saved change counts, for the fields where that is known.
+pub fn takes_effect(path: &str) -> Option<&'static str> {
+    match path {
+        p if p.starts_with("/capabilities/") => Some("Counts for new sessions."),
+        "/worktree_agents" | "/agents/max_workers" | "/agents/max_browser" => Some("Applies at once: a higher limit starts waiting agents."),
+        "/data_folder" => Some("Counts after TaskTrail restarts."),
+        _ => None,
+    }
+}
+
 /// How a field shows in the list.
 pub fn show(value: &Value, def: &FieldDef) -> String {
     let v = value.pointer(def.path).unwrap_or(&Value::Null);
+    if let Some(text) = special(def, v) {
+        return text.into();
+    }
     match (def.kind, v) {
         (_, Value::Null) => "—".into(),
         (Kind::Bool, Value::Bool(b)) => if *b { "on" } else { "off" }.into(),
@@ -380,7 +543,9 @@ mod tests {
         assert_eq!(s.dev.when_file["scripts/dev.js"], "yarn dev {env} -p {port}");
         assert_eq!(s.setup.provider, SetupProvider::Worktrunk);
         assert!(!s.ports.enabled && s.install.is_none());
-        assert_eq!(show(&v, field("/install")), "—");
+        assert_eq!(show(&v, field("/install")), "not set");
+        assert_eq!(show(&v, field("/deps/store")), "automatic · by drive");
+        assert_eq!(show(&v, field("/deps/key_files")), "none");
         assert_eq!(edit_text(&v, field("/env/copy")), ".env, .env.local");
     }
 
@@ -395,7 +560,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         };
         let (name, repo) = repo_entry(&meta);
         assert_eq!((name.as_str(), repo.remote.as_str(), repo.paths[0].as_str()), ("my-app", "my-app", "D:/code/my-app"));

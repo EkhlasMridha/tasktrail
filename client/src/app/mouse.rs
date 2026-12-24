@@ -302,6 +302,13 @@ impl App {
             }
             return;
         }
+        if let Some(Dialog::Worktree { key, .. }) = &self.dialog {
+            let rows = self.worktree_members(key);
+            if let (Some(row), Some(Dialog::Worktree { card, index, .. })) = (rows.get(i), &mut self.dialog) {
+                (*card, *index) = (row.id.clone(), i);
+            }
+            return;
+        }
         let rows: Vec<String> = match &self.dialog {
             Some(Dialog::Give(f)) => self.give_choices(&f.board).into_iter().map(|c| c.name).collect(),
             _ => vec![],
@@ -323,6 +330,12 @@ impl App {
                     }
                 }
                 (f.index, f.scroll) = (i, 0);
+            }
+            Some(Dialog::SettingsSearch { index, .. }) => *index = i,
+            Some(Dialog::SettingEdit(e)) => {
+                if let super::settings_edit::Editor::Choice { options, cursor } = &mut e.editor {
+                    *cursor = i.min(options.len() - 1);
+                }
             }
             Some(Dialog::Switch(f)) => f.index = i.min(f.options.len().saturating_sub(1)),
             // Clicking a row ticks it (PLAN-32 32.3.2).
@@ -378,9 +391,7 @@ impl App {
             None if self.screen == Screen::Settings => {
                 let tabs: Vec<Tab> = Tab::ALL.into_iter().filter(|t| !matches!(t, Tab::Project | Tab::Events) || self.model().is_some()).collect();
                 if let Some(tab) = tabs.get(i).filter(|t| **t != self.settings.tab) {
-                    self.settings.tab = *tab;
-                    self.settings.row = 0;
-                    self.clamp_settings_row();
+                    self.go_to_tab(*tab);
                 }
             }
             None => {}
@@ -450,7 +461,7 @@ fn closes_on_outside_click(d: &Dialog) -> bool {
     if let Dialog::Changes(f) = d {
         return f.edit.is_none() && f.comment.is_none();
     }
-    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::Give(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_) | Dialog::ArchiveCount { .. })
+    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::SettingEdit(_) | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::Give(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_) | Dialog::ArchiveCount { .. })
 }
 
 #[cfg(test)]

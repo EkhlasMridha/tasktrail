@@ -37,6 +37,36 @@ pub struct ProjectMeta {
     /// The environment picked last for a new branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_env: Option<String>,
+    /// The numbers of the shared worktrees (`WT-07`).
+    #[serde(default, skip_serializing_if = "WorktreeTags::is_empty")]
+    pub worktree_tags: WorktreeTags,
+}
+
+/// A number for each worktree folder cards have shared. Kept when the group goes, so a
+/// folder never changes its number and a number is never given twice.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorktreeTags {
+    /// The last number given.
+    pub last: u32,
+    /// By [`path_key`] of the folder.
+    pub by_path: std::collections::BTreeMap<String, u32>,
+}
+
+impl WorktreeTags {
+    pub fn is_empty(&self) -> bool {
+        self.last == 0
+    }
+
+    /// Gives the folder the next number, unless it has one; whether it did.
+    pub fn assign(&mut self, key: &str) -> bool {
+        if self.by_path.contains_key(key) {
+            return false;
+        }
+        self.last += 1;
+        self.by_path.insert(key.to_string(), self.last);
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1421,6 +1451,15 @@ impl DepsState {
     }
 }
 
+impl CardMeta {
+    /// The folder this card counts in as a member of a shared worktree: a worktree of its
+    /// own that is there (not the main checkout), while the card isn't merged.
+    pub fn shared_worktree_key(&self) -> Option<String> {
+        let w = self.workspace.as_ref().filter(|w| !w.missing && !w.in_primary)?;
+        (self.stage != CardStage::Merged).then(|| path_key(&w.worktree))
+    }
+}
+
 impl Workspace {
     /// Whether two workspaces are the same worktree folder (cards sharing it, 23.6).
     pub fn same_worktree(&self, other: &Workspace) -> bool {
@@ -1488,8 +1527,12 @@ pub struct TimelineEvent {
 
 /// Two folder paths name the same folder (slashes, case and a trailing slash aside).
 pub fn same_path(a: &str, b: &str) -> bool {
-    let norm = |p: &str| p.replace('\\', "/").trim_end_matches('/').to_lowercase();
-    norm(a) == norm(b)
+    path_key(a) == path_key(b)
+}
+
+/// A folder's path as [`same_path`] compares it.
+pub fn path_key(path: &str) -> String {
+    path.replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
 /// A process's start on this machine, in nanoseconds (PLAN-34 34.3.5): `tasktrail hook`

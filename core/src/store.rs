@@ -622,7 +622,7 @@ mod tests {
     fn projects_round_trip_through_disk() {
         let dir = temp("rt");
         let store = Store::new(&dir);
-        let meta = ProjectMeta { id: "host-a-b".into(), name: "b".into(), repo_path: "D:/b".into(), origin: None, created_at: 1, settings: Default::default(), last_prefix: None, last_source: None, last_env: None };
+        let meta = ProjectMeta { id: "host-a-b".into(), name: "b".into(), repo_path: "D:/b".into(), origin: None, created_at: 1, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() };
         let mut p = ProjectState::new(meta);
         store.create(&p).unwrap();
         assert!(store.exists("host-a-b"));

@@ -132,14 +132,21 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
         shown_tiles += 1;
         if i < cards {
             hits.add(rect, Target::Card { col: ctx.index, row: i });
-            // The agent on the first line opens the card's agents; ■ beside it stops it.
-            let end = rect.right().saturating_sub(1);
-            if r.chip > 0 {
-                let x = end.saturating_sub(r.chip + r.stop);
-                hits.add(Rect { x, y: rect.y, width: r.chip, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('c')) });
+            // The shared-worktree strip, the row above the code, opens the group's list;
+            // not while cards are picked, where a click picks.
+            let top = u16::from(r.strip);
+            if r.strip && ctx.app.moving.is_none() && ctx.app.archiving.is_none() {
+                hits.add(Rect { height: 1, ..rect }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('=')) });
             }
-            if r.stop > 0 {
-                hits.add(Rect { x: end - 1, y: rect.y, width: 1, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('Q')) });
+            // The agent on the code's line opens the card's agents; ■ beside it stops it.
+            let end = rect.right().saturating_sub(1);
+            let code_row = usize::from(top) < shown;
+            if r.chip > 0 && code_row {
+                let x = end.saturating_sub(r.chip + r.stop);
+                hits.add(Rect { x, y: rect.y + top, width: r.chip, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('c')) });
+            }
+            if r.stop > 0 && code_row {
+                hits.add(Rect { x: end - 1, y: rect.y + top, width: 1, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('Q')) });
             }
             // On Work in Progress and Review the B: line opens the worktree in the editor.
             if let Some(b) = r.branch_row.filter(|b| (*b as usize) < shown) {
@@ -162,6 +169,8 @@ struct Right {
     chip: u16,
     stop: u16,
     branch_row: Option<u16>,
+    /// The first line is the shared-worktree strip.
+    strip: bool,
 }
 
 /// The stop button after the agent chip on a tile whose agent runs.
@@ -208,13 +217,19 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     if let Some(from) = &card.clone_of {
         left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(tones.text)));
     }
-    let mut right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16, branch_row: None };
+    let mut right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16, branch_row: None, strip: false };
     let mut chip = vec![Span::styled(status, bg.patch(status_style))];
     if card.live {
         // Grey: red on every card at work would hide the one that failed.
         chip.push(Span::styled(STOP, bg.fg(tones.text)));
     }
-    let mut lines = vec![row(mark, left, chip, inner, bg)];
+    let mut lines = Vec::new();
+    // First, so it stays when the bottom of a tile is clipped.
+    if let Some(strip) = strip(ctx.app, &card.id, width, selected, bar.clone()) {
+        right.strip = true;
+        lines.push(strip);
+    }
+    lines.push(row(mark, left, chip, inner, bg));
 
     // 2-3: the title, wrapped.
     let title_style = if moving {
@@ -264,6 +279,30 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar, vec![Span::styled("B: ", label), Span::styled(b.clone(), style)], vec![], inner, bg));
     }
     (lines, right)
+}
+
+/// The strips' muted backgrounds; white reads on each.
+const STRIPS: [u8; 8] = [24, 58, 95, 54, 88, 60, 23, 22];
+
+pub(crate) fn group_color(number: u32) -> Color {
+    Color::Indexed(STRIPS[number.saturating_sub(1) as usize % STRIPS.len()])
+}
+
+/// `:+ WT-01 · checkout · 3 cards` across the tile, shorter where that doesn't fit.
+fn strip(app: &App, card: &str, width: usize, selected: bool, bar: Span<'static>) -> Option<Line<'static>> {
+    let group = app.model()?.group_of(card)?;
+    let folder = group.key.rsplit('/').next().unwrap_or_default();
+    let head = format!(" {} {}", group.pattern(), group.label());
+    let n = group.cards.len();
+    let room = width.saturating_sub(1);
+    let text = [format!("{head} · {folder} · {n} cards "), format!("{head} x{n} ")].into_iter().find(|t| tw::width(t) <= room).unwrap_or(head);
+    let text = clip(&text, room);
+    let pad = " ".repeat(room.saturating_sub(tw::width(&text)));
+    let mut style = Style::default().bg(group_color(group.number)).fg(Color::Indexed(if selected { 231 } else { 252 }));
+    if selected {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    Some(Line::from(vec![bar, Span::styled(format!("{text}{pad}"), style)]))
 }
 
 /// The line under the title: work in flight, the agent's latest step, or the workspace.

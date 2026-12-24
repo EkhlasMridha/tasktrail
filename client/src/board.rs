@@ -1,7 +1,7 @@
 //! A front end's copy of the open project, kept up to date from daemon messages, and the
 //! view model the board screen draws.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use tasktrail_proto::{Board, BoardKind, CardId, CardMeta, ProjectMeta, ProjectView};
 
@@ -14,6 +14,29 @@ pub struct ProjectModel {
     /// filter checks prepared text instead of lower-casing every card per letter (PLAN-34
     /// 34.3.1 step 6). Kept by [`ProjectModel::put_card`] and [`ProjectModel::remove_card`].
     search: HashMap<CardId, String>,
+    /// The cards in each worktree folder ([`CardMeta::shared_worktree_key`]), kept the same way.
+    folders: HashMap<String, BTreeSet<CardId>>,
+}
+
+/// Two or more cards that work in one worktree.
+#[derive(Debug, Clone, Copy)]
+pub struct SharedGroup<'a> {
+    pub key: &'a str,
+    /// `07` of `WT-07`.
+    pub number: u32,
+    pub cards: &'a BTreeSet<CardId>,
+}
+
+impl SharedGroup<'_> {
+    pub fn label(&self) -> String {
+        format!("WT-{:02}", self.number)
+    }
+
+    /// A glyph for each digit of the label, so groups differ without colour too.
+    pub fn pattern(&self) -> String {
+        const GLYPHS: [char; 10] = [':', '+', '=', '~', '*', '#', '^', '/', '%', '|'];
+        format!("{:02}", self.number).bytes().map(|d| GLYPHS[usize::from(d - b'0')]).collect()
+    }
 }
 
 /// What a column is: it decides what moving a card there does.
@@ -162,18 +185,70 @@ impl ProjectModel {
     pub fn new(view: ProjectView) -> Self {
         let cards: HashMap<CardId, CardMeta> = view.cards.into_iter().map(|c| (c.id.clone(), c)).collect();
         let search = cards.values().map(|c| (c.id.clone(), search_text(c))).collect();
-        ProjectModel { meta: view.meta, boards: view.boards, cards, search }
+        let mut folders: HashMap<String, BTreeSet<CardId>> = HashMap::new();
+        for c in cards.values() {
+            if let Some(key) = c.shared_worktree_key() {
+                folders.entry(key).or_default().insert(c.id.clone());
+            }
+        }
+        ProjectModel { meta: view.meta, boards: view.boards, cards, search, folders }
+    }
+
+    /// The group of a folder, while two or more cards are in it and it has its number.
+    pub fn group(&self, key: &str) -> Option<SharedGroup<'_>> {
+        let (key, cards) = self.folders.get_key_value(key).filter(|(_, c)| c.len() > 1)?;
+        Some(SharedGroup { key, number: *self.meta.worktree_tags.by_path.get(key)?, cards })
+    }
+
+    pub fn group_of(&self, card: &str) -> Option<SharedGroup<'_>> {
+        self.group(&self.cards.get(card)?.shared_worktree_key()?)
+    }
+
+    /// A group's cards as the board orders them: by column, then by place in it.
+    pub fn group_members(&self, key: &str) -> Vec<&CardMeta> {
+        let Some(group) = self.group(key) else { return Vec::new() };
+        let mut out: Vec<&CardMeta> = group.cards.iter().filter_map(|id| self.cards.get(id)).collect();
+        out.sort_by_cached_key(|c| {
+            let column = self.boards.iter().position(|b| b.id == c.home_board);
+            let row = column.and_then(|i| self.boards[i].card_ids.iter().position(|id| *id == c.id));
+            (column, row, c.id.clone())
+        });
+        out
+    }
+
+    fn leave_folder(&mut self, card: &CardMeta) {
+        let Some(key) = card.shared_worktree_key() else { return };
+        if let Some(set) = self.folders.get_mut(&key) {
+            set.remove(&card.id);
+            if set.is_empty() {
+                self.folders.remove(&key);
+            }
+        }
     }
 
     /// A card came or changed; the card it replaced, if any.
     pub fn put_card(&mut self, card: CardMeta) -> Option<CardMeta> {
         self.search.insert(card.id.clone(), search_text(&card));
-        self.cards.insert(card.id.clone(), card)
+        let (id, key) = (card.id.clone(), card.shared_worktree_key());
+        let old = self.cards.insert(id.clone(), card);
+        if old.as_ref().and_then(|o| o.shared_worktree_key()) != key {
+            if let Some(o) = &old {
+                self.leave_folder(o);
+            }
+            if let Some(key) = key {
+                self.folders.entry(key).or_default().insert(id);
+            }
+        }
+        old
     }
 
     pub fn remove_card(&mut self, id: &str) -> Option<CardMeta> {
         self.search.remove(id);
-        self.cards.remove(id)
+        let old = self.cards.remove(id);
+        if let Some(o) = &old {
+            self.leave_folder(o);
+        }
+        old
     }
 
     /// Whether the filter keeps the card, from its prepared text.
@@ -388,7 +463,7 @@ pub mod fixtures {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.add_destination("financfy-dev", tasktrail_proto::Stage::Dev).unwrap();
         for i in 0..cards {

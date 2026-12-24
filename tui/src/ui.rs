@@ -13,6 +13,7 @@ use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP};
 use tasktrail_client::board::{Column, ColumnKind};
 use tasktrail_client::columns::{AddColumnForm, ColumnType};
 use tasktrail_client::mouse::Target;
+use tasktrail_client::app::settings_edit::{option_label, Editor, SaveState, SettingEdit};
 use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
 use tasktrail_client::work::{NewField, WorkForm, WorkTab};
 use tasktrail_proto::{AgentRole, Placement, PlacementState};
@@ -694,6 +695,9 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
                 place.push_str("  (your primary checkout)");
             }
             lines.push(row("worktree", place));
+            if let Some(g) = app.model().and_then(|m| m.group_of(&card.id)) {
+                lines.push(row("shared", format!("{} {} · {} cards · = lists them", g.pattern(), g.label(), g.cards.len())));
+            }
             // Shared dependencies (PLAN-31): where its node_modules came from.
             if let Some(d) = &w.deps {
                 lines.push(row("deps", d.summary()));
@@ -1438,6 +1442,43 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("A new agent")), rect);
         }
+        Dialog::Worktree { key, card, index } => {
+            let Some(group) = app.model().and_then(|m| m.group(key)) else { return };
+            let members = app.worktree_members(key);
+            let workspace = app.model().and_then(|m| m.cards.get(card)).and_then(|c| c.workspace.as_ref());
+            let width = area.width.saturating_sub(6).clamp(30, 90);
+            let inner_w = usize::from(width - 2);
+            let dim = Style::default().fg(DIM);
+            let field = |k: &str, v: &str| Line::from(vec![Span::styled(format!(" {k:<8}"), dim), Span::raw(clip(v, inner_w.saturating_sub(9)))]);
+            let mut lines = vec![
+                field("Branch", workspace.map_or("", |w| w.branch.as_str())),
+                field("Folder", workspace.map_or(key.as_str(), |w| w.worktree.as_str())),
+                Line::raw(""),
+            ];
+            let head = lines.len();
+            // As many rows as fit, the chosen one among them.
+            let room = usize::from(area.height.saturating_sub(4)).saturating_sub(head).max(1);
+            let first = (index + 1).saturating_sub(room);
+            let code_w = members.iter().map(|r| tw::width(&r.code)).max().unwrap_or(0);
+            for (i, r) in members.iter().enumerate().skip(first).take(room) {
+                let place = if r.filtered { format!("{} · filtered", r.column) } else { r.column.clone() };
+                let title_w = inner_w.saturating_sub(code_w + tw::width(&place) + 7);
+                let title = clip(&r.title, title_w);
+                let style = if i == *index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                let mark = if i == *index { ">" } else { " " };
+                lines.push(Line::styled(format!(" {mark} {}  {}  {place} ", tw::pad(&r.code, code_w), tw::pad(&title, title_w)), style));
+            }
+            let rect = centered(area, width, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            for (y, i) in (first..members.len()).take(room).enumerate() {
+                hits.line(inner, head + y, Target::Row(i));
+            }
+            let folder = group.key.rsplit('/').next().unwrap_or_default();
+            let title = format!("{} · Shared worktree · {folder} · {} cards", group.label(), members.len());
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block(&title).border_style(Style::default().fg(crate::tiles::group_color(group.number)))), rect);
+        }
         Dialog::ConfirmAgentRemove { name } => {
             let scope = if app.rules_here() { " from this project" } else { "" };
             confirm(frame, area, "Agent rules", &format!("Remove the {name}{scope}? Its board becomes a plain column, and the cards on it stay there."), hits)
@@ -1455,6 +1496,8 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), line);
             set_cursor(frame, line, 1 + cursor_x as u16, 0);
         }
+        Dialog::SettingsSearch { input, index } => draw_settings_search(frame, app, input, *index, area, hits),
+        Dialog::SettingEdit(edit) => draw_setting_edit(frame, app, edit, area, hits),
         Dialog::ModelPick(pick) => draw_model_pick(frame, app, pick, area, hits),
         Dialog::Work(form) => draw_work(frame, form, area, hits),
         Dialog::AlsoOpen { card, group, options, index } => {
@@ -2105,14 +2148,24 @@ fn draw_model_pick(frame: &mut Frame, app: &App, pick: &tasktrail_client::app::m
         Some(_) => format!(" {} match", rows.iter().filter(|r| !r.typed).count()),
     };
     let width = area.width.saturating_sub(6).clamp(40, 110);
-    let height = (rows.len() as u16 + 5).clamp(7, area.height.saturating_sub(2));
+    let height = (rows.len() as u16 + 7).clamp(9, area.height.saturating_sub(2));
     let rect = centered(area, width, height);
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let block = dialog_block(&pick.label);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let [search, said, _, list] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    let [applies, search, said, _, list, buttons] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let scope = match (&pick.project, app.model()) {
+        (Some(_), Some(m)) => m.meta.name.clone(),
+        _ => "all projects".into(),
+    };
+    let now = match pick.was.as_str() {
+        Some(m) if !m.is_empty() => m.to_string(),
+        _ => "its own default".into(),
+    };
+    frame.render_widget(Paragraph::new(Line::styled(clip(&format!(" Applies to {scope} · Now: {now}"), applies.width as usize), Style::default().fg(ACCENT))), applies);
+    save_cancel(frame, buttons, hits);
 
     let prompt = " Search ";
     let w = (search.width as usize).saturating_sub(prompt.len() + 2);
@@ -2417,21 +2470,26 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         Constraint::Length(1),
     ])
     .areas(area);
-    let mut tabs = vec![Span::raw(" ")];
-    let mut x = tabs_area.x + 1;
-    for (i, tab) in Tab::ALL.into_iter().filter(|t| !matches!(t, Tab::Project | Tab::Events) || app.model().is_some()).enumerate() {
-        let w = tab.label().chars().count() as u16 + 2;
-        hits.add(Rect { x, width: w, ..tabs_area }.intersection(tabs_area), Target::Tab(i));
-        x += w + 1;
-        let style = if tab == app.settings.tab {
-            Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(DIM)
-        };
-        tabs.push(Span::styled(format!(" {} ", tab.label()), style));
-        tabs.push(Span::raw(" "));
+    draw_settings_tabs(frame, app, tabs_area, hits);
+    // The line under the tabs: search, from any of them.
+    let search_line = Rect { y: tabs_area.y + 1, ..tabs_area }.intersection(area);
+    let search = " / Search settings ";
+    hits.add(Rect { width: tw::width(search) as u16, ..search_line }.intersection(search_line), Target::Key(tasktrail_client::keys::Key::plain(tasktrail_client::keys::KeyCode::Char('/'))));
+    frame.render_widget(Paragraph::new(search).fg(ACCENT), search_line);
+    // The other tabs say their scope here; the settings lists say it under the list.
+    let here = || app.model().map_or("this project".to_string(), |m| m.meta.name.clone());
+    let scope = match app.settings.tab {
+        Tab::Groups | Tab::Links => Some("all projects".to_string()),
+        Tab::Rules if app.settings.rules_here => Some(here()),
+        Tab::Rules => Some("all projects".to_string()),
+        Tab::Events => Some(here()),
+        Tab::Project | Tab::Global => None,
+    };
+    if let Some(scope) = scope {
+        let x = search_line.x + tw::width(search) as u16 + 2;
+        let rest = Rect { x, width: search_line.right().saturating_sub(x), ..search_line };
+        frame.render_widget(Paragraph::new(format!("Applies to {scope}")).fg(DIM), rest);
     }
-    frame.render_widget(Paragraph::new(Line::from(tabs)), tabs_area);
 
     let loading = || Paragraph::new("  Loading…").fg(DIM);
     if app.settings.tab == Tab::Groups {
@@ -2502,28 +2560,250 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         }
         _ => body,
     };
-    let label_w = fields.iter().map(|f| f.label.len()).max().unwrap_or(10) + 3;
+    // The selected field in full, under the list: what it applies to, what it does, and
+    // the setting it is easy to mistake it for.
+    let mut about: Vec<Line> = vec![];
+    if let Some(f) = fields.get(app.settings.row) {
+        let applies = match app.model() {
+            Some(m) if tab == Tab::Project => format!("Applies to {}.", m.meta.name),
+            _ => "Applies to all projects.".into(),
+        };
+        let inherited = app.settings_inherited(tab, f).map(|i| format!(" {i}")).unwrap_or_default();
+        about.push(Line::styled(format!(" {applies}{inherited}"), Style::default().fg(ACCENT)));
+        if !f.help.is_empty() {
+            about.push(Line::styled(format!(" {}", f.help), Style::default().fg(DIM)));
+        }
+        if let Some(when) = cfg::takes_effect(f.path) {
+            about.push(Line::styled(format!(" {when}"), Style::default().fg(DIM)));
+        }
+        if f.path == "/data_folder" {
+            if let Some(folder) = &app.settings.restart_pending {
+                about.push(Line::styled(format!(" Waiting for a restart: TaskTrail moves to {folder}. Close every window, or run `tasktrail daemon stop`."), Style::default().fg(Color::Yellow)));
+            }
+        }
+        match app.setting_save(tab, f.path) {
+            Some(SaveState::Failed { error, .. }) => {
+                about.insert(0, Line::styled(format!(" Not saved: {error}. Enter tries again with what you typed."), Style::default().fg(Color::Red)));
+            }
+            Some(SaveState::Saving) => about.insert(0, Line::styled(" Saving…", Style::default().fg(Color::Yellow))),
+            Some(SaveState::Saved) => about.insert(0, Line::styled(" Saved.", Style::default().fg(Color::Green))),
+            None => {}
+        }
+        if let Some(related) = app.settings_related(f) {
+            about.push(Line::styled(format!(" {related}"), Style::default().fg(DIM)));
+        }
+    }
+    let whole = body.union(help_area);
+    let body = if whole.width >= WIDE_SETTINGS {
+        // Room for both: the details beside the list.
+        let [list_area, _, about_area] = Layout::horizontal([Constraint::Min(60), Constraint::Length(2), Constraint::Length((whole.width / 3).clamp(36, 60))]).areas(whole);
+        frame.render_widget(Paragraph::new(about).wrap(Wrap { trim: false }), about_area);
+        list_area
+    } else {
+        // Words wrap early, so allow a line more than the characters need.
+        let width = whole.width.max(1) as usize;
+        let need: usize = about.iter().map(|l| l.width() / width + 1 + usize::from(l.width() > width)).sum();
+        let need = (need as u16).min(whole.height / 2);
+        let [list_area, _, about_area] = Layout::vertical([Constraint::Min(1), Constraint::Length(1), Constraint::Length(need)]).areas(whole);
+        frame.render_widget(Paragraph::new(about).wrap(Wrap { trim: false }), about_area);
+        list_area
+    };
+
+    // A narrow window clips long labels before it hides the values.
+    let label_w = (fields.iter().map(|f| f.label.len()).max().unwrap_or(10) + 3).min((body.width as usize * 3 / 5).max(12));
     let value_w = (body.width as usize).saturating_sub(label_w + 2);
-    let items: Vec<ListItem> = fields
-        .iter()
-        .map(|f| {
-            let shown = cfg::show(&value, f);
-            let style = if shown == "—" { Style::default().fg(DIM) } else { Style::default() };
-            ListItem::new(Line::from(vec![
-                Span::raw(format!(" {:<label_w$}", f.label)),
-                Span::styled(clip(&shown, value_w), style),
-            ]))
-        })
-        .collect();
+    let mut items: Vec<ListItem> = vec![];
+    // The field on each line of the list; a heading has none.
+    let mut at: Vec<Option<usize>> = vec![];
+    let mut heading = "";
+    for (i, f) in fields.iter().enumerate() {
+        let category = cfg::category(f);
+        if category != heading {
+            heading = category;
+            let all = if tab == Tab::Project { cfg::PROJECT_FIELDS } else { cfg::GLOBAL_FIELDS };
+            let hidden = if app.settings.advanced { 0 } else { all.iter().filter(|f| f.advanced && cfg::category(f) == category).count() };
+            let more = if hidden == 0 { String::new() } else { format!(" · {hidden} more with a") };
+            items.push(ListItem::new(Line::from(vec![
+                Span::styled(format!(" {heading}"), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+                Span::styled(more, Style::default().fg(DIM)),
+            ])));
+            at.push(None);
+        }
+        let shown = cfg::show(&value, f);
+        let unset = value.pointer(f.path).is_none_or(cfg::is_unset);
+        let style = if unset { Style::default().fg(DIM) } else { Style::default() };
+        let (mark, color) = match app.setting_save(tab, f.path) {
+            Some(SaveState::Saving) => ("  Saving…", Color::Yellow),
+            Some(SaveState::Saved) => ("  ✓ Saved", Color::Green),
+            Some(SaveState::Failed { .. }) => ("  ✗ Not saved", Color::Red),
+            None => ("", Color::Reset),
+        };
+        items.push(ListItem::new(Line::from(vec![
+            Span::raw(format!(" {:<label_w$}", clip(f.label, label_w - 1))),
+            Span::styled(clip(&shown, value_w.saturating_sub(tw::width(mark))), style),
+            Span::styled(mark, Style::default().fg(color)),
+        ])));
+        at.push(Some(i));
+    }
     let list = List::new(items)
         .highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD))
         .highlight_symbol("▌");
-    let mut state = ListState::default().with_selected(Some(app.settings.row));
+    let selected = at.iter().position(|i| *i == Some(app.settings.row));
+    let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, body, &mut state);
-    hits.rows(body, state.offset(), fields.len(), Target::Row);
-    if let Some(f) = fields.get(app.settings.row) {
-        frame.render_widget(Paragraph::new(format!(" {}", f.help)).fg(DIM), help_area);
+    for (y, i) in at.iter().skip(state.offset()).take(body.height as usize).enumerate() {
+        if let Some(i) = *i {
+            hits.add(Rect { y: body.y + y as u16, height: 1, ..body }, Target::Row(i));
+        }
     }
+}
+
+/// From this width the selected setting's details sit beside the list.
+const WIDE_SETTINGS: u16 = 118;
+
+/// `Save` and `Cancel` for the mouse, on the last line of an editor.
+fn save_cancel(frame: &mut Frame, line: Rect, hits: &mut Hits) {
+    use tasktrail_client::keys::{Key, KeyCode};
+    let button = Style::default().fg(Color::Black).bg(ACCENT);
+    let (save, cancel) = (" Save ", " Cancel ");
+    let mut x = line.x + 1;
+    for (text, key) in [(save, KeyCode::Enter), (cancel, KeyCode::Esc)] {
+        let w = text.len() as u16;
+        hits.add(Rect { x, width: w, ..line }.intersection(line), Target::Key(Key::plain(key)));
+        x += w + 2;
+    }
+    frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(" "), Span::styled(save, button), Span::raw("  "), Span::styled(cancel, Style::default().bg(SELECTED_BG))])), line);
+}
+
+/// The settings tabs; where they don't all fit, the current one between `‹` and `›`.
+fn draw_settings_tabs(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
+    let shown: Vec<Tab> = Tab::ALL.into_iter().filter(|t| !matches!(t, Tab::Project | Tab::Events) || app.model().is_some()).collect();
+    // The project's own tab says which project.
+    let name = |tab: Tab| match app.model() {
+        Some(m) if tab == Tab::Project => format!("{}: {}", tab.label(), m.meta.name),
+        _ => tab.label().to_string(),
+    };
+    let on = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+    let full: usize = shown.iter().map(|t| tw::width(t.label()) + 3).sum::<usize>() + 1;
+    let mut pieces: Vec<(String, Style, Option<Target>)> = vec![(" ".into(), Style::default(), None)];
+    if full <= area.width as usize {
+        for (i, tab) in shown.iter().enumerate() {
+            let style = if *tab == app.settings.tab { on } else { Style::default().fg(DIM) };
+            pieces.push((format!(" {} ", tab.label()), style, Some(Target::Tab(i))));
+            pieces.push((" ".into(), Style::default(), None));
+        }
+    } else {
+        let now = shown.iter().position(|t| *t == app.settings.tab).unwrap_or(0);
+        let count = shown.len();
+        pieces.push((" ‹ ".into(), Style::default().fg(ACCENT), Some(Target::Tab((now + count - 1) % count))));
+        let room = (area.width as usize).saturating_sub(18).max(8);
+        pieces.push((format!(" {} ", clip(&name(app.settings.tab), room)), on, None));
+        pieces.push((" › ".into(), Style::default().fg(ACCENT), Some(Target::Tab((now + 1) % count))));
+        pieces.push((format!(" [{}/{count}]", now + 1), Style::default().fg(DIM), None));
+    }
+    let mut x = area.x;
+    let mut spans = vec![];
+    for (text, style, target) in pieces {
+        let w = tw::width(&text) as u16;
+        if let Some(t) = target {
+            hits.add(Rect { x, width: w, ..area }.intersection(area), t);
+        }
+        x = x.saturating_add(w);
+        spans.push(Span::styled(text, style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The editor of one setting: what it is and applies to, the value now, and the new one.
+fn draw_setting_edit(frame: &mut Frame, app: &App, edit: &SettingEdit, area: Rect, hits: &mut Hits) {
+    let width = area.width.saturating_sub(8).clamp(30, 90);
+    let scope = match (&edit.project, app.model()) {
+        (Some(id), Some(m)) if m.meta.id == *id => m.meta.name.clone(),
+        (Some(_), _) => "another project".into(),
+        (None, _) => "all projects".into(),
+    };
+    let now = app.settings_value(edit.tab).map_or_else(|| "—".into(), |v| cfg::show(&v, &edit.def));
+    let dim = Style::default().fg(DIM);
+    let mut above = vec![Line::styled(format!(" Applies to {scope}."), Style::default().fg(ACCENT)), Line::styled(format!(" Now: {now}"), dim), Line::raw("")];
+    let mut below: Vec<Line> = vec![];
+    if let Some(e) = &edit.error {
+        below.push(Line::styled(format!(" Not saved: {e}"), Style::default().fg(Color::Red)));
+    }
+    if edit.confirm {
+        below.push(Line::styled(" TaskTrail's data is copied there when it restarts; the old folder stays. Enter again to save.", Style::default().fg(Color::Yellow)));
+    } else if let Some(when) = cfg::takes_effect(edit.def.path) {
+        below.push(Line::styled(format!(" {when}"), dim));
+    }
+    if !edit.def.help.is_empty() {
+        below.push(Line::styled(format!(" {}", edit.def.help), dim));
+    }
+    let choices = match &edit.editor {
+        Editor::Text(_) => 1,
+        Editor::Choice { options, .. } => options.len() as u16,
+    };
+    let inner_w = (width as usize).saturating_sub(2).max(1);
+    let below_h = below.iter().map(|l| (l.width() / inner_w + 1 + usize::from(l.width() > inner_w)) as u16).sum::<u16>();
+    let above_h = above.len() as u16;
+    let rect = centered(area, width, above_h + choices + below_h + 5);
+    hits.add(rect, Target::Dialog);
+    frame.render_widget(Clear, rect);
+    let block = dialog_block(edit.def.label);
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [above_area, value_area, _, below_area, buttons] = Layout::vertical([Constraint::Length(above_h), Constraint::Length(choices), Constraint::Length(1), Constraint::Min(0), Constraint::Length(1)]).areas(inner);
+    save_cancel(frame, buttons, hits);
+    frame.render_widget(Paragraph::new(std::mem::take(&mut above)), above_area);
+    match &edit.editor {
+        Editor::Text(input) => {
+            let (shown, cursor_x) = input.view(value_area.width.saturating_sub(2) as usize);
+            frame.render_widget(Paragraph::new(format!(" {shown}")).bg(SELECTED_BG), value_area);
+            set_cursor(frame, value_area, 1 + cursor_x as u16, 0);
+        }
+        Editor::Choice { options, cursor } => {
+            let items: Vec<ListItem> = options.iter().map(|o| ListItem::new(format!(" {}", option_label(o)))).collect();
+            let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD)).highlight_symbol("▌");
+            let mut state = ListState::default().with_selected(Some(*cursor));
+            frame.render_stateful_widget(list, value_area, &mut state);
+            hits.rows(value_area, state.offset(), options.len(), Target::Row);
+        }
+    }
+    frame.render_widget(Paragraph::new(below).wrap(Wrap { trim: false }), below_area);
+}
+
+/// `/` on the settings screen: what was typed, and the settings it finds.
+fn draw_settings_search(frame: &mut Frame, app: &App, input: &tasktrail_client::text::TextInput, index: usize, area: Rect, hits: &mut Hits) {
+    let rect = centered(area, area.width.saturating_sub(4).clamp(30, 96), area.height.saturating_sub(2).clamp(8, 24));
+    hits.add(rect, Target::Dialog);
+    frame.render_widget(Clear, rect);
+    let block = dialog_block("Search settings");
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let [line, _, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(inner);
+    let (typed, cursor_x) = input.view(line.width.saturating_sub(3) as usize);
+    frame.render_widget(Paragraph::new(format!(" > {typed}")).bg(SELECTED_BG), line);
+    set_cursor(frame, line, 3 + cursor_x as u16, 0);
+
+    let results = app.settings_search(&input.text());
+    if results.is_empty() {
+        let text = format!(" Nothing matches \"{}\". Change the words, or press Esc to go back.", input.text().trim());
+        return frame.render_widget(Paragraph::new(text).fg(DIM).wrap(Wrap { trim: false }), list_area);
+    }
+    let width = list_area.width.saturating_sub(1) as usize;
+    let label_w = (width * 3 / 5).clamp(12, 42);
+    let items: Vec<ListItem> = results
+        .iter()
+        .map(|r| {
+            let more = if r.advanced { " · advanced" } else { "" };
+            ListItem::new(Line::from(vec![
+                Span::raw(format!(" {}", tw::pad(&clip(r.label, label_w - 1), label_w))),
+                Span::styled(clip(&format!("{}{more}", r.place), width.saturating_sub(label_w + 1)), Style::default().fg(DIM)),
+            ]))
+        })
+        .collect();
+    let list = List::new(items).highlight_style(Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD)).highlight_symbol("▌");
+    let mut state = ListState::default().with_selected(Some(index));
+    frame.render_stateful_widget(list, list_area, &mut state);
+    hits.rows(list_area, state.offset(), results.len(), Target::Row);
 }
 
 /// The agents as chips, TaskTrail's three │ the user's │ + add, on a line that starts at
@@ -3323,6 +3603,45 @@ mod tests {
         ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect(), hits)
     }
 
+    #[test]
+    fn shared_worktrees_have_a_strip_that_opens_their_list() {
+        use tasktrail_client::keys::{Key, KeyCode};
+        use tasktrail_client::mouse::{Mouse, Target};
+        use tasktrail_proto::{Workspace, WorkspaceOrigin};
+        let mut p = tasktrail_client::board::fixtures::sample(4);
+        for id in ["TT-1", "TT-2", "TT-4"] {
+            let mut card = p.cards[id].clone();
+            card.workspace = Some(Workspace { branch: "feat/checkout".into(), worktree: "D:/w/checkout".into(), origin: WorkspaceOrigin::Existing, fork_point: None, env: None, port: None, domain: None, host: None, host_unlisted: false, provider: Default::default(), installed: true, in_primary: false, created: true, missing: false, deps: None });
+            p.put_card(card);
+        }
+        p.meta.worktree_tags.assign("d:/w/checkout");
+        let mut app = App::new(Some("/r".into()), None);
+        let cards = p.cards.values().cloned().collect();
+        app.on_daemon(tasktrail_proto::DaemonMsg::ProjectOpened { project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards } });
+        let (s, hits) = drawn(&app, 200, 30);
+        assert_eq!(s.matches(":+ WT-01").count(), 3, "{s}");
+        // Narrow columns drop the folder and keep the number.
+        let narrow = screen(&app, 110, 30);
+        assert!(narrow.contains(":+ WT-01 x3"), "{narrow}");
+        // The strip is the tile's first line: both its ends open the list, the line under
+        // it is the card again.
+        let (x, y) = find(&s, ":+ WT-01");
+        let strip = hits.at(x, y).unwrap();
+        assert!(matches!(strip.1, Target::CardKey { key, .. } if key == Key::plain(KeyCode::Char('='))), "{strip:?}");
+        assert_eq!(hits.at(strip.0.right() - 1, y).map(|h| h.1), Some(strip.1));
+        assert!(!matches!(hits.at(x, y + 1).map(|h| h.1), Some(Target::CardKey { key, .. }) if key == Key::plain(KeyCode::Char('='))));
+        app.on_mouse(Mouse::click(strip.1));
+        let list = screen(&app, 110, 30);
+        for text in ["WT-01 · Shared worktree · checkout · 3 cards", "feat/checkout", "D:/w/checkout", "TT-1", "TT-2", "TT-4", "Work in Progress"] {
+            assert!(list.contains(text), "{text:?}:\n{list}");
+        }
+        // A short terminal still shows the chosen row.
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Down));
+        let short = screen(&app, 60, 8);
+        assert!(short.contains('>'), "{short}");
+    }
+
     /// PLAN-39: the two ways to archive, the picks on the board, and the archive view.
     #[test]
     fn archive_screens() {
@@ -3421,7 +3740,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
@@ -3452,7 +3771,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
@@ -3478,7 +3797,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.create_card("Login page", 0).unwrap();
         p.create_card("Sign up", 0).unwrap();
@@ -3513,7 +3832,7 @@ mod tests {
     fn the_delete_dialog_and_the_background_jobs_screen() {
         use tasktrail_client::mouse::Mouse;
         use tasktrail_proto::{DeletePreview, Job, JobKind, JobState, JobStep, PartPreview, StepState, Workspace, WorkspaceOrigin};
-        let mut p = project_without_todo(ProjectMeta { id: "p".into(), name: "shop".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let mut p = project_without_todo(ProjectMeta { id: "p".into(), name: "shop".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() });
         let c = p.create_card("Fix the login redirect", 0).unwrap();
         let ws = Workspace { branch: "feature/login".into(), worktree: "D:/work/shop.feature-login".into(), origin: WorkspaceOrigin::Existing, fork_point: None, env: None, port: None, domain: None, host: None, host_unlisted: false, provider: Default::default(), installed: false, in_primary: false, created: true, missing: false, deps: None };
         p.set_workspace(&c.id, Some(ws), 0).unwrap();
@@ -3579,7 +3898,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.meta.settings.move_events = vec![MoveEvent { from: "review".into(), to: "ready".into(), action: MoveAction::RemoveBranch, ..Default::default() }];
         let mut app = App::new(Some("/r".into()), None);
@@ -3714,7 +4033,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
@@ -3784,7 +4103,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.add_destination("financfy-dev", Stage::Dev).unwrap();
         p.create_card("Report export", 0).unwrap();
@@ -3839,7 +4158,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Export orders", 0).unwrap();
         let now = tasktrail_core::model::now();
@@ -3892,7 +4211,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Export orders", 0).unwrap();
         let mut app = App::new(Some("/r".into()), None);
@@ -3943,7 +4262,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.add_destination("develop", Stage::Dev).unwrap();
         p.create_card("Login page", 0).unwrap();
@@ -3978,7 +4297,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.add_destination("develop", Stage::Dev).unwrap();
         p.create_card("Login page", 0).unwrap();
@@ -4048,7 +4367,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: Some("fix".into()),
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         };
         let mut p = project_without_todo(meta);
         let c = p.create_card("Login page", 0).unwrap();
@@ -4173,7 +4492,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.add_destination("develop", Stage::Dev).unwrap();
         p.add_destination("main", Stage::Staging).unwrap();
@@ -4215,7 +4534,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Login", 0).unwrap();
         let ws = tasktrail_proto::Workspace {
@@ -4259,7 +4578,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let t = Tracker { adapter: "vivaos".into(), code: "ST-0099".into(), project: project.into(), kind: TaskKind::Task, id: None, fetched_at: None };
         let c = p.create_card_with_id("NV-0A1B2C", "Login page", 0, Some(t)).unwrap();
@@ -4383,7 +4702,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Login", 0).unwrap();
         let card = p.cards.get_mut(&c.id).unwrap();
@@ -4417,7 +4736,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Login", 0).unwrap();
         let card = p.cards.get_mut(&c.id).unwrap();
@@ -4458,7 +4777,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Login page", 0).unwrap();
         let mut app = App::new(Some("/r".into()), None);
@@ -4515,7 +4834,7 @@ mod tests {
             settings: tasktrail_core::settings::ProjectSettings { default_source: Some("main".into()), ..Default::default() },
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Login page with a remember-me box and a forgotten password link", 0).unwrap();
         let mut app = App::new(Some("/r".into()), None);
@@ -4599,7 +4918,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
@@ -4631,7 +4950,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Export orders", 0).unwrap();
         p.move_card(&c.id, tasktrail_core::model::WIP, None, 0).unwrap();
@@ -4656,7 +4975,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let c = p.create_card("Export orders", 0).unwrap();
         p.move_card(&c.id, tasktrail_core::model::WIP, None, 0).unwrap();
@@ -4680,7 +4999,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.create_card("Production stages", 0).unwrap();
         let mut app = App::new(Some("/r".into()), None);
@@ -4720,7 +5039,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
@@ -4745,7 +5064,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.meta.settings.adapter = Adapter::Vivaos;
         p.add_destination("dev", Stage::Dev).unwrap();
@@ -4820,7 +5139,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.add_destination("main", Stage::Staging).unwrap();
         let c = p.create_card("Login page", 0).unwrap();
@@ -4874,7 +5193,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         p.add_destination("main", Stage::Staging).unwrap();
         let c = p.create_card("Login page", 0).unwrap();
@@ -4918,6 +5237,88 @@ mod tests {
     }
 
     #[test]
+    fn settings_fit_narrow_windows_and_can_be_searched() {
+        use tasktrail_client::mouse::Target;
+        let meta = ProjectMeta { id: "p".into(), name: "Shop".into(), repo_path: "D:/shop".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() };
+        let p = project_without_todo(meta);
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default() });
+        app.settings.row = app.settings_fields(Tab::Project).iter().position(|f| f.path == "/worktree_agents").unwrap();
+
+        let (s, hits) = drawn(&app, 80, 24);
+        println!("{s}");
+        for text in ["‹  This project: Shop  ›  [1/6]", "/ Search settings", "Agents and workflow", "Agents at once in one worktree", "Applies to Shop.", "0: all at once", "Related: Workers at once · All projects: 3"] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        // The wide window has every tab.
+        assert!(screen(&app, 120, 30).contains("Board events"));
+
+        // A click on a field, under its heading, selects that field.
+        let y = s.lines().position(|l| l.contains("Review rounds")).unwrap() as u16;
+        let row = hits.at(3, y).unwrap().1;
+        assert_eq!(row, Target::Row(app.settings_fields(Tab::Project).iter().position(|f| f.path == "/review_rounds").unwrap()));
+        // › goes to the next tab, and the search line opens search.
+        let top = s.lines().position(|l| l.contains('›')).unwrap();
+        let x = s.lines().nth(top).unwrap().chars().position(|c| c == '›').unwrap() as u16;
+        assert_eq!(hits.at(x, top as u16).unwrap().1, Target::Tab(1));
+        let find = hits.at(3, top as u16 + 1).unwrap().1;
+        assert_eq!(find, Target::Key(Key::plain(KeyCode::Char('/'))));
+
+        // A choice is a draft in its editor; a refused change says so beside the value.
+        app.on_key(Key::plain(KeyCode::Enter));
+        let s = screen(&app, 80, 24);
+        println!("{s}");
+        for text in ["Agents at once in one worktree", "Applies to Shop.", "Now: 1", "Applies at once", " Save ", " Cancel "] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        // The buttons are clickable.
+        let (s, hits) = drawn(&app, 80, 24);
+        let y = s.lines().position(|l| l.contains(" Cancel ")).unwrap();
+        let x = s.lines().nth(y).unwrap().split("Cancel").next().unwrap().chars().count() as u16;
+        assert_eq!(hits.at(x, y as u16).unwrap().1, Target::Key(Key::plain(KeyCode::Esc)));
+        app.on_key(Key::plain(KeyCode::Backspace));
+        app.on_key(Key::plain(KeyCode::Char('2')));
+        app.on_key(Key::plain(KeyCode::Enter));
+        assert!(screen(&app, 80, 24).contains("Saving…"));
+        app.on_daemon(DaemonMsg::SettingSaved { request: app.settings.requests, error: Some("it was changed meanwhile, to 0".into()) });
+        let s = screen(&app, 80, 24);
+        println!("{s}");
+        assert!(s.contains("✗ Not saved") && s.contains("Not saved: it was changed meanwhile, to 0."), "{s}");
+        app.settings.row = app.settings_fields(Tab::Project).iter().position(|f| f.path == "/review_rounds").unwrap();
+        assert!(screen(&app, 80, 24).contains("more with a"));
+
+        app.on_key(Key::plain(KeyCode::Char('/')));
+        for c in "worker limit".chars() {
+            app.on_key(Key::plain(KeyCode::Char(c)));
+        }
+        let s = screen(&app, 80, 24);
+        println!("{s}");
+        for text in ["Search settings", "> worker limit", "Agents at once in one worktree", "This project · Shop", "Workers at once"] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        app.on_key(Key::plain(KeyCode::Char('q')));
+        assert!(screen(&app, 60, 16).contains("Nothing matches \"worker limitq\""));
+        app.on_key(Key::plain(KeyCode::Esc));
+        println!("{}", screen(&app, 50, 16));
+        // Wide: the details sit beside the list, on its first line.
+        let s = screen(&app, 130, 30);
+        println!("{s}");
+        assert!(s.lines().any(|l| l.contains("Agents and workflow") && l.contains("Applies to Shop.")), "{s}");
+        // Every tab, narrow or not, keeps search and says what it applies to.
+        app.on_daemon(DaemonMsg::Rules(Box::default()));
+        for tab in Tab::ALL {
+            app.settings.tab = tab;
+            app.settings.row = 0;
+            for (w, h) in [(80, 24), (50, 16)] {
+                let s = screen(&app, w, h);
+                assert!(s.contains("Search settings") && s.contains("Applies to"), "{tab:?} {w}x{h}:\n{s}");
+            }
+        }
+    }
+
+    #[test]
     fn draws_settings_and_groups() {
         use tasktrail_proto::{GlobalSettings, Groups};
         let p = project_without_todo(ProjectMeta {
@@ -4929,7 +5330,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
@@ -5026,7 +5427,7 @@ mod tests {
 
     #[test]
     fn a_narrow_terminal_keeps_help_and_quit_and_says_columns_are_hidden() {
-        let p = ProjectState::new(ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let p = ProjectState::new(ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
         let s = screen(&app, 80, 24);
@@ -5040,7 +5441,7 @@ mod tests {
 
     #[test]
     fn the_help_starts_with_the_usual_order_and_is_easy_to_move_around_in() {
-        let p = ProjectState::new(ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let p = ProjectState::new(ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() });
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened { project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: vec![] } });
         app.on_key(Key::plain(KeyCode::Char('?')));
@@ -5149,7 +5550,7 @@ mod tests {
     #[test]
     fn the_agent_window_and_its_proposed_changes_draw() {
         use tasktrail_core::rules::RulesFile;
-        let meta = ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None };
+        let meta = ProjectMeta { id: "p".into(), name: "my-repo".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() };
         let mut p = ProjectState::new(meta);
         let c = p.create_card("Invoice export", 0).unwrap();
         let other = p.create_card("Old title", 0).unwrap();

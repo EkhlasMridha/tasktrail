@@ -2066,7 +2066,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut c = p.create_card("Invoice export", 1).unwrap();
         assert_eq!(super::earlier_part(&c, AgentRole::Worker, false, "tt"), None, "nothing ran before");
@@ -2133,7 +2133,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut o = p.create_card("Invoice export", 1).unwrap();
         o.workspace = Some(ws("feature/client-a@tt-1", "client-a", Some("abc123")));

@@ -623,7 +623,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         })
     }
 

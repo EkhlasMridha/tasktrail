@@ -834,7 +834,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         })
         .create_card_with_id("TK-84", "Totals", 1, None)
         .unwrap();
@@ -942,7 +942,7 @@ mod tests {
             settings: Default::default(),
             last_prefix: None,
             last_source: None,
-            last_env: None,
+            last_env: None, worktree_tags: Default::default(),
         });
         let mut c = state.create_card_with_id("TK-1", "t", 1, None).unwrap();
         c.home_board = "wip".into();

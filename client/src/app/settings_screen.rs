@@ -9,9 +9,23 @@ use crate::keys::{Key, KeyCode};
 use crate::settings::{self, FieldDef, GroupRow, Kind, Tab, GLOBAL_FIELDS, PROJECT_FIELDS};
 use crate::text::TextInput;
 
+/// One search result: a setting, or a whole section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Found {
+    pub label: &'static str,
+    pub tab: Tab,
+    /// The setting's place in the settings; `None`: the section itself.
+    pub path: Option<&'static str>,
+    /// What it applies to.
+    pub place: String,
+    pub advanced: bool,
+}
+
 impl App {
     pub(super) fn open_settings(&mut self) -> Vec<Effect> {
         self.screen = Screen::Settings;
+        // Only what still needs the user stays: the changes that were refused.
+        self.settings.saves.retain(|s| matches!(s.state, super::settings_edit::SaveState::Failed { .. }));
         if self.model().is_none() && self.settings.tab == Tab::Project {
             self.settings.tab = Tab::Global;
         }
@@ -31,7 +45,111 @@ impl App {
             Tab::Global => GLOBAL_FIELDS,
             Tab::Groups | Tab::Links | Tab::Rules | Tab::Events => &[],
         };
-        all.iter().filter(|f| self.settings.advanced || !f.advanced).copied().collect()
+        let mut out: Vec<FieldDef> = all.iter().filter(|f| self.settings.advanced || !f.advanced).copied().collect();
+        // By heading, keeping the registry's order under each.
+        out.sort_by_key(|f| settings::CATEGORIES.iter().position(|c| *c == settings::category(f)));
+        out
+    }
+
+    /// What search finds for `query`, best first.
+    pub fn settings_search(&self, query: &str) -> Vec<Found> {
+        let project = self.model().map(|m| m.meta.name.clone());
+        let here = match &project {
+            Some(name) => format!("This project · {name}"),
+            None => "This project · open one first".into(),
+        };
+        let mut out: Vec<(u8, Found)> = vec![];
+        for (tab, fields, place) in [(Tab::Project, PROJECT_FIELDS, here.as_str()), (Tab::Global, GLOBAL_FIELDS, "All projects")] {
+            for f in fields {
+                if let Some(rank) = settings::field_rank(query, f) {
+                    let found = Found { label: f.label, tab, path: Some(f.path), place: place.into(), advanced: f.advanced };
+                    out.push((rank, found));
+                }
+            }
+        }
+        for (tab, words) in settings::SECTIONS {
+            if let Some(rank) = settings::match_rank(query, tab.label(), words, "") {
+                let place = if tab == Tab::Events && project.is_none() { "Section · open a project first" } else { "Open section" };
+                out.push((rank, Found { label: tab.label(), tab, path: None, place: place.into(), advanced: false }));
+            }
+        }
+        out.sort_by_key(|(rank, _)| *rank);
+        out.into_iter().map(|(_, f)| f).collect()
+    }
+
+    /// Switches to another tab, back on the field it was left on.
+    pub(super) fn go_to_tab(&mut self, tab: Tab) {
+        let left = self.settings.tab;
+        if let Some(path) = self.settings_fields(left).get(self.settings.row).map(|f| f.path) {
+            self.settings.selected.retain(|(t, _)| *t != left);
+            self.settings.selected.push((left, path));
+        }
+        self.settings.tab = tab;
+        self.settings.row = 0;
+        if let Some(path) = self.settings.selected.iter().find(|(t, _)| *t == tab).map(|(_, p)| *p) {
+            self.select_setting(path);
+        }
+        self.clamp_settings_row();
+    }
+
+    /// Goes to a search result and selects it. Changes no setting. `query` carries along
+    /// the agent it names to the agent tabs.
+    fn show_found(&mut self, found: &Found, query: &str) -> bool {
+        if matches!(found.tab, Tab::Project | Tab::Events) && self.model().is_none() {
+            self.message = Some("Open a project first (P on the board)".into());
+            return false;
+        }
+        if matches!(found.tab, Tab::Rules | Tab::Links) {
+            let query = query.to_lowercase();
+            let named = tasktrail_proto::RulesRole::BUILT_IN.into_iter().find(|r| query.contains(&r.name().to_lowercase()));
+            if let Some(role) = named {
+                self.settings.rules_role = role;
+            }
+        }
+        self.go_to_tab(found.tab);
+        if let Some(path) = found.path {
+            self.settings.advanced |= found.advanced;
+            self.select_setting(path);
+        }
+        self.clamp_settings_row();
+        true
+    }
+
+    fn select_setting(&mut self, path: &str) {
+        if let Some(row) = self.settings_fields(self.settings.tab).iter().position(|f| f.path == path) {
+            self.settings.row = row;
+        }
+    }
+
+    /// Where the selected value comes from, when this project leaves it to All projects.
+    pub fn settings_inherited(&self, tab: Tab, def: &FieldDef) -> Option<String> {
+        if tab != Tab::Project || !def.path.starts_with("/capabilities/") {
+            return None;
+        }
+        let own = self.settings_value(Tab::Project)?;
+        let own = settings::edit_text(&own, def);
+        if !(own.is_empty() || own == "default") {
+            return None;
+        }
+        let global = settings::edit_text(&self.settings_value(Tab::Global)?, def);
+        Some(if global.is_empty() || global == "default" {
+            "All projects leaves it as the CLI is set up.".into()
+        } else {
+            format!("Inherited from all projects: {global}.")
+        })
+    }
+
+    /// The other limit on how many agents run, which this one is easy to mistake for.
+    pub fn settings_related(&self, def: &FieldDef) -> Option<String> {
+        let (tab, path) = match def.path {
+            "/worktree_agents" => (Tab::Global, "/agents/max_workers"),
+            "/agents/max_workers" => (Tab::Project, "/worktree_agents"),
+            _ => return None,
+        };
+        let fields = if tab == Tab::Global { GLOBAL_FIELDS } else { PROJECT_FIELDS };
+        let other = fields.iter().find(|f| f.path == path)?;
+        let value = self.settings_value(tab).map(|v| format!(": {}", settings::show(&v, other))).unwrap_or_default();
+        Some(format!("Related: {} · {}{value}", other.label, tab.label()))
     }
 
     /// How many settings `a` keeps out of sight right now.
@@ -92,17 +210,17 @@ impl App {
                 return effects;
             }
         }
+        if key.code == KeyCode::Char('/') {
+            self.dialog = Some(Dialog::SettingsSearch { input: TextInput::default(), index: 0 });
+            return vec![];
+        }
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.screen = Screen::Board,
             KeyCode::Left | KeyCode::Char('h') | KeyCode::BackTab => {
-                self.settings.tab = tabs[(at + tabs.len() - 1) % tabs.len()];
-                self.settings.row = 0;
-                self.clamp_settings_row();
+                self.go_to_tab(tabs[(at + tabs.len() - 1) % tabs.len()]);
             }
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Tab => {
-                self.settings.tab = tabs[(at + 1) % tabs.len()];
-                self.settings.row = 0;
-                self.clamp_settings_row();
+                self.go_to_tab(tabs[(at + 1) % tabs.len()]);
             }
             KeyCode::Up | KeyCode::Char('k') => self.settings.row = self.settings.row.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => {
@@ -127,7 +245,11 @@ impl App {
             return effects;
         }
         if key.code == KeyCode::Char('a') {
+            let selected = self.settings_fields(tab).get(self.settings.row).map(|f| f.path);
             self.settings.advanced = !self.settings.advanced;
+            if let Some(path) = selected {
+                self.select_setting(path);
+            }
             self.clamp_settings_row();
             return vec![];
         }
@@ -136,38 +258,9 @@ impl App {
         }
         let Some(def) = self.settings_fields(tab).get(self.settings.row).copied() else { return vec![] };
         if let Kind::Model { provider, optional } = def.kind {
-            return self.open_model_pick(tab, self.settings.row, def.label, provider, optional);
+            return self.open_model_pick(tab, def, provider, optional);
         }
-        let Some(mut value) = self.settings_value(tab) else { return vec![] };
-        if settings::step(&mut value, &def) {
-            return self.save_settings(tab, value);
-        }
-        self.dialog = Some(Dialog::Input {
-            purpose: InputPurpose::Field(tab, self.settings.row),
-            title: def.label.to_string(),
-            input: TextInput::new(&settings::edit_text(&value, &def)),
-        });
-        vec![]
-    }
-
-    /// Checks edited settings and sends them; problems stay on screen instead.
-    fn save_settings(&mut self, tab: Tab, value: Value) -> Vec<Effect> {
-        let msg = match tab {
-            Tab::Project => match serde_json::from_value::<ProjectSettings>(value) {
-                Ok(s) if s.problems().is_empty() => {
-                    self.project_id().map(|project| ClientMsg::SetProjectSettings { project, settings: Box::new(s) })
-                }
-                Ok(s) => return self.problem(s.problems().join("; ")),
-                Err(e) => return self.problem(e.to_string()),
-            },
-            Tab::Global => match serde_json::from_value::<GlobalSettings>(value) {
-                Ok(s) if s.problems().is_empty() => Some(ClientMsg::SetGlobalSettings { settings: Box::new(s) }),
-                Ok(s) => return self.problem(s.problems().join("; ")),
-                Err(e) => return self.problem(e.to_string()),
-            },
-            Tab::Groups | Tab::Links | Tab::Rules | Tab::Events => None,
-        };
-        msg.map(|m| vec![Effect::Send(m)]).unwrap_or_default()
+        self.edit_setting(tab, def, key.code == KeyCode::Char(' '))
     }
 
     fn problem(&mut self, text: String) -> Vec<Effect> {
@@ -258,6 +351,28 @@ impl App {
                     self.dialog = Some(Dialog::Input { purpose, title, input });
                 }
             },
+            Dialog::SettingEdit(edit) => return self.on_key_setting_edit(edit, key),
+            Dialog::SettingsSearch { mut input, mut index } => {
+                let results = self.settings_search(&input.text());
+                match key.code {
+                    KeyCode::Esc => return vec![],
+                    KeyCode::Enter => {
+                        if results.get(index).is_some_and(|f| self.show_found(f, &input.text())) {
+                            return vec![];
+                        }
+                    }
+                    KeyCode::Up => index = index.saturating_sub(1),
+                    KeyCode::Down => index = (index + 1).min(results.len().saturating_sub(1)),
+                    _ => {
+                        let before = input.text();
+                        input.on_key(&key);
+                        if input.text() != before {
+                            index = 0;
+                        }
+                    }
+                }
+                self.dialog = Some(Dialog::SettingsSearch { input, index });
+            }
             Dialog::ConfirmGroupRemove { group, project } => {
                 if matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
                     return self.change_groups(|g, _| match &project {
@@ -364,17 +479,6 @@ impl App {
 
     pub(super) fn finish_input(&mut self, purpose: InputPurpose, text: &str) -> Vec<Effect> {
         match purpose {
-            InputPurpose::Field(tab, index) => {
-                let Some(def) = self.settings_fields(tab).get(index).copied() else { return vec![] };
-                let Some(mut value) = self.settings_value(tab) else { return vec![] };
-                if let Err(e) = settings::set_text(&mut value, &def, text) {
-                    return self.problem(e);
-                }
-                if matches!(def.kind, Kind::Text | Kind::Model { optional: false, .. }) && text.trim().is_empty() {
-                    return self.problem(format!("{} can't be empty", def.label));
-                }
-                self.save_settings(tab, value)
-            }
             InputPurpose::Target(card) => {
                 let Some(project) = self.project_id() else { return vec![] };
                 let target = Some(text.trim().to_string()).filter(|t| !t.is_empty());
@@ -463,32 +567,20 @@ mod tests {
     }
 
     #[test]
-    fn project_fields_toggle_edit_and_refuse_bad_values() {
+    fn a_commit_tag_without_the_id_is_refused_before_sending() {
         let (mut app, _) = open_app(&[]);
-        let effects = press(&mut app, KeyCode::Char('s'));
-        assert!(matches!(sent(&effects)[..], [ClientMsg::GetConfig, ClientMsg::GetRules { .. }, ClientMsg::GetDepsStatus { .. }]));
+        press(&mut app, KeyCode::Char('s'));
         config(&mut app);
-        // "Ports per task branch" is a toggle.
-        press(&mut app, KeyCode::Char('a'));
-        assert!(app.settings.advanced);
-        let row = PROJECT_FIELDS.iter().position(|f| f.path == "/ports/enabled").unwrap();
-        for _ in 0..row {
-            press(&mut app, KeyCode::Down);
-        }
-        let effects = press(&mut app, KeyCode::Enter);
-        let [ClientMsg::SetProjectSettings { settings, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert!(!settings.ports.enabled);
-
-        // "Commit tag" without {id} is refused before sending.
-        let row = PROJECT_FIELDS.iter().position(|f| f.path == "/commit/tag").unwrap();
-        app.settings.row = row;
+        app.settings.advanced = true;
+        app.select_setting("/commit/tag");
         press(&mut app, KeyCode::Enter);
         for _ in 0..10 {
             press(&mut app, KeyCode::Backspace);
         }
         typing(&mut app, "TAG ");
         assert!(press(&mut app, KeyCode::Enter).is_empty());
-        assert!(app.message.as_deref().unwrap().contains("{id}"));
+        let Some(Dialog::SettingEdit(edit)) = &app.dialog else { panic!("{:?}", app.dialog) };
+        assert!(edit.error.as_deref().unwrap().contains("{id}"));
     }
 
     #[test]
@@ -503,7 +595,7 @@ mod tests {
             project,
             status: tasktrail_proto::DepsStatusView { lines: vec!["Worktrees: D:\\ (on drive D:)".into()], refused: Some("on another drive".into()), suggestion: Some("D:\\.tasktrail-deps".into()), drive: Some("D:".into()) },
         });
-        app.settings.row = PROJECT_FIELDS.iter().filter(|f| !f.advanced).position(|f| f.path == "/deps/shared").unwrap();
+        app.select_setting("/deps/shared");
         assert!(app.on_deps_field());
         let effects = press(&mut app, KeyCode::Char('f'));
         let [ClientMsg::SetProjectSettings { settings, .. }, ClientMsg::GetDepsStatus { .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
@@ -512,6 +604,75 @@ mod tests {
         let [ClientMsg::SetGlobalSettings { settings: global }, ClientMsg::SetProjectSettings { settings, .. }, ClientMsg::GetDepsStatus { .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
         assert_eq!(global.deps.drive_dirs.get("D:").map(String::as_str), Some("D:\\.tasktrail-deps"));
         assert!(settings.deps.shared && settings.deps.store.is_none());
+    }
+
+    #[test]
+    fn search_finds_a_setting_and_shows_it_without_saving() {
+        let (mut app, _) = open_app(&[]);
+        press(&mut app, KeyCode::Char('s'));
+        config(&mut app);
+        let first = |app: &App, q: &str| app.settings_search(q)[0].path;
+        // Everyday words, the CLI key, and a label all reach the field.
+        assert_eq!(first(&app, "node_modules"), Some("/deps/shared"));
+        assert_eq!(first(&app, "worktree_agents"), Some("/worktree_agents"));
+        assert_eq!(first(&app, "dev.when_file"), Some("/dev/when_file"));
+        assert_eq!(first(&app, "Dev command when"), Some("/dev/when_file"));
+        let limits: Vec<_> = app.settings_search("worker limit").iter().filter_map(|f| f.path).collect();
+        assert!(limits.contains(&"/worktree_agents") && limits.contains(&"/agents/max_workers"), "{limits:?}");
+        assert!(app.settings_search("move card").iter().any(|f| f.tab == Tab::Rules));
+        assert!(app.settings_search("ready to merge").iter().any(|f| f.tab == Tab::Events));
+
+        // An advanced field: Enter shows and selects it, and sends nothing.
+        press(&mut app, KeyCode::Char('/'));
+        typing(&mut app, "dev.when_file");
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+        assert!(app.dialog.is_none() && app.settings.advanced);
+        assert_eq!(app.settings_fields(app.settings.tab)[app.settings.row].path, "/dev/when_file");
+
+        // `a` keeps the same field selected.
+        app.select_setting("/review_rounds");
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(app.settings_fields(app.settings.tab)[app.settings.row].path, "/review_rounds");
+
+        // Nothing found: Enter does nothing, and Esc leaves the screen as it was.
+        let before = (app.settings.tab, app.settings.row);
+        press(&mut app, KeyCode::Char('/'));
+        typing(&mut app, "zzzz");
+        press(&mut app, KeyCode::Enter);
+        assert!(matches!(app.dialog, Some(Dialog::SettingsSearch { .. })));
+        press(&mut app, KeyCode::Esc);
+        assert!(app.dialog.is_none() && app.screen == Screen::Settings);
+        assert_eq!((app.settings.tab, app.settings.row), before);
+    }
+
+    #[test]
+    fn tabs_keep_their_place_and_search_carries_the_agent() {
+        let (mut app, _) = open_app(&[]);
+        press(&mut app, KeyCode::Char('s'));
+        config(&mut app);
+        app.select_setting("/review_rounds");
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(app.settings_fields(Tab::Project)[app.settings.row].path, "/review_rounds");
+
+        press(&mut app, KeyCode::Char('/'));
+        typing(&mut app, "worker move card");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!((app.settings.tab, app.settings.rules_role), (Tab::Rules, tasktrail_proto::RulesRole::Worker));
+    }
+
+    #[test]
+    fn without_a_project_its_settings_are_found_but_not_opened() {
+        let mut app = App::new(None, None);
+        press(&mut app, KeyCode::Char('s'));
+        config(&mut app);
+        assert!(app.settings_search("dev command")[0].place.contains("open one first"));
+        press(&mut app, KeyCode::Char('/'));
+        typing(&mut app, "dev command");
+        assert!(press(&mut app, KeyCode::Enter).is_empty());
+        assert!(matches!(app.dialog, Some(Dialog::SettingsSearch { .. })));
+        assert_eq!(app.settings.tab, Tab::Global);
     }
 
     #[test]

@@ -195,7 +195,7 @@ mod tests {
     fn card() -> CardMeta {
         use tasktrail_core::project::ProjectState;
         use tasktrail_proto::ProjectMeta;
-        let mut p = ProjectState::new(ProjectMeta { id: "p".into(), name: "shop".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None });
+        let mut p = ProjectState::new(ProjectMeta { id: "p".into(), name: "shop".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() });
         let c = p.create_card("Fix the login redirect", 1).unwrap();
         let ws = Workspace {
             branch: "feature/login".into(),

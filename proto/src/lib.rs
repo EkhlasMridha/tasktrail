@@ -22,7 +22,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -197,6 +197,10 @@ pub enum ClientMsg {
     /// Global settings and linked groups.
     GetConfig,
     SetGlobalSettings { settings: Box<GlobalSettings> },
+    /// One setting, of `project` or else of all projects: `path` (a JSON pointer) becomes
+    /// `value` if it still is `was`, what the user saw. Everything else stays as it is now.
+    /// Answered with `SettingSaved`.
+    ChangeSetting { project: Option<ProjectId>, path: String, was: serde_json::Value, value: serde_json::Value, request: u64 },
     /// Replace the linked groups (checked before saving).
     SetGroups { groups: Groups },
     /// The agents' rules: all projects', and this project's (PLAN.md, section 23).
@@ -454,6 +458,11 @@ pub enum DaemonMsg {
     Pong { id: u64 },
     Status(DaemonStatus),
     Error { message: String },
+    /// The answer to `ChangeSetting`; `error`: why nothing was saved.
+    SettingSaved { request: u64, error: Option<String> },
+    /// Sent after `Config`: the data folder TaskTrail moves to at its next start, if it
+    /// isn't the one in use.
+    RestartPending { data_folder: Option<String> },
 
     // --- projects, boards, cards (build step 2) ---
     /// The whole project, once, when it is opened. Changes follow as the messages below.

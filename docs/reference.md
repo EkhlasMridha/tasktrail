@@ -676,6 +676,7 @@ Several cards can work on one branch in one worktree, for example a feature spli
 - **Hand-over:** one by one, after another card's agent, the next one starts only once the worktree has no uncommitted changes. The tile says **waits on TT-12's uncommitted changes** until then.
 - **Own commits:** every commit is tagged with the card whose agent made it, so each card keeps its own commit list. Agents are told which cards share the branch and to work only on their own task. The Reviewer reviews only the card's own commits, not the whole branch.
 - **Cleaning up:** **`D`** keeps the worktree and branch until the last card sharing them is done.
+- **Seeing who shares:** each of these cards has a strip across the top of its tile, such as `:+ WT-01 · checkout · 3 cards`. The number, its glyphs (one per digit) and the colour stay with the folder, also after you reopen the project. **`=`**, or a click on the strip, lists every card in the folder, also ones in other columns or hidden by the filter; **Enter** or a double-click opens one. Cards in your main checkout, merged cards and archived cards aren't counted.
 
 ### Shared dependencies
 
@@ -786,6 +787,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 |---|---|
 | `n` | New task |
 | `e` | Edit the card's title and story |
+| `=` | List the tasks that share this card's worktree |
 | `m`, then `← →` and `Enter` | Move the card to another column (or `m` then `1`-`9`) |
 | `m`, then `↑ ↓` and `Space` | On the board: pick more cards of the same column to move with it (**`a`** picks them all, **`Esc`** cancels). They move together and keep their order; cards that can't go (no branch for Work in Progress, a branch for Planning) stay and are named, and one question covers agents that stop, merges and Planners |
 | `Shift+← →` / `H L` | Move the card to the previous / next column |
@@ -938,6 +940,10 @@ Run `tasktrail <command> --help` for each command's options.
 ## Configuration
 
 Settings can be changed in the app (**`s`**) or from the command line. There are two levels:
+
+In the app, **`/`** on any settings tab (or a click on **Search settings**) finds a setting by its name, everyday words (`node_modules`, `worker limit`) or its command-line key (`dev.when_file`), rarely used ones included, and also opens Linked groups, Agent links, Agent rules and Board events. Enter shows the setting without changing it; Esc goes back. The settings are listed under headings, `a` shows the rarely used ones, and the panel under the list says what the selected setting applies to. In a narrow window the tabs become `‹ tab ›`, and in a wide one the details sit beside the list. Each list comes back on the setting you left it on, and searching for, say, `worker move card` opens Agent rules on the Worker.
+
+**Changing one:** Enter opens the setting with what it applies to and its value now; nothing is written until you press Enter again, and Esc leaves it as it was. Space flips an on/off setting at once. The row shows `Saving…`, then `✓ Saved`, or `✗ Not saved` with the reason under the list, and Enter there tries again with what you typed. Only that one setting is sent: changes made in other windows to other settings stay, and if another window changed the same one meanwhile, yours is refused and says what it is now. A new data folder is asked about twice, and the panel says while it waits for a restart.
 
 - **Project settings** apply to one repository.
 - **Global settings** (`--global`) apply to all projects.

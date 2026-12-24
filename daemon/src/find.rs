@@ -67,7 +67,7 @@ mod tests {
     use tasktrail_core::model::ProjectMeta;
 
     fn project(id: &str, name: &str) -> ProjectState {
-        ProjectState::new(ProjectMeta { id: id.into(), name: name.into(), repo_path: format!("/r/{id}"), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None })
+        ProjectState::new(ProjectMeta { id: id.into(), name: name.into(), repo_path: format!("/r/{id}"), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() })
     }
 
     #[test]
