@@ -423,6 +423,10 @@ impl Daemon {
     /// Runs until the daemon should exit.
     pub async fn run(mut self, mut rx: mpsc::Receiver<Event>, mut control: mpsc::Receiver<Event>) {
         self.schedule_idle_check();
+        // The switch for the user's own agents from before links (PLAN.md, 41.1).
+        if self.store.global_settings().ask.own_agents {
+            self.settle_links();
+        }
         // VivaOS calls go to the vivaos bridge directly when they can (PLAN-30.md, 30.1b).
         tasktrail_vivaos::mcp::set_finder(crate::slim::vivaos_entry);
         tasktrail_vivaos::mcp::set_enabled(self.store.global_settings().integrations.vivaos_bridge);

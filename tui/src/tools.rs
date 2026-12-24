@@ -90,6 +90,7 @@ fn guard(session: &str, payload: &serde_json::Value) -> Option<(String, String)>
     let checked = std::panic::catch_unwind(|| -> Result<Option<(String, String)>> {
         let guard = GuardSession::read(&tasktrail_core::paths::daemon_dir(), session)?
             .context("TaskTrail has no rules for this session")?;
+        note_start(session, &guard);
         Ok(guard.check(payload)?.map(|b| (b.reason(guard.role), b.short())))
     });
     match checked {
@@ -106,6 +107,54 @@ fn guard(session: &str, payload: &serde_json::Value) -> Option<(String, String)>
             "the rule check failed".into(),
         )),
     }
+}
+
+/// Before the first step of an agent with an access list: how its worktree is, for the look
+/// at what it changed when it is done. One that can't be noted stops nothing.
+fn note_start(session: &str, guard: &tasktrail_core::rules::GuardSession) {
+    use tasktrail_core::access::{Access, Start};
+    let daemon = tasktrail_core::paths::daemon_dir();
+    if Start::path(&daemon, session).exists() || guard.rules().is_ok_and(|r| r.access.as_ref().is_none_or(Access::is_plain)) {
+        return;
+    }
+    if let Err(e) = Start::note(&daemon, session, std::path::Path::new(&guard.places.worktree)) {
+        eprintln!("tasktrail hook: the worktree's state wasn't noted: {e:#}");
+    }
+}
+
+/// Refuses `agent done` when files changed that the agent's access list doesn't allow: a
+/// program it ran can change what no check of a command sees (PLAN.md, 41.2). Not in a
+/// folder others work in too, where the changes may be theirs.
+fn check_done() -> Result<()> {
+    use tasktrail_core::access::{self, Access, Start};
+    use tasktrail_core::rules::GuardSession;
+    let Ok(session) = std::env::var("TASKTRAIL_SESSION") else { return Ok(()) };
+    let daemon = tasktrail_core::paths::daemon_dir();
+    let Some(guard) = GuardSession::read(&daemon, &session)? else { return Ok(()) };
+    let Some(list) = guard.rules()?.access.filter(|a| !Access::is_plain(a)) else { return Ok(()) };
+    let Some(start) = Start::read(&daemon, &session) else { return Ok(()) };
+    let same = |a: &str, b: &str| a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"));
+    let tree = &guard.places.worktree;
+    let state = tasktrail_core::store::Store::open_default().load(&guard.project)?;
+    let shared = state.cards.values().any(|c| c.id != guard.card && c.workspace.as_ref().is_some_and(|w| same(&w.worktree, tree)));
+    if shared || same(tree, &guard.places.repo) {
+        return Ok(());
+    }
+    let top = tasktrail_core::proc::git(std::path::Path::new(tree), &["rev-parse", "--show-toplevel"])?;
+    let top = std::path::Path::new(top.trim());
+    let changes = start.changes(top).context("TaskTrail couldn't compare your changes with the user's access list")?;
+    let stray = access::stray(&list, &guard.places, top, &changes);
+    if stray.is_empty() {
+        return Ok(());
+    }
+    let more = stray.len().saturating_sub(20);
+    let more = if more > 0 { format!("\n- and {more} more") } else { String::new() };
+    anyhow::bail!(
+        "Not done yet: files changed that the user's access list doesn't let you change:\n- {}{more}\n\
+         Undo the changes you or a command you ran made there, then run done again. If you can't, or they aren't yours, \
+         run `tasktrail agent stay --reason \"<which files, and why>\"`.",
+        stray.iter().take(20).cloned().collect::<Vec<_>>().join("\n- ")
+    );
 }
 
 /// git's `prepare-commit-msg` hook: puts the task id in front of the message
@@ -388,6 +437,14 @@ pub fn rules_show() -> Result<()> {
         if !merged.job.trim().is_empty() {
             println!("  job: {}", merged.job.trim().lines().next().unwrap_or(""));
         }
+        if let Some(a) = merged.access.as_ref().filter(|a| !a.is_plain()) {
+            if a.listed() {
+                println!("  access: {}", a.summary(role));
+            }
+            if !a.block.is_empty() || !a.block_commands.is_empty() {
+                println!("  blocked: {}", [a.block.clone(), a.block_commands.clone()].concat().join(", "));
+            }
+        }
         if merged.rules.is_empty() {
             println!("  (no rules)");
         }
@@ -415,8 +472,14 @@ pub fn rules_show() -> Result<()> {
 
 pub fn rules_test(role: &str, call: &str) -> Result<()> {
     use tasktrail_core::rules::{self, RulesRole};
-    let role = RulesRole::from_key(role).with_context(|| format!("no agent {role}: planner, worker or reviewer"))?;
     let (global, project) = rules_files()?;
+    let role = {
+        let own = project.as_ref().map(|(_, p)| rules::read(p)).transpose()?.flatten();
+        let agents = rules::agents(&rules::read_global(&tasktrail_core::paths::data_dir())?, own.as_ref());
+        let known: Vec<RulesRole> = RulesRole::BUILT_IN.into_iter().chain(agents.iter().map(|a| a.role())).collect();
+        let names = known.iter().map(|r| r.key()).collect::<Vec<_>>().join(", ");
+        known.into_iter().find(|r| r.key().eq_ignore_ascii_case(role.trim())).with_context(|| format!("no agent {role}: {names}"))?
+    };
     let mut merged = rules::load(&global, project.as_ref().map(|(_, p)| p.as_path()), role)?;
     let here = std::env::current_dir()?.display().to_string();
     let store = tasktrail_core::store::Store::open_default();
@@ -427,7 +490,7 @@ pub fn rules_test(role: &str, call: &str) -> Result<()> {
         None => "CARD".into(),
     };
     let places = rules::Places { worktree: here.clone(), repo: here.clone(), card, ..Default::default() }.with_machine();
-    match rules::check(&merged.rules, &places, &here, &rules::test_payload(call)) {
+    match rules::check_role(&merged, role, &places, &here, &rules::test_payload(call)) {
         None => println!("Allowed: the {}'s rules let it run this.", role.name()),
         Some(block) => {
             println!("Stopped by {}. The agent is told:\n{}", tasktrail_core::permissions::stopped_by(&block.rule), block.reason(role));
@@ -463,6 +526,9 @@ pub fn codex_hooks() -> Result<()> {
 /// `tasktrail agent …` from an agent's session: TaskTrail answers what it will do with the
 /// card, or why it won't. A refusal exits with 1 so the agent's tool shows it as one.
 pub fn agent(action: tasktrail_proto::AgentAction) -> Result<()> {
+    if matches!(action, tasktrail_proto::AgentAction::Done) {
+        check_done()?;
+    }
     println!("{}", ask(action)?);
     Ok(())
 }

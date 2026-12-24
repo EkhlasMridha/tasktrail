@@ -538,7 +538,7 @@ impl Daemon {
         let team = tasktrail_core::team::prompt_line(&guard.places.tasktrail.replace('\\', "/"), role);
         // Whom it may ask, as the user's settings say now.
         let own_id = if continues { planner.as_ref() } else { previous.as_ref().filter(|_| resume) }.map(|a| a.session_id.clone());
-        let ask = tasktrail_core::team::ask_line(&guard.places.tasktrail.replace('\\', "/"), &crate::ask::may_ask(&global.ask, &meta, role, own_id.as_deref()));
+        let ask = tasktrail_core::team::ask_line(&guard.places.tasktrail.replace('\\', "/"), &crate::ask::may_ask(&global.ask, &self.agents_of(project), &meta, role, own_id.as_deref()));
         let team = match &ask {
             Some(ask) => format!("{team}\n{ask}"),
             None => team,

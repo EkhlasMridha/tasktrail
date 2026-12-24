@@ -190,7 +190,7 @@ const TEST_CMDS: &[&str] = &[
 
 const FIND_WRITES: &[&str] = &["find * -delete*", "find * -exec*", "find * -ok*", "find * -fprint*"];
 
-const GIT_READ: &[&str] = &[
+pub(crate) const GIT_READ: &[&str] = &[
     "status *", "log *", "diff *", "show *", "blame *", "grep *", "ls-files *", "ls-tree *", "rev-parse *", "rev-list *", "merge-base *",
     "describe *", "shortlog *", "cat-file *", "branch", "branch --list *", "branch -a *", "branch -r *", "branch -v *", "branch -vv *",
     "branch --show-current", "remote -v", "tag -l *", "tag --list *", "stash list *", "config --get *", "config --list *", "reflog show *",
@@ -402,6 +402,9 @@ pub fn choice_of(rule: &str) -> Option<&'static str> {
         "the project only" => "the Reading choice (the project only)",
         "no secret files" => "the Secret files choice (off)",
         "no web" => "the Web choice (off)",
+        crate::access::GIT_RULE => "the Git choice (with an access list: look and commit)",
+        crate::access::LIST_RULE => "the access list (it isn't on it)",
+        crate::access::BLOCK_RULE => "a blocked row of the access list",
         crate::browser::OFF_RULE => "the browser setting (off)",
         crate::browser::TURN_RULE => "the browser's turns",
         crate::browser::SITES_RULE => "the test hosts setting",

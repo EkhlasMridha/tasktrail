@@ -360,8 +360,7 @@ enum AgentCmd {
     /// Ask another of the card's agents about its work, where the user's settings allow it.
     /// Waits for the answer and prints it.
     Ask {
-        /// planner, worker or reviewer.
-        #[arg(value_parser = ["planner", "worker", "reviewer"])]
+        /// planner, worker, reviewer, or the name of an agent the user added.
         to: String,
         /// The question; `-` reads it from standard input.
         #[arg(required = true)]
@@ -499,7 +498,7 @@ enum RulesAction {
     /// Whether an agent may make a call: `write src/a.rs`, `read .env`, `tool WebFetch`,
     /// or a shell command such as `git push origin main`.
     Test {
-        /// planner, worker or reviewer.
+        /// planner, worker, reviewer, or the name of an agent the user added.
         #[arg(long, default_value = "worker")]
         role: String,
         #[arg(required = true, num_args = 1.., allow_hyphen_values = true, trailing_var_arg = true)]

@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::access::{self, Access, Act, Doings, Run, Touch};
 use crate::commands;
 
 use crate::model::{AgentRole, Board};
@@ -118,6 +119,10 @@ pub struct RoleRules {
     /// rules. `rules` are the ones written by hand (the board's "advanced rules").
     #[serde(skip_serializing_if = "Permissions::is_empty")]
     pub permissions: Permissions,
+    /// The access list (PLAN.md, 41.2); `None`: none, or in a project's file the one for all
+    /// projects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access: Option<Access>,
     #[serde(rename = "rule", skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<Rule>,
     /// Where the agent may move its card (PLAN.md, 23.4); `None`: the defaults (or, in a
@@ -243,6 +248,8 @@ struct AgentEntry {
     job: String,
     #[serde(default, skip_serializing_if = "Permissions::is_empty")]
     permissions: Permissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    access: Option<Access>,
     #[serde(default, rename = "rule", skip_serializing_if = "Vec::is_empty")]
     rules: Vec<Rule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -251,13 +258,13 @@ struct AgentEntry {
 
 impl From<AgentEntry> for CustomAgent {
     fn from(e: AgentEntry) -> CustomAgent {
-        CustomAgent { name: e.name, column: e.column, after: e.after, off: e.off, rules: RoleRules { job: e.job, permissions: e.permissions, rules: e.rules, moves: e.moves } }
+        CustomAgent { name: e.name, column: e.column, after: e.after, off: e.off, rules: RoleRules { job: e.job, permissions: e.permissions, access: e.access, rules: e.rules, moves: e.moves } }
     }
 }
 
 impl From<CustomAgent> for AgentEntry {
     fn from(a: CustomAgent) -> AgentEntry {
-        AgentEntry { name: a.name, column: a.column, after: a.after, off: a.off, job: a.rules.job, permissions: a.rules.permissions, rules: a.rules.rules, moves: a.rules.moves }
+        AgentEntry { name: a.name, column: a.column, after: a.after, off: a.off, job: a.rules.job, permissions: a.rules.permissions, access: a.rules.access, rules: a.rules.rules, moves: a.rules.moves }
     }
 }
 
@@ -312,6 +319,7 @@ pub struct RulesFile {
 static NO_RULES: RoleRules = RoleRules {
     job: String::new(),
     permissions: Permissions { write: None, read: None, secrets: None, shell: None, git: None, web: None },
+    access: None,
     rules: Vec::new(),
     moves: None,
 };
@@ -414,6 +422,9 @@ impl RulesFile {
                     out.push(format!("{at}: unknown placeholder {{{bad}}} in its message"));
                 }
             }
+            if let Some(a) = &self.role(role).access {
+                out.extend(a.problems(role.key()));
+            }
             if let Some(m) = &self.role(role).moves {
                 if m.back.iter().any(|b| b.trim().is_empty()) {
                     out.push(format!("{} moves: an empty board in back", role.key()));
@@ -500,6 +511,9 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
     };
     let own = project.role(role);
     out.permissions = own.permissions.over(&out.permissions);
+    if own.access.is_some() {
+        out.access = own.access.clone();
+    }
     if !own.job.trim().is_empty() {
         out.job = own.job.clone();
     }
@@ -525,8 +539,19 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
 /// The rules the permissions make go first; a rule written by hand with the same name
 /// takes its place.
 fn with_permissions(mut out: RoleRules, role: RulesRole, off: &[String]) -> RoleRules {
-    let mut rules: Vec<Rule> = crate::permissions::generated(role, &out.permissions.resolve())
+    let mut p = out.permissions.resolve();
+    let mut git = None;
+    if out.access.as_ref().is_some_and(Access::listed) {
+        // The list says which files and commands.
+        (p.write, p.read, p.shell) = (WriteLevel::Anywhere, ReadLevel::Anywhere, ShellLevel::Any);
+        git = access::git_rule(role, p.git);
+        if git.is_some() {
+            p.git = GitLevel::Any;
+        }
+    }
+    let mut rules: Vec<Rule> = crate::permissions::generated(role, &p)
         .into_iter()
+        .chain(git)
         .filter(|g| !off.contains(&g.name.trim().to_lowercase()))
         .filter(|g| !out.rules.iter().any(|r| r.name.trim().eq_ignore_ascii_case(g.name.trim())))
         .collect();
@@ -606,7 +631,7 @@ pub struct Places {
 
 const PLACEHOLDERS: [&str; 5] = ["worktree", "repo", "card", "temp", "home"];
 
-fn unknown_placeholder(text: &str) -> Option<String> {
+pub(crate) fn unknown_placeholder(text: &str) -> Option<String> {
     let mut rest = text;
     while let Some(start) = rest.find('{') {
         let after = &rest[start + 1..];
@@ -695,6 +720,9 @@ pub enum Call {
     Tool(String),
     Read(String),
     Write(String),
+    Delete(String),
+    /// Everything in a folder is searched or listed.
+    Search(String),
     Shell(String),
     /// The URL a fetch or browser tool opens (its `url` or `uri`).
     Url(String),
@@ -717,7 +745,19 @@ pub fn calls(payload: &Value) -> Vec<Call> {
         _ => None,
     };
     match lower.as_str() {
-        "read" | "notebookread" | "glob" | "grep" | "ls" | "list" | "view" => {
+        "glob" | "grep" | "ls" | "list" => {
+            let path = s(&["file_path", "filePath", "path"]);
+            out.push(path.clone().map_or_else(|| Call::Search(".".into()), Call::Read));
+            // A glob's pattern may name a folder itself.
+            if let Some(p) = s(&["pattern"]).filter(|_| lower == "glob") {
+                let fixed: Vec<&str> = p.split(['/', '\\']).take_while(|part| !part.contains(['*', '?', '[', '{'])).collect();
+                if is_absolute(&slashes(&p)) || p.starts_with('~') || fixed.contains(&"..") {
+                    let folder = format!("{}/", fixed.join("/"));
+                    out.push(Call::Search(if is_absolute(&folder) || path.is_none() { folder } else { format!("{}/{folder}", path.unwrap_or_default()) }));
+                }
+            }
+        }
+        "read" | "notebookread" | "view" => {
             if let Some(p) = s(&["file_path", "filePath", "notebook_path", "path"]) {
                 out.push(Call::Read(p));
             }
@@ -729,13 +769,13 @@ pub fn calls(payload: &Value) -> Vec<Call> {
         }
         "apply_patch" | "patch" | "applypatch" => {
             let text = s(&["patchText", "patch", "input"]).or_else(command).unwrap_or_default();
-            out.extend(patch_paths(&text).into_iter().map(Call::Write));
+            out.extend(patch_calls(&text));
         }
         "bash" | "shell" | "powershell" | "exec_command" | "local_shell" | "terminal" => {
             if let Some(c) = command().filter(|c| !c.trim().is_empty()) {
                 // Codex can hand a patch to its shell tool.
                 if c.trim_start().starts_with("*** Begin Patch") || c.contains("apply_patch") && c.contains("*** Begin Patch") {
-                    out.extend(patch_paths(&c).into_iter().map(Call::Write));
+                    out.extend(patch_calls(&c));
                 } else {
                     out.push(Call::Shell(c));
                 }
@@ -822,13 +862,23 @@ fn quote_word(w: &str) -> String {
 }
 
 /// The files a patch in the apply_patch format adds, changes, moves or deletes.
-fn patch_paths(text: &str) -> Vec<String> {
-    const HEADS: [&str; 4] = ["*** Add File: ", "*** Update File: ", "*** Delete File: ", "*** Move to: "];
-    text.lines()
-        .filter_map(|l| HEADS.iter().find_map(|h| l.trim_start().strip_prefix(h)))
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty())
-        .collect()
+fn patch_calls(text: &str) -> Vec<Call> {
+    let mut out = vec![];
+    for line in text.lines().map(str::trim_start) {
+        let path = |head: &str| line.strip_prefix(head).map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+        if let Some(p) = path("*** Add File: ").or_else(|| path("*** Update File: ")) {
+            out.push(Call::Write(p));
+        } else if let Some(p) = path("*** Delete File: ") {
+            out.push(Call::Delete(p));
+        } else if let Some(p) = path("*** Move to: ") {
+            // The file it was goes.
+            if let Some(Call::Write(from)) = out.last().cloned() {
+                out.push(Call::Delete(from));
+            }
+            out.push(Call::Write(p));
+        }
+    }
+    out
 }
 
 /// Checks a tool call against an agent's rules; `cwd` is where it runs (relative paths
@@ -837,22 +887,58 @@ pub fn check(rules: &[Rule], places: &Places, cwd: &str, payload: &Value) -> Opt
     check_calls(rules, places, cwd, &calls(payload))
 }
 
+/// Checks a tool call against all an agent works under: its rules, then its access list.
+pub fn check_role(role_rules: &RoleRules, role: RulesRole, places: &Places, cwd: &str, payload: &Value) -> Option<Block> {
+    let calls = calls(payload);
+    let look = Look::at(places, cwd, &calls);
+    check_look(&role_rules.rules, places, &calls, &look).or_else(|| role_rules.access.as_ref()?.check(role, places, &look.doings))
+}
+
 pub fn check_calls(rules: &[Rule], places: &Places, cwd: &str, calls: &[Call]) -> Option<Block> {
-    // As the CLI spells it (`D:\app`), made one of the rules' own paths.
-    let cwd = if cwd.trim().is_empty() { places.worktree.as_str() } else { cwd };
-    let cwd = &if is_absolute(cwd) { normalize(&slashes(cwd)) } else { cwd.to_string() };
-    // Spell every call out the way the rules look at it.
-    let mut look = Look { places, subjects: vec![], vars: vec![] };
-    for call in calls {
-        match call {
-            Call::Tool(t) => look.add(RuleKind::Tool, t.clone()),
-            Call::Read(p) => look.add(RuleKind::Read, absolute(p, cwd)),
-            Call::Write(p) => look.add(RuleKind::Write, absolute(p, cwd)),
-            Call::Url(_) => {}
-            Call::Shell(c) => look.line(c, cwd, 0),
+    check_look(rules, places, calls, &Look::at(places, cwd, calls))
+}
+
+impl Look<'_> {
+    /// Spells every call out the way the rules look at it.
+    fn at<'a>(places: &'a Places, cwd: &str, calls: &[Call]) -> Look<'a> {
+        // As the CLI spells it (`D:\app`), made one of the rules' own paths.
+        let cwd = if cwd.trim().is_empty() { places.worktree.as_str() } else { cwd };
+        let cwd = &if is_absolute(cwd) { normalize(&slashes(cwd)) } else { cwd.to_string() };
+        let mut look = Look { places, subjects: vec![], vars: vec![], doings: Doings::default() };
+        for call in calls {
+            match call {
+                Call::Tool(t) => {
+                    look.doings.tools.push(t.clone());
+                    look.add(RuleKind::Tool, t.clone());
+                }
+                Call::Read(p) => {
+                    let path = absolute(p, cwd);
+                    look.touch(Act::Read, &path, true);
+                    look.add(RuleKind::Read, path);
+                }
+                // Only the access list looks at a search that names no folder.
+                Call::Search(p) => look.doings.touches.push(Touch { act: Act::Read, path: absolute(p, cwd), tree: true, sure: true }),
+                Call::Write(p) => {
+                    let path = absolute(p, cwd);
+                    look.wrote(&path);
+                    look.add(RuleKind::Write, path);
+                }
+                Call::Delete(p) => {
+                    let path = absolute(p, cwd);
+                    look.touch(Act::Delete, &path, true);
+                    look.add(RuleKind::Write, path);
+                }
+                Call::Url(_) => {}
+                Call::Shell(c) => look.line(c, cwd, 0),
+            }
         }
+        look
     }
-    let subjects = look.subjects;
+}
+
+/// The first rule that refuses what was looked at.
+fn check_look(rules: &[Rule], places: &Places, calls: &[Call], look: &Look) -> Option<Block> {
+    let subjects = &look.subjects;
     // A fetch of the task's own app is no web access: "no web" lets it through.
     let own = calls.iter().any(|c| matches!(c, Call::Url(u) if own_app(places, u)))
         && !calls.iter().any(|c| matches!(c, Call::Url(u) if !own_app(places, u)));
@@ -898,11 +984,68 @@ struct Look<'a> {
     subjects: Vec<Subject>,
     /// Variables the line sets, for the paths that use them.
     vars: Vec<(String, String)>,
+    /// The same, for the access list.
+    doings: Doings,
 }
 
 impl Look<'_> {
     fn add(&mut self, kind: RuleKind, text: String) {
         self.subjects.push(Subject { kind, text, shown: None, denied_only: false, folder: false });
+    }
+
+    /// Something done with a path; a folder counts with all that is in it.
+    fn touch(&mut self, act: Act, path: &str, sure: bool) {
+        self.doings.touches.push(Touch { act, path: path.to_string(), tree: Path::new(path).is_dir(), sure });
+    }
+
+    /// A file that is written: a new one, or a change.
+    fn wrote(&mut self, path: &str) {
+        self.touch(if Path::new(path).exists() { Act::Change } else { Act::Create }, path, true);
+    }
+
+    /// The files a command writes, by what it does with them.
+    fn written(&mut self, words: &[String], paths: &[String], cwd: &str) {
+        let prog = program(&words[0]);
+        let named = words[1..].iter().any(|w| w.len() > 2 && w.starts_with('-') && !w.starts_with("--") && matches!(w.to_lowercase().as_str(), "-path" | "-literalpath" | "-destination" | "-newname"));
+        let folder = |p: &str| Path::new(p).is_dir();
+        // Into a folder, under the names things had.
+        let into = |look: &mut Self, to: &str, sources: &[String]| {
+            if folder(to) && !sources.is_empty() {
+                for s in sources {
+                    let path = format!("{to}/{}", s.rsplit('/').next().unwrap_or(s));
+                    look.wrote(&path);
+                    look.doings.touches.last_mut().expect("just added").tree |= folder(s);
+                }
+            } else {
+                look.wrote(to);
+                look.doings.touches.last_mut().expect("just added").tree |= sources.iter().any(|s| folder(s));
+            }
+        };
+        match (prog.as_str(), paths) {
+            ("rm" | "rmdir" | "unlink" | "shred" | "ri" | "del" | "erase" | "rd" | "remove-item" | "find", _) => paths.iter().for_each(|p| self.touch(Act::Delete, p, true)),
+            ("mv" | "move" | "mi" | "move-item" | "ren" | "rename" | "rni" | "rename-item", [sources @ .., to]) if !named && !sources.is_empty() => {
+                sources.iter().for_each(|p| self.touch(Act::Delete, p, true));
+                if prog.starts_with('r') {
+                    // The new name is beside the old one.
+                    let name = to.rsplit('/').next().unwrap_or(to);
+                    let beside = absolute(&format!("{}/../{name}", sources[0]), cwd);
+                    self.wrote(&beside);
+                } else {
+                    into(self, to, sources);
+                }
+            }
+            // Which is which isn't clear: every one needs all.
+            ("mv" | "move" | "mi" | "move-item" | "ren" | "rename" | "rni" | "rename-item", _) => {
+                for p in paths {
+                    [Act::Delete, Act::Create, Act::Change].into_iter().for_each(|act| self.touch(act, p, true));
+                }
+            }
+            ("cp" | "copy" | "copy-item" | "cpi" | "install" | "ln" | "xcopy" | "rsync" | "scp", [to]) => {
+                let sources: Vec<String> = commands::reads(words).iter().map(|r| self.path(r, cwd)).collect();
+                into(self, to, &sources);
+            }
+            _ => paths.iter().for_each(|p| self.wrote(p)),
+        }
     }
 
     /// `depth`: how many aliases led here.
@@ -917,12 +1060,19 @@ impl Look<'_> {
             let cwd = dirs[part.depth].clone();
             for w in &part.writes {
                 let path = self.path(w, &cwd);
+                if !is_null_device(w) {
+                    self.wrote(&path);
+                }
                 self.add(RuleKind::Write, path);
             }
             for r in &part.reads {
                 self.reads(r, &cwd);
             }
             if part.words.is_empty() {
+                // `PATH=x` changes what the next command is.
+                if !part.sets.is_empty() {
+                    self.doings.runs.push(Run { text: part.sets.join(" "), part: false, plain: false });
+                }
                 self.set(&part.sets);
                 continue;
             }
@@ -961,8 +1111,9 @@ impl Look<'_> {
         if let Some(git) = commands::git(words) {
             self.git(git, sets, cwd, depth);
         }
-        for w in commands::writes(words) {
-            let text = self.path(&w, cwd);
+        let written: Vec<String> = commands::writes(words).iter().map(|w| self.path(w, cwd)).collect();
+        self.written(words, &written, cwd);
+        for text in written {
             self.subjects.push(Subject { kind: RuleKind::Write, text, shown: None, denied_only: false, folder: true });
         }
         for r in commands::reads(words) {
@@ -978,10 +1129,36 @@ impl Look<'_> {
             return;
         }
         let text = collapse(&words.iter().map(|w| quote_word(w)).collect::<Vec<_>>().join(" "));
+        let plain = sets.is_empty() && self.is_plain(words, cwd);
+        self.doings.runs.push(Run { text: text.clone(), part: denied_only, plain });
+        if let Some(git) = git_subcommand(words) {
+            self.doings.runs.push(Run { text: format!("git {git}"), part: true, plain });
+        }
         self.subjects.push(Subject { kind: RuleKind::Shell, text, shown: None, denied_only, folder: false });
         if let Some(i) = commands::inner(words) {
             self.command(&i.words, &[sets, &i.sets].concat(), cwd, !i.alone, depth);
         }
+    }
+
+    /// A command that runs beside an access list without being on it: git, which has rules of
+    /// its own, curl to the task's app where that is allowed, and what only shows files. The
+    /// files it shows are noted to be looked at.
+    fn is_plain(&mut self, words: &[String], cwd: &str) -> bool {
+        if matches!(words[0].to_lowercase().as_str(), "git" | "git.exe") {
+            // Options that start a program.
+            let starts = |w: &String| w == "-c" || ["--exec-path", "--config-env", "--open-files-in-pager", "--ext-diff", "--upload-pack"].iter().any(|o| w.starts_with(o));
+            let pager = words.iter().any(|w| w == "grep") && words.iter().any(|w| w.starts_with("-O"));
+            return !pager && !words.iter().any(starts);
+        }
+        if self.places.curl && is_own_curl(words, self.places) {
+            return true;
+        }
+        let Some(files) = commands::shows(words) else { return false };
+        for f in files {
+            let path = self.path(&f, cwd);
+            self.touch(Act::Read, &path, true);
+        }
+        true
     }
 
     /// Git by another name (an alias, `checkout main` for `switch`), and in another place.
@@ -1026,7 +1203,8 @@ impl Look<'_> {
         }
         // Another repo, or the user's own checkout: a write there.
         if !own && !commands::git_reads(&git.rest) {
-            let at = dir.strip_suffix("/.git").unwrap_or(&dir);
+            let at = dir.strip_suffix("/.git").unwrap_or(&dir).to_string();
+            self.doings.touches.push(Touch { act: Act::Change, path: at.clone(), tree: true, sure: true });
             self.subjects.push(Subject { kind: RuleKind::Write, text: format!("{at}/.git"), shown: Some(format!("{at} (git {shown})")), denied_only: false, folder: true });
         }
     }
@@ -1035,6 +1213,11 @@ impl Look<'_> {
     /// "the project only" is about the agent's own file tools.
     fn reads(&mut self, file: &str, cwd: &str) {
         let path = self.path(file, cwd);
+        if !is_null_device(file) {
+            for p in matching_files(&path).into_iter().chain([path.clone()]) {
+                self.touch(Act::Read, &p, false);
+            }
+        }
         for text in matching_files(&path).into_iter().chain([path]) {
             self.subjects.push(Subject { kind: RuleKind::Read, text, shown: None, denied_only: true, folder: false });
         }
@@ -1124,6 +1307,7 @@ pub fn test_payload(call: &str) -> Value {
     let (head, rest) = call.split_once(char::is_whitespace).map(|(h, r)| (h, r.trim())).unwrap_or((call, ""));
     match head.to_lowercase().as_str() {
         "write" | "edit" if !rest.is_empty() => json!({ "tool_name": "Write", "tool_input": { "file_path": rest } }),
+        "delete" if !rest.is_empty() => json!({ "tool_name": "Bash", "tool_input": { "command": format!("rm {}", quote_word(rest)) } }),
         "read" if !rest.is_empty() => json!({ "tool_name": "Read", "tool_input": { "file_path": rest } }),
         "tool" if !rest.is_empty() => json!({ "tool_name": rest, "tool_input": {} }),
         _ => json!({ "tool_name": "Bash", "tool_input": { "command": call } }),
@@ -1274,6 +1458,15 @@ fn split_into(line: &str, out: &mut Vec<ShellPart>, depth: usize) {
             '(' if cur.trim().is_empty() => {
                 let (inner, end) = until_close(&chars, i + 1);
                 split_into(&inner, out, depth + 1);
+                i = end + 1;
+                continue;
+            }
+            // PowerShell runs what is in parentheses, wherever they are: `echo (rm x)`. (After
+            // a backslash they are only text, as for `find`.)
+            '(' if !cur.ends_with('\\') && next != Some(')') => {
+                let (inner, end) = until_close(&chars, i + 1);
+                split_into(&inner, out, depth + 1);
+                cur.push('_');
                 i = end + 1;
                 continue;
             }
@@ -1585,7 +1778,7 @@ fn normalize(p: &str) -> String {
 }
 
 /// A path pattern made absolute: one that isn't starts in the agent's working folder.
-fn absolute_pattern(pattern: &str, worktree: &str) -> String {
+pub(crate) fn absolute_pattern(pattern: &str, worktree: &str) -> String {
     let p = pattern.trim().replace('\\', "/");
     if is_absolute(&p) || p.starts_with('~') {
         absolute(&p, worktree)
@@ -1751,7 +1944,7 @@ impl GuardSession {
             return Ok(Some(block));
         }
         let cwd = payload["cwd"].as_str().unwrap_or("");
-        Ok(check(&rules.rules, &self.places, cwd, payload))
+        Ok(check_role(&rules, self.role, &self.places, cwd, payload))
     }
 }
 
@@ -1834,6 +2027,12 @@ const DEFAULT_RULES: &str = r#"# TaskTrail agent rules (PLAN.md, sections 23 and
 #     git     = "read" | "commit" | "merge" (also merge and rebase) | "any" (never push)
 #     web     = true | false   (may fetch and search the web)
 #   One left out: no limit here; in a project's file, as for all projects.
+# - access: a list of what the agent may do, e.g. [worker.access]. mode = "listed" stops
+#   everything that isn't on it; "choices" (the default) goes by the permissions:
+#     [[worker.access.allow]] path = "src", can = ["read", "change", "create", "delete"]
+#     commands = ["npm test *"]   tools = ["mcp__github__*"]
+#     block = ["src/generated"]   block_commands = ["npm install"]   (in either mode)
+#   A project's [worker.access] takes the place of the one here.
 # - rules: advanced rules, for what the permissions can't say:
 #   name    = a short name, shown when it stops something; a project rule with the same
 #             name replaces this one (off = true in the project's file turns it off)
@@ -2118,6 +2317,19 @@ mod tests {
         let only = [Rule { name: "docs".into(), kind: RuleKind::Write, deny: vec![], only: vec!["**/*.md".into()], message: String::new(), off: false }];
         let writes = |path: &str| check(&only, &p, "/ws/task", &json!({"tool_name": "Write", "tool_input": {"file_path": path}})).is_none();
         assert!(writes("a/b.md") && !writes("/ws/repo/b.md"), "what is allowed stays in its own folder");
+    }
+
+    #[test]
+    fn a_command_in_powershells_parentheses_is_looked_at() {
+        let p = places();
+        let stops = |role, c: &str| check(&rules(role), &p, "/ws/task", &bash(c)).is_some();
+        for c in ["echo (Remove-Item src/a.rs)", "echo (git push)", "echo x,(npm install)", "cat a.rs (Set-Content b.rs x)"] {
+            assert!(stops(RulesRole::Planner, c), "{c}");
+        }
+        assert!(stops(RulesRole::Worker, "echo (git push)") && stops(RulesRole::Worker, "echo (Remove-Item /etc/hosts)"));
+        for c in ["echo (Get-Content a.rs)", "rg 'fn (a|b)' src", "echo \"done (ok)\"", "find . \\( -name a -o -name b \\)"] {
+            assert!(!stops(RulesRole::Planner, c), "{c}");
+        }
     }
 
     #[test]

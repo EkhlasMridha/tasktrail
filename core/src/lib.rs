@@ -1,5 +1,6 @@
 //! Projects, boards, cards, storage. No UI code, no adapters (PLAN.md, section 3).
 
+pub mod access;
 pub mod agent_cli;
 pub mod agent_files;
 pub mod archive;

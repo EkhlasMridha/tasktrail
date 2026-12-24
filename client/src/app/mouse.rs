@@ -4,7 +4,7 @@
 
 use super::{App, Dialog, Effect, Field, Moving, ProjectStatus, Screen};
 use crate::keys::{terminal_bytes, Key, KeyCode};
-use crate::mouse::{terminal_mouse, Mouse, MouseKind, Target};
+use crate::mouse::{terminal_mouse, Mouse, MouseKind, Target, CELL};
 use crate::settings::Tab;
 use crate::work::{NewField, WorkTab};
 
@@ -166,11 +166,17 @@ impl App {
                 }
             }
             Target::Tab(i) => self.select_tab(i),
+            Target::Agent(i) if self.settings.tab == Tab::Links => self.pick_link_agent(i),
             Target::Agent(i) => self.pick_rules_agent(i),
             Target::Field { index, step } if self.dialog.is_none() && self.screen == Screen::Settings => {
                 self.settings.row = index.min(self.settings_len().saturating_sub(1));
                 self.clamp_settings_row();
                 match step {
+                    // A cell of the access table.
+                    s if s >= CELL => {
+                        self.settings.cell = (s - CELL) as usize;
+                        return self.press(KeyCode::Char(' '));
+                    }
                     s if s < 0 => return self.press(KeyCode::Left),
                     s if s > 0 => return self.press(KeyCode::Right),
                     _ => return self.press(KeyCode::Char(' ')),

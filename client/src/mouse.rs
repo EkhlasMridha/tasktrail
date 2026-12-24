@@ -49,6 +49,9 @@ impl Mouse {
     }
 }
 
+/// The `step` of the first checkbox of a row that has several.
+pub const CELL: i8 = 10;
+
 /// What is under the pointer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -73,7 +76,8 @@ pub enum Target {
     /// A tab of the screen or the dialog.
     Tab(usize),
     /// A field of a form; `step` is -1 or 1 on its ‹ › arrows. On the settings screen's
-    /// Rules tab, a row's choice; `step` 0 there is its checkbox.
+    /// Rules tab, a row's choice; `step` 0 there is its checkbox, and from [`CELL`] on the
+    /// checkboxes of a row in the access table.
     Field { index: usize, step: i8 },
     /// One of the agents on the Rules tab, by its place in the row of chips.
     Agent(usize),

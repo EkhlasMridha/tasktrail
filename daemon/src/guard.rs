@@ -165,6 +165,9 @@ impl Daemon {
         for id in ids {
             self.sync_agent_boards(&id);
         }
+        if self.settle_links() {
+            self.send_config(None)?;
+        }
         Ok(())
     }
 

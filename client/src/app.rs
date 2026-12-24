@@ -11,6 +11,7 @@ use tasktrail_proto::{
 
 mod settings_screen;
 pub mod rules_screen;
+pub mod links_screen;
 pub mod agents;
 pub mod board_events;
 pub mod card_agents;
@@ -239,6 +240,8 @@ pub enum InputPurpose {
     RuleTest,
     /// The name of a new agent with a board of its own.
     NewAgent,
+    /// A row of the shown agent's access list: a new one (`None`), or the one at this place.
+    Access(rules_screen::ListKind, Option<usize>),
     /// The branch a task is heading to; empty clears it.
     Target(CardId),
     /// How many tasks from the top of To do to plan at once (Ctrl+P).
@@ -258,6 +261,8 @@ pub struct SettingsView {
     pub rules_here: bool,
     /// The agent the Rules tab shows.
     pub rules_role: tasktrail_proto::RulesRole,
+    /// The action selected in the Rules tab's access table, by its place in `Act::ALL`.
+    pub cell: usize,
     /// The project and global tabs also list the rarely used settings (`a`).
     pub advanced: bool,
 }
@@ -2168,6 +2173,7 @@ impl App {
                 Tab::Project | Tab::Global if self.settings.advanced => "←→ tab · ↑↓ field · Enter change · a show fewer settings · Esc back",
                 Tab::Project | Tab::Global => "←→ tab · ↑↓ field · Enter change · a show all settings · Esc back",
                 Tab::Groups => "←→ tab · ↑↓ select · n new group · + add this repo · m make mother · d remove · Esc back",
+                Tab::Links => self.links_hints(),
                 Tab::Rules => self.rules_hints(),
                 Tab::Events => "↑↓ select · n new event · Enter change · Space on/off · d remove · ←→ tab · Esc back",
             },

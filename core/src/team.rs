@@ -47,12 +47,22 @@ pub fn prompt_line(exe: &str, role: AgentRole) -> String {
 /// The line that tells an agent whom it may ask, when the user's settings let it ask anyone.
 pub fn ask_line(exe: &str, targets: &[AgentRole]) -> Option<String> {
     let first = targets.first()?;
-    let names = targets.iter().map(|r| format!("the {} (`{}`)", r.name(), r.key())).collect::<Vec<_>>().join(" or ");
+    let names = targets.iter().map(|r| format!("the {} (`{}`)", r.name(), ask_name(*r))).collect::<Vec<_>>().join(" or ");
     Some(format!(
         "If something in another agent's work isn't clear and you can't find it out from the plan, the review or the code, you may ask {names}: \
          `{exe} agent ask {} \"<question>\"` waits and prints the answer. Each question costs tokens, so ask only what you need to go on.",
-        first.key()
+        ask_name(*first)
     ))
+}
+
+/// An agent as `tasktrail agent ask` takes it: in quotes when its name has spaces.
+pub fn ask_name(role: AgentRole) -> String {
+    let key = role.key();
+    if key.contains(char::is_whitespace) {
+        format!("\"{key}\"")
+    } else {
+        key.to_string()
+    }
 }
 
 /// Where an agent's whole first prompt is kept, as of its last start: `worker.prompt.md` in

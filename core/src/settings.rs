@@ -711,26 +711,64 @@ pub struct AgentLimits {
     pub open_on_start: bool,
 }
 
-/// Which of a card's agents may ask which other one about its work (`tasktrail agent
-/// ask`). All off until the user turns one on.
+/// One agent may ask another; written `worker > reviewer`, by their keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(try_from = "String", into = "String")]
+pub struct AskLink {
+    pub from: AgentRole,
+    pub to: AgentRole,
+}
+
+impl TryFrom<String> for AskLink {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<AskLink, String> {
+        match text.split_once('>').map(|(from, to)| (from.trim(), to.trim())) {
+            Some((from, to)) if !from.is_empty() && !to.is_empty() => Ok(AskLink { from: AgentRole::custom(from), to: AgentRole::custom(to) }),
+            _ => Err(format!("\"{text}\" isn't a link: write it like worker > reviewer")),
+        }
+    }
+}
+
+impl From<AskLink> for String {
+    fn from(l: AskLink) -> String {
+        format!("{} > {}", l.from.key(), l.to.key())
+    }
+}
+
+/// Which of a card's agents may ask which other one about its work (`tasktrail agent
+/// ask`), the user's own agents too. None until the user links two.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "AskFile")]
 pub struct AskSettings {
-    pub planner_worker: bool,
-    pub planner_reviewer: bool,
-    pub worker_planner: bool,
-    pub worker_reviewer: bool,
-    pub reviewer_planner: bool,
-    pub reviewer_worker: bool,
-    /// The user's own agents may ask all three.
+    pub links: Vec<AskLink>,
+    /// From before links: the user's own agents may ask all three. The daemon writes it out
+    /// as links ([`AskSettings::settle`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub own_agents: bool,
     /// Questions an agent may ask in one session; 0: no limit.
     pub per_run: u32,
 }
 
-impl Default for AskSettings {
+/// The settings as files have them, with the on/off switches from before links.
+#[derive(Deserialize)]
+#[serde(default)]
+struct AskFile {
+    links: Vec<AskLink>,
+    planner_worker: bool,
+    planner_reviewer: bool,
+    worker_planner: bool,
+    worker_reviewer: bool,
+    reviewer_planner: bool,
+    reviewer_worker: bool,
+    own_agents: bool,
+    per_run: u32,
+}
+
+impl Default for AskFile {
     fn default() -> Self {
-        AskSettings {
+        AskFile {
+            links: vec![],
             planner_worker: false,
             planner_reviewer: false,
             worker_planner: false,
@@ -743,24 +781,68 @@ impl Default for AskSettings {
     }
 }
 
+impl From<AskFile> for AskSettings {
+    fn from(f: AskFile) -> AskSettings {
+        use AgentRole::{Planner, Reviewer, Worker};
+        let mut out = AskSettings { links: vec![], own_agents: f.own_agents, per_run: f.per_run };
+        for l in f.links {
+            out.set(l.from, l.to, true);
+        }
+        for (on, from, to) in [
+            (f.planner_worker, Planner, Worker),
+            (f.planner_reviewer, Planner, Reviewer),
+            (f.worker_planner, Worker, Planner),
+            (f.worker_reviewer, Worker, Reviewer),
+            (f.reviewer_planner, Reviewer, Planner),
+            (f.reviewer_worker, Reviewer, Worker),
+        ] {
+            if on {
+                out.set(from, to, true);
+            }
+        }
+        out
+    }
+}
+
+impl Default for AskSettings {
+    fn default() -> Self {
+        AskFile::default().into()
+    }
+}
+
 impl AskSettings {
     pub fn allows(&self, from: AgentRole, to: AgentRole) -> bool {
-        use AgentRole::{Custom, Planner, Reviewer, Worker};
-        match (from, to) {
-            (Planner, Worker) => self.planner_worker,
-            (Planner, Reviewer) => self.planner_reviewer,
-            (Worker, Planner) => self.worker_planner,
-            (Worker, Reviewer) => self.worker_reviewer,
-            (Reviewer, Planner) => self.reviewer_planner,
-            (Reviewer, Worker) => self.reviewer_worker,
-            (Custom(_), Planner | Worker | Reviewer) => self.own_agents,
-            _ => false,
+        from != to && (self.links.contains(&AskLink { from, to }) || self.own_agents && from.is_custom() && !to.is_custom())
+    }
+
+    /// Links two agents, or takes the link away. An agent never asks itself.
+    pub fn set(&mut self, from: AgentRole, to: AgentRole, on: bool) {
+        let link = AskLink { from, to };
+        self.links.retain(|l| *l != link);
+        if on && from != to {
+            self.links.push(link);
         }
     }
 
-    /// Whom an agent may ask.
-    pub fn targets(&self, from: AgentRole) -> Vec<AgentRole> {
-        AgentRole::BUILT_IN.into_iter().filter(|to| self.allows(from, *to)).collect()
+    /// Whom of `agents` an agent may ask.
+    pub fn targets(&self, from: AgentRole, agents: &[AgentRole]) -> Vec<AgentRole> {
+        agents.iter().copied().filter(|to| self.allows(from, *to)).collect()
+    }
+
+    /// Fits the links to `own`, all of the user's agents there are: the old switch for them
+    /// becomes links, and links of agents that are gone go. Returns whether that changed it.
+    pub fn settle(&mut self, own: &[AgentRole]) -> bool {
+        let before = self.clone();
+        if std::mem::take(&mut self.own_agents) {
+            for from in own {
+                for to in AgentRole::BUILT_IN {
+                    self.set(*from, to, true);
+                }
+            }
+        }
+        let there = |r: AgentRole| !r.is_custom() || own.contains(&r);
+        self.links.retain(|l| there(l.from) && there(l.to));
+        *self != before
     }
 }
 
@@ -1198,17 +1280,41 @@ mod tests {
     }
 
     #[test]
-    fn agents_ask_only_whom_the_user_chose() {
+    fn agents_ask_only_whom_the_user_linked() {
         use AgentRole::{Planner, Reviewer, Worker};
+        let (own, docs) = (AgentRole::custom("security"), AgentRole::custom("docs"));
+        let all = [Planner, Worker, Reviewer, own, docs];
         let mut s = AskSettings::default();
+        assert!(all.iter().all(|r| s.targets(*r, &all).is_empty()), "off until turned on");
+        s.set(Worker, Reviewer, true);
+        s.set(Worker, own, true);
+        s.set(own, docs, true);
+        s.set(own, own, true);
+        assert_eq!(s.targets(Worker, &all), [Reviewer, own]);
+        assert_eq!(s.targets(own, &all), [docs], "two of the user's own, and never itself");
+        assert!(!s.allows(Reviewer, Worker) && !s.allows(own, Worker), "one direction only");
+        let text = serde_json::to_string(&s).unwrap();
+        assert!(text.contains("\"worker > reviewer\""), "{text}");
+        assert_eq!(serde_json::from_str::<AskSettings>(&text).unwrap(), s);
+        assert!(serde_json::from_str::<AskSettings>(r#"{"links":["worker"]}"#).is_err());
+        // An agent that is gone takes its links with it.
+        assert!(s.settle(&[docs]));
+        assert_eq!(s.links, [AskLink { from: Worker, to: Reviewer }]);
+        s.set(Worker, Reviewer, false);
+        assert!(s.links.is_empty());
+    }
+
+    #[test]
+    fn the_switches_from_before_links_become_links() {
+        use AgentRole::{Planner, Reviewer, Worker};
+        let mut s: AskSettings = serde_json::from_str(r#"{"worker_reviewer":true,"reviewer_worker":false,"own_agents":true,"per_run":1}"#).unwrap();
         let own = AgentRole::custom("security");
-        assert!([Planner, Worker, Reviewer, own].iter().all(|r| s.targets(*r).is_empty()), "off until turned on");
-        s.worker_reviewer = true;
-        assert_eq!(s.targets(Worker), [Reviewer]);
-        assert!(!s.allows(Reviewer, Worker), "one direction only");
-        s.own_agents = true;
-        assert_eq!(s.targets(own), [Planner, Worker, Reviewer]);
-        assert!(!s.allows(Worker, own) && !s.allows(Worker, Worker));
+        assert!(s.allows(Worker, Reviewer) && !s.allows(Reviewer, Worker) && s.per_run == 1);
+        assert!(s.allows(own, Planner), "also before the daemon wrote it out");
+        assert!(s.settle(&[own]) && !s.own_agents);
+        assert_eq!(s.targets(own, &AgentRole::BUILT_IN), [Planner, Worker, Reviewer]);
+        assert!(!s.allows(AgentRole::custom("later"), Planner), "a new agent starts with nobody");
+        assert!(!s.settle(&[own]));
     }
 
     #[test]

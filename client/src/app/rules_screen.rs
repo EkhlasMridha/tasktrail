@@ -2,6 +2,7 @@
 //! works, its job, its permissions as checkboxes and choices, its card moves, and the
 //! advanced rules written by hand; for all projects or for this one, and a box to test a call.
 
+use tasktrail_core::access::{self, Access, Act, Allow, Mode};
 use tasktrail_core::model::{Board, BoardKind};
 use tasktrail_core::rules::{
     self, Arrival, CustomAgent, GitLevel, Moves, Permissions, Places, ReadLevel, Rule, RuleKind, RulesFile, RulesRole, ShellLevel, WriteLevel,
@@ -103,6 +104,61 @@ pub enum MoveOpt {
     Back(String),
 }
 
+/// The lists of an agent's access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListKind {
+    /// Files and folders it may use.
+    Path,
+    Command,
+    Tool,
+    /// Files and folders it never touches.
+    Block,
+    BlockCommand,
+}
+
+impl ListKind {
+    pub fn add_label(self) -> &'static str {
+        match self {
+            ListKind::Path => "+ allow a file or folder",
+            ListKind::Command => "+ allow a command",
+            ListKind::Tool => "+ allow another tool",
+            ListKind::Block => "+ block a file or folder",
+            ListKind::BlockCommand => "+ block a command",
+        }
+    }
+
+    /// What an entry of it says beside its text.
+    pub fn says(self) -> &'static str {
+        match self {
+            ListKind::Path => "",
+            ListKind::Command => "may run",
+            ListKind::Tool => "may be used",
+            ListKind::Block => "never read or changed",
+            ListKind::BlockCommand => "never runs",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            ListKind::Path => "A file or folder, e.g. src or docs/api.md (. is all of the project)",
+            ListKind::Command => "A command that may run, e.g. npm test (with * at the end: any arguments)",
+            ListKind::Tool => "A tool that may be used, e.g. mcp__github__*",
+            ListKind::Block => "A file or folder it never touches, e.g. src/generated or **/*.pem",
+            ListKind::BlockCommand => "A command that never runs, e.g. npm install",
+        }
+    }
+
+    fn list(self, a: &mut Access) -> Option<&mut Vec<String>> {
+        match self {
+            ListKind::Path => None,
+            ListKind::Command => Some(&mut a.commands),
+            ListKind::Tool => Some(&mut a.tools),
+            ListKind::Block => Some(&mut a.block),
+            ListKind::BlockCommand => Some(&mut a.block_commands),
+        }
+    }
+}
+
 /// One line of the Rules tab.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulesRow {
@@ -120,6 +176,15 @@ pub enum RulesRow {
     /// A permission: the value in effect, as shown; `on` for a checkbox; `own`: set in the
     /// shown file.
     Perm { perm: Perm, value: String, on: Option<bool>, own: bool },
+    /// What the agent may do goes by its access list (`listed`), or by the choices.
+    Access { listed: bool, own: bool },
+    /// The titles over the access table's checkboxes; not selectable.
+    AllowHead,
+    /// A file or folder of the access list, at `index`, with a checkbox for each action.
+    Allow { index: usize, allow: Allow },
+    /// An entry of one of the access list's other lists.
+    Listed { kind: ListKind, index: usize, text: String },
+    AddListed(ListKind),
     /// A card-move checkbox; `own`: the moves are set in the shown file.
     Move { opt: MoveOpt, label: String, on: bool, own: bool },
     /// An advanced rule of the shown file, at `index` in its list.
@@ -129,12 +194,12 @@ pub enum RulesRow {
 
 impl RulesRow {
     pub fn selectable(&self) -> bool {
-        !matches!(self, RulesRow::Heading(_))
+        !matches!(self, RulesRow::Heading(_) | RulesRow::AllowHead)
     }
 
     /// Whether ←→ change it (on other rows they switch tabs).
     pub fn steps(&self) -> bool {
-        matches!(self, RulesRow::Column { .. } | RulesRow::Place { .. } | RulesRow::Perm { .. } | RulesRow::Move { .. })
+        matches!(self, RulesRow::Column { .. } | RulesRow::Place { .. } | RulesRow::Perm { .. } | RulesRow::Access { .. } | RulesRow::Move { .. })
     }
 
     /// A checkbox: on or off.
@@ -149,7 +214,13 @@ impl RulesRow {
     /// What the bottom line says about the row.
     pub fn help(&self) -> String {
         match self {
-            RulesRow::Heading(_) => String::new(),
+            RulesRow::Heading(_) | RulesRow::AllowHead => String::new(),
+            RulesRow::Access { listed: true, .. } => "Everything not listed here is stopped. Always allowed: reading the card's folder, and TaskTrail's own commands.".into(),
+            RulesRow::Access { listed: false, .. } => "→ stops everything except the files, commands and tools you list.".into(),
+            RulesRow::Allow { .. } => "A folder counts with all in it. Changing needs reading, so the two are ticked together.".into(),
+            RulesRow::Listed { kind: ListKind::Command, .. } => "TaskTrail can't see what a program does; files it changes outside the list are found when the agent is done.".into(),
+            RulesRow::Listed { .. } => "Enter edits, d removes.".into(),
+            RulesRow::AddListed(kind) => format!("{}.", kind.title()),
             RulesRow::Board(_) => "TaskTrail's own agents always work on their own board. Agents you add (a) get a column.".into(),
             RulesRow::Column { .. } => "A column of its own, or one of yours: its cards come along. Enter renames its own.".into(),
             RulesRow::Place { .. } => "Where its column sits: after Work in Progress or after Review. K J: before or after your other agents there.".into(),
@@ -237,6 +308,28 @@ impl App {
         }
     }
 
+    /// The shown agent's access list in effect, and whether the shown file sets it.
+    fn rules_access(&self) -> (Access, bool) {
+        let Some(view) = &self.rules else { return Default::default() };
+        let who = self.settings.rules_role;
+        let own = self.rules_file().and_then(|f| f.role(who).access.clone());
+        let is_own = own.is_some();
+        (own.or_else(|| view.global.role(who).access.clone()).unwrap_or_default(), is_own)
+    }
+
+    /// Changes the shown agent's access list, in the shown file: a project starts from the
+    /// one for all projects.
+    fn change_access(&mut self, change: impl FnOnce(&mut Access)) -> Vec<Effect> {
+        let who = self.settings.rules_role;
+        let here = self.rules_here();
+        let (mut access, _) = self.rules_access();
+        change(&mut access);
+        self.change_rules(|file| {
+            file.role_mut(who).access = Some(access).filter(|a| here || *a != Access::default());
+            Ok(())
+        })
+    }
+
     /// The shown agent's moves in effect, and whether the shown file sets them.
     fn rules_moves(&self) -> (Moves, bool) {
         let who = self.settings.rules_role;
@@ -298,15 +391,33 @@ impl App {
         }
         rows.push(RulesRow::Job(file.role(who).job.clone()));
 
-        rows.push(RulesRow::Heading("Permissions"));
+        rows.push(RulesRow::Heading("Access"));
+        let (access, own) = self.rules_access();
+        let listed = access.listed();
+        rows.push(RulesRow::Access { listed, own });
+        let mut lists = vec![(ListKind::Block, &access.block), (ListKind::BlockCommand, &access.block_commands)];
+        if listed {
+            rows.push(RulesRow::AllowHead);
+            rows.extend(access.allow.iter().cloned().enumerate().map(|(index, allow)| RulesRow::Allow { index, allow }));
+            rows.push(RulesRow::AddListed(ListKind::Path));
+            lists.splice(0..0, [(ListKind::Command, &access.commands), (ListKind::Tool, &access.tools)]);
+        }
+        for (kind, list) in lists {
+            rows.extend(list.iter().cloned().enumerate().map(|(index, text)| RulesRow::Listed { kind, index, text }));
+            rows.push(RulesRow::AddListed(kind));
+        }
+
+        rows.push(RulesRow::Heading(if listed { "Permissions beside the list" } else { "Permissions" }));
         let mine = &file.role(who).permissions;
         let r = self.rules_permissions().resolve();
-        for perm in Perm::ALL {
+        // The list says what these three do.
+        for perm in Perm::ALL.into_iter().filter(|p| !listed || !matches!(p, Perm::Write | Perm::Read | Perm::Shell)) {
             let (value, on) = match perm {
                 Perm::Write => (r.write.label(who).to_string(), None),
                 Perm::Read => (r.read.label().to_string(), None),
                 Perm::Secrets => (String::new(), Some(r.secrets)),
                 Perm::Shell => (r.shell.label().to_string(), None),
+                Perm::Git if listed && r.git != GitLevel::Read => (GitLevel::Commit.label().to_string(), None),
                 Perm::Git => (r.git.label().to_string(), None),
                 Perm::Web => (String::new(), Some(r.web)),
             };
@@ -327,14 +438,21 @@ impl App {
             rows.push(RulesRow::Move { opt: MoveOpt::Back(b.into()), label, on: moves.back.iter().any(|x| x == b), own });
         }
 
-        rows.push(RulesRow::Heading(if here { "Advanced rules (this project's own)" } else { "Advanced rules" }));
-        rows.extend(file.role(who).rules.iter().cloned().enumerate().map(|(index, rule)| RulesRow::Rule { index, rule }));
-        rows.push(RulesRow::AddRule);
+        // Rules written by hand, where there are any: the access list says most of it simpler.
+        if !file.role(who).rules.is_empty() {
+            rows.push(RulesRow::Heading(if here { "Advanced rules (this project's own)" } else { "Advanced rules" }));
+            rows.extend(file.role(who).rules.iter().cloned().enumerate().map(|(index, rule)| RulesRow::Rule { index, rule }));
+            rows.push(RulesRow::AddRule);
+        }
         rows
     }
 
     /// The shown agent's permissions in one sentence, under the agent chips (29.6).
     pub fn rules_summary(&self) -> String {
+        let (access, _) = self.rules_access();
+        if access.listed() {
+            return access.summary(self.settings.rules_role);
+        }
         tasktrail_core::permissions::summary(self.settings.rules_role, &self.rules_permissions().resolve())
     }
 
@@ -366,6 +484,12 @@ impl App {
                 if let Some(i) = (self.settings.row + 1..rows.len()).find(|&i| rows[i].selectable()) {
                     self.settings.row = i;
                 }
+                Some(vec![])
+            }
+            // Along the checkboxes of a row in the access table.
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if matches!(rows.get(self.settings.row), Some(RulesRow::Allow { .. })) => {
+                let right = matches!(key.code, KeyCode::Right | KeyCode::Char('l'));
+                self.settings.cell = if right { (self.settings.cell + 1).min(Act::ALL.len() - 1) } else { self.settings.cell.saturating_sub(1) };
                 Some(vec![])
             }
             KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if rows.get(self.settings.row).is_some_and(|r| r.steps()) => {
@@ -441,10 +565,27 @@ impl App {
                     Some(r) => r.steps(),
                     None => false,
                 };
+                if let (Some(RulesRow::Allow { index, .. }), KeyCode::Char(' ')) = (&row, key.code) {
+                    let (index, act) = (*index, Act::ALL[self.settings.cell.min(Act::ALL.len() - 1)]);
+                    return self.change_access(|a| a.allow[index].flip(act));
+                }
                 return if steps { self.step_rules_row(true) } else { self.edit_rules_row() };
             }
             KeyCode::Char('n') => self.new_rule_box(),
             KeyCode::Char('d') | KeyCode::Delete => {
+                match &row {
+                    Some(RulesRow::Allow { index, .. }) => {
+                        return self.change_access(|a| {
+                            a.allow.remove(*index);
+                        })
+                    }
+                    Some(RulesRow::Listed { kind, index, .. }) => {
+                        return self.change_access(|a| {
+                            kind.list(a).map(|l| l.remove(*index));
+                        })
+                    }
+                    _ => {}
+                }
                 if let Some(RulesRow::Rule { index, rule }) = row {
                     self.dialog = Some(Dialog::ConfirmRuleRemove { index, name: rule.label() });
                 }
@@ -461,6 +602,8 @@ impl App {
             (Some(r), true) if r.check().is_some() => "Space switch · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · o open file · Tab tab · Esc back",
             (Some(r), false) if r.check().is_some() => "Space switch · ↑↓ select · r agent · g this project · t test a call · o open file · a add agent · x remove it · Tab tab · Esc back",
             (Some(RulesRow::Column { .. }), _) => "←→ own column or take one over · Enter rename · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
+            (Some(RulesRow::Allow { .. }), _) => "←→ action · Space tick · Enter edit path · d remove · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
+            (Some(RulesRow::Listed { .. }), _) => "Enter edit · d remove · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
             (Some(RulesRow::Place { .. }), _) => "←→ after WIP or Review · K J earlier or later · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
             (Some(r), true) if r.steps() => "←→ choose · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · o open file · Tab tab · Esc back",
             (Some(r), false) if r.steps() => "←→ choose · ↑↓ select · r agent · g this project · t test a call · o open file · a add agent · Tab tab · Esc back",
@@ -485,6 +628,62 @@ impl App {
             title: format!("New rule for the {} (kind: {})", self.settings.rules_role.name(), RuleKind::KEYS.join(", ")),
             input: TextInput::new("kind = shell | name =  | deny =  | only =  | message = "),
         });
+    }
+
+    fn access_box(&mut self, kind: ListKind, at: Option<usize>, text: &str) {
+        self.dialog = Some(Dialog::Input { purpose: InputPurpose::Access(kind, at), title: kind.title().into(), input: TextInput::new(text) });
+    }
+
+    /// What was typed for a row of the access list.
+    fn finish_access(&mut self, kind: ListKind, at: Option<usize>, text: &str) -> Vec<Effect> {
+        let mut text = text.trim().to_string();
+        if text.is_empty() {
+            return vec![];
+        }
+        let (access, _) = self.rules_access();
+        if matches!(kind, ListKind::Path | ListKind::Block) {
+            text = text.replace('\\', "/");
+            text = text.trim_start_matches("./").trim_end_matches('/').to_string();
+            if text.is_empty() {
+                text = ".".into();
+            }
+            if let Some(why) = access::path_problem(&text) {
+                self.message = Some(format!("Not saved: {why}"));
+                return vec![];
+            }
+        }
+        let there: Vec<String> = match kind {
+            ListKind::Path => access.allow.iter().map(|a| a.path.clone()).collect(),
+            _ => kind.list(&mut access.clone()).map(|l| l.clone()).unwrap_or_default(),
+        };
+        if there.iter().enumerate().any(|(i, t)| Some(i) != at && *t == text) {
+            self.message = Some(format!("{text} is on the list already."));
+            return vec![];
+        }
+        let shown = text.clone();
+        let effects = self.change_access(|a| {
+            if let Some(list) = kind.list(a) {
+                match at.and_then(|i| list.get_mut(i)) {
+                    Some(old) => *old = text,
+                    None => list.push(text),
+                }
+            } else {
+                match at.and_then(|i| a.allow.get_mut(i)) {
+                    Some(old) => old.path = text,
+                    None => a.allow.push(Allow::new(&text)),
+                }
+            }
+        });
+        // The row that was typed is selected.
+        let typed = |r: &RulesRow| match r {
+            RulesRow::Allow { allow, .. } => kind == ListKind::Path && allow.path == shown,
+            RulesRow::Listed { kind: k, text, .. } => *k == kind && *text == shown,
+            _ => false,
+        };
+        if let Some(row) = self.rules_rows().iter().position(typed) {
+            self.settings.row = row;
+        }
+        effects
     }
 
     /// Enter on a row that is typed: the job, a rule, the column's name.
@@ -518,6 +717,9 @@ impl App {
                     input: TextInput::new(&rule_line(&rule)),
                 });
             }
+            Some(RulesRow::Allow { index, allow }) => self.access_box(ListKind::Path, Some(index), &allow.path),
+            Some(RulesRow::Listed { kind, index, text }) => self.access_box(kind, Some(index), &text),
+            Some(RulesRow::AddListed(kind)) => self.access_box(kind, None, ""),
             Some(RulesRow::AddRule) => self.new_rule_box(),
             Some(RulesRow::Board(name)) => {
                 self.message = Some(format!("The {} always works on {name}. Press a to add an agent with a column of its own.", who.name()))
@@ -538,6 +740,7 @@ impl App {
                     Ok(())
                 })
             }
+            Some(RulesRow::Access { listed, .. }) => self.change_access(|a| a.mode = if listed { Mode::Choices } else { Mode::Listed }),
             Some(RulesRow::Move { opt, .. }) => {
                 let (mut moves, _) = self.rules_moves();
                 match opt {
@@ -594,6 +797,14 @@ impl App {
                 perm.unset(&mut file.role_mut(who).permissions);
                 Ok(())
             }),
+            Some(RulesRow::Access { .. } | RulesRow::Allow { .. } | RulesRow::Listed { .. } | RulesRow::AddListed(_)) if self.rules_access().1 => {
+                let effects = self.change_rules(|file| {
+                    file.role_mut(who).access = None;
+                    Ok(())
+                });
+                self.clamp_settings_row();
+                effects
+            }
             Some(RulesRow::Move { own: true, .. }) => self.change_rules(|file| {
                 file.role_mut(who).moves = None;
                 Ok(())
@@ -654,6 +865,7 @@ impl App {
     pub(super) fn finish_rules_input(&mut self, purpose: InputPurpose, text: &str) -> Vec<Effect> {
         let role = self.settings.rules_role;
         match purpose {
+            InputPurpose::Access(kind, at) => self.finish_access(kind, at, text),
             InputPurpose::RuleTest => {
                 self.message = Some(self.test_call(text));
                 vec![]
@@ -790,7 +1002,7 @@ impl App {
             None => "CARD".into(),
         };
         let places = Places { worktree: repo.clone(), repo: repo.clone(), card, ..Default::default() }.with_machine();
-        match rules::check(&merged.rules, &places, &repo, &rules::test_payload(call)) {
+        match rules::check_role(&merged, role, &places, &repo, &rules::test_payload(call)) {
             None => format!("Allowed: the {}'s rules let it run `{}`.", role.name(), call.trim()),
             Some(b) => {
                 let told = if b.message.trim().is_empty() { b.reason(role) } else { b.message.clone() };
@@ -1097,8 +1309,8 @@ mod tests {
         assert_eq!(rules.worker.moves.as_ref().unwrap().back, ["planning"]);
 
         // An advanced rule for this project only.
-        select(&mut app, |r| *r == RulesRow::AddRule);
-        press(&mut app, KeyCode::Enter);
+        assert!(!app.rules_rows().contains(&RulesRow::AddRule), "out of the way until there is one");
+        press(&mut app, KeyCode::Char('n'));
         if let Some(Dialog::Input { input, .. }) = &mut app.dialog {
             *input = TextInput::new("kind = shell | name = no installs | deny = npm install * | message = Ask the user.");
         }
@@ -1111,6 +1323,70 @@ mod tests {
         let effects = press(&mut app, KeyCode::Char('y'));
         let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!() };
         assert!(rules.worker.rules.is_empty());
+    }
+
+    fn typed(app: &mut App, text: &str) -> Vec<Effect> {
+        text.chars().for_each(|c| drop(press(app, KeyCode::Char(c))));
+        press(app, KeyCode::Enter)
+    }
+
+    #[test]
+    fn an_access_list_is_made_without_typing_a_rule() {
+        let (mut app, _) = open_app(&[]);
+        rules_tab(&mut app);
+        press(&mut app, KeyCode::Char('r'));
+        select(&mut app, |r| matches!(r, RulesRow::Access { listed: false, .. }));
+        let effects = press(&mut app, KeyCode::Right);
+        let [ClientMsg::SetRules { project: None, rules }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert!(rules.worker.access.as_ref().unwrap().listed());
+        assert!(app.rules_summary().contains("can't do anything yet"), "{}", app.rules_summary());
+        let perms: Vec<Perm> = app.rules_rows().iter().filter_map(|r| if let RulesRow::Perm { perm, .. } = r { Some(*perm) } else { None }).collect();
+        assert_eq!(perms, [Perm::Secrets, Perm::Git, Perm::Web], "the list takes the place of the others");
+
+        select(&mut app, |r| *r == RulesRow::AddListed(ListKind::Path));
+        press(&mut app, KeyCode::Enter);
+        assert!(sent(&typed(&mut app, "../x")).is_empty() && app.message.as_deref().unwrap().contains("without .."));
+        press(&mut app, KeyCode::Enter);
+        let effects = typed(&mut app, "src\\");
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert_eq!(rules.worker.access.as_ref().unwrap().allow, [Allow::new("src")]);
+        // The new row is selected: → → to create, Space ticks it.
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(matches!(&app.rules_rows()[app.settings.row], RulesRow::Allow { allow, .. } if allow.can == [Act::Read, Act::Change, Act::Create]));
+        // A click on the first checkbox: no reading, so no changing.
+        let row = app.settings.row;
+        app.on_mouse(crate::mouse::Mouse::click(crate::mouse::Target::Field { index: row, step: crate::mouse::CELL }));
+        assert!(matches!(&app.rules_rows()[row], RulesRow::Allow { allow, .. } if allow.can == [Act::Create]));
+
+        for (kind, text) in [(ListKind::Command, "npm test *"), (ListKind::Block, "src/gen"), (ListKind::BlockCommand, "npm install")] {
+            select(&mut app, |r| *r == RulesRow::AddListed(kind));
+            press(&mut app, KeyCode::Enter);
+            typed(&mut app, text);
+            assert!(matches!(&app.rules_rows()[app.settings.row], RulesRow::Listed { kind: k, text: t, .. } if (*k, t.as_str()) == (kind, text)));
+        }
+        let mut test = |call: &str| {
+            press(&mut app, KeyCode::Char('t'));
+            typed(&mut app, call);
+            app.message.clone().unwrap()
+        };
+        assert!(test("npm test x").starts_with("Allowed"));
+        assert!(test("write src/new-file.rs").starts_with("Allowed"));
+        assert!(test("write src/gen/x.rs").starts_with("Stopped by a blocked row"));
+        assert!(test("cargo build").starts_with("Stopped by the access list"));
+
+        // This project starts from the list for all, and u goes back to it.
+        press(&mut app, KeyCode::Char('g'));
+        select(&mut app, |r| matches!(r, RulesRow::Listed { kind: ListKind::Command, .. }));
+        let effects = press(&mut app, KeyCode::Char('d'));
+        let [ClientMsg::SetRules { project: Some(_), rules }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        let own = rules.worker.access.as_ref().unwrap();
+        assert!(own.commands.is_empty() && own.block == ["src/gen"]);
+        assert!(app.rules_rows().iter().any(|r| matches!(r, RulesRow::Access { listed: true, own: true })));
+        select(&mut app, |r| matches!(r, RulesRow::Access { .. }));
+        press(&mut app, KeyCode::Char('u'));
+        assert!(app.rules_rows().iter().any(|r| matches!(r, RulesRow::Listed { kind: ListKind::Command, .. })));
     }
 
     #[test]

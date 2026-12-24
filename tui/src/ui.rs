@@ -2405,6 +2405,9 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         return;
     }
 
+    if app.settings.tab == Tab::Links {
+        return draw_links(frame, app, body, help_area, hits);
+    }
     if app.settings.tab == Tab::Rules {
         return draw_rules(frame, app, body, help_area, hits);
     }
@@ -2458,43 +2461,143 @@ fn draw_settings(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     }
 }
 
+/// The agents as chips, TaskTrail's three │ the user's │ + add, on a line that starts at
+/// `x`; returns the spans, and where the next one goes.
+fn agent_chips(roles: &[tasktrail_proto::RulesRole], chosen: tasktrail_proto::RulesRole, line: Rect, hits: &mut Hits) -> (Vec<Span<'static>>, u16) {
+    use tasktrail_client::keys::{Key, KeyCode};
+    let on = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+    let off = Style::default().fg(Color::Gray).bg(Color::Indexed(236));
+    let mut pieces: Vec<(String, Style, Option<Target>)> = vec![(" ".into(), Style::default(), None)];
+    for (i, role) in roles.iter().enumerate() {
+        if i == 3 {
+            pieces.push(("│ ".into(), Style::default().fg(DIM), None));
+        }
+        pieces.push((format!(" {} ", role.name()), if *role == chosen { on } else { off }, Some(Target::Agent(i))));
+        pieces.push((" ".into(), Style::default(), None));
+    }
+    pieces.push((" + agent ".into(), Style::default().fg(ACCENT), Some(Target::Key(Key::plain(KeyCode::Char('a'))))));
+    let mut x = line.x;
+    let mut spans = vec![];
+    for (text, style, target) in pieces {
+        let w = tw::width(&text) as u16;
+        if let Some(t) = target {
+            hits.add(Rect { x, y: line.y, width: w.min(line.right().saturating_sub(x)), height: 1 }, t);
+        }
+        x = x.saturating_add(w);
+        spans.push(Span::styled(text, style));
+    }
+    (spans, x)
+}
+
+/// The Agent links tab (PLAN.md 41.1): the chosen agent on the left, the others on the
+/// right, and an arrow each way that a click switches.
+fn draw_links(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &mut Hits) {
+    use tasktrail_client::app::links_screen::LinkRow;
+    if app.config.is_none() || app.rules.is_none() {
+        return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body);
+    }
+    let [head, _, graph, _, limit, summary] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(3), Constraint::Length(1), Constraint::Length(1), Constraint::Length(2)]).areas(body);
+    let me = app.link_agent();
+    let (chips, _) = agent_chips(&app.link_agents(), me, head, hits);
+    frame.render_widget(Paragraph::new(Line::from(chips)), head);
+
+    const ARROW: usize = 28;
+    let rows = app.link_rows();
+    let peers = rows.len() / 2;
+    let boxed = |name: &str, w: usize| {
+        let name = clip(name, w - 4);
+        let pad = w - 2 - tw::width(&name);
+        [format!("┌{}┐", "─".repeat(w - 2)), format!("│{}{name}{}│", " ".repeat(pad / 2), " ".repeat(pad - pad / 2)), format!("└{}┘", "─".repeat(w - 2))]
+    };
+    let left_w = (tw::width(me.name()) + 6).clamp(14, 24);
+    let right_w = app.link_agents().iter().map(|r| tw::width(r.name()) + 4).max().unwrap_or(12).clamp(12, 28);
+    // A line between the agents where there is room.
+    let each = if graph.height as usize >= peers * 4 { 4 } else { 3 };
+    let fit = (graph.height as usize / each).max(1);
+    let chosen = (app.settings.row / 2).min(peers.saturating_sub(1));
+    let first = (chosen + 1).saturating_sub(fit);
+    let shown = fit.min(peers - first);
+    let left = Rect { x: graph.x + 2, width: left_w as u16, y: graph.y + (shown * each).saturating_sub(4) as u16 / 2, height: 3 }.intersection(graph);
+    let mine = boxed(me.name(), left_w).map(|l| Line::styled(l, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)));
+    frame.render_widget(Paragraph::new(mine.to_vec()), left);
+    let x = graph.x + 2 + left_w as u16 + 2;
+    for peer in first..first + shown {
+        let y = graph.y + ((peer - first) * each) as u16;
+        let LinkRow::Arrow { to, .. } = rows[peer * 2] else { continue };
+        let named = boxed(to.name(), right_w);
+        for (line, name) in named.into_iter().enumerate() {
+            let at = Rect { x, y: y + line as u16, width: (ARROW + 3 + right_w) as u16, height: 1 }.intersection(graph);
+            // Out on the box's first line, in on its last.
+            let index = peer * 2 + line / 2;
+            let mut spans = vec![];
+            match rows.get(index) {
+                Some(LinkRow::Arrow { on, .. }) if line != 1 => {
+                    let (dash, word) = if *on { ("━", " may ask ") } else { ("┄", " off ") };
+                    let fill = ARROW - 1 - tw::width(word);
+                    let shaft = format!("{}{word}{}", dash.repeat(fill / 2), dash.repeat(fill - fill / 2));
+                    let text = if line == 0 { format!("{shaft}▶") } else { format!("◀{shaft}") };
+                    let mut style = if *on { Style::default().fg(Color::Green).add_modifier(Modifier::BOLD) } else { Style::default().fg(DIM) };
+                    let selected = index == app.settings.row;
+                    if selected {
+                        style = style.bg(SELECTED_BG);
+                    }
+                    spans.push(Span::styled(if selected { "▌" } else { " " }, Style::default().fg(ACCENT)));
+                    spans.push(Span::styled(text, style));
+                    hits.add(Rect { width: (ARROW + 1) as u16, ..at }.intersection(at), Target::Field { index, step: 0 });
+                }
+                _ => spans.push(Span::raw(" ".repeat(ARROW + 1))),
+            }
+            spans.push(Span::raw("  "));
+            spans.push(Span::raw(name));
+            frame.render_widget(Paragraph::new(Line::from(spans)), at);
+        }
+    }
+    if shown < peers {
+        let more = format!("{}–{} of {peers} agents, ↑↓ shows the rest", first + 1, first + shown);
+        let at = Rect { x: graph.x, y: graph.bottom(), width: graph.width, height: 1 };
+        frame.render_widget(Paragraph::new(format!("  {more}")).fg(DIM), at);
+    }
+
+    let last = rows.len().saturating_sub(1);
+    if let Some(LinkRow::PerSession(n)) = rows.last() {
+        let label = "  Questions per session  ";
+        let value = if *n == 0 { "‹ no limit ›".to_string() } else { format!("‹ {n} ›") };
+        let style = if app.settings.row == last { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+        frame.render_widget(Paragraph::new(Line::from(vec![Span::raw(label), Span::styled(value.clone(), style)])), limit);
+        let x = limit.x + tw::width(label) as u16;
+        hits.add(Rect { width: 2, x, ..limit }, Target::Field { index: last, step: -1 });
+        hits.add(Rect { width: 2, x: x + tw::width(&value) as u16 - 2, ..limit }, Target::Field { index: last, step: 1 });
+    }
+    frame.render_widget(Paragraph::new(format!("  {}", app.links_summary())).wrap(Wrap { trim: false }).fg(DIM), summary);
+    frame.render_widget(Paragraph::new(clip(&format!(" {}", app.links_help()), help_area.width as usize)).fg(DIM), help_area);
+}
+
 /// The Agent rules tab (PLAN.md 25): the agents and the scope as chips, then the shown
 /// agent's board, job, permissions (checkboxes and ‹ › choices), card moves and advanced
 /// rules, with a line about the selected row.
 fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &mut Hits) {
     use tasktrail_client::app::rules_screen::RulesRow;
     use tasktrail_client::keys::{Key, KeyCode};
+    use tasktrail_core::access::Act;
+    /// How wide a checkbox of the access table is, with its title over it.
+    const CELL_W: usize = 9;
     let Some(view) = &app.rules else { return frame.render_widget(Paragraph::new("  Loading…").fg(DIM), body) };
     let [head, summary, list_area] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)]).areas(body);
     let here = app.rules_here();
 
-    // The agents, as chips: TaskTrail's three │ the user's │ + add.
     let on = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
     let off = Style::default().fg(Color::Gray).bg(Color::Indexed(236));
-    let mut pieces: Vec<(String, Style, Option<Target>)> = vec![(" ".into(), Style::default(), None)];
-    for (i, role) in app.rules_roles().iter().enumerate() {
-        if i == 3 {
-            pieces.push(("│ ".into(), Style::default().fg(DIM), None));
-        }
-        let style = if *role == app.settings.rules_role { on } else { off };
-        pieces.push((format!(" {} ", role.name()), style, Some(Target::Agent(i))));
-        pieces.push((" ".into(), Style::default(), None));
-    }
-    pieces.push((" + agent ".into(), Style::default().fg(ACCENT), Some(Target::Key(Key::plain(KeyCode::Char('a'))))));
-    pieces.push(("    ".into(), Style::default(), None));
+    let (mut spans, mut x) = agent_chips(&app.rules_roles(), app.settings.rules_role, head, hits);
+    spans.push(Span::raw("    "));
+    x += 4;
     for (name, active) in [("All projects", !here), ("This project", here)] {
-        pieces.push((format!(" {name} "), if active { on } else { off }, Some(Target::Key(Key::plain(KeyCode::Char('g'))))));
-        pieces.push((" ".into(), Style::default(), None));
-    }
-    let mut x = head.x;
-    let mut spans = vec![];
-    for (text, style, target) in pieces {
+        let text = format!(" {name} ");
         let w = tw::width(&text) as u16;
-        if let Some(t) = target {
-            hits.add(Rect { x, y: head.y, width: w.min(head.right().saturating_sub(x)), height: 1 }, t);
-        }
-        x = x.saturating_add(w);
-        spans.push(Span::styled(text, style));
+        hits.add(Rect { x, y: head.y, width: w.min(head.right().saturating_sub(x)), height: 1 }, Target::Key(Key::plain(KeyCode::Char('g'))));
+        x = x.saturating_add(w + 1);
+        spans.push(Span::styled(text, if active { on } else { off }));
+        spans.push(Span::raw(" "));
     }
     // The ● legend, when this project's own settings show (29.6).
     if here {
@@ -2525,10 +2628,33 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
             Span::styled("[ ] ", Style::default().fg(DIM))
         }
     };
+    let mode = |listed: bool| if listed { "nothing, except what I allow" } else { "by the permissions below" };
     let items: Vec<ListItem> = rows
         .iter()
-        .map(|r| {
+        .enumerate()
+        .map(|(i, r)| {
             let line = match r {
+                RulesRow::Access { listed, own } => Line::from(vec![mark(*own), label("It may do"), choice(mode(*listed).into())]),
+                RulesRow::AllowHead => {
+                    let titles: String = Act::ALL.iter().map(|a| format!("{:<CELL_W$}", a.key())).collect();
+                    Line::from(vec![mark(false), label(""), Span::styled(titles, Style::default().fg(DIM))])
+                }
+                RulesRow::Allow { allow, .. } => {
+                    let mut spans = vec![mark(false), label(&clip(&allow.path, label_w - 1))];
+                    for (n, act) in Act::ALL.into_iter().enumerate() {
+                        let mut span = check(allow.may(act));
+                        if i == app.settings.row && n == app.settings.cell {
+                            span = span.add_modifier(Modifier::REVERSED);
+                        }
+                        // The mark is "[x] ": only the box is shown reversed.
+                        span.content = span.content.trim_end().to_string().into();
+                        spans.push(span);
+                        spans.push(Span::raw(" ".repeat(CELL_W - 3)));
+                    }
+                    Line::from(spans)
+                }
+                RulesRow::Listed { kind, text, .. } => Line::from(vec![mark(false), label(&clip(text, label_w - 1)), Span::styled(kind.says(), Style::default().fg(DIM))]),
+                RulesRow::AddListed(kind) => Line::from(vec![mark(false), Span::styled(kind.add_label(), Style::default().fg(ACCENT))]),
                 RulesRow::Heading(text) => Line::from(Span::styled(format!(" {}", text.to_uppercase()), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))),
                 RulesRow::Board(name) => Line::from(vec![
                     mark(false),
@@ -2587,6 +2713,11 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
         let y = list_area.y + y as u16;
         let at = |x: u16, width: u16| Rect { x, y, width, height: 1 };
         match &rows[i] {
+            RulesRow::Allow { .. } => {
+                for n in 0..Act::ALL.len() {
+                    hits.add(at(left + (label_w + n * CELL_W) as u16, 3), Target::Field { index: i, step: tasktrail_client::mouse::CELL + n as i8 });
+                }
+            }
             r if r.check().is_some() => hits.add(at(left, 3), Target::Field { index: i, step: 0 }),
             r if r.steps() => {
                 let value = match r {
@@ -2596,6 +2727,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                     }
                     RulesRow::Place { after, .. } => (if after == "wip" { "after Work in Progress" } else { "after Review" }).to_string(),
                     RulesRow::Perm { value, .. } => value.clone(),
+                    RulesRow::Access { listed, .. } => mode(*listed).to_string(),
                     _ => String::new(),
                 };
                 let x = left + label_w as u16;
@@ -3406,6 +3538,76 @@ mod tests {
         assert!(!screen(&app, 120, 20).contains("‹ Ready to merge ›"));
     }
 
+    /// The settings screen with the default rules, an agent of the user's, and settings.
+    fn settings_with_agents(own: &[&str]) -> App {
+        use tasktrail_core::rules::{CustomAgent, RulesFile};
+        let mut app = App::new(Some("/r".into()), None);
+        app.on_key(Key::plain(KeyCode::Char('s')));
+        app.on_daemon(DaemonMsg::Config { settings: Default::default(), groups: Default::default() });
+        let agents = own.iter().map(|n| CustomAgent::new(n, "review")).collect();
+        app.on_daemon(DaemonMsg::Rules(Box::new(tasktrail_proto::RulesView { global: RulesFile { agents, ..RulesFile::defaults() }, ..Default::default() })));
+        app
+    }
+
+    #[test]
+    fn the_links_tab_draws_an_arrow_each_way_that_clicks() {
+        use tasktrail_client::mouse::Mouse;
+        let mut app = settings_with_agents(&["Security"]);
+        app.settings.tab = Tab::Links;
+        app.settings.row = 0;
+        app.on_key(Key::plain(KeyCode::Char('r')));
+        let (s, hits) = drawn(&app, 120, 30);
+        for text in ["│   Worker   │", "│ Planner  │", "│ Reviewer │", "│ Security │", "off", "▶", "◀", "‹ 3 ›", "No agent may ask another yet."] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        // The arrow to Security starts on its box's first line, the one back on the last.
+        let (_, y) = find(&s, "│ Security │");
+        let (x, _) = find(&s, "▶");
+        let out = hits.at(x, y - 1).map(|(_, t)| t).unwrap();
+        assert_eq!((out, hits.at(x, y + 1).map(|(_, t)| t)), (Target::Field { index: 4, step: 0 }, Some(Target::Field { index: 5, step: 0 })));
+        app.on_mouse(Mouse::click(out));
+        let s = screen(&app, 120, 30);
+        assert!(s.contains(" may ask ") && s.contains("On now: Worker → Security"), "{s}");
+
+        // More agents than fit: the selected one is shown, on a small screen too.
+        let mut app = settings_with_agents(&["A1", "A2", "A3", "A4", "A5"]);
+        app.settings.tab = Tab::Links;
+        app.settings.row = 13;
+        let s = screen(&app, 80, 24);
+        assert!(s.contains("│    A5    │") && s.contains("of 7 agents"), "{s}");
+        for (w, h) in [(20, 8), (40, 12), (1, 1)] {
+            screen(&app, w, h);
+        }
+    }
+
+    #[test]
+    fn the_access_table_draws_a_checkbox_for_each_action() {
+        use tasktrail_client::mouse::Mouse;
+        use tasktrail_core::access::{Access, Act, Allow, Mode};
+        let mut app = settings_with_agents(&[]);
+        app.settings.tab = Tab::Rules;
+        app.on_key(Key::plain(KeyCode::Char('r')));
+        let access = Access { mode: Mode::Listed, allow: vec![Allow { path: "docs/api.md".into(), can: vec![Act::Read] }], commands: vec!["npm test *".into()], ..Default::default() };
+        app.rules.as_mut().unwrap().global.worker.access = Some(access);
+        let (s, hits) = drawn(&app, 120, 40);
+        for text in [
+            "The Worker can only: read docs/api.md; run npm test *. It can't change any file yet.",
+            "‹ nothing, except what I allow ›",
+            "read     change   create   delete",
+            "docs/api.md                 [x]      [ ]      [ ]      [ ]",
+            "npm test *                  may run",
+            "+ allow a file or folder",
+            "PERMISSIONS BESIDE THE LIST",
+        ] {
+            assert!(s.contains(text), "{text:?}:\n{s}");
+        }
+        assert!(!s.contains("Can change files in"), "{s}");
+        // The box under "create".
+        let (x, y) = find(&s, "create");
+        app.on_mouse(Mouse::click(hits.at(x, y + 1).map(|(_, t)| t).unwrap()));
+        assert!(screen(&app, 120, 40).contains("[x]      [ ]      [x]      [ ]"));
+    }
+
     #[test]
     fn the_rules_tab_draws_checkboxes_and_choices_that_click() {
         use tasktrail_client::mouse::Mouse;
@@ -3439,14 +3641,15 @@ mod tests {
             "EXTRA INSTRUCTIONS",
             "PERMISSIONS",
             "CARD MOVES",
-            "ADVANCED RULES",
+            "ACCESS",
+            "It may do                   ‹ by the permissions below ›",
+            "+ block a file or folder",
             "The Worker can change its worktree, run any command, commit,",
             "Can change files in         ‹ its task's worktree ›",
             "Can use git to              ‹ look and commit ›",
             "[x] Can read secret files",
             "[x] When the Reviewer sends a task back, the Worker starts again by itself, up to 3 rounds",
             "[ ] Can send the card back to Planning with notes",
-            "+ add a custom rule",
         ] {
             assert!(s.contains(text), "{text:?}:\n{s}");
         }
