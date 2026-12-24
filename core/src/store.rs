@@ -42,7 +42,7 @@ struct GlobalConfig {
     projects: Vec<RegisteredProject>,
     #[serde(default)]
     settings: GlobalSettings,
-    /// `None` until groups are first set up or imported.
+    /// `None` until groups are first set up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     groups: Option<Groups>,
     /// Keys TaskTrail doesn't know yet are kept on save.
@@ -520,30 +520,10 @@ impl Store {
         })
     }
 
-    /// The linked groups. The first time, they are imported from vivasync's config if it
-    /// has any (PLAN.md, Step 10), and saved here; vivasync's file is only read.
+    /// The linked groups (PLAN.md, Step 10); none until some are set up.
     pub fn groups(&self) -> Result<Groups> {
-        let path = self.data.join("config.json");
-        let config: GlobalConfig = read_json(&path).unwrap_or_default();
-        if let Some(g) = config.groups {
-            return Ok(g);
-        }
-        let imported = match config.settings.vivasync_config_path() {
-            Some(p) => crate::groups::import_vivasync(&p).unwrap_or_else(|e| {
-                tracing::warn!("vivasync groups not imported from {}: {e:#}", p.display());
-                None
-            }),
-            None => None,
-        };
-        let groups = imported.unwrap_or_default();
-        if !groups.is_empty() {
-            tracing::info!(groups = groups.len(), "linked groups imported from vivasync");
-        }
-        self.update_config(|c| {
-            c.groups = Some(groups.clone());
-            Ok(())
-        })?;
-        Ok(groups)
+        let config: GlobalConfig = read_json(&self.data.join("config.json")).unwrap_or_default();
+        Ok(config.groups.unwrap_or_default())
     }
 
     /// Saves the groups after checking them.
@@ -592,11 +572,7 @@ mod tests {
     fn global_settings_and_groups() {
         let dir = temp("global");
         let store = Store::new(&dir);
-        let viva = dir.join("vivasync.json");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&viva, r#"{"repos":{},"linkedRepos":{"shop":{"parent":"web","repos":{"web":{"slot":0,"remote":"web","paths":["D:/web"],"selfKeys":[],"links":{}}}}}}"#).unwrap();
         let mut s = GlobalSettings::default();
-        s.integrations.vivasync_config = Some(viva.display().to_string());
         s.models.worker = "opus".into();
         store.save_global_settings(&s).unwrap();
         assert_eq!(store.global_settings().models.worker, "opus");
@@ -617,10 +593,14 @@ mod tests {
             assert_eq!((agents()["worker_continues_planner"].as_bool(), Store::new(&dir).global_settings().agents.worker_start), (Some(old), Some(start)));
         }
 
-        // First read imports from vivasync; later ones use TaskTrail's own copy.
+        // No groups until some are saved; then they are read back.
         let mut g = store.groups().unwrap();
-        assert_eq!(g.get("shop").unwrap().parent, "web");
-        std::fs::remove_file(&viva).unwrap();
+        assert!(g.is_empty());
+        g.add_group("shop").unwrap();
+        let web = crate::groups::GroupRepo { paths: vec!["D:/web".into()], ..Default::default() };
+        g.add_project("shop", "web", web, s.ports).unwrap();
+        store.save_groups(&g).unwrap();
+        assert_eq!(store.groups().unwrap().get("shop").unwrap().parent, "web");
         g.add_group("more").unwrap();
         store.save_groups(&g).unwrap();
         assert_eq!(store.groups().unwrap().len(), 2);

@@ -1,8 +1,7 @@
 //! Interlinked project groups (PLAN.md, Step 10): apps that call each other in local dev.
 //!
 //! Stored in TaskTrail's `config.json` under `groups`, in the same shape as vivasync's
-//! `linkedRepos`, so importing (and later mirroring) is a copy. Every change is checked
-//! with [`Groups::problems`] before it is saved.
+//! `linkedRepos`. Every change is checked with [`Groups::problems`] before it is saved.
 
 use std::collections::BTreeSet;
 
@@ -426,16 +425,6 @@ pub fn remote_name(origin: &str) -> String {
 
 fn normalize(p: &str) -> String {
     p.replace('\\', "/").trim_end_matches('/').to_lowercase()
-}
-
-/// Reads groups from vivasync's `config.json` (`linkedRepos`), if it has any.
-pub fn import_vivasync(path: &std::path::Path) -> Result<Option<Groups>> {
-    let Ok(bytes) = std::fs::read(path) else { return Ok(None) };
-    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-    match value.get("linkedRepos") {
-        Some(v) if v.is_object() => Ok(Some(serde_json::from_value(v.clone())?)),
-        _ => Ok(None),
-    }
 }
 
 #[cfg(test)]

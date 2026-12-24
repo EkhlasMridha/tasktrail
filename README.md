@@ -217,7 +217,6 @@ Merge conflicts are solved in the app (open the card and press **`C`**). The com
 | `tasktrail config group mother <group> <project>` | Make a project the group's mother (it points at every other project's port). |
 | `tasktrail config group link <group> <from> <to> <keys>` / `unlink <group> <from> <to>` | Set (or stop) the env keys in `from` that hold `to`'s URL. |
 | `tasktrail config group ports <group> [--base <port>] [--blocks <n>] [--size <n>]` | Set the group's port layout. |
-| `tasktrail config group import [--force]` | Copy the groups from vivasync's settings. |
 
 ```powershell
 tasktrail config set dev.command "npm run dev -- --port {port}"

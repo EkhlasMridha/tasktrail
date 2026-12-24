@@ -804,7 +804,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail board remove <branch>` | Remove an empty destination column. |
 | `tasktrail config show` | Print the project's and the global settings. |
 | `tasktrail config set <key> <value> [--global]` | Change a setting (see [Configuration](#configuration)). |
-| `tasktrail config group …` | Manage linked groups: `list`, `add`, `remove`, `mother`, `add-project`, `remove-project`, `link`, `unlink`, `ports`, `import`. |
+| `tasktrail config group …` | Manage linked groups: `list`, `add`, `remove`, `mother`, `add-project`, `remove-project`, `link`, `unlink`, `ports`. |
 | `tasktrail rules show` | Check the agent rules files and show each agent's rules. |
 | `tasktrail rules path` | Show where the agent rules files are. |
 | `tasktrail rules test [--role planner\|worker\|reviewer] <call>` | Check whether an agent may make a call, for example `git push origin main` or `write src/a.rs`. |

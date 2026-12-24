@@ -177,26 +177,6 @@ pub fn group_add_project(a: AddProject) -> Result<()> {
     )
 }
 
-/// Replaces TaskTrail's groups with vivasync's (`linkedRepos`).
-pub fn group_import(force: bool) -> Result<()> {
-    crate::runtime()?.block_on(async {
-        let mut c = connect().await?;
-        let config = get_config(&mut c).await?;
-        let path = config.settings.vivasync_config_path().context("no vivasync config path")?;
-        let imported = tasktrail_core::groups::import_vivasync(&path)?
-            .with_context(|| format!("{} has no linked groups", path.display()))?;
-        if !config.groups.is_empty() && !force {
-            bail!("TaskTrail already has {} group(s); add --force to replace them with vivasync's", config.groups.len());
-        }
-        check(imported.problems(config.settings.ports))?;
-        let n = imported.len();
-        c.link.send(ClientMsg::SetGroups { groups: imported });
-        wait(&mut c, |m| matches!(m, DaemonMsg::Config { .. }).then_some(())).await?;
-        println!("Imported {n} group(s) from {}.", path.display());
-        Ok(())
-    })
-}
-
 pub fn keys(list: &str) -> Vec<String> {
     list.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
 }

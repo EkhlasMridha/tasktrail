@@ -75,13 +75,6 @@ fn settings_and_groups_from_the_command_line() {
     let root = std::env::temp_dir().join(format!("tasktrail-step3-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(
-        root.join("vivasync.json"),
-        r#"{"repos":{},"linkedRepos":{"shop":{"parent":"web","ports":{"base":20000,"blocks":1000,"size":10},
-           "repos":{"web":{"slot":0,"remote":"web","paths":["D:/web"],"selfKeys":["BASE_URL"],"dev":"yarn dev -p",
-           "links":{"api":["API_URL"]}},"api":{"slot":1,"remote":"api","paths":["D:/api"],"selfKeys":[],"links":{}}}}}}"#,
-    )
-    .unwrap();
     let daemon = Command::new(exe("tasktraild")).envs(vars(&root)).spawn().unwrap();
     let env = Env { root: root.clone(), daemon };
     let app = repo(&root, "app", "git@github.com:someone/app.git");
@@ -106,11 +99,15 @@ fn settings_and_groups_from_the_command_line() {
     assert!(fails(&env, &app, &["config", "set", "--global", "editor", "code"]).contains("{path}"));
     assert!(ok(&env, &app, &["config", "show"]).contains("\"worker\": \"opus\""));
 
-    // Groups: the first read imports vivasync's.
+    // Groups: "web" is added first, so it is the mother.
+    ok(&env, &app, &["config", "group", "add", "shop"]);
+    ok(&env, &app, &["config", "group", "add-project", "shop", "web", "--path", "D:/web", "--remote", "web", "--self-keys", "BASE_URL", "--dev", "yarn dev -p"]);
+    ok(&env, &app, &["config", "group", "add-project", "shop", "api", "--path", "D:/api", "--remote", "api"]);
+    ok(&env, &app, &["config", "group", "link", "shop", "web", "api", "API_URL"]);
+    ok(&env, &app, &["config", "group", "ports", "shop", "--base", "20000", "--blocks", "1000", "--size", "10"]);
     let list = ok(&env, &app, &["config", "group", "list"]);
     assert!(list.contains("shop: mother web, ports 20000-29999 (1000 blocks of 10)"), "{list}");
     assert!(list.contains("→ api: API_URL"), "{list}");
-    std::fs::remove_file(root.join("vivasync.json")).unwrap();
 
     ok(&env, &app, &["config", "group", "add-project", "shop", "app", "--self-keys", "APP_URL"]);
     ok(&env, &app, &["config", "group", "link", "shop", "web", "app", "APP_URL"]);
@@ -120,7 +117,6 @@ fn settings_and_groups_from_the_command_line() {
     assert!(fails(&env, &app, &["config", "group", "add-project", "tools", "app", "--path", "D:/x"]).contains("already in the group shop"));
     assert!(fails(&env, &app, &["config", "group", "remove-project", "shop", "app"]).contains("mother"));
     assert!(fails(&env, &app, &["config", "group", "ports", "tools", "--base", "65000"]).contains("outside 1024-65535"));
-    assert!(fails(&env, &app, &["config", "group", "import"]).contains("has no linked groups"));
     ok(&env, &app, &["config", "group", "unlink", "shop", "web", "api"]);
 
     let list = ok(&env, &app, &["config", "group", "list"]);

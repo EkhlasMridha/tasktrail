@@ -467,11 +467,6 @@ enum GroupAction {
         #[arg(long)]
         size: Option<u32>,
     },
-    /// Copy the groups from vivasync's config.
-    Import {
-        #[arg(long)]
-        force: bool,
-    },
 }
 
 #[derive(Subcommand)]
@@ -735,7 +730,6 @@ fn run_config(action: ConfigAction) -> Result<()> {
                 |g, _| g.set_ports(&group, base, blocks, size).map(|()| vec![]),
                 &format!("{group}'s ports changed."),
             ),
-            GroupAction::Import { force } => config::group_import(force),
         },
     }
 }
