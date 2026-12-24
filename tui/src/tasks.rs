@@ -213,7 +213,7 @@ pub enum TaskCmd {
         existing: Option<String>,
     },
     /// Start or resume one of the task's agents (the same as `c` in the app), or give the
-    /// task to one of your own agents where it is (`@`): on To do, Ready to merge, your
+    /// task to one of your card agents where it is (`@`): on To do, Ready to merge, your
     /// columns and branch columns.
     Agent {
         /// The task: its id (TT-3) or number (3).

@@ -164,6 +164,8 @@ pub enum Dialog {
     ConfirmRuleRemove { index: usize, name: String },
     /// Remove one of the user's agents (its board becomes a regular column).
     ConfirmAgentRemove { name: String },
+    /// Which type the new agent is: 0 a column agent, 1 a card agent.
+    NewAgentType { index: usize },
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
     /// Open the card's branch in other projects of the linked group (`A`).
@@ -1629,7 +1631,7 @@ impl App {
         let project = self.project_id();
         if matches!(
             self.dialog,
-            Some(Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. })
+            Some(Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. })
         ) {
             return self.on_key_settings_dialog(key);
         }
@@ -1696,7 +1698,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
+            Dialog::Input { .. } | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -2149,6 +2151,7 @@ impl App {
             Some(Dialog::Input { purpose: InputPurpose::Target(_), .. }) => return "type a branch (empty clears) · Enter set it · Esc cancel",
             Some(Dialog::Input { purpose: InputPurpose::Buffer(_), .. }) => return "type minutes (empty uses the size's table) · Enter set it · Esc cancel",
             Some(Dialog::Input { .. }) => return "type · Ctrl+U clear · Enter save · Esc cancel",
+            Some(Dialog::NewAgentType { .. }) => return "↑↓ choose · Enter or 1-2 go on · Esc cancel",
             Some(Dialog::ModelPick(_)) => return "↑↓ choose · type to search · Enter use it · Ctrl+R ask the provider again · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",

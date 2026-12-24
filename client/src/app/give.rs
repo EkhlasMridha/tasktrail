@@ -1,5 +1,5 @@
 //! `@` on a card or a column with no agent of its own (PLAN.md, 45): give the card to one
-//! of the user's agents, now, or have that agent take every card that comes to the board.
+//! of the user's card agents, now, or have that agent take every card that comes to the board.
 
 use tasktrail_core::model::{AgentRole, BoardKind, CardMeta};
 use tasktrail_core::{permissions, readymade, rules};
@@ -91,7 +91,7 @@ impl App {
         vec![Effect::Send(ClientMsg::GetRules { project: self.project_id() })]
     }
 
-    /// The user's agents, the one used last on this board first, then the ready-made ones
+    /// The user's card agents, the one used last on this board first, then the ready-made ones
     /// they don't have. Without [`NEW_AGENT`].
     pub fn give_choices(&self, board: &str) -> Vec<GiveChoice> {
         let Some(view) = &self.rules else { return vec![] };
@@ -99,6 +99,7 @@ impl App {
         let agents = rules::agents(&view.global, here);
         let mut out: Vec<GiveChoice> = agents
             .iter()
+            .filter(|a| !a.has_column())
             .map(|a| {
                 let hint = readymade::find(&a.name).filter(|r| r.job == a.rules.job).map(|r| r.hint.to_string());
                 GiveChoice { name: a.role().name().to_string(), hint: hint.unwrap_or_else(|| first_line(&a.rules.job)), ready_made: false }
@@ -264,7 +265,7 @@ impl App {
         let out = self.open_agent_rules();
         self.dialog = Some(Dialog::Input {
             purpose: super::InputPurpose::NewAgent { column: false },
-            title: "A new agent for cards you give it: its name (e.g. Splitter)".into(),
+            title: "A new card agent: its name (e.g. Splitter)".into(),
             input: TextInput::default(),
         });
         out
@@ -356,6 +357,16 @@ mod tests {
         let effects = press(&mut app, KeyCode::Enter);
         let [ClientMsg::GiveAgent { card: given, agent, note, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
         assert_eq!((given, agent.as_str(), note.as_str()), (&card, "Splitter", "by API e"));
+    }
+
+    #[test]
+    fn a_column_agent_is_not_offered() {
+        let (mut app, _) = open_app_with_todo(&["a"]);
+        press(&mut app, KeyCode::Char('@'));
+        let mut global = RulesFile::defaults();
+        global.agents.push(CustomAgent::new("Security", "review"));
+        app.on_daemon(DaemonMsg::Rules(Box::new(RulesView { project: Some("p".into()), global, ..Default::default() })));
+        assert!(app.give_choices("todo").iter().all(|c| c.name != "Security"));
     }
 
     #[test]

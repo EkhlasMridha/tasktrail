@@ -887,7 +887,7 @@ impl Daemon {
         let role = AgentRole::custom(&name);
         own.agents.retain(|a| a.role() != role);
         if global.agent(role).is_some() {
-            own.agents.push(CustomAgent { name: name.clone(), off: true, after: "review".into(), ..Default::default() });
+            own.agents.push(CustomAgent { name: name.clone(), off: true, ..Default::default() });
         }
         self.save_rules(Some(project.to_string()), &own)?;
         // Its board is a regular column now; an empty one goes.

@@ -59,22 +59,25 @@ impl Daemon {
         self.projects.get(project)?.state.cards.get(card)?.guest_here().cloned()
     }
 
-    /// One of the user's agents by name; a ready-made one they don't have yet is added to
+    /// One of the user's card agents by name (a column agent is refused); a ready-made one they don't have yet is added to
     /// the rules for all projects.
     fn agent_named(&mut self, project: &str, name: &str) -> Result<AgentRole> {
         let role = AgentRole::custom(name);
         if !role.is_custom() {
             bail!("the {} works on its own board: c starts it there", role.name());
         }
-        let find = |me: &Daemon| me.custom_agents(project).iter().map(|a| a.role()).find(|r| r.name().eq_ignore_ascii_case(role.name()));
-        if let Some(role) = find(self) {
-            return Ok(role);
+        let find = |me: &Daemon| me.custom_agents(project).into_iter().find(|a| a.role().name().eq_ignore_ascii_case(role.name()));
+        if let Some(a) = find(self) {
+            if a.has_column() {
+                bail!("the {} is a column agent: it works only on its own column, {}. Give cards to a card agent", a.role().name(), a.column());
+            }
+            return Ok(a.role());
         }
         let ready = readymade::find(name).with_context(|| format!("there is no agent called {name} (s → Agent rules, then a, adds one)"))?;
         let mut global = rules::read_global(self.store.data_dir())?;
         global.agents.push(ready.agent());
         self.save_rules(None, &global)?;
-        find(self).with_context(|| format!("the {name} is turned off in this project's agent rules"))
+        find(self).map(|a| a.role()).with_context(|| format!("the {name} is turned off in this project's agent rules"))
     }
 
     /// Gives a card to one of the user's agents, where the card is now. The agent is started
@@ -166,7 +169,7 @@ impl Daemon {
         if rules::read_global(data).is_err() || rules::read(&rules::project_path(data, project)).is_err() {
             return;
         }
-        let agents: Vec<AgentRole> = self.custom_agents(project).iter().map(|a| a.role()).collect();
+        let agents: Vec<AgentRole> = self.custom_agents(project).iter().filter(|a| !a.has_column()).map(|a| a.role()).collect();
         let store = self.store.clone();
         let Some(p) = self.projects.get_mut(project) else { return };
         let boards = p.state.boards.clone();

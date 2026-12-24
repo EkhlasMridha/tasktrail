@@ -307,7 +307,7 @@ impl App {
             _ => vec![],
         };
         match &mut self.dialog {
-            Some(Dialog::ArchiveMenu { index, .. }) => *index = i.min(1),
+            Some(Dialog::ArchiveMenu { index, .. } | Dialog::NewAgentType { index }) => *index = i.min(1),
             Some(Dialog::AlsoOpen { index, .. }) => *index = i,
             Some(Dialog::Give(f)) => {
                 f.field = super::give::GiveField::Agent;

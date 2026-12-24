@@ -161,9 +161,11 @@ pub enum RulesRow {
     Heading(&'static str),
     /// One of TaskTrail's own agents: the board it always works on.
     Board(String),
-    /// One of the user's agents: the column it works in; `own`: set in the shown file.
+    /// One of the user's agents: a column agent (`column`) or a card agent.
+    Type { column: bool, own: bool },
+    /// A column agent: the column it works in; `own`: set in the shown file.
     Column { column: String, own: bool },
-    /// One of the user's agents: after Work in Progress (`wip`) or after Review (`review`).
+    /// A column agent: after Work in Progress (`wip`) or after Review (`review`).
     Place { after: String, own: bool },
     /// The agent's own instructions file (`agents\<agent>.md`); `yours`: it has steps in it.
     OwnFile { path: String, yours: bool },
@@ -201,7 +203,7 @@ impl RulesRow {
 
     /// Whether ←→ change it (on other rows they switch tabs).
     pub fn steps(&self) -> bool {
-        matches!(self, RulesRow::Column { .. } | RulesRow::Place { .. } | RulesRow::Perm { .. } | RulesRow::Access { .. } | RulesRow::File { .. } | RulesRow::Move { .. } | RulesRow::Cards { .. } | RulesRow::CardGroup { .. } | RulesRow::CardScope { .. })
+        matches!(self, RulesRow::Type { .. } | RulesRow::Column { .. } | RulesRow::Place { .. } | RulesRow::Perm { .. } | RulesRow::Access { .. } | RulesRow::File { .. } | RulesRow::Move { .. } | RulesRow::Cards { .. } | RulesRow::CardGroup { .. } | RulesRow::CardScope { .. })
     }
 
     /// A checkbox: on or off.
@@ -225,9 +227,11 @@ impl RulesRow {
             RulesRow::Listed { kind: ListKind::Command, .. } => "TaskTrail can't see what a program does; files it changes outside the list are found when the agent is done.".into(),
             RulesRow::Listed { .. } => "Enter edits, d removes.".into(),
             RulesRow::AddListed(kind) => format!("{}.", kind.title()),
-            RulesRow::Board(_) => "TaskTrail's own agents always work on their own board. Agents you add (a) get a column.".into(),
+            RulesRow::Board(_) => "TaskTrail's own agents always work on their own board. Press a to add a column agent or a card agent.".into(),
+            RulesRow::Type { column: true, .. } => "It has a column of its own and works on each card that lands there. ←→ makes it a card agent.".into(),
+            RulesRow::Type { column: false, .. } => "No column: give it a card with @, or every card of a column without an agent. ←→ makes it a column agent.".into(),
             RulesRow::Column { .. } => "A column of its own, or one of yours: its cards come along. Enter renames its own.".into(),
-            RulesRow::Place { .. } => "Where its column sits: after Work in Progress, after Review, or none (you give it cards with @). K J: before or after your other agents there.".into(),
+            RulesRow::Place { .. } => "Where its column sits: after Work in Progress or after Review. K J: before or after your other column agents there.".into(),
             RulesRow::OwnFile { yours: true, .. } => "Your steps for this agent: they replace TaskTrail's job and the extra instructions below. Enter (or i) opens the file.".into(),
             RulesRow::OwnFile { yours: false, .. } => "Write this agent's steps in a Markdown file of your own: they replace TaskTrail's job. Enter (or i) opens it in your editor.".into(),
             RulesRow::Job(_) => "Added to the agent's first message, in your words. Enter types them.".into(),
@@ -402,11 +406,13 @@ impl App {
             let entry = file.agent(who).filter(|a| !a.off);
             let (column, after) =
                 self.rules_agent().map(|a| (a.column().to_string(), a.after.clone())).unwrap_or_else(|| (who.name().to_string(), "review".into()));
-            let column_row = RulesRow::Column { column, own: entry.is_some_and(|a| !here || !a.column.trim().is_empty()) };
-            if after != rules::NO_COLUMN {
-                rows.push(column_row);
+            let has_column = after != rules::NO_COLUMN;
+            let own = entry.is_some_and(|a| !here || !a.after.trim().is_empty());
+            rows.push(RulesRow::Type { column: has_column, own });
+            if has_column {
+                rows.push(RulesRow::Column { column, own: entry.is_some_and(|a| !here || !a.column.trim().is_empty()) });
+                rows.push(RulesRow::Place { after, own });
             }
-            rows.push(RulesRow::Place { after, own: entry.is_some() });
         } else {
             rows.push(RulesRow::Board(board_name(self.rules_boards(), who.board())));
         }
@@ -587,13 +593,7 @@ impl App {
                     self.message = Some(format!("The rules file doesn't read; press o to open it and fix it first: {path}"));
                 }
             }
-            KeyCode::Char('a') => {
-                self.dialog = Some(Dialog::Input {
-                    purpose: InputPurpose::NewAgent { column: true },
-                    title: "A new agent with a column of its own: its name (e.g. Security)".into(),
-                    input: TextInput::default(),
-                });
-            }
+            KeyCode::Char('a') => self.dialog = Some(Dialog::NewAgentType { index: 0 }),
             KeyCode::Char('x') => {
                 let who = self.settings.rules_role;
                 if who.is_custom() {
@@ -651,11 +651,12 @@ impl App {
         match (self.rules_rows().get(self.settings.row), here) {
             (Some(r), true) if r.check().is_some() => "Space switch · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · o open file · Tab tab · Esc back",
             (Some(r), false) if r.check().is_some() => "Space switch · ↑↓ select · r agent · g this project · t test a call · o open file · a add agent · x remove it · Tab tab · Esc back",
+            (Some(RulesRow::Type { .. }), _) => "←→ column agent or card agent · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
             (Some(RulesRow::Column { .. }), _) => "←→ own column or take one over · Enter rename · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
             (Some(RulesRow::File { boxes: true, .. }), _) => "←→ what it may do · 1-4 tick an action · Enter edit path · d remove · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
             (Some(RulesRow::File { .. }), _) => "←→ no access or read only · Enter edit path · d remove · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
             (Some(RulesRow::Listed { .. }), _) => "Enter edit · d remove · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
-            (Some(RulesRow::Place { .. }), _) => "←→ after WIP, after Review or no column · K J earlier or later · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
+            (Some(RulesRow::Place { .. }), _) => "←→ after WIP or after Review · K J earlier or later · ↑↓ select · r agent · x remove agent · Tab tab · Esc back",
             (Some(r), true) if r.steps() => "←→ choose · u as for all projects · ↑↓ select · r agent · g all projects · t test a call · o open file · Tab tab · Esc back",
             (Some(r), false) if r.steps() => "←→ choose · ↑↓ select · r agent · g this project · t test a call · o open file · a add agent · Tab tab · Esc back",
             (Some(RulesRow::Rule { .. }), _) => "Enter edit · d remove · n new rule · o open rules.toml · ↑↓ select · r agent · t test a call · Tab tab · Esc back",
@@ -671,6 +672,13 @@ impl App {
             // The same row where there is one, so going through the agents compares them.
             self.clamp_settings_row();
         }
+    }
+
+    /// The new agent's type is picked: now its name.
+    pub(super) fn name_new_agent(&mut self, column: bool) -> Vec<Effect> {
+        let title = if column { "A new column agent: its name (e.g. Security)" } else { "A new card agent: its name (e.g. Splitter)" };
+        self.dialog = Some(Dialog::Input { purpose: InputPurpose::NewAgent { column }, title: title.into(), input: TextInput::default() });
+        vec![]
     }
 
     fn new_rule_box(&mut self) {
@@ -805,7 +813,7 @@ impl App {
             Some(RulesRow::AddListed(kind)) => self.access_box(kind, None, ""),
             Some(RulesRow::AddRule) => self.new_rule_box(),
             Some(RulesRow::Board(name)) => {
-                self.message = Some(format!("The {} always works on {name}. Press a to add an agent with a column of its own.", who.name()))
+                self.message = Some(format!("The {} always works on {name}. Press a to add a column agent of your own.", who.name()))
             }
             _ => {}
         }
@@ -883,10 +891,12 @@ impl App {
                     Ok(())
                 })
             }
+            Some(RulesRow::Type { column, .. }) => {
+                let after = if column { rules::NO_COLUMN } else { "review" };
+                self.set_agent(|a| a.after = after.to_string())
+            }
             Some(RulesRow::Place { after, .. }) => {
-                let options = ["review", "wip", rules::NO_COLUMN];
-                let at = options.iter().position(|o| *o == after).unwrap_or(0);
-                let after = options[(at + if forward { 1 } else { 2 }) % 3];
+                let after = if after == "wip" { "review" } else { "wip" };
                 self.set_agent(|a| a.after = after.to_string())
             }
             Some(RulesRow::Column { column, .. }) => {
@@ -951,6 +961,10 @@ impl App {
                 Ok(())
             }),
             Some(RulesRow::Column { own: true, .. }) => self.set_agent(|a| a.column = String::new()),
+            // Only over one for all projects: the project's own agent has nothing to go back to.
+            Some(RulesRow::Type { own: true, .. } | RulesRow::Place { own: true, .. }) if self.rules.as_ref().is_some_and(|v| v.global.agent(who).is_some()) => {
+                self.set_agent(|a| a.after = String::new())
+            }
             _ => {
                 self.message = Some("This row is as for all projects already.".into());
                 vec![]
@@ -961,10 +975,9 @@ impl App {
     /// Changes the shown agent's entry in the shown file (made there if it has none).
     fn set_agent(&mut self, change: impl FnOnce(&mut CustomAgent)) -> Vec<Effect> {
         let who = self.settings.rules_role;
-        let after = self.rules_agent().map(|a| a.after).unwrap_or_else(|| "review".into());
         self.change_rules(|file| {
             if !file.agents.iter().any(|a| a.role() == who) {
-                file.agents.push(CustomAgent { name: who.name().to_string(), after, ..Default::default() });
+                file.agents.push(CustomAgent { name: who.name().to_string(), ..Default::default() });
             }
             let a = file.agents.iter_mut().find(|a| a.role() == who).ok_or_else(|| "no such agent".to_string())?;
             change(a);
@@ -986,11 +999,11 @@ impl App {
         let effects = self.change_rules(|file| {
             let list = &mut file.agents;
             let at = list.iter().position(|a| a.role() == who).ok_or("no such agent")?;
-            let after = list[at].after.clone();
+            let after = list[at].place().to_string();
             let near = if later {
-                (at + 1..list.len()).find(|&i| list[i].after == after && !list[i].off)
+                (at + 1..list.len()).find(|&i| list[i].place() == after && !list[i].off)
             } else {
-                (0..at).rev().find(|&i| list[i].after == after && !list[i].off)
+                (0..at).rev().find(|&i| list[i].place() == after && !list[i].off)
             };
             let near = near.ok_or_else(|| format!("the {} is already {}", who.name(), if later { "last" } else { "first" }))?;
             list.swap(at, near);
@@ -1028,7 +1041,7 @@ impl App {
                 if !effects.is_empty() {
                     self.settings.rules_role = role;
                     self.clamp_settings_row();
-                    self.message = Some(if !column { format!("Added the {name}. Write its job and look over its permissions; then @ on a card gives it the card.") } else { format!("Added the {name}, with a column after Review. Write its job, and look over its permissions and moves.") });
+                    self.message = Some(if !column { format!("Added the {name}, a card agent. Write its job and look over its permissions; then @ on a card gives it the card.") } else { format!("Added the {name}, a column agent, with its column after Review. Write its job, and look over its permissions and moves.") });
                 }
                 effects
             }
@@ -1091,7 +1104,7 @@ impl App {
             if here && global_has {
                 file.role_mut(role);
                 if let Some(a) = file.agents.iter_mut().find(|a| a.role() == role) {
-                    *a = CustomAgent { name: a.name.clone(), off: true, after: "review".into(), ..Default::default() };
+                    *a = CustomAgent { name: a.name.clone(), off: true, ..Default::default() };
                 }
             } else {
                 file.agents.retain(|a| a.role() != role);
@@ -1588,8 +1601,9 @@ mod tests {
         press(&mut app, KeyCode::Char('x'));
         assert!(app.dialog.is_none());
 
-        // A new agent for all projects: its own column after Review, no changes allowed.
+        // A new column agent for all projects: its own column after Review, no changes allowed.
         press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Enter);
         for c in "Security".chars() {
             press(&mut app, KeyCode::Char(c));
         }
@@ -1598,10 +1612,12 @@ mod tests {
         assert_eq!(rules.agents[0].name, "Security");
         let role = app.settings.rules_role;
         assert_eq!(role.name(), "Security");
-        assert_eq!(app.rules_rows()[app.settings.row], RulesRow::Column { column: "Security".into(), own: true });
+        assert_eq!(app.rules_rows()[app.settings.row], RulesRow::Type { column: true, own: true });
+        select(&mut app, |r| matches!(r, RulesRow::Column { .. }));
         assert_eq!(perm(&app, Perm::Write).0, "no files (notes in temp only)");
         // The same name again is refused.
         press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('1'));
         for c in "security".chars() {
             press(&mut app, KeyCode::Char(c));
         }
@@ -1635,6 +1651,7 @@ mod tests {
 
         // A second agent there: K and J order them.
         press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Char('1'));
         for c in "Docs".chars() {
             press(&mut app, KeyCode::Char(c));
         }
@@ -1660,6 +1677,33 @@ mod tests {
         assert!(rules.agents[0].off);
         assert!(!app.rules_roles().contains(&role));
         assert_eq!(app.settings.rules_role, RulesRole::Planner);
+    }
+
+    #[test]
+    fn a_new_agent_is_a_column_agent_or_a_card_agent() {
+        let (mut app, _) = open_app(&[]);
+        rules_tab(&mut app);
+        press(&mut app, KeyCode::Char('a'));
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Enter);
+        for c in "Tidy".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let effects = press(&mut app, KeyCode::Enter);
+        let [ClientMsg::SetRules { rules, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.message) };
+        assert!(!rules.agents[0].has_column());
+        assert!(!app.rules_rows().iter().any(|r| matches!(r, RulesRow::Column { .. } | RulesRow::Place { .. })));
+
+        // A project's own permission doesn't change its type.
+        press(&mut app, KeyCode::Char('g'));
+        select(&mut app, |r| matches!(r, RulesRow::Perm { perm: Perm::Web, .. }));
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.rules_rows().contains(&RulesRow::Type { column: false, own: false }));
+
+        // ← → changes the type.
+        select(&mut app, |r| matches!(r, RulesRow::Type { .. }));
+        press(&mut app, KeyCode::Right);
+        assert!(app.rules_rows().contains(&RulesRow::Type { column: true, own: true }));
     }
 
     #[test]

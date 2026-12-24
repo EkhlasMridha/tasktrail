@@ -276,6 +276,16 @@ impl App {
                     return self.remove_agent();
                 }
             }
+            Dialog::NewAgentType { mut index } => {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => return vec![],
+                    KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('j' | 'k') => index = 1 - index,
+                    KeyCode::Enter => return self.name_new_agent(index == 0),
+                    KeyCode::Char(c @ ('1' | '2')) => return self.name_new_agent(c == '1'),
+                    _ => {}
+                }
+                self.dialog = Some(Dialog::NewAgentType { index });
+            }
             other => self.dialog = Some(other),
         }
         vec![]

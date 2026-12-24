@@ -221,7 +221,9 @@ impl Moves {
 /// user's (`[[agent]]`).
 pub type RulesRole = AgentRole;
 
-/// An agent the user added, with a board of its own (PLAN.md, 23.7 phase 6).
+/// An agent the user added (PLAN.md, 23.7 phase 6). A column agent has a board of its own
+/// and works on each card there; a card agent (`after = "none"`) has none, and is given
+/// cards, or the cards of a column without an agent.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "AgentEntry", into = "AgentEntry")]
 pub struct CustomAgent {
@@ -232,6 +234,7 @@ pub struct CustomAgent {
     /// `wip`: its board comes after Work in Progress (it checks the Worker's turn before
     /// the Reviewer); `review` (the default): after Review, before Ready to merge;
     /// `none`: no board of its own, the user gives it cards on boards without an agent.
+    /// Empty: not said (a project's entry then keeps what the one for all projects says).
     pub after: String,
     /// In a project's file: this project goes without the agent from the file for all projects.
     pub off: bool,
@@ -245,7 +248,7 @@ struct AgentEntry {
     name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     column: String,
-    #[serde(default = "after_review", skip_serializing_if = "is_after_review")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     after: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     off: bool,
@@ -278,14 +281,6 @@ impl From<CustomAgent> for AgentEntry {
 /// `after` of an agent with no board of its own.
 pub const NO_COLUMN: &str = "none";
 
-fn after_review() -> String {
-    "review".into()
-}
-
-fn is_after_review(after: &String) -> bool {
-    after == "review"
-}
-
 impl CustomAgent {
     /// A new agent with permissions to start from: it reads, runs read and test commands,
     /// uses git to read, and writes only to the temp folder (its findings go back with
@@ -306,6 +301,14 @@ impl CustomAgent {
 
     pub fn has_column(&self) -> bool {
         self.after.trim() != NO_COLUMN
+    }
+
+    /// `after`, with the one not said filled in.
+    pub fn place(&self) -> &str {
+        match self.after.trim() {
+            "" => "review",
+            after => after,
+        }
     }
 
     /// The board's name.
@@ -359,7 +362,7 @@ impl RulesFile {
                 let at = match self.agents.iter().position(|a| a.role() == role) {
                     Some(at) => at,
                     None => {
-                        self.agents.push(CustomAgent { name: name.to_string(), after: after_review(), ..Default::default() });
+                        self.agents.push(CustomAgent { name: name.to_string(), ..Default::default() });
                         self.agents.len() - 1
                     }
                 };
@@ -409,7 +412,7 @@ impl RulesFile {
                 out.push(format!("agent \"{name}\" is there twice"));
             }
             names.push(name.to_string());
-            if !["wip", "review", NO_COLUMN].contains(&a.after.trim()) {
+            if !["wip", "review", NO_COLUMN].contains(&a.place()) {
                 out.push(format!("agent \"{name}\": after is \"wip\", \"review\" or \"none\", not \"{}\"", a.after));
             }
         }
@@ -594,13 +597,16 @@ pub fn agents(global: &RulesFile, project: Option<&RulesFile>) -> Vec<CustomAgen
                 if !own.column.trim().is_empty() {
                     out[at].column = own.column.clone();
                 }
-                out[at].after = own.after.clone();
+                if !own.after.trim().is_empty() {
+                    out[at].after = own.after.clone();
+                }
             }
             None if !own.off && !own.name.trim().is_empty() => out.push(own.clone()),
             None => {}
         }
     }
     for a in &mut out {
+        a.after = a.place().to_string();
         let role = a.role();
         a.rules = merge(global, project, role);
     }

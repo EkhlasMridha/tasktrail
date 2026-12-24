@@ -404,7 +404,6 @@ fn draw_add_column(frame: &mut Frame, area: Rect) {
     frame.render_widget(Paragraph::new(lines).centered().block(block), area);
 }
 
-/// Where one of the user's agents works, on the Agent rules tab.
 /// The value of a "Work on cards" row.
 fn cards_text(row: &tasktrail_client::app::rules_screen::RulesRow) -> String {
     use tasktrail_client::app::rules_screen::RulesRow;
@@ -418,10 +417,18 @@ fn cards_text(row: &tasktrail_client::app::rules_screen::RulesRow) -> String {
     }
 }
 
+fn type_text(column: bool) -> &'static str {
+    if column {
+        "Column agent: has its own column"
+    } else {
+        "Card agent: you give it cards (@)"
+    }
+}
+
+/// Where a column agent's column sits, on the Agent rules tab.
 fn place_text(after: &str) -> &'static str {
     match after {
         "wip" => "after Work in Progress",
-        tasktrail_core::rules::NO_COLUMN => "on cards you give it (@), no column",
         _ => "after Review",
     }
 }
@@ -1414,6 +1421,22 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             let title = if f.index.is_some() { "Change the board event" } else { "New board event" };
             frame.render_widget(Paragraph::new(lines).block(dialog_block(title)), rect);
+        }
+        Dialog::NewAgentType { index } => {
+            let mut lines = vec![Line::raw("")];
+            let kinds = [("1  Column agent", "has its own column and works on each card there"), ("2  Card agent", "you give it a card, or a column without an agent (@)")];
+            for (i, (name, about)) in kinds.into_iter().enumerate() {
+                let style = if i == *index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+                lines.push(Line::from(vec![Span::styled(format!(" {name:<17}"), style), Span::styled(format!(" {about}"), Style::default().fg(DIM))]));
+            }
+            let rect = centered(area, 76, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            for i in 0..2 {
+                hits.line(inner, 1 + i, Target::Row(i));
+            }
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block("A new agent")), rect);
         }
         Dialog::ConfirmAgentRemove { name } => {
             let scope = if app.rules_here() { " from this project" } else { "" };
@@ -2702,6 +2725,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                     label("Works on"),
                     Span::raw(name.clone()),
                 ]),
+                RulesRow::Type { column, own } => Line::from(vec![mark(*own), label("Type"), choice(type_text(*column).into())]),
                 RulesRow::Column { column, own } => {
                     let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
                     let text = if taken { format!("your column {column} (taken over)") } else { format!("a new column: {column}") };
@@ -2774,6 +2798,7 @@ fn draw_rules(frame: &mut Frame, app: &App, body: Rect, help_area: Rect, hits: &
                         let taken = columns.iter().any(|c| c.eq_ignore_ascii_case(column));
                         if taken { format!("your column {column} (taken over)") } else { format!("a new column: {column}") }
                     }
+                    RulesRow::Type { column, .. } => type_text(*column).to_string(),
                     RulesRow::Place { after, .. } => place_text(after).to_string(),
                     RulesRow::Perm { value, .. } => value.clone(),
                     RulesRow::Access { mode, .. } => mode.label().to_string(),
