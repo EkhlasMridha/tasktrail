@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use tasktrail_core::commit_code::{commit_code, tracked};
 use tasktrail_core::model::{now, TaskKind, Tracker};
 use tasktrail_core::settings::Adapter;
 use tasktrail_proto::{CardId, ClientMsg, DaemonMsg, ProjectId, SessionId, StatusRule};
@@ -15,6 +16,16 @@ use tracing::{info, warn};
 
 use crate::projects::timeline;
 use crate::state::{ClientId, Daemon, Event, SessionExtra};
+
+/// What the log action is told about a part of a tracker task, so it has nothing to ask:
+/// whose code it was given, and which of the tracker's projects that is in.
+fn part_note(part: &str, task: &Tracker) -> String {
+    // It goes on a command line: only what a project name needs.
+    let project: String = task.project.chars().filter(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')).collect();
+    let id = task.id.as_deref().filter(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric())).map(|i| format!(" (id {i})")).unwrap_or_default();
+    let code = &task.code;
+    format!(" - {code} is in the project {project}{id}. The work is {part}, a TaskTrail part of {code}: commit, comment and log it on {code}, and don't ask which task it belongs to.")
+}
 
 pub enum TrackerEvent {
     /// A local task's id came back (from vivasync, or made here when it failed).
@@ -382,8 +393,10 @@ impl Daemon {
         let Some(ws) = meta.workspace.clone().filter(|w| Path::new(&w.worktree).exists()) else {
             bail!("{card} has no worktree: move it to Work in Progress first");
         };
+        // A part of a tracker task commits and logs on that task (PLAN.md, 49).
+        let top = tracked(&meta, |id| p.state.cards.get(id)).filter(|t| t.id != meta.id).cloned();
+        let code = top.as_ref().unwrap_or(&meta).code().to_string();
         let store = self.store.clone();
-        let code = meta.code().to_string();
         // The app's address, as the card's agents have it (PLAN-29, 29.10).
         let urls = self.task_urls(project, card).map(|u| u.env()).unwrap_or_default();
         let id = if action.starts_with('/') {
@@ -398,7 +411,10 @@ impl Daemon {
             }
             // The task id as the skill's input: the commit gets it whatever the branch says.
             // `--time 4h00m` or `--no-time`: the skill logs only what it is given (29.8).
-            let prompt = format!("{action} {code} {}", time.flag());
+            let mut prompt = format!("{action} {code} {}", time.flag());
+            if let Some(t) = top.as_ref().and_then(|t| t.tracker.as_ref()) {
+                prompt.push_str(&part_note(&meta.id, t));
+            }
             let extra = SessionExtra {
                 env: [vec![("TASKTRAIL_CARD".into(), card.to_string()), ("TASKTRAIL_LOG_TIME".into(), time.env())], urls.clone()].concat(),
                 project: Some(project.to_string()),
@@ -537,8 +553,22 @@ impl Daemon {
         if !self.uses_vivaos(project) {
             return None;
         }
-        let code = self.project_mut(project).ok()?.state.cards.get(card)?.code().to_string();
+        let cards = &self.projects.get(project)?.state.cards;
+        let code = commit_code(cards.get(card)?, |id| cards.get(id)).to_string();
         Some((self.vivasync()?, code))
+    }
+
+    /// The card became a part of another, or of none: vivasync tags new commits in its
+    /// worktree with the code they go to now.
+    pub(crate) fn retag_worktree(&mut self, project: &str, card: &str) {
+        let tree = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.workspace.as_ref()).map(|w| PathBuf::from(&w.worktree));
+        let Some(tree) = tree.filter(|t| t.exists()) else { return };
+        let Some((viva, code)) = self.worktree_card_job(project, card) else { return };
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = viva.set_worktree_card(&tree, &code) {
+                warn!(code, "the worktree still tags commits with the old id: {e:#}");
+            }
+        });
     }
 
     pub(crate) fn on_tracker_event(&mut self, event: TrackerEvent) {
@@ -690,6 +720,14 @@ impl Daemon {
 
 #[cfg(test)]
 mod batch_tests {
+    #[test]
+    fn a_parts_note_names_the_task_and_is_safe_on_a_command_line() {
+        let task = serde_json::json!({"adapter": "vivaos", "code": "TK-0104", "project": "Shop \"A\" & B", "kind": "task", "id": "11458"});
+        let note = super::part_note("TT-15", &serde_json::from_value(task).unwrap());
+        assert!(note.contains("TK-0104 is in the project Shop A  B (id 11458)") && note.contains("TT-15, a TaskTrail part of TK-0104"), "{note}");
+        assert!(!note.contains(['"', '&', '%', '\n']), "{note}");
+    }
+
     #[test]
     fn a_batch_keeps_codes_once_in_order() {
         // PLAN-29, 29.2.

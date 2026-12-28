@@ -645,6 +645,7 @@ impl Daemon {
                 c.parent = new;
                 true
             });
+            self.retag_worktree(project, card);
         }
         // Always one change of the card itself: it confirms the command.
         self.edit_card(project, card, |c| {

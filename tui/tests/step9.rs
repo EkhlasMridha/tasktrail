@@ -192,6 +192,33 @@ fn vivaos_adapter() {
         c.link.send(ClientMsg::StartWork { project: p.clone(), card: "NV-0A1B2C".into(), choice });
         next(&mut c, "WorkDone", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;
         assert!(calls("viva-calls.txt").contains("active --here NV-0A1B2C"), "{}", calls("viva-calls.txt"));
+
+        // As a part of ST-0050 it commits and logs there, and nothing is left to ask.
+        c.link.send(ClientMsg::LinkCard { project: p.clone(), card: "NV-0A1B2C".into(), parent: Some("ST-0050".into()), needs: None });
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "linked", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == "NV-0A1B2C" && card.parent.is_some())).await else { unreachable!() };
+        let until = |file: &'static str, text: &'static str| {
+            let root = root.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let calls = std::fs::read_to_string(root.join(file)).unwrap_or_default();
+                    if calls.contains(text) {
+                        return calls;
+                    }
+                    assert!(Instant::now() < deadline, "no {text}: {calls}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        };
+        until("viva-calls.txt", "active --here ST-0050").await;
+        c.link.send(ClientMsg::CommitAndLog { project: p.clone(), card: "NV-0A1B2C".into(), cols: 80, rows: 24 });
+        let said = until("claude-calls.txt", "/commit-log ST-0050 --no-time").await;
+        assert!(said.contains("ST-0050 is in the project Financfy") && said.contains("NV-0A1B2C, a TaskTrail part of ST-0050"), "{said}");
+        // Its commit has the parent's code, and is kept on the part.
+        commit(Path::new(&card.workspace.unwrap().worktree), "part.txt", "part\n", "#ST-0050: feat: a part");
+        c.link.send(ClientMsg::GetCard { project: p.clone(), card: "NV-0A1B2C".into() });
+        next(&mut c, "the part's commit", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == "NV-0A1B2C" && card.commits.iter().any(|c| c.subject == "#ST-0050: feat: a part"))).await;
+
         c.link.send(ClientMsg::MakeTrackerTask { project: p.clone(), card: "NV-0A1B2C".into(), tracker_project: "Financfy".into(), status: "To Do".into() });
         let DaemonMsg::CardChanged { card, .. } =
             next(&mut c, "made", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.tracker.is_some() && card.id == "NV-0A1B2C")).await
@@ -208,7 +235,7 @@ fn vivaos_adapter() {
         let DaemonMsg::SessionStarted { info } = next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await else { unreachable!() };
         assert!(info.title.contains("ST-0099 Commit & log"), "{}", info.title);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !calls("claude-calls.txt").contains("/commit-log") {
+        while !calls("claude-calls.txt").contains("/commit-log ST-0099") {
             assert!(Instant::now() < deadline, "{}", calls("claude-calls.txt"));
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

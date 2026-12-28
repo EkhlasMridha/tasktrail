@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use tasktrail_core::commit_code::commit_code;
 use tasktrail_core::model::CardMeta;
 use tasktrail_core::proc::git;
 
@@ -104,25 +105,26 @@ if [ -n \"$TASKTRAIL_GUARD\" ]; then\n\
 fi\n";
 
 /// The task a commit belongs to: an id in the branch name, else the card whose worktree
-/// this is.
+/// this is. A part of a tracker task commits with that task's code (PLAN.md, 49).
 pub fn task_for<'a>(cards: impl Iterator<Item = &'a CardMeta> + Clone, hint: Option<&str>, branch: Option<&str>, worktree: &str) -> Option<String> {
+    let code = |c: &'a CardMeta| commit_code(c, |id| cards.clone().find(|x| x.id == id)).to_string();
     // The card whose agent or commit run is committing (TASKTRAIL_CARD): in a worktree
     // several cards share, neither the branch nor the folder tells them apart (23.6).
     if let Some(h) = hint.map(str::trim).filter(|h| !h.is_empty()) {
         let hit = cards.clone().find(|c| c.id.eq_ignore_ascii_case(h) || c.tags().iter().any(|t| t.eq_ignore_ascii_case(h)));
         if let Some(c) = hit {
-            return Some(c.code().to_string());
+            return Some(code(c));
         }
     }
     if let Some(b) = branch {
         let upper = b.to_uppercase();
         let by_name = cards.clone().find(|c| c.tags().iter().any(|id| upper.contains(&id.to_uppercase())));
         if let Some(c) = by_name {
-            return Some(c.code().to_string());
+            return Some(code(c));
         }
     }
     let want = norm(worktree);
-    cards.into_iter().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want)).map(|c| c.code().to_string())
+    cards.clone().find(|c| c.workspace.as_ref().is_some_and(|w| norm(&w.worktree) == want)).map(code)
 }
 
 fn norm(p: &str) -> String {
@@ -218,6 +220,15 @@ mod tests {
         // In a shared worktree the committing card's hint wins over the folder.
         assert_eq!(task_for(cards.iter(), Some("tt-ffffff"), Some("feature/dev@x"), "d:/code/app.feature-dev-x/").as_deref(), Some("TT-FFFFFF"));
         assert_eq!(task_for(cards.iter(), Some("TT-000000"), Some("main"), "X:/other"), None, "an unknown hint is ignored");
+
+        // A part of a tracker task: the task's code, from the hint and from the folder.
+        let mut top = card("TK-0104", None);
+        top.tracker = Some(serde_json::from_value(serde_json::json!({"adapter": "vivaos", "code": "TK-0104", "project": "p", "kind": "task", "fetched_at": 0})).unwrap());
+        let mut part = card("TT-3", Some("D:/code/part"));
+        part.parent = Some("TK-0104".into());
+        let group = [part, top];
+        assert_eq!(task_for(group.iter(), Some("TT-3"), Some("main"), "X:/other").as_deref(), Some("TK-0104"));
+        assert_eq!(task_for(group.iter(), None, Some("feature/x"), "D:/code/part").as_deref(), Some("TK-0104"));
 
         assert_eq!(tag_message("Fix login\n", Some("message"), "#TT-1A2B3C: ").as_deref(), Some("#TT-1A2B3C: Fix login\n"));
         assert_eq!(tag_message("#TT-1A2B3C: Fix", Some("message"), "#TT-1A2B3C: "), None);

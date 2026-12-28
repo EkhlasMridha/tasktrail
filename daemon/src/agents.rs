@@ -1461,6 +1461,10 @@ fn clone_part(
             diff = facts.diff(&range),
             locks = facts.locks_line(&range),
         ));
+    } else if !o.commits.is_empty() && o.parent.is_some() {
+        // A part's commits may carry its parent's code, as the other parts' do.
+        let hashes: Vec<String> = o.commits.iter().map(|c| c.hash.chars().take(10).collect()).collect();
+        text.push_str(&format!("\n- Its commits: {} (`git show <hash>` for each).", hashes.join(", ")));
     } else if !o.commits.is_empty() {
         text.push_str(&format!("\n- Its commits are tagged {code}: `git log --oneline --all --grep {code}`."));
     }
@@ -1868,9 +1872,8 @@ fn worker_prompt(
     // With Commit & log after the Worker, one commit per finished turn, made by it.
     let commits = if commit.commits_for_worker() {
         format!(
-            "Don't commit: when you finish, TaskTrail runs {} on your changes, which commits them tagged with {}.",
-            commit.action().unwrap_or_default(),
-            card.code()
+            "Don't commit: when you finish, TaskTrail runs {} on your changes, which commits them.",
+            commit.action().unwrap_or_default()
         )
     } else {
         "Commit your work on this branch with clear messages as you go (TaskTrail tags them with the task id).".to_string()

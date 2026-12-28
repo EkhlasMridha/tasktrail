@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
-use tasktrail_core::model::{now, AgentRole, AgentStatus, BoardKind, CardStage, MergeMode, Picked, Placement, PlacementState};
+use tasktrail_core::commit_code::Owners;
+use tasktrail_core::model::{now, AgentRole, AgentStatus, BoardKind, CardMeta, CardStage, MergeMode, Picked, Placement, PlacementState};
 use tasktrail_proto::{CardId, ClientMsg, ConflictSession, DaemonMsg, FixOutcome, MergeProgress, ProjectId, SharingCard};
 use tasktrail_setup::dev;
 use tasktrail_setup::merge::{self, MergeCtx, Outcome, Picking, Presence};
@@ -297,7 +298,7 @@ impl Daemon {
         let sharers = self.sharers(project, card);
         let untagged = sharers.is_empty();
         let own_only = mode == Some(MergeMode::OwnCommits);
-        let carry: Vec<tasktrail_core::model::CardMeta> = if own_only {
+        let carry: Vec<CardMeta> = if own_only {
             sharers.iter().filter(|s| with.contains(&s.id)).cloned().collect()
         } else {
             sharers.clone()
@@ -312,19 +313,18 @@ impl Daemon {
                 bail!("{} (sharing the branch) has an open merge: finish or cancel it first", s.code());
             }
         }
-        let mut tags = c.tags();
-        for s in &carry {
-            if own_only {
-                tags.extend(s.tags());
-            }
+        let owners_of = |c: &CardMeta| self.projects.get(project).map(|p| Owners::of(c, p.state.cards.values())).unwrap_or_default();
+        let mut owners = owners_of(&c);
+        for s in carry.iter().filter(|_| own_only) {
+            owners.and(owners_of(s));
         }
         if mode.is_none() {
-            match merge::incoming(&ctx.primary, &ws.branch, &into, &tags, fork.as_deref(), untagged) {
+            match merge::incoming(&ctx.primary, &ws.branch, &into, &owners, fork.as_deref(), untagged) {
                 Ok(inc) if !inc.other.is_empty() || !sharers.is_empty() => {
                     let mut sharing = Vec::new();
                     let mut theirs = Vec::new();
                     for s in &sharers {
-                        let commits = merge::incoming(&ctx.primary, &ws.branch, &into, &s.tags(), fork.as_deref(), false).map(|i| i.own).unwrap_or_default();
+                        let commits = merge::incoming(&ctx.primary, &ws.branch, &into, &owners_of(s), fork.as_deref(), false).map(|i| i.own).unwrap_or_default();
                         sharing.push(SharingCard { id: s.id.clone(), code: s.code().to_string(), title: s.title.clone(), commits: commits.len() as u32 });
                         theirs.push((s.id.clone(), commits.into_iter().map(|c| c.hash).collect::<Vec<_>>()));
                     }
@@ -412,7 +412,7 @@ impl Daemon {
                 let _one = one.lock().unwrap_or_else(|e| e.into_inner());
                 // Only the task's own commits: picked onto a helper branch, merged from there.
                 let from = if own_only {
-                    let inc = merge::incoming(&ctx.primary, &ws.branch, &into, &tags, fork.as_deref(), untagged)?;
+                    let inc = merge::incoming(&ctx.primary, &ws.branch, &into, &owners, fork.as_deref(), untagged)?;
                     if inc.own.is_empty() {
                         bail!("{} has no commits of its own to bring into {into}", ws.branch);
                     }

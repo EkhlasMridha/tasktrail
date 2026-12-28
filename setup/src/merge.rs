@@ -8,6 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use tasktrail_core::commit_code::Owners;
 use tasktrail_core::proc::git;
 use tasktrail_core::model::CommitLine;
 use tasktrail_core::settings::MergeSettings;
@@ -328,12 +329,12 @@ pub struct Incoming {
     pub other: Vec<CommitLine>,
 }
 
-/// The commits `task` has that `into` (and `origin/into`) don't. Own = tagged with one of
-/// `tags` (`#<CARD>:`), or (with `untagged`, a branch that is the card's alone) untagged
+/// The commits `task` has that `into` (and `origin/into`) don't. Own = tagged for one of
+/// `owners` (`#<CARD>:`), or (with `untagged`, a branch that is the card's alone) untagged
 /// and made on the task branch after `fork`; merge commits and commits tagged for another
 /// task are others.
-pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Option<&str>, untagged: bool) -> Result<Incoming> {
-    let mut args = vec!["log".to_string(), "--reverse".into(), "--format=%H%x1f%P%x1f%s".into(), task.to_string(), "--not".into()];
+pub fn incoming(dir: &Path, task: &str, into: &str, owners: &Owners, fork: Option<&str>, untagged: bool) -> Result<Incoming> {
+    let mut args = vec!["log".to_string(), "--reverse".into(), "--format=%H%x1f%P%x1f%at%x1f%s".into(), task.to_string(), "--not".into()];
     for r in [into.to_string(), format!("origin/{into}")] {
         if g::exists(dir, &format!("refs/heads/{r}")) || g::exists(dir, &format!("refs/remotes/{r}")) {
             args.push(r);
@@ -347,10 +348,9 @@ pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Optio
     };
     let mut out = Incoming::default();
     for line in log.lines().filter(|l| !l.trim().is_empty()) {
-        let mut parts = line.splitn(3, '\u{1f}');
-        let (hash, parents, subject) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
-        let upper = subject.to_uppercase();
-        let tagged = tags.iter().any(|t| upper.starts_with(&format!("#{}:", t.to_uppercase())));
+        let mut parts = line.splitn(4, '\u{1f}');
+        let (hash, parents, made, subject) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let tagged = owners.own(subject, made.trim().parse().unwrap_or(0));
         let own = tagged || (untagged && !crate::commit_hook::looks_tagged(subject) && parents.split_whitespace().count() < 2 && after_fork.contains(hash));
         let c = CommitLine { hash: hash.to_string(), subject: subject.to_string() };
         if own {
@@ -363,25 +363,24 @@ pub fn incoming(dir: &Path, task: &str, into: &str, tags: &[String], fork: Optio
 }
 
 /// The card's own commits on `branch` (oldest first), to keep on the card (PLAN.md, 23.5):
-/// tagged with one of `tags` (`#<CARD>:`), and, when the branch is the card's alone
+/// tagged for one of `owners` (`#<CARD>:`), and, when the branch is the card's alone
 /// (`untagged`), untagged ones made after `fork` too. Merge commits are never the card's.
-pub fn card_commits(dir: &Path, branch: &str, tags: &[String], fork: Option<&str>, untagged: bool) -> Result<Vec<tasktrail_core::model::CommitRecord>> {
+pub fn card_commits(dir: &Path, branch: &str, owners: &Owners, fork: Option<&str>, untagged: bool) -> Result<Vec<tasktrail_core::model::CommitRecord>> {
     let range = match fork {
         Some(f) => format!("{f}..{branch}"),
         None => branch.to_string(),
     };
     // Without a fork point the whole history is read: the newest few thousand are enough.
-    let log = git(dir, &["log", "--reverse", "--max-count=5000", "--format=%H%x1f%P%x1f%ct%x1f%s", &range])?;
+    let log = git(dir, &["log", "--reverse", "--max-count=5000", "--format=%H%x1f%P%x1f%ct%x1f%at%x1f%s", &range])?;
     let mut out = Vec::new();
     for line in log.lines().filter(|l| !l.trim().is_empty()) {
-        let mut parts = line.splitn(4, '\u{1f}');
-        let (hash, parents, at, subject) =
-            (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let mut parts = line.splitn(5, '\u{1f}');
+        let (hash, parents, at, made, subject) =
+            (parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""), parts.next().unwrap_or(""));
         if parents.split_whitespace().count() > 1 {
             continue;
         }
-        let upper = subject.to_uppercase();
-        let tagged = tags.iter().any(|t| upper.starts_with(&format!("#{}:", t.to_uppercase())));
+        let tagged = owners.own(subject, made.trim().parse().unwrap_or(0));
         let own = tagged || (untagged && fork.is_some() && !crate::commit_hook::looks_tagged(subject));
         if own {
             out.push(tasktrail_core::model::CommitRecord {
@@ -555,7 +554,7 @@ mod tests {
         commit(&dir, "c.txt", "more\n", "untagged follow-up");
         git(&dir, &["checkout", "-q", "main"]).unwrap();
 
-        let tags = vec!["TT-1".to_string()];
+        let tags = Owners::tags(&["TT-1"]);
         let into_main = incoming(&dir, "feature/x", "main", &tags, Some(&fork), true).unwrap();
         let subjects = |v: &[CommitLine]| v.iter().map(|c| c.subject.clone()).collect::<Vec<_>>();
         assert_eq!(subjects(&into_main.own), ["#TT-1: task work", "untagged follow-up"]);
@@ -573,7 +572,7 @@ mod tests {
         assert!(kept.iter().all(|c| c.hash.len() == 40 && c.at > 0));
         let shared = card_commits(&dir, "feature/x", &tags, Some(&fork), false).unwrap();
         assert_eq!(shared.len(), 1);
-        let other = card_commits(&dir, "feature/x", &["TT-OTHER".to_string()], None, false).unwrap();
+        let other = card_commits(&dir, "feature/x", &Owners::tags(&["TT-OTHER"]), None, false).unwrap();
         assert_eq!(other.len(), 1, "a tagged commit is found without a fork point too");
         let hashes: Vec<String> = into_main.own.iter().map(|c| c.hash.clone()).collect();
         let Picking::Done(branch) = pick_own(&ctx, "feature/x", "main", &hashes, &mut |_| {}).unwrap() else { panic!() };

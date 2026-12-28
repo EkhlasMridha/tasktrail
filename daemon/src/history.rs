@@ -598,12 +598,12 @@ impl Daemon {
         // On a branch other cards work on too, only commits tagged for this card are its.
         let shared = p.state.cards.values().any(|o| o.id != c.id && o.workspace.as_ref().is_some_and(|w| w.branch == ws.branch));
         let dir = if Path::new(&ws.worktree).exists() { PathBuf::from(&ws.worktree) } else { PathBuf::from(&p.state.meta.repo_path) };
-        let tags = c.tags();
+        let owners = tasktrail_core::commit_code::Owners::of(c, p.state.cards.values());
         let fork = ws.fork_point.as_ref().map(|f| f.commit.clone());
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.to_string());
         tokio::task::spawn_blocking(move || {
-            let found = tasktrail_setup::merge::card_commits(&dir, &ws.branch, &tags, fork.as_deref(), !shared).map_err(|e| format!("{e:#}"));
+            let found = tasktrail_setup::merge::card_commits(&dir, &ws.branch, &owners, fork.as_deref(), !shared).map_err(|e| format!("{e:#}"));
             let _ = events.blocking_send(Event::CardCommits { project, card, found });
         });
     }
