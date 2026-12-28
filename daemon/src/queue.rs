@@ -1,10 +1,10 @@
-//! The Worker limit (PLAN.md, 6.2 and section 22): at most `agents.max_workers` Workers
-//! run at once, across all projects. One more waits in a queue on its card, ordered by
+//! The agent limit (PLAN.md, 6.2, section 22 and 51): at most `agents.max_workers` agents
+//! run at once, across all projects: Planners, Workers, Reviewers and the user's own. One more waits in a queue on its card, ordered by
 //! the card's priority, then first come first served. A Worker that has been idle a while
 //! (its turn done, nobody looking at it) is closed to make room; `c` resumes it later.
 //!
-//! Planners, Commit & log, the fetcher and the resolver don't count: they are short, or
-//! the user is right there with them.
+//! Commit & log, the fetcher and the resolver don't count: they are short, or the user is
+//! right there with them.
 
 use std::time::Duration;
 
@@ -70,12 +70,10 @@ impl Daemon {
         let running = self
             .agent_links
             .iter()
-            .filter(|(id, l)| {
-                l.role.uses_slot() && !self.stopped_agents.contains(*id) && self.sessions.get(*id).is_some_and(|s| s.pty.is_some())
-            })
+            .filter(|(id, _)| !self.stopped_agents.contains(*id) && self.sessions.get(*id).is_some_and(|s| s.pty.is_some()))
             .count();
         // One being prepared off the loop holds its slot (PLAN-34 34.3.3 item 1).
-        running + self.preparing.keys().filter(|(_, _, role)| role.uses_slot()).count()
+        running + self.preparing.len()
     }
 
     fn has_free_slot(&self) -> bool {
@@ -132,6 +130,10 @@ impl Daemon {
         if restore {
             self.put_back(&w);
         }
+        // A re-plan that waited is off.
+        if w.role == AgentRole::Planner {
+            self.replans.remove(&(w.project.clone(), w.card.clone()));
+        }
         self.clear_worktree_wait(project, card);
         self.broadcast_queue();
         true
@@ -156,11 +158,12 @@ impl Daemon {
 
     /// The user took the card out of the queue (`c` on a queued card, then yes).
     pub(crate) fn leave_queue(&mut self, project: &str, card: &str) -> anyhow::Result<()> {
+        let who = self.queue.iter().find(|w| w.project == project && w.card == card).map_or("agent", |w| w.role.name());
         if !self.dequeue(project, card, true) {
             anyhow::bail!("{card} isn't waiting for a slot");
         }
         timeline(&self.store, project, card, now(), "agent", "left the queue");
-        self.notify(project, &[DaemonMsg::Notice { text: format!("{card} left the queue: its Worker won't start by itself") }]);
+        self.notify(project, &[DaemonMsg::Notice { text: format!("{card} left the queue: its {who} won't start by itself") }]);
         self.pump_queue();
         Ok(())
     }
@@ -191,7 +194,7 @@ impl Daemon {
         let candidates: Vec<(SessionId, Duration)> = self
             .agent_links
             .iter()
-            .filter(|(id, l)| l.role.uses_slot() && !self.stopped_agents.contains(*id))
+            .filter(|(id, _)| !self.stopped_agents.contains(*id))
             .filter_map(|(id, l)| {
                 let s = self.sessions.get(id).filter(|s| s.pty.is_some() && s.info.status == AgentStatus::Idle)?;
                 if self.is_watched(id) {
@@ -232,52 +235,46 @@ impl Daemon {
     pub(crate) fn pump_queue(&mut self) {
         let _timed = tasktrail_core::metrics::timer("pump_queue");
         let mut changed = false;
-        let mut skipped: Vec<(ProjectId, CardId)> = Vec::new();
+        let mut skipped: Vec<(ProjectId, CardId, AgentRole)> = Vec::new();
         // Sorted once per call, not once per agent it starts (PLAN-34 34.3.6 item 4).
         let order: Vec<(ProjectId, CardId)> = self.queue_order().into_iter().map(|i| (self.queue[i].project.clone(), self.queue[i].card.clone())).collect();
         for (project, card) in order {
-            if !self.queue.iter().any(|w| w.project == project && w.card == card) {
-                continue;
-            }
+            let Some(role) = self.queue.iter().find(|w| w.project == project && w.card == card).map(|w| w.role) else { continue };
             // A card waiting for the same worktree is ahead of it: it goes first (unless
             // the project lets them all work there at once, PLAN-36).
-            let sharers = if self.worktree_limit(&project).is_some() { self.mates(&project, &card) } else { Vec::new() };
-            if let Some(ahead) = skipped.iter().find(|(p, c)| *p == project && sharers.iter().any(|s| s.id == *c)) {
+            let sharers = if self.worktree_limit(&project).is_some() { self.turn_mates(&project, &card, role) } else { Vec::new() };
+            if let Some(ahead) = skipped.iter().find(|(p, c, r)| *p == project && crate::shared::take_turns(*r, role) && sharers.iter().any(|s| s.id == *c)) {
                 let code = sharers.iter().find(|s| s.id == ahead.1).map(|s| s.code().to_string()).unwrap_or_default();
                 let text = self.worktree_wait(&project, &card, &crate::shared::Block::Ahead { code });
                 self.set_waits(&project, &card, Some(text));
-                skipped.push((project, card));
+                skipped.push((project, card, role));
                 continue;
             }
             // Its CLI is at its usage limit: it waits for the user's answer (switch, or wait
             // for the reset), and starts at the reset (PLAN-30.md, 30.17b).
-            let role = self.queue.iter().find(|w| w.project == project && w.card == card).map(|w| w.role);
-            let provider = role.and_then(|r| {
-                let c = self.projects.get(&project)?.state.cards.get(&card)?;
-                Some(c.providers.get(&r).copied().unwrap_or(self.store.global_settings().provider))
-            });
+            let provider = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).map(|c| c.providers.get(&role).copied().unwrap_or(self.store.global_settings().provider));
             if let Some(limit) = provider.and_then(|p| self.limits.get(&p).map(|l| (p, l.resets_at, l.resets.clone()))) {
                 let text = tasktrail_core::model::limit_text(limit.0, limit.1, limit.2.as_deref(), tasktrail_core::model::now());
                 self.set_waits(&project, &card, Some(format!("waits: {text} (O switches it)")));
-                skipped.push((project, card));
+                skipped.push((project, card, role));
                 continue;
             }
-            if let Some(block) = self.worktree_block(&project, &card) {
+            if let Some(block) = self.worktree_block(&project, &card, role) {
                 if let Some(id) = self.idle_holder(&block) {
                     self.close_holder(&id, &card);
                 }
                 // Closing it may leave uncommitted changes: look again.
-                if let Some(block) = self.worktree_block(&project, &card) {
+                if let Some(block) = self.worktree_block(&project, &card, role) {
                     let text = self.worktree_wait(&project, &card, &block);
                     self.set_waits(&project, &card, Some(text));
-                    skipped.push((project, card));
+                    skipped.push((project, card, role));
                     continue;
                 }
             }
             // Another Reviewer tests in the browser: it starts when that is done.
-            if let Some(why) = role.and_then(|r| self.browser_wait(&project, &card, r)) {
+            if let Some(why) = self.browser_wait(&project, &card, role) {
                 self.set_waits(&project, &card, Some(why));
-                skipped.push((project, card));
+                skipped.push((project, card, role));
                 continue;
             }
             if !self.has_free_slot() && !self.close_idle_worker(&card) {

@@ -68,8 +68,13 @@ pub fn hook() -> Result<()> {
             }
         }
     }
-    if event == "SessionStart" && payload["source"] == "compact" {
-        if let Some(text) = after_compaction(&session) {
+    if event == "SessionStart" {
+        let text = match payload["source"].as_str() {
+            Some("compact") => about_card(&session, |exe, guard, card, dir| Some(tasktrail_core::team::after_compaction(exe, guard.role, card, dir))),
+            Some("resume") => about_card(&session, |_, guard, card, dir| guard.back_on.then(|| tasktrail_core::team::back_on(guard.role, card, dir))),
+            _ => None,
+        };
+        if let Some(text) = text {
             println!("{}", serde_json::json!({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}));
         }
     }
@@ -94,14 +99,14 @@ pub fn hook() -> Result<()> {
     Ok(())
 }
 
-/// What a card's agent is told after its conversation was compacted. Read from the data
-/// folder, so it doesn't wait for the daemon.
-fn after_compaction(session: &str) -> Option<String> {
+/// What a card's agent is told about where it is, after its conversation was compacted or
+/// resumed. Read from the data folder, so it doesn't wait for the daemon.
+fn about_card(session: &str, say: impl Fn(&str, &tasktrail_core::rules::GuardSession, &tasktrail_core::model::CardMeta, &std::path::Path) -> Option<String>) -> Option<String> {
     let guard = tasktrail_core::rules::GuardSession::read(&tasktrail_core::paths::daemon_dir(), session).ok()??;
     let state = tasktrail_core::store::Store::open_default().load(&guard.project).ok()?;
     let card = state.cards.get(&guard.card)?;
     let exe = guard.places.tasktrail.replace('\\', "/");
-    Some(tasktrail_core::team::after_compaction(&exe, guard.role, card, std::path::Path::new(&guard.places.card)))
+    say(&exe, &guard, card, std::path::Path::new(&guard.places.card))
 }
 
 /// Checks a tool call against the agent's rules: `None` when it may run, else what the

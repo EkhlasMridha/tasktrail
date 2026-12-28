@@ -130,6 +130,20 @@ pub(crate) fn claude_home() -> PathBuf {
     }
 }
 
+/// Whether the CLI can resume the conversation from the folder `cwd`: Claude Code looks for
+/// it among that folder's own (its path, every other character than a letter or digit a `-`).
+pub(crate) fn can_resume_in(provider: Provider, session_id: &str, cwd: &str) -> bool {
+    if provider != Provider::Claude {
+        return can_resume(provider, session_id);
+    }
+    !session_id.is_empty() && claude_home().join("projects").join(claude_folder(cwd)).join(format!("{session_id}.jsonl")).is_file()
+}
+
+/// The name of Claude Code's folder for a working folder.
+fn claude_folder(cwd: &str) -> String {
+    cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+}
+
 /// `<id>.jsonl` in any of Claude Code's project folders (one per working folder).
 fn claude_transcript_exists(claude: &Path, session_id: &str) -> bool {
     let file = format!("{session_id}.jsonl");
@@ -274,7 +288,7 @@ fn args(launch: &AgentLaunch, session: &str) -> Result<Vec<OsString>> {
     match launch.provider {
         Provider::Claude => {
             a.push("--settings".into());
-            a.push(hooks::write_settings(session, launch.guard.is_some(), launch.workdir.is_some())?.into());
+            a.push(hooks::write_settings(session, launch.guard.is_some(), launch.workdir.is_some(), launch.guard.as_ref().is_some_and(|g| g.back_on))?.into());
             if launch.workdir.is_some() {
                 // TaskTrail's agents never wait for the user to approve a step: the rules' guard decides.
                 a.extend(["--permission-mode".into(), "bypassPermissions".into()]);

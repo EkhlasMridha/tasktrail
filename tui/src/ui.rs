@@ -959,7 +959,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
                 }
                 (t, status_style(&s.status))
             }
-            (None, _) if role.uses_slot() && role == now_role && queued.is_some() => {
+            (None, _) if role == now_role && queued.is_some() => {
                 let place = tasktrail_core::model::ordinal(queued.unwrap_or(1));
                 (format!("queued ({place}): waits for a free slot"), status_style(&AgentStatus::Queued))
             }
@@ -972,7 +972,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             state
         };
         let hint = match (role == now_role, &live, record) {
-            (true, None, _) if role.uses_slot() && queued.is_some() => "  c ↵ leaves the queue",
+            (true, None, _) if queued.is_some() => "  c ↵ leaves the queue",
             (false, _, _) if role == AgentRole::Planner => "  (locked)",
             (false, _, _) => "",
             (true, Some(_), _) => "  c ↵ opens it",
@@ -1205,7 +1205,7 @@ fn draw_card_agents(frame: &mut Frame, app: &App, card: &str, index: usize, area
                 ];
                 let tail = match (&a.activity, a.running(), a.started_at) {
                     (Some(act), true, _) => format!(" · ↳ {act}"),
-                    (_, false, t) if t != u64::MAX && a.queued.is_none() => format!(" · {}{}", when(t), if a.resume.is_some() { " · Enter resumes" } else { "" }),
+                    (_, false, t) if t != u64::MAX && a.queued.is_none() => format!(" · {}{}", when(t), if app.takes_back(card, a.role).is_some() { " · Enter shows it" } else if a.resume.is_some() { " · Enter resumes" } else { "" }),
                     _ => String::new(),
                 };
                 let used: usize = spans.iter().map(|s| tw::width(&s.content)).sum();
@@ -1369,6 +1369,9 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
         }
         Dialog::StopAgent { card, role, .. } => {
             confirm(frame, area, "Stop agent", &format!("Stop the {} on {card}? Its session is kept: c then Enter resumes it.", role.name()), hits)
+        }
+        Dialog::ConfirmResume { card, n, role, to } => {
+            confirm(frame, area, "Go back to a session", &format!("{card} is done. Going back to session {n} moves it to {to} and starts the {} there. Move it?", role.name()), hits)
         }
         Dialog::ConfirmMove { card, role, to, .. } => {
             let who = role.name();
@@ -5357,7 +5360,7 @@ mod tests {
 
         let (s, hits) = drawn(&app, 80, 24);
         println!("{s}");
-        for text in ["‹  This project: Shop  ›  [1/6]", "/ Search settings", "Agents and workflow", "Agents at once in one worktree", "Applies to Shop.", "0: all at once", "Related: Workers at once · All projects: 3"] {
+        for text in ["‹  This project: Shop  ›  [1/6]", "/ Search settings", "Agents and workflow", "Agents at once in one worktree", "Applies to Shop.", "0: all at once", "Related: Agents at once · All projects: 3"] {
             assert!(s.contains(text), "{text:?}:\n{s}");
         }
         // The wide window has every tab.
@@ -5403,7 +5406,7 @@ mod tests {
         }
         let s = screen(&app, 80, 24);
         println!("{s}");
-        for text in ["Search settings", "> worker limit", "Agents at once in one worktree", "This project · Shop", "Workers at once"] {
+        for text in ["Search settings", "> worker limit", "Agents at once in one worktree", "This project · Shop", "Agents at once"] {
             assert!(s.contains(text), "{text:?}:\n{s}");
         }
         app.on_key(Key::plain(KeyCode::Char('q')));

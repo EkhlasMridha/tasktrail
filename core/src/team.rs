@@ -83,6 +83,19 @@ pub fn prompt_path(card_dir: &Path, role: AgentRole) -> std::path::PathBuf {
     card_dir.join(crate::agent_files::file_name(role).replace(".md", ".prompt.md"))
 }
 
+/// What an agent is told when it is back on a card, in a conversation that was about other
+/// cards of the group since.
+pub fn back_on(role: AgentRole, card: &CardMeta, dir: &Path) -> String {
+    format!(
+        "From TaskTrail: you are back on {} \"{}\" as its {}; what came after your work on it in this conversation was about other cards. \
+         Read {} again first: it is this card's task, as you were told it. Don't start over.",
+        card.code(),
+        card.title.replace('"', "'"),
+        role.name(),
+        prompt_path(dir, role).display().to_string().replace('\\', "/")
+    )
+}
+
 /// What an agent is told after its CLI compacted the conversation: who it is, where its
 /// instructions are, how far it is and how it finishes. Short: the rest is in the file.
 pub fn after_compaction(exe: &str, role: AgentRole, card: &CardMeta, dir: &Path) -> String {

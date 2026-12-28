@@ -7,10 +7,14 @@
 //! starts when there is room (an agent there done, or closed after a minute idle) and, when
 //! they run one by one in a shared worktree, after another card's agent, there are no
 //! uncommitted changes.
+//!
+//! The cards of a group (one parent) in one worktree go further, while they run one by one:
+//! their Planners take turns too, and each agent goes on in the conversation it had on the
+//! group's card before (PLAN.md, 51).
 
 use std::path::Path;
 
-use tasktrail_core::model::{AgentStatus, CardMeta, CardStage};
+use tasktrail_core::model::{AgentRole, AgentStatus, CardMeta, CardStage, Provider, SessionRecord};
 
 use crate::state::Daemon;
 
@@ -48,6 +52,38 @@ pub(crate) fn mates_of(cards: &[&CardMeta], card: &CardMeta) -> Vec<CardMeta> {
         .filter(|c| c.workspace.as_ref().is_some_and(|w| !w.missing && w.in_primary && w.same_worktree(ws)))
         .map(|c| (*c).clone())
         .collect()
+}
+
+/// The other cards of `card`'s group in its worktree: the same parent, folder and branch.
+/// Merged ones count: their agents' conversations are still there.
+pub(crate) fn group_of(cards: &[&CardMeta], card: &CardMeta) -> Vec<CardMeta> {
+    let (Some(parent), Some(ws)) = (card.parent.as_ref(), card.workspace.as_ref().filter(|w| !w.missing)) else { return Vec::new() };
+    cards
+        .iter()
+        .filter(|c| c.id != card.id && c.parent.as_ref() == Some(parent))
+        .filter(|c| c.workspace.as_ref().is_some_and(|w| !w.missing && w.branch == ws.branch && w.same_worktree(ws)))
+        .map(|c| (*c).clone())
+        .collect()
+}
+
+/// The conversations `role` had on the group's cards with this CLI and model, latest first,
+/// each with its card's code. The Planner's only while no other agent went on in it.
+pub(crate) fn conversations_of<'a>(group: &'a [CardMeta], role: AgentRole, provider: Provider, model: &str) -> Vec<(&'a str, &'a SessionRecord)> {
+    let others = |id: &str| role == AgentRole::Planner && group.iter().flat_map(|c| &c.sessions).any(|s| s.session_id == id && s.role != role);
+    let mut found: Vec<(&str, &SessionRecord)> = group
+        .iter()
+        .flat_map(|c| c.sessions.iter().map(move |s| (c.code(), s)))
+        .filter(|(_, s)| s.role == role && s.provider == provider && s.model == model && s.guest.is_none() && !s.session_id.is_empty())
+        .filter(|(_, s)| !others(&s.session_id))
+        .collect();
+    found.sort_by_key(|(_, s)| std::cmp::Reverse(s.started_at));
+    found
+}
+
+/// Whether two agents keep each other waiting in one folder: Planners only read there, so
+/// they wait for each other alone.
+pub(crate) fn take_turns(a: AgentRole, b: AgentRole) -> bool {
+    a.works_in_tree() == b.works_in_tree()
 }
 
 /// Which of the agents working in a folder keeps a new one out, when `limit` may work there
@@ -90,7 +126,7 @@ fn some_files(files: &[String]) -> String {
 pub(crate) fn last_agent_card(cards: &[CardMeta]) -> Option<&str> {
     cards
         .iter()
-        .flat_map(|c| c.agents.iter().filter(|a| a.role.uses_slot() && !c.only_reads(a.role) && a.status != AgentStatus::Queued).map(move |a| (a.started_at, c.id.as_str())))
+        .flat_map(|c| c.agents.iter().filter(|a| a.role.works_in_tree() && !c.only_reads(a.role) && a.status != AgentStatus::Queued).map(move |a| (a.started_at, c.id.as_str())))
         .max_by_key(|(at, _)| *at)
         .map(|(_, id)| id)
 }
@@ -146,15 +182,35 @@ impl Daemon {
         mates_of(&all, me)
     }
 
+    /// The cards of `card`'s group that share its agents' conversations: none when the
+    /// project lets several work in one folder at once.
+    pub(crate) fn group(&self, project: &str, card: &str) -> Vec<CardMeta> {
+        let Some(p) = self.projects.get(project).filter(|_| self.worktree_limit(project) == Some(1)) else { return Vec::new() };
+        let Some(me) = p.state.cards.get(card) else { return Vec::new() };
+        let all: Vec<&CardMeta> = p.state.cards.values().collect();
+        group_of(&all, me)
+    }
+
+    /// The cards an agent of `card` takes turns with in its folder: a Planner with those of
+    /// its group, any other agent with every card working there.
+    pub(crate) fn turn_mates(&self, project: &str, card: &str, role: AgentRole) -> Vec<CardMeta> {
+        if role.works_in_tree() {
+            self.mates(project, card)
+        } else {
+            self.group(project, card)
+        }
+    }
+
     /// How many agents may work in one folder at once in `project`; `None`: no limit.
     pub(crate) fn worktree_limit(&self, project: &str) -> Option<usize> {
         self.projects.get(project).map_or(Some(1), |p| p.state.meta.settings.worktree_limit())
     }
 
-    /// Why an agent of `card` can't start in its worktree now, if it can't.
-    pub(crate) fn worktree_block(&self, project: &str, card: &str) -> Option<Block> {
+    /// Why `card`'s `role` can't start in its worktree now, if it can't.
+    pub(crate) fn worktree_block(&self, project: &str, card: &str, role: AgentRole) -> Option<Block> {
         let limit = self.worktree_limit(project)?;
-        let mates = self.mates(project, card);
+        let works = role.works_in_tree();
+        let mates = self.turn_mates(project, card, role);
         let me = self.projects.get(project)?.state.cards.get(card)?;
         if mates.is_empty() || me.guest_here().is_some_and(|g| g.reads_only) {
             return None;
@@ -163,16 +219,16 @@ impl Daemon {
         // start reads git first and holds its place meanwhile), or its Commit & log.
         let mut busy = Vec::new();
         for other in &mates {
-            for role in other.agent_roles().into_iter().filter(|r| r.uses_slot() && !other.only_reads(*r)) {
+            for role in other.agent_roles().into_iter().filter(|r| take_turns(*r, role) && !other.only_reads(*r)) {
                 if let Some(id) = self.agent_session(&other.id, role).filter(|id| !self.stopped_agents.contains(id)) {
                     busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: Some(id) });
                 }
             }
-            for (_, _, role) in self.preparing.keys().filter(|(p, c, r)| p == project && *c == other.id && r.uses_slot() && !other.only_reads(*r)) {
+            for (_, _, role) in self.preparing.keys().filter(|(p, c, r)| p == project && *c == other.id && take_turns(*r, role) && !other.only_reads(*r)) {
                 busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: role.name(), session: None });
             }
             let key = format!("{project}/{}", other.id);
-            if self.commit_runs.get(&key).and_then(|c| self.sessions.get(c)).is_some_and(|s| s.pty.is_some()) {
+            if works && self.commit_runs.get(&key).and_then(|c| self.sessions.get(c)).is_some_and(|s| s.pty.is_some()) {
                 busy.push(Block::Busy { card: other.id.clone(), code: other.code().to_string(), role: "Commit & log", session: None });
             }
         }
@@ -180,10 +236,10 @@ impl Daemon {
             return Some(block);
         }
         // The hand-over: one by one in a worktree of their own, the next starts on a clean
-        // worktree. Not in the main checkout, where your own edits live too.
+        // worktree (a Planner changes nothing in it). Not in the main checkout, where your own edits live too.
         let me = self.projects.get(project)?.state.cards.get(card)?.clone();
         let ws = me.workspace.as_ref()?;
-        if limit != 1 || ws.in_primary {
+        if limit != 1 || ws.in_primary || !works {
             return None;
         }
         let worktree = ws.worktree.clone();
@@ -205,10 +261,10 @@ impl Daemon {
 
     /// A card working in the same folder already waits in the queue: a new agent of
     /// `card` lines up behind it (first come, first served). Not when they all run at once.
-    pub(crate) fn sharer_waiting(&self, project: &str, card: &str) -> Option<Block> {
+    pub(crate) fn sharer_waiting(&self, project: &str, card: &str, role: AgentRole) -> Option<Block> {
         self.worktree_limit(project)?;
-        let mates = self.mates(project, card);
-        let w = self.queue.iter().find(|w| w.project == project && mates.iter().any(|s| s.id == w.card))?;
+        let mates = self.turn_mates(project, card, role);
+        let w = self.queue.iter().find(|w| w.project == project && take_turns(w.role, role) && mates.iter().any(|s| s.id == w.card))?;
         let code = mates.iter().find(|s| s.id == w.card).map(|s| s.code().to_string())?;
         Some(Block::Ahead { code })
     }
@@ -216,13 +272,15 @@ impl Daemon {
     /// The card's turn among the cards waiting to work in its folder, from 1 (PLAN-36):
     /// they start in this order, as the queue lets them.
     pub(crate) fn worktree_turn(&self, project: &str, card: &str) -> Option<usize> {
-        let mates = self.mates(project, card);
+        // One that isn't in the queue yet: as an agent that works there.
+        let role = self.queue.iter().find(|w| w.project == project && w.card == card).map_or(AgentRole::Worker, |w| w.role);
+        let mates = self.turn_mates(project, card, role);
         if mates.is_empty() {
             return None;
         }
         let mut seen: Vec<&str> = Vec::new();
         for w in self.queue_order().into_iter().map(|i| &self.queue[i]) {
-            if w.project == project && (w.card == card || mates.iter().any(|m| m.id == w.card)) && !seen.contains(&w.card.as_str()) {
+            if w.project == project && take_turns(w.role, role) && (w.card == card || mates.iter().any(|m| m.id == w.card)) && !seen.contains(&w.card.as_str()) {
                 seen.push(&w.card);
             }
         }
@@ -309,6 +367,32 @@ mod tests {
             deps: None,
         });
         c
+    }
+
+    #[test]
+    fn a_group_on_one_worktree_shares_its_agents_conversations() {
+        let part = |id: &str, parent: Option<&str>, tree: &str, sessions: serde_json::Value| {
+            let mut c = card(id, Some(tree), CardStage::WorkInProgress);
+            c.parent = parent.map(String::from);
+            c.sessions = serde_json::from_value(sessions).unwrap();
+            c
+        };
+        let run = |role: &str, model: &str, id: &str, at: u64| serde_json::json!({"n": at, "role": role, "model": model, "session_id": id, "started_at": at});
+        let a = part("TT-A", Some("TK-1"), "D:/x", serde_json::json!([run("planner", "opus", "pa", 1), run("worker", "opus", "pa", 2), run("reviewer", "opus", "ra", 3)]));
+        let b = part("TT-B", Some("TK-1"), "d:\\X", serde_json::json!([run("planner", "opus", "pb", 4), run("worker", "opus", "wb", 6), run("worker", "haiku", "wh", 7)]));
+        let me = part("TT-C", Some("TK-1"), "D:/x", serde_json::json!([]));
+        let strangers = [part("TT-D", Some("TK-2"), "D:/x", serde_json::json!([])), part("TT-E", Some("TK-1"), "D:/y", serde_json::json!([])), part("TT-F", None, "D:/x", serde_json::json!([]))];
+        let mut all = vec![&a, &b, &me];
+        all.extend(&strangers);
+        let group = group_of(&all, &me);
+        assert_eq!(group.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["TT-A", "TT-B"]);
+        assert!(group_of(&all, &strangers[2]).is_empty(), "no parent: only the folder is shared");
+        let of = |role, model| conversations_of(&group, role, Provider::Claude, model).into_iter().map(|(c, s)| (c, s.session_id.as_str())).collect::<Vec<_>>();
+        assert_eq!(of(AgentRole::Worker, "opus"), [("TT-B", "wb"), ("TT-A", "pa")], "the latest first");
+        assert_eq!(of(AgentRole::Worker, "haiku"), [("TT-B", "wh")]);
+        assert_eq!(of(AgentRole::Reviewer, "opus"), [("TT-A", "ra")]);
+        assert_eq!(of(AgentRole::Planner, "opus"), [("TT-B", "pb")], "TT-A's Worker went on in its Planner's");
+        assert!(take_turns(AgentRole::Worker, AgentRole::Reviewer) && !take_turns(AgentRole::Planner, AgentRole::Worker));
     }
 
     #[test]

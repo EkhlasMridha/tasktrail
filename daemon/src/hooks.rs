@@ -13,13 +13,18 @@ use serde_json::{json, Value};
 const EVENTS: &[&str] = &["Notification", "PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"];
 
 /// `guarded`: the agent works under the user's rules, so a `PreToolUse` hook that fails
-/// stops the call instead of letting it run unchecked (PLAN.md, 23.3).
-pub fn write_settings(session: &str, guarded: bool, auto: bool) -> Result<PathBuf> {
+/// stops the call instead of letting it run unchecked (PLAN.md, 23.3). `back_on`: it is told
+/// as it resumes that it is back on its card.
+pub fn write_settings(session: &str, guarded: bool, auto: bool, back_on: bool) -> Result<PathBuf> {
     let dir = tasktrail_core::paths::daemon_dir().join("sessions").join(session);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let path = dir.join("settings.json");
     let stop_failure = crate::slim::has_stop_failure(crate::slim::claude_version());
-    std::fs::write(&path, serde_json::to_vec_pretty(&settings(&hook_command(), guarded, auto, stop_failure))?)
+    let mut v = settings(&hook_command(), guarded, auto, stop_failure);
+    if back_on {
+        v["hooks"]["SessionStart"][0]["matcher"] = json!("compact|resume");
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&v)?)
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }

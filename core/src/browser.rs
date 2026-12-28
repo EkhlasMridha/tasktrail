@@ -5,10 +5,12 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::capabilities::TestBrowser;
 use crate::rules::{Block, RuleKind};
 use crate::urls::host_of;
 
 pub const OFF_RULE: &str = "no browser";
+pub const CHOICE_RULE: &str = "the browser chosen for testing";
 pub const TURN_RULE: &str = "one browser at a time";
 pub const SITES_RULE: &str = "the task's own app";
 pub const CODE_RULE: &str = "no code outside the page";
@@ -19,6 +21,8 @@ pub const CODE_RULE: &str = "no code outside the page";
 pub struct BrowserGuard {
     /// Its settings turn the browser off.
     pub off: bool,
+    /// The only browser it may use, when one was chosen.
+    pub only: TestBrowser,
     /// Another task's Reviewer has the browser now.
     pub busy: bool,
     /// The only hosts it may open (`host`, `host:port`, `*.host`, `*`). `None`: any.
@@ -104,6 +108,15 @@ impl BrowserGuard {
         if self.off {
             return stop(OFF_RULE, tool, "The browser is off for you (Settings → browser). Carry on without it.".into());
         }
+        let named = tool.to_lowercase();
+        let other = match self.only {
+            TestBrowser::Default => None,
+            TestBrowser::Chrome => (!named.contains("claude-in-chrome")).then_some("Claude in Chrome"),
+            TestBrowser::Playwright => (!named.contains("playwright")).then_some("Playwright"),
+        };
+        if let Some(chosen) = other {
+            return stop(CHOICE_RULE, tool, format!("The user chose {chosen} for testing: use its tools. If they aren't there, say so with `tasktrail agent tested --result blocked --why \"…\"`."));
+        }
         if self.busy {
             return stop(
                 TURN_RULE,
@@ -131,10 +144,37 @@ impl BrowserGuard {
     }
 }
 
+/// What a login is shared by: a host without its first name (`invoice.example.com` and
+/// `inventory.example.com` are one), or the host itself when it is short or an address.
+pub fn login_domain(host: &str) -> &str {
+    let host = host.trim_end_matches('.');
+    match host.split_once('.') {
+        Some((_, rest)) if rest.contains('.') && host.parse::<std::net::IpAddr>().is_err() => rest,
+        _ => host,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_login_is_the_domains() {
+        assert_eq!(login_domain("invoice.finstylentdev.com"), login_domain("inventory.finstylentdev.com"));
+        assert_ne!(login_domain("invoice.finstylentdev.com"), login_domain("invoice.pathaodev.com"));
+        assert_eq!((login_domain("localhost"), login_domain("app.test"), login_domain("127.0.0.1")), ("localhost", "app.test", "127.0.0.1"));
+    }
+
+    #[test]
+    fn only_the_chosen_browser_is_used() {
+        let rule = |only, tool: &str| BrowserGuard { only, ..Default::default() }.check(&json!({"tool_name": tool, "tool_input": {}})).map(|b| b.rule);
+        let (chrome, playwright) = ("mcp__claude-in-chrome__navigate", "mcp__playwright__browser_navigate");
+        assert_eq!((rule(TestBrowser::Default, chrome), rule(TestBrowser::Default, playwright)), (None, None));
+        assert_eq!((rule(TestBrowser::Chrome, chrome), rule(TestBrowser::Chrome, playwright)), (None, Some(CHOICE_RULE.to_string())));
+        assert_eq!((rule(TestBrowser::Playwright, chrome), rule(TestBrowser::Playwright, playwright)), (Some(CHOICE_RULE.to_string()), None));
+        assert_eq!(rule(TestBrowser::Playwright, "Read"), None);
+    }
 
     fn hosts(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()

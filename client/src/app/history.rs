@@ -32,6 +32,31 @@ impl App {
         vec![Effect::Send(ClientMsg::GetSessionLog { project, card, n: 0 })]
     }
 
+    /// The output of one session of the card's agents, to read.
+    pub(super) fn open_session_log(&mut self, card: CardId, n: u32, role: AgentRole) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        let title = format!("{card} · {} session {n}", role.name());
+        self.dialog = Some(Dialog::SessionLog { card: card.clone(), n, title, text: None, scroll: 0 });
+        vec![Effect::Send(ClientMsg::GetSessionLog { project, card, n })]
+    }
+
+    fn resume_session(&mut self, card: CardId, n: u32) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        self.dialog = None;
+        let (cols, rows) = self.term_area;
+        self.message = Some(format!("Going back to session {n}…"));
+        vec![Effect::Send(ClientMsg::ResumeSession { project, card, n, cols, rows })]
+    }
+
+    /// Going back to a session of a finished card, which moves the card.
+    pub(super) fn on_key_confirm_resume(&mut self, key: Key) -> Vec<Effect> {
+        let Some(Dialog::ConfirmResume { card, n, .. }) = self.dialog.take() else { return vec![] };
+        if !matches!(key.code, KeyCode::Char('y') | KeyCode::Enter) {
+            return vec![];
+        }
+        self.resume_session(card, n)
+    }
+
     pub(super) fn on_key_card_history(&mut self, key: Key) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
         match self.dialog.clone() {
@@ -43,10 +68,7 @@ impl App {
                     KeyCode::Down | KeyCode::Char('j') => self.dialog = Some(Dialog::Sessions { card, index: (index + 1).min(last) }),
                     KeyCode::Enter => {
                         let Some(s) = list.get(index) else { return vec![] };
-                        let n = s.n;
-                        let title = format!("{card} · {} session {n}", s.role.name());
-                        self.dialog = Some(Dialog::SessionLog { card: card.clone(), n, title, text: None, scroll: 0 });
-                        return vec![Effect::Send(ClientMsg::GetSessionLog { project, card, n })];
+                        return self.open_session_log(card, s.n, s.role);
                     }
                     KeyCode::Char('c') => {
                         let Some(s) = list.get(index) else { return vec![] };
@@ -58,11 +80,11 @@ impl App {
                             self.message = Some(format!("Session {} is the Planner's: planning is locked now {card} is past Planning (Enter shows its log)", s.n));
                             return vec![];
                         }
-                        let n = s.n;
-                        self.dialog = None;
-                        let (cols, rows) = self.term_area;
-                        self.message = Some(format!("Going back to session {n}…"));
-                        return vec![Effect::Send(ClientMsg::ResumeSession { project, card, n, cols, rows })];
+                        if let Some(to) = self.takes_back(&card, s.role) {
+                            self.dialog = Some(Dialog::ConfirmResume { card, n: s.n, role: s.role, to });
+                            return vec![];
+                        }
+                        return self.resume_session(card, s.n);
                     }
                     // Back to the card's agents, where the list was opened from.
                     _ => self.dialog = Some(Dialog::CardAgents { card, index: 0 }),

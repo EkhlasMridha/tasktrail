@@ -59,6 +59,7 @@ const fn adv(label: &'static str, path: &'static str, kind: Kind, help: &'static
 }
 
 const TOGGLES: [&str; 3] = tasktrail_core::capabilities::Toggle::KEYS;
+const TEST_BROWSERS: [&str; 3] = tasktrail_core::capabilities::TestBrowser::KEYS;
 
 pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Branch pattern", "/branch_pattern", Kind::Text, "{prefix} ends in /, {env} picks the env file, {feature} is the name"),
@@ -116,6 +117,7 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Worker: MCP servers", "/capabilities/worker/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
     adv("Worker: effort", "/capabilities/worker/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as All projects says"),
     adv("Worker: skills", "/capabilities/worker/skills", Kind::Choice(&TOGGLES), "default: as All projects says. off: starts without skills and slash commands (Claude and opencode)"),
+    adv("Reviewer: test browser", "/capabilities/reviewer/test_browser", Kind::Choice(&TEST_BROWSERS), "default: as All projects says. chrome: only Claude in Chrome, with your logins. playwright: only Playwright, in a window of its own where you sign in. Counts for new sessions"),
     adv("Reviewer: browser", "/capabilities/reviewer/browser", Kind::Choice(&TOGGLES), "default: as All projects says. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
     adv("Reviewer: MCP servers", "/capabilities/reviewer/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
     adv("Reviewer: effort", "/capabilities/reviewer/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as All projects says"),
@@ -137,8 +139,9 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     adv("Planner model · Codex", "/codex/planner", codex_model(), "Enter picks one of the models Codex lists; empty: Codex's own default"),
     adv("Worker model · Codex", "/codex/worker", codex_model(), "empty: Codex's own default"),
     adv("Reviewer model · Codex", "/codex/reviewer", codex_model(), "empty: Codex's own default"),
-    f("Workers at once", "/agents/max_workers", Kind::Number, "how many Workers and Reviewers run together, across all projects; the rest wait their turn (0: no limit)"),
-    f("Reviewers in the browser at once", "/agents/max_browser", Kind::Number, "tasks share the browser's login, so Reviewers of apps with a dev server test one after another; the rest wait their turn (0: no limit)"),
+    f("Agents at once", "/agents/max_workers", Kind::Number, "how many Planners, Workers, Reviewers and agents of your own run together, across all projects; the rest wait their turn (0: no limit)"),
+    f("Reviewers testing in Chrome", "/agents/browser_turns", Kind::Choice(&tasktrail_core::settings::BrowserTurns::KEYS), "they share your Chrome logins. together: all test at the same time. same_domain: one waits while another tests an app on the same domain. one_by_one: one at a time. Playwright never waits: each has its own login"),
+    f("Reviewer: test browser", "/capabilities/reviewer/test_browser", Kind::Choice(&TEST_BROWSERS), "default: Claude in Chrome, and Playwright when it isn't there. chrome: only Claude in Chrome, with your logins. playwright: only Playwright, in a window of its own where you sign in (Codex and opencode always use Playwright)"),
     adv("Codex's own sandbox", "/agents/codex_sandbox", Kind::Bool, "Codex agents also run in Codex's workspace-write sandbox, which stops writes outside the worktree by scripts too. git's folder is read-only there: they can't commit, so keep Commit & log on. Not tried by TaskTrail yet"),
     f("Resume agents after a restart", "/agents/resume_after_restart", Kind::Bool, "agents that were running when TaskTrail stopped (a crash, a restart, the PC going down) start again in their own conversation when it starts, and carry on from the progress they recorded"),
     f("Worker's first start", "/agents/worker_start", Kind::Choice(&tasktrail_core::settings::WorkerStart::KEYS), "always: it carries on the Planner's conversation (same provider), so it knows how the plan was worked out. never: a conversation of its own, with the brief. adaptive: carries on only on the same model, with the plan unchanged and the Planner's context within the limit below"),
@@ -213,7 +216,8 @@ fn aliases(path: &str) -> &'static str {
     match path {
         "/worktree_agents" => "worker limit parallel concurrent same folder shared together",
         "/agents/max_workers" => "worker limit parallel concurrent queue how many agents",
-        "/agents/max_browser" => "browser limit reviewer parallel",
+        "/agents/browser_turns" => "browser limit reviewer parallel login domain playwright",
+        "/capabilities/reviewer/test_browser" => "playwright chrome testing login",
         "/deps/shared" => "node_modules node modules packages disk space",
         "/deps/store" | "/deps/store_dir" | "/deps/drive_dirs" => "node_modules packages drive location",
         "/dev/command" => "dev server start run app",
@@ -288,7 +292,7 @@ fn special(def: &FieldDef, v: &Value) -> Option<&'static str> {
     if v.as_u64() == Some(0) {
         return match def.path {
             "/worktree_agents" => Some("0 · all at once"),
-            "/agents/max_workers" | "/agents/max_browser" => Some("0 · no limit"),
+            "/agents/max_workers" => Some("0 · no limit"),
             "/planning_limit" => Some("0 · never warns"),
             "/review_rounds" | "/checks/retries" => Some("0 · never"),
             _ => None,
@@ -328,7 +332,8 @@ pub fn takes_effect(path: &str) -> Option<&'static str> {
     match path {
         p if p.starts_with("/capabilities/") && p.ends_with("/effort") => Some("Counts from each agent's next start. A card's own effort goes over it."),
         p if p.starts_with("/capabilities/") => Some("Counts for new sessions."),
-        "/worktree_agents" | "/agents/max_workers" | "/agents/max_browser" => Some("Applies at once: a higher limit starts waiting agents."),
+        "/worktree_agents" | "/agents/max_workers" => Some("Applies at once: a higher limit starts waiting agents."),
+        "/agents/browser_turns" => Some("Applies at once."),
         "/data_folder" => Some("Counts after TaskTrail restarts."),
         _ => None,
     }

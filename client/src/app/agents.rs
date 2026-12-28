@@ -296,6 +296,14 @@ impl App {
         (!c.works_here(role)).then(|| m.boards.iter().find(|b| b.id == own).map(|b| b.name.clone()).unwrap_or_else(|| own.to_string()))
     }
 
+    /// On a finished card, the board `role` would take it back to: its sessions are looked
+    /// at where the card is, and only a yes moves it (PLAN.md, 50).
+    pub fn takes_back(&self, card: &str, role: AgentRole) -> Option<String> {
+        let m = self.model()?;
+        m.cards.get(card).filter(|c| c.is_finished(&m.boards))?;
+        self.moves_for(card, role)
+    }
+
     /// Opens the Run agent panel on `field` (the brief for `p`).
     pub(super) fn open_agent_panel(&mut self, card: CardId, field: usize) -> Vec<Effect> {
         let Some(meta) = self.model().and_then(|m| m.cards.get(&card)).cloned() else { return vec![] };

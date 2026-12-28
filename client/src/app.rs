@@ -224,6 +224,8 @@ pub enum Dialog {
     CardAgents { card: CardId, index: usize },
     /// Stop the card's running agent (`Q`, ■ on its tile, `x` in its agents)?
     StopAgent { card: CardId, role: tasktrail_proto::AgentRole, session: SessionId },
+    /// Going back to a session of a finished card: the card moves to `to` for it.
+    ConfirmResume { card: CardId, n: u32, role: tasktrail_proto::AgentRole, to: String },
     /// Moving a card stops the agent of the board it leaves (PLAN.md 27): asked first while
     /// that agent is working.
     ConfirmMove { card: CardId, board: BoardId, index: Option<u32>, role: tasktrail_proto::AgentRole, to: String },
@@ -638,7 +640,9 @@ impl App {
             row.busy = self.busy_text(&row.id);
         }
         let project = model.meta.id.as_str();
-        row.queued = self.queue.iter().find(|q| q.project == project && q.card == row.id).map(|q| q.position);
+        let queued = self.queue.iter().find(|q| q.project == project && q.card == row.id);
+        row.queued = queued.map(|q| q.position);
+        row.queued_role = queued.map(|q| q.role);
     }
 
     /// Something the board view is built from may have changed: the next look builds it.
@@ -664,9 +668,9 @@ impl App {
             }
         }
         let project = model.meta.id.as_str();
-        let mut queued: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+        let mut queued: std::collections::HashMap<&str, (u32, tasktrail_proto::AgentRole)> = std::collections::HashMap::new();
         for q in self.queue.iter().filter(|q| q.project == project) {
-            queued.entry(q.card.as_str()).or_insert(q.position);
+            queued.entry(q.card.as_str()).or_insert((q.position, q.role));
         }
         for row in cols.iter_mut().flat_map(|c| c.cards.iter_mut()) {
             // Ready only while its template still exists.
@@ -686,7 +690,8 @@ impl App {
             if !self.busy.is_empty() || self.setting_up.is_some() {
                 row.busy = self.busy_text(&row.id);
             }
-            row.queued = queued.get(row.id.as_str()).copied();
+            row.queued = queued.get(row.id.as_str()).map(|q| q.0);
+            row.queued_role = queued.get(row.id.as_str()).map(|q| q.1);
         }
         // Imported cards load onto To do (Planning, in a project made before it).
         let entry = cols.iter().position(|c| c.kind == ColumnKind::Todo).or_else(|| cols.iter().position(|c| c.kind == ColumnKind::Planning));
@@ -985,7 +990,7 @@ impl App {
             DaemonMsg::AgentQueued { card, role, position, limit, .. } => {
                 let max = if limit == 1 { "1 runs".to_string() } else { format!("{limit} run") };
                 self.message = Some(format!(
-                    "{card}'s {} waits for a free slot ({} in the queue; {max} at once): it starts when a Worker closes · ! changes its priority",
+                    "{card}'s {} waits for a free slot ({} in the queue; {max} at once): it starts when an agent closes · ! changes its priority",
                     role.name(),
                     tasktrail_core::model::ordinal(position)
                 ));
@@ -1722,6 +1727,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::StopAgent { .. })) {
             return self.on_key_stop_agent(key);
         }
+        if matches!(self.dialog, Some(Dialog::ConfirmResume { .. })) {
+            return self.on_key_confirm_resume(key);
+        }
         if matches!(self.dialog, Some(Dialog::ConfirmMove { .. })) {
             return self.on_key_confirm_move(key);
         }
@@ -1745,7 +1753,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::SettingsSearch { .. } | Dialog::SettingEdit(_) | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. } | Dialog::Worktree { .. } | Dialog::Parts { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
+            Dialog::ConfirmResume { .. } | Dialog::Input { .. } | Dialog::SettingsSearch { .. } | Dialog::SettingEdit(_) | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. } | Dialog::Worktree { .. } | Dialog::Parts { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -2195,8 +2203,9 @@ impl App {
             Some(Dialog::Give(f)) if f.field == give::GiveField::For => return "←→ change · Enter save · Tab next field · Esc cancel",
             Some(Dialog::Give(_)) => return "↑↓ choose · Enter start · Tab next field · e its rules · Esc cancel",
             Some(Dialog::Switch(_)) => return "↑↓ choose · Enter switch · any other key cancels",
+            Some(Dialog::CardAgents { card, .. }) if self.takes_back(card, self.agent_role(card)).is_some() => return "↑↓ choose · Enter show its session · n run an agent · H every session · Esc close",
             Some(Dialog::CardAgents { .. }) => return "↑↓ choose · Enter open it (a stopped one resumes) · n run an agent · p plan again · x stop it · H every session · Esc close",
-            Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. }) => return "y yes · any other key no",
+            Some(Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmResume { .. }) => return "y yes · any other key no",
             Some(Dialog::ConfirmMoveEventRemove { .. }) => return "y remove · any other key keeps it",
             Some(Dialog::ConfirmPlan { .. }) => return "y plan it now · m only move it · any other key cancels",
             Some(Dialog::ConfirmBatch { planners, .. }) if !planners.is_empty() => return "y move them and start the Planners · m only move them · any other key cancels",

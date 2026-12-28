@@ -743,7 +743,9 @@ impl Daemon {
         let mut kept_folder = None;
         let mut cli = Vec::new();
         if parts.sessions {
-            cli = c.sessions.iter().filter(|r| !r.session_id.is_empty()).map(|r| crate::cli_history::CliSession { provider: r.provider, id: r.session_id.clone(), transcript: r.transcript.clone() }).collect();
+            // The cards of a group share conversations: another card's stays.
+            let others: std::collections::HashSet<&str> = self.projects.get(project).into_iter().flat_map(|p| p.state.cards.values()).filter(|o| o.id != c.id).flat_map(|o| o.sessions.iter().map(|r| r.session_id.as_str())).collect();
+            cli = c.sessions.iter().filter(|r| !r.session_id.is_empty() && !others.contains(r.session_id.as_str())).map(|r| crate::cli_history::CliSession { provider: r.provider, id: r.session_id.clone(), transcript: r.transcript.clone() }).collect();
         } else {
             match store.keep_sessions(project, &c, &tasktrail_core::proc::utc(now()).chars().take(10).collect::<String>()) {
                 Ok(k) => kept_folder = k,
@@ -861,7 +863,7 @@ impl Daemon {
         self.store.save_global_settings(&settings)?;
         tasktrail_vivaos::mcp::set_enabled(settings.integrations.vivaos_bridge);
         self.send_config(None)?;
-        // A higher Worker or browser limit starts waiting agents at once.
+        // A higher limit, or no more turns in the browser, starts waiting agents at once.
         self.refresh_browser();
         self.pump_queue();
         Ok(())

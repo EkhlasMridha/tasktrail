@@ -1879,6 +1879,10 @@ pub struct GuardSession {
     pub builtin: Vec<Rule>,
     #[serde(default)]
     pub browser: crate::browser::BrowserGuard,
+    /// Its conversation was about other cards since it last worked on this one: it is told
+    /// when it resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub back_on: bool,
 }
 
 /// The name of TaskTrail's shared dependencies rule.

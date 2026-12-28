@@ -131,6 +131,7 @@ fn links_follow_the_agents_and_done_waits_for_unlisted_changes() {
         project_rules: data.join("projects").join(&project).join("rules.toml"),
         builtin: vec![],
         browser: Default::default(),
+        back_on: false,
     };
     let at = GuardSession::path(&daemon_dir, SESSION);
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();

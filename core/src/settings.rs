@@ -689,16 +689,17 @@ impl Default for GitSettings {
     }
 }
 
-/// The "agents at once" limit (PLAN.md, 6.2 and section 22). Only Workers count: each
-/// one is an AI CLI that stays open, often a few hundred MB, until it is closed.
+/// The "agents at once" limit (PLAN.md, 6.2 and section 22 and 51). Each agent
+/// is an AI CLI that stays open, often a few hundred MB, until it is closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentLimits {
-    /// Workers open at once, across all projects; 0: no limit. More wait in a queue on
+    /// Agents open at once, across all projects; 0: no limit. More wait in a queue on
     /// their cards, by the card's priority, then first come, first served.
     pub max_workers: u32,
-    /// Reviewers that test in the browser at once; 0: no limit. They share its login.
-    pub max_browser: u32,
+    /// When Reviewers may test in Claude in Chrome together: they share its logins.
+    /// (`max_browser` until 1.4, with 1 as the default.)
+    pub browser_turns: BrowserTurns,
     /// Codex agents also run in Codex's own `workspace-write` sandbox. It keeps git's
     /// folder read-only, so they can't commit in it. They can't ask to leave it either.
     pub codex_sandbox: bool,
@@ -874,6 +875,21 @@ impl AtLimit {
     pub const KEYS: [&'static str; 3] = ["ask", "switch", "wait"];
 }
 
+/// Whether Reviewers testing in Claude in Chrome wait for each other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserTurns {
+    #[default]
+    Together,
+    /// Those whose apps are on one domain do: they would share its login.
+    SameDomain,
+    OneByOne,
+}
+
+impl BrowserTurns {
+    pub const KEYS: [&'static str; 3] = ["together", "same_domain", "one_by_one"];
+}
+
 /// How the Worker's first start on a card begins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -893,7 +909,7 @@ impl WorkerStart {
 
 impl Default for AgentLimits {
     fn default() -> Self {
-        AgentLimits { max_workers: 3, max_browser: 1, codex_sandbox: false, resume_after_restart: true, worker_start: Some(WorkerStart::Always), worker_continues_planner: true, continue_below: 100_000, at_limit: AtLimit::Ask, back_after_reset: false, open_on_start: false }
+        AgentLimits { max_workers: 3, browser_turns: BrowserTurns::Together, codex_sandbox: false, resume_after_restart: true, worker_start: Some(WorkerStart::Always), worker_continues_planner: true, continue_below: 100_000, at_limit: AtLimit::Ask, back_after_reset: false, open_on_start: false }
     }
 }
 
@@ -1169,7 +1185,7 @@ impl GlobalSettings {
         }
         out.extend(self.capabilities.problems());
         if self.agents.max_workers > 50 {
-            out.push("at most 50 Workers at once (0 means no limit)".into());
+            out.push("at most 50 agents at once (0 means no limit)".into());
         }
         if self.git.fetch_minutes > 1440 {
             out.push("fetch at most once a day (1440 minutes; 0 means never)".into());
@@ -1277,6 +1293,8 @@ mod tests {
         assert_eq!((g.agents.max_workers, g.agents.limit()), (3, Some(3)), "older config.json files get the default");
         let g: GlobalSettings = serde_json::from_str(r#"{"agents":{"max_workers":0}}"#).unwrap();
         assert_eq!(g.agents.limit(), None, "0: no limit");
+        let g: GlobalSettings = serde_json::from_str(r#"{"agents":{"max_browser":1}}"#).unwrap();
+        assert_eq!(g.agents.browser_turns, BrowserTurns::Together, "the old default of 1, saved in every config.json, doesn't count any more");
         let g: GlobalSettings = serde_json::from_str(r#"{"agents":{"max_workers":80}}"#).unwrap();
         assert_eq!(g.problems().len(), 1);
     }

@@ -1,5 +1,6 @@
 //! A card's agents (`c`): every agent that ran on the card, the running ones first.
-//! Enter opens a running one, resumes a stopped one, or offers to take a queued Worker
+//! Enter opens a running one, resumes a stopped one (on a finished card it shows the
+//! session, and the card stays), or offers to take a queued Worker
 //! out of the queue; `n` runs one from the Run agent panel; `x` stops one. `Q` on the
 //! board (or the ■ on a tile) stops the card's running agent.
 
@@ -38,7 +39,7 @@ impl App {
     pub fn card_agents(&self, card: &str) -> Vec<AgentRow> {
         let Some(meta) = self.model().and_then(|m| m.cards.get(card)) else { return vec![] };
         let resume = |role: AgentRole| meta.sessions.iter().rev().find(|s| s.role == role && !s.session_id.is_empty()).map(|s| s.n);
-        let queued = |role: AgentRole| self.queue_position(card).filter(|_| role.uses_slot());
+        let queued = |role: AgentRole| self.queue_position(card).filter(|_| self.queue.iter().any(|q| q.card == card && q.role == role));
         let live = self.agent_sessions(card);
         let mut rows: Vec<AgentRow> = meta
             .agents
@@ -98,8 +99,10 @@ impl App {
     /// `c`: the card's agents. A card no agent has worked on yet starts its own agent
     /// straight away (the Planner on To do), with the card's provider and model; the panel
     /// only opens when it can't start, to say why. `n` in the list opens it to change them.
+    /// A finished card starts nothing: its list opens, empty.
     pub(super) fn open_card_agents(&mut self, card: CardId) -> Vec<Effect> {
-        if self.card_agents(&card).is_empty() {
+        let finished = self.takes_back(&card, self.agent_role(&card)).is_some();
+        if !finished && self.card_agents(&card).is_empty() {
             let effects = self.open_agent_panel(card.clone(), super::agents::PANEL_PROVIDER);
             let stuck = match &self.dialog {
                 Some(Dialog::Agent(f)) => f.blocked.is_some() || self.provider_problem(f.provider).is_some(),
@@ -176,6 +179,14 @@ impl App {
         if let Some(position) = row.queued {
             self.dialog = Some(Dialog::LeaveQueue { card, position });
             return vec![];
+        }
+        if self.takes_back(&card, row.role).is_some() {
+            let last = self.card_sessions(&card).into_iter().find(|s| s.role == row.role);
+            let Some(s) = last else {
+                self.message = Some(format!("No session of the {} was kept on {card}.", row.role.name()));
+                return vec![];
+            };
+            return self.open_session_log(card, s.n, row.role);
         }
         // Past Planning the Planner is done for good: the card's own agent runs instead.
         if row.role == AgentRole::Planner && self.planning_locked(&card) {
@@ -409,6 +420,47 @@ mod tests {
         assert!(!sent(&effects).iter().any(|m| matches!(m, ClientMsg::ResumeSession { .. } | ClientMsg::StartAgent { .. })), "the locked Planner isn't resumed: {effects:?}");
         assert!(matches!(&app.dialog, Some(Dialog::Agent(f)) if f.role == AgentRole::Worker), "{:?}", app.dialog);
         assert!(app.message.as_deref().is_some_and(|m| m.contains("run the Worker instead")), "{:?}", app.message);
+    }
+
+    #[test]
+    fn on_a_finished_card_enter_shows_the_session_and_going_back_asks_first() {
+        for board in [tasktrail_core::model::READY, "dev"] {
+            let (mut app, mut p) = open_app(&["a"]);
+            p.boards.push(tasktrail_core::model::Board { id: "dev".into(), name: "Dev".into(), kind: tasktrail_core::model::BoardKind::Destination { branch: "dev".into(), stage: tasktrail_proto::Stage::Dev }, card_ids: vec![], minimized: false });
+            let card = app.selected_card().unwrap();
+            let c = p.cards.get_mut(&card).unwrap();
+            c.stage = tasktrail_proto::CardStage::WorkInProgress;
+            c.home_board = board.into();
+            app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
+            app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+
+            // No agent has run on it: `c` starts none, and the list says so.
+            assert!(app.open_card_agents(card.clone()).is_empty());
+            assert!(matches!(&app.dialog, Some(Dialog::CardAgents { .. })), "{:?}", app.dialog);
+
+            let c = p.cards.get_mut(&card).unwrap();
+            c.agents = vec![record(AgentRole::Planner, AgentStatus::Done, 1), record(AgentRole::Worker, AgentStatus::Done, 2)];
+            c.sessions = vec![session(1, AgentRole::Planner), session(2, AgentRole::Worker), session(3, AgentRole::Worker)];
+            app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+            app.open_card_agents(card.clone());
+            let effects = app.on_key(Key::plain(KeyCode::Enter));
+            assert!(matches!(sent(&effects)[..], [ClientMsg::GetSessionLog { n: 3, .. }]), "{effects:?}");
+            // The Planner's too, though planning is locked.
+            app.open_card_agents(card.clone());
+            app.on_key(Key::plain(KeyCode::Down));
+            let effects = app.on_key(Key::plain(KeyCode::Enter));
+            assert!(matches!(sent(&effects)[..], [ClientMsg::GetSessionLog { n: 1, .. }]), "{effects:?}");
+
+            // Going back to a session moves the card: only after a yes.
+            app.open_sessions(card.clone());
+            assert!(app.on_key(Key::plain(KeyCode::Char('c'))).is_empty());
+            assert!(matches!(&app.dialog, Some(Dialog::ConfirmResume { n: 3, to, .. }) if to == "Work in Progress"), "{:?}", app.dialog);
+            assert!(app.on_key(Key::plain(KeyCode::Char('n'))).is_empty() && app.dialog.is_none());
+            app.open_sessions(card.clone());
+            app.on_key(Key::plain(KeyCode::Char('c')));
+            let effects = app.on_key(Key::plain(KeyCode::Char('y')));
+            assert!(matches!(sent(&effects)[..], [ClientMsg::ResumeSession { n: 3, .. }]), "{effects:?}");
+        }
     }
 
     #[test]

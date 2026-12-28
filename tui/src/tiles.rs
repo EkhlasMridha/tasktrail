@@ -506,10 +506,11 @@ fn chip(card: &CardRow, short: bool, tones: Tones) -> (String, Style) {
     if card.committing.is_some() && !agent_works {
         return (String::new(), Style::default());
     }
-    // The Worker waits for a free slot: its place in the queue.
+    // Its agent waits for a free slot: its place in the queue.
     if let Some(pos) = card.queued {
         let place = tasktrail_core::model::ordinal(pos);
-        let text = if short { format!("… W {place}") } else { format!("… Worker queued ({place})") };
+        let role = card.queued_role.unwrap_or(tasktrail_proto::AgentRole::Worker);
+        let text = if short { format!("… {} {place}", role.letter()) } else { format!("… {} queued ({place})", role.name()) };
         return (text, Style::default().fg(Color::Yellow));
     }
     let Some((role, status)) = &card.agent else {

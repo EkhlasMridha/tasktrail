@@ -570,7 +570,8 @@ pub struct SessionRecord {
     /// How it started (not kept for older runs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start: Option<RunStart>,
-    /// Why a Worker's first start carried on the Planner's conversation, or didn't.
+    /// Why its first start carried on another conversation (the Planner's, or another
+    /// card's of the group), or didn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_reason: Option<String>,
     /// What it started with, when that was chosen (`None`: as the CLI is set up).
@@ -599,6 +600,9 @@ pub enum RunStart {
     Resumed,
     /// A Worker's first start, on the Planner's conversation.
     ContinuedPlanner,
+    /// Its first start, on the conversation the same agent had on another card of the group
+    /// (one parent, one worktree).
+    Shared,
     /// One a newer TaskTrail wrote.
     #[serde(other)]
     Other,
@@ -610,6 +614,7 @@ impl RunStart {
             RunStart::Fresh => "fresh",
             RunStart::Resumed => "resumed",
             RunStart::ContinuedPlanner => "continued planner",
+            RunStart::Shared => "shared in the group",
             RunStart::Other => "other",
         }
     }
@@ -1099,6 +1104,14 @@ impl CardMeta {
         self.home_board == role.board() || self.guest_here().is_some_and(|g| g.role == role)
     }
 
+    /// Done (PLAN-30.md, decision 14): on Ready to merge or a destination branch's column, or
+    /// merged into any branch (a column you named counts only then).
+    pub fn is_finished(&self, boards: &[Board]) -> bool {
+        self.stage == CardStage::Merged
+            || self.placements.iter().any(|p| matches!(p.state, PlacementState::Merged { .. } | PlacementState::Pushed { .. } | PlacementState::Found))
+            || boards.iter().any(|b| b.id == self.home_board && matches!(b.kind, BoardKind::ReadyToMerge | BoardKind::Destination { .. }))
+    }
+
     /// An agent given the card that only reads its code.
     pub fn only_reads(&self, role: AgentRole) -> bool {
         self.guest_here().is_some_and(|g| g.role == role && g.reads_only)
@@ -1196,8 +1209,8 @@ impl AgentRole {
         self.name().chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into())
     }
 
-    /// Runs in the task's worktree and takes one of the agent slots (PLAN.md, 23.1).
-    pub fn uses_slot(self) -> bool {
+    /// Works in the task's worktree (PLAN.md, 23.1). The Planner only reads there.
+    pub fn works_in_tree(self) -> bool {
         !matches!(self, AgentRole::Planner)
     }
 

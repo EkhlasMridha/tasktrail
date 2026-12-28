@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tasktrail_client::conn::{self, Connected};
 use tasktrail_core::model::CardMeta;
-use tasktrail_core::capabilities::Toggle;
+use tasktrail_core::capabilities::{TestBrowser, Toggle};
 use tasktrail_core::review::TestResult;
 use tasktrail_proto::{Provider, AgentAction, AgentRole, ClientKind, ClientMsg, DaemonMsg, GlobalSettings, WorkChoice};
 
@@ -143,7 +143,7 @@ async fn to_review(c: &mut Connected, p: &str, title: &str) -> String {
     c.link.send(ClientMsg::CreateCard { project: p.into(), title: title.into(), story: "As CSV.".into(), request: None, id: None });
     let DaemonMsg::CardChanged { card, .. } = next(c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.title == title)).await else { unreachable!() };
     let id = card.id;
-    c.link.send(ClientMsg::StartWork { project: p.into(), card: id.clone(), choice: WorkChoice::New { source: "main".into(), branch: format!("feature/{}", id.to_lowercase()), prefix: "feature".into() } });
+    c.link.send(ClientMsg::StartWork { project: p.into(), card: id.clone(), choice: WorkChoice::New { source: "main".into(), branch: format!("feature/live@{}", id.to_lowercase()), prefix: "feature".into() } });
     next(c, "WorkDone", |m| matches!(m, DaemonMsg::WorkDone { .. })).await;
     c.link.send(ClientMsg::StartAgent { project: p.into(), card: id.clone(), role: AgentRole::Worker, cols: 100, rows: 30 });
     let worker = session_of(c, &id, AgentRole::Worker).await;
@@ -231,6 +231,7 @@ fn reviewers_take_turns_in_the_browser() {
         global.capabilities.planner.browser = Toggle::Off;
         global.capabilities.reviewer.mcp = vec!["db".into(), "playwright".into()];
         global.agents.max_workers = 0;
+        global.agents.browser_turns = tasktrail_core::settings::BrowserTurns::SameDomain;
         c.link.send(ClientMsg::SetGlobalSettings { settings: Box::new(global.clone()) });
         next(&mut c, "global settings saved", |m| matches!(m, DaemonMsg::Config { settings, .. } if settings.capabilities == global.capabilities)).await;
 
@@ -251,7 +252,7 @@ fn reviewers_take_turns_in_the_browser() {
         let first = session_of(&mut c, &a, AgentRole::Reviewer).await;
         let b = to_review(&mut c, &p, "Second").await;
         let waits = card_when(&mut c, &p, &b, "it waits", |m| m.waits.is_some()).await.waits.unwrap();
-        assert_eq!(waits, format!("waits for the browser: {a}'s Reviewer is testing in it"));
+        assert_eq!(waits, format!("waits for the browser: {a}'s Reviewer is testing on localhost"));
         assert_eq!(running(&mut c, &b, AgentRole::Reviewer).await, None);
 
         // The first one's settings, and the servers it was given, no other's secrets.
@@ -284,7 +285,7 @@ fn reviewers_take_turns_in_the_browser() {
         assert!(opens(&first, &format!("http://localhost:{port}")).contains("Another task's Reviewer is testing in the browser now"));
         hook(&first, STOP);
         let waits = card_when(&mut c, &p, &a, "it waits for its turn", |m| m.waits.is_some()).await.waits.unwrap();
-        assert_eq!(waits, format!("waits for the browser: {b}'s Reviewer is testing in it"));
+        assert_eq!(waits, format!("waits for the browser: {b}'s Reviewer is testing on localhost"));
 
         // The second is done testing: the first goes on, and has the browser.
         let (ok, text) = say(&mut c, &second, tested(TestResult::Failed, "")).await;
@@ -313,6 +314,30 @@ fn reviewers_take_turns_in_the_browser() {
             assert!(Instant::now() < deadline, "the file with the servers is still there");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+
+        // One in Playwright has a login of its own: it doesn't wait on the same domain.
+        let mut own = settings.clone();
+        own.capabilities.reviewer.test_browser = TestBrowser::Playwright;
+        c.link.send(ClientMsg::SetProjectSettings { project: p.clone(), settings: Box::new(own) });
+        let alone = to_review(&mut c, &p, "In Playwright").await;
+        let session = session_of(&mut c, &alone, AgentRole::Reviewer).await;
+        let card = card_when(&mut c, &p, &alone, "the Reviewer's run", |m| m.sessions.iter().any(|s| s.role == AgentRole::Reviewer)).await;
+        let args = args_of(&out, &card.sessions.iter().find(|s| s.role == AgentRole::Reviewer).unwrap().session_id);
+        assert!(args.contains("--no-chrome"), "{args}");
+        let given = std::fs::read_to_string(data.join("daemon").join("sessions").join(&session).join("mcp.json")).unwrap();
+        assert!(given.contains("--isolated") && !given.contains("--headless"), "a window to sign in in: {given}");
+        assert!(opens(&session, "http://localhost:1").contains("The user chose Playwright"));
+
+        // On the same domain in Chrome one waits, until the user lets them test together.
+        c.link.send(ClientMsg::SetProjectSettings { project: p.clone(), settings: Box::new(settings.clone()) });
+        let same = to_review(&mut c, &p, "Same domain").await;
+        let waits = card_when(&mut c, &p, &same, "it waits", |m| m.waits.is_some()).await.waits.unwrap();
+        assert_eq!(waits, format!("waits for the browser: {b}'s Reviewer is testing on localhost"));
+        global.agents.browser_turns = tasktrail_core::settings::BrowserTurns::Together;
+        c.link.send(ClientMsg::SetGlobalSettings { settings: Box::new(global.clone()) });
+        let third = session_of(&mut c, &same, AgentRole::Reviewer).await;
+        assert_eq!(opens(&third, "https://login.example.com"), "");
+        assert_eq!(opens(&second, "https://login.example.com"), "");
     });
     let _ = std::fs::remove_dir_all(&root);
 }

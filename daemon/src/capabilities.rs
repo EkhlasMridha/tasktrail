@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use serde_json::{json, Map, Value};
-use tasktrail_core::capabilities::{Capabilities, Toggle, PLAYWRIGHT};
+use tasktrail_core::capabilities::{TestBrowser, Capabilities, Toggle, PLAYWRIGHT};
 use tasktrail_core::model::{AgentRole, CardMeta, Provider};
 use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
 
@@ -22,8 +22,14 @@ pub(crate) fn for_start(card: &CardMeta, role: AgentRole, provider: Provider, re
     let mut caps = match resumes {
         Some(id) => of_conversation(card, id),
         None => {
-            let playwright = role == AgentRole::Reviewer && settings.takes_playwright(crate::browser::has_app(project));
-            Capabilities { playwright, ..settings }
+            // Only a Reviewer's is chosen, and only Claude Code has Chrome.
+            let test_browser = match settings.test_browser {
+                _ if role != AgentRole::Reviewer => TestBrowser::Default,
+                TestBrowser::Chrome if provider != Provider::Claude => TestBrowser::Default,
+                chosen => chosen,
+            };
+            let caps = Capabilities { test_browser, ..settings };
+            Capabilities { playwright: role == AgentRole::Reviewer && caps.takes_playwright(crate::browser::has_app(project)), ..caps }
         }
     };
     caps.effort = effort;
@@ -34,12 +40,16 @@ pub(crate) fn for_start(card: &CardMeta, role: AgentRole, provider: Provider, re
 /// the later ones don't, and a new release doesn't change what agents run.
 const PLAYWRIGHT_PACKAGE: &str = "@playwright/mcp@0.0.88";
 
-/// How a CLI starts it: no window, a profile of its own that is gone afterwards, and its
-/// screenshots in the temp folder, not in the worktree.
-fn playwright_command() -> Vec<String> {
+/// How a CLI starts it: a profile of its own that is gone afterwards, and its screenshots in
+/// the temp folder, not in the worktree. With a window when the user chose it, to sign in in.
+fn playwright_command(caps: &Capabilities) -> Vec<String> {
     let files = std::env::temp_dir().join("tasktrail-browser").display().to_string().replace('\\', "/");
     let npx = if cfg!(windows) { &["cmd", "/c", "npx"][..] } else { &["npx"][..] };
-    npx.iter().copied().chain(["-y", PLAYWRIGHT_PACKAGE, "--headless", "--isolated", "--output-dir", &files]).map(str::to_string).collect()
+    npx.iter().copied().chain(["-y", PLAYWRIGHT_PACKAGE, "--isolated", "--output-dir", &files]).chain((!has_window(caps)).then_some("--headless")).map(str::to_string).collect()
+}
+
+fn has_window(caps: &Capabilities) -> bool {
+    caps.test_browser == TestBrowser::Playwright
 }
 
 /// Why its Playwright can't start here.
@@ -52,7 +62,14 @@ pub(crate) fn playwright_missing(caps: &Capabilities) -> Option<String> {
 /// What the Reviewer is told about the browsers it has.
 pub(crate) fn browser_line(caps: &Capabilities, provider: Provider) -> &'static str {
     match (caps.playwright, provider) {
+        (false, _) if caps.test_browser == TestBrowser::Chrome && caps.browser != Toggle::Off => {
+            "\nIn the browser, test with Claude in Chrome: the user chose it. If its tools aren't there or it isn't connected, record your testing as blocked and say so."
+        }
         (false, _) => "",
+        (true, _) if has_window(caps) => {
+            "\nIn the browser, test with the Playwright tools: the user chose them. It opens a window of its own, with none of the user's logins. If the app needs a login, open its \
+             login page, ask the user to sign in in that window and wait for them; never type a password yourself. Give its screenshots no file name: they are saved in the temp folder."
+        }
         (true, Provider::Claude) => {
             "\nIn the browser, test with Claude in Chrome. If its tools aren't there or it isn't connected, use the Playwright tools instead of reporting the browser as missing: \
              that browser has none of the user's logins. Give its screenshots no file name: they are saved in the temp folder. Say in your review which browser you used."
@@ -102,7 +119,13 @@ fn claude(caps: &Capabilities, slim: &Slim, config: &Value, dir: &Path, file: Op
         }
         on && slim.has(flag)
     };
-    match caps.browser {
+    // The one chosen for testing is there, the other isn't.
+    let chrome = match caps.test_browser {
+        TestBrowser::Playwright => Toggle::Off,
+        TestBrowser::Chrome if caps.browser == Toggle::Default => Toggle::On,
+        _ => caps.browser,
+    };
+    match chrome {
         Toggle::On if flag(true, "--chrome", &mut notes) => args.push("--chrome".into()),
         Toggle::Off if flag(true, "--no-chrome", &mut notes) => args.push("--no-chrome".into()),
         _ => {}
@@ -117,7 +140,7 @@ fn claude(caps: &Capabilities, slim: &Slim, config: &Value, dir: &Path, file: Op
     // One the user set up themselves goes first.
     let gives = caps.playwright && !servers.contains_key(PLAYWRIGHT);
     if gives {
-        let command = playwright_command();
+        let command = playwright_command(caps);
         servers.insert(PLAYWRIGHT.into(), json!({ "command": command[0], "args": command[1..] }));
     }
     let mut add = |chosen: Map<String, Value>| -> Result<()> {
@@ -136,7 +159,7 @@ fn claude(caps: &Capabilities, slim: &Slim, config: &Value, dir: &Path, file: Op
             if !missing.is_empty() {
                 notes.push(format!("no MCP server called {} in Claude Code's config", missing.join(", ")));
             }
-            let chosen: Map<String, Value> = servers.into_iter().filter(|(k, _)| names.contains(&k.as_str())).collect();
+            let chosen: Map<String, Value> = servers.into_iter().filter(|(k, _)| names.contains(&k.as_str()) || (has_window(caps) && k == PLAYWRIGHT)).collect();
             add(chosen)?;
             args.push("--strict-mcp-config".into());
         }
@@ -182,7 +205,7 @@ pub(crate) fn codex_settings(caps: &Capabilities) -> Vec<String> {
         let text = std::fs::read_to_string(codex_home().join("config.toml")).unwrap_or_default();
         let known = codex_servers(&text);
         if caps.playwright && !known.iter().any(|n| n == PLAYWRIGHT) {
-            out.extend(codex_playwright());
+            out.extend(codex_playwright(caps));
         }
         out.extend(left_out(caps, known).into_iter().map(|n| format!("mcp_servers.{n}.enabled=false")));
     }
@@ -190,8 +213,8 @@ pub(crate) fn codex_settings(caps: &Capabilities) -> Vec<String> {
 }
 
 /// Longer than Codex's own limit: the first start downloads the package.
-fn codex_playwright() -> [String; 3] {
-    let command = playwright_command();
+fn codex_playwright(caps: &Capabilities) -> [String; 3] {
+    let command = playwright_command(caps);
     [
         format!("mcp_servers.{PLAYWRIGHT}.command={}", json!(command[0])),
         format!("mcp_servers.{PLAYWRIGHT}.args={}", json!(command[1..])),
@@ -216,7 +239,7 @@ fn opencode_known(dir: Option<&Path>) -> Vec<String> {
 /// opencode's `mcp` setting with Playwright, for a session that gets it.
 pub(crate) fn opencode_mcp(caps: &Capabilities, dir: Option<&Path>) -> Option<Value> {
     let gives = caps.playwright && !opencode_known(dir).iter().any(|n| n == PLAYWRIGHT);
-    gives.then(|| json!({ "servers": { PLAYWRIGHT: { "type": "local", "command": playwright_command() } } }))
+    gives.then(|| json!({ "servers": { PLAYWRIGHT: { "type": "local", "command": playwright_command(caps) } } }))
 }
 
 /// opencode's permissions that hide the tools of the servers left out, and its skills.
@@ -303,7 +326,7 @@ mod tests {
         let run = |c: &Capabilities| claude(c, &slim, &config, &dir, Some(&file)).unwrap();
         assert_eq!(run(&Capabilities::default()), (vec![], vec![]));
 
-        let caps = Capabilities { browser: Toggle::Off, mcp: vec!["db".into(), "gone".into()], effort: Some("high".into()), skills: Toggle::Off, playwright: false };
+        let caps = Capabilities { browser: Toggle::Off, mcp: vec!["db".into(), "gone".into()], effort: Some("high".into()), skills: Toggle::Off, ..Default::default() };
         let (args, notes) = run(&caps);
         assert_eq!(args[..4], ["--no-chrome", "--effort", "high", "--disable-slash-commands"]);
         assert_eq!(args[4..], ["--mcp-config".to_string(), file.display().to_string(), "--strict-mcp-config".to_string()]);
@@ -348,15 +371,38 @@ mod tests {
         project.dev.command = Some("yarn dev".into());
         assert!(gets(AgentRole::Reviewer, &project) && !gets(AgentRole::Worker, &project) && !gets(AgentRole::Planner, &project));
 
-        let command = playwright_command().join(" ");
+        let command = playwright_command(&Capabilities::default()).join(" ");
+        assert!(command.contains("--headless"), "{command}");
         assert!(command.contains("--isolated") && command.contains("--output-dir") && !command.contains('\\'), "{command}");
-        for setting in codex_playwright() {
+        for setting in codex_playwright(&Capabilities::default()) {
             let (_, value) = setting.split_once('=').unwrap();
             assert!(format!("x = {value}").parse::<toml::Table>().is_ok(), "{setting}");
         }
         let play = Capabilities { playwright: true, ..Default::default() };
         assert!(browser_line(&play, Provider::Claude).contains("Claude in Chrome") && !browser_line(&play, Provider::Codex).contains("Chrome"));
         assert_eq!(browser_line(&Capabilities::default(), Provider::Claude), "");
+    }
+
+    #[test]
+    fn the_reviewer_tests_in_the_browser_the_user_chose() {
+        let (mut global, mut project, card) = (GlobalSettings::default(), ProjectSettings::default(), CardMeta::default());
+        project.dev.command = Some("yarn dev".into());
+        global.capabilities.reviewer.test_browser = TestBrowser::Playwright;
+        let of = |provider, global: &GlobalSettings, project: &ProjectSettings| for_start(&card, AgentRole::Reviewer, provider, None, global, project);
+        let dir = std::env::temp_dir().join("tt-no-such-folder");
+        let slim = Slim::new(HELP, None);
+        let args = |caps: &Capabilities| claude(caps, &slim, &Value::Null, &dir, None).unwrap().0.join(" ");
+
+        let play = of(Provider::Claude, &global, &project);
+        assert!(play.playwright && !playwright_command(&play).contains(&"--headless".to_string()), "a window to sign in in");
+        assert!(args(&play).contains("--no-chrome") && browser_line(&play, Provider::Claude).contains("ask the user to sign in"));
+        // The project's choice goes over it.
+        project.capabilities.reviewer.test_browser = TestBrowser::Chrome;
+        let chrome = of(Provider::Claude, &global, &project);
+        assert!(!chrome.playwright && args(&chrome) == "--chrome" && browser_line(&chrome, Provider::Claude).contains("Claude in Chrome: the user chose it"));
+        // Codex has no Chrome: Playwright, as before.
+        let codex = of(Provider::Codex, &global, &project);
+        assert!(codex.playwright && codex.test_browser == TestBrowser::Default);
     }
 
     #[test]

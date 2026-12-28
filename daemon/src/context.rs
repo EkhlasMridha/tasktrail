@@ -488,16 +488,6 @@ pub(crate) fn sessions_part(meta: &CardMeta, runs: &[&SessionRecord], sessions_d
     out.join("\n\n")
 }
 
-/// Decision 14: a card is finished on Ready to merge or a destination branch's column,
-/// or once it is merged into any branch (a column you named counts only then).
-pub(crate) fn is_finished(state: &tasktrail_core::project::ProjectState, card: &CardMeta) -> bool {
-    use tasktrail_core::model::{BoardKind, CardStage};
-    if card.stage == CardStage::Merged || card.placements.iter().any(|p| matches!(p.state, tasktrail_core::model::PlacementState::Merged { .. } | tasktrail_core::model::PlacementState::Pushed { .. } | tasktrail_core::model::PlacementState::Found)) {
-        return true;
-    }
-    matches!(state.board(&card.home_board).map(|b| &b.kind), Some(BoardKind::ReadyToMerge | BoardKind::Destination { .. }))
-}
-
 /// The part "Earlier work on this card", for a new conversation on a finished card
 /// (PLAN-30.md, 30.15b): its sessions' context, newest first.
 pub(crate) fn earlier_work(meta: &CardMeta, sessions_dir: &Path, exe: &str) -> Option<String> {
@@ -947,18 +937,18 @@ mod tests {
         let mut c = state.create_card_with_id("TK-1", "t", 1, None).unwrap();
         c.home_board = "wip".into();
         c.stage = CardStage::WorkInProgress;
-        assert!(!is_finished(&state, &c), "Work in Progress");
+        assert!(!c.is_finished(&state.boards), "Work in Progress");
         c.home_board = "ready".into();
-        assert!(is_finished(&state, &c), "Ready to merge");
+        assert!(c.is_finished(&state.boards), "Ready to merge");
         c.home_board = "wip".into();
         c.stage = CardStage::Merged;
-        assert!(is_finished(&state, &c), "merged, brought back");
+        assert!(c.is_finished(&state.boards), "merged, brought back");
         c.stage = CardStage::WorkInProgress;
         c.home_board = "review".into();
-        assert!(!is_finished(&state, &c), "Review");
+        assert!(!c.is_finished(&state.boards), "Review");
         state.boards.push(tasktrail_core::model::Board { id: "mine".into(), name: "Mine".into(), kind: tasktrail_core::model::BoardKind::Regular, card_ids: vec![], minimized: false });
         c.home_board = "mine".into();
-        assert!(!is_finished(&state, &c), "a column of yours counts only once merged");
+        assert!(!c.is_finished(&state.boards), "a column of yours counts only once merged");
     }
 
     #[test]
