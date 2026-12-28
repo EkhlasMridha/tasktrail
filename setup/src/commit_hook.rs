@@ -186,6 +186,7 @@ mod tests {
             }),
             agents: vec![],
             models: Default::default(),
+            efforts: Default::default(),
             providers: Default::default(),
             placements: vec![],
             tracker: None,

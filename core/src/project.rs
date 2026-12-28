@@ -144,6 +144,7 @@ impl ProjectState {
             workspace: None,
             agents: Vec::new(),
             models: Default::default(),
+            efforts: Default::default(),
             providers: Default::default(),
             placements: Vec::new(),
             tracker,
@@ -176,7 +177,7 @@ impl ProjectState {
     }
 
     /// A clone of a card on Planning: the same task, to be done again on another source
-    /// branch. It takes the original's title, prompt, models, providers and priority; its
+    /// branch. It takes the original's title, prompt, models, efforts, providers and priority; its
     /// own branch, agents, sessions, commits and tracker link start empty (one tracker
     /// task stays on one card). The story and plan files are the caller's to copy.
     pub fn clone_card(&mut self, from: &str, at: u64) -> Result<CardMeta> {
@@ -188,6 +189,7 @@ impl ProjectState {
         card.prompt_ready = original.prompt_ready;
         card.models = original.models.clone();
         card.providers = original.providers.clone();
+        card.efforts = original.efforts.clone();
         card.priority = original.priority;
         card.review_gate = original.review_gate;
         self.cards.insert(card.id.clone(), card.clone());

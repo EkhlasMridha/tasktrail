@@ -396,7 +396,7 @@ pub(crate) fn detect() -> Vec<ProviderInfo> {
 /// Claude Code's own model picker (its `initialize` answer), `opencode models`, and Codex's
 /// `model/list`. A list that can't be read stays empty: the user types a name then.
 fn detect_one(provider: Provider) -> ProviderInfo {
-    let mut info = ProviderInfo { provider, version: None, problem: None, models: vec![], labels: Default::default() };
+    let mut info = ProviderInfo { provider, version: None, problem: None, models: vec![], labels: Default::default(), efforts: Default::default() };
     match run(provider, &["--version"], Duration::from_secs(15)) {
         Ok(out) => info.version = out.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(60).collect()),
         Err(e) => {
@@ -417,6 +417,9 @@ fn detect_one(provider: Provider) -> ProviderInfo {
                 }
                 if !m.label.is_empty() {
                     info.labels.insert(m.name.clone(), m.label);
+                }
+                if !m.efforts.is_empty() {
+                    info.efforts.insert(m.name.clone(), m.efforts);
                 }
                 info.models.push(m.name);
             }

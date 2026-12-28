@@ -12,6 +12,7 @@ pub mod context;
 pub mod findings;
 pub mod groups;
 pub mod jobs;
+pub mod leftovers;
 pub mod metrics;
 pub mod model;
 pub mod naming;

@@ -826,6 +826,7 @@ impl Daemon {
             // Work in Progress may start its Worker by itself (PLAN.md, 23.1).
             self.arrived(project, card, WIP);
             self.sync_tracker_status(project, card, crate::tracker::StatusMove::Working);
+            self.parent_follows(project, card);
         }
         Ok(())
     }

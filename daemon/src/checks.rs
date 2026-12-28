@@ -389,7 +389,7 @@ impl Daemon {
             let changed = deps_ctx.as_ref().and_then(|ctx| crate::deps::refresh_one(ctx, &ws, dev_running)).map(Box::new);
             // By hand (V) they always run.
             let (checks, reused) = run(Path::new(&ws.worktree), &base, &settings, &log, previous.as_ref().filter(|_| auto));
-            let dirty = proc::git(Path::new(&ws.worktree), &["status", "--porcelain"]).is_ok_and(|s| !s.trim().is_empty());
+            let dirty = !crate::shared::uncommitted(&ws.worktree).is_empty();
             let _ = events.blocking_send(Event::Checked(CheckDone { client, project, card, auto, command, log, checks, reused, dirty, ws: changed }));
         });
         Ok(())

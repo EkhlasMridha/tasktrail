@@ -20,6 +20,8 @@ use tasktrail_core::model::Provider;
 pub(crate) struct Listed {
     pub name: String,
     pub label: String,
+    /// The efforts it takes, lowest first; empty: none listed.
+    pub efforts: Vec<String>,
 }
 
 const ANSWER_WITHIN: Duration = Duration::from_secs(40);
@@ -55,13 +57,13 @@ pub(crate) fn claude_list(answer: &Value) -> Vec<Listed> {
                 parts.push(resolved);
             }
             parts.push(text("description"));
-            Some(Listed { label: join(parts), name }).filter(|l| !l.name.is_empty())
+            Some(Listed { label: join(parts), name, efforts: words(m.get("supportedEffortLevels")) }).filter(|l| !l.name.is_empty())
         })
         .collect()
 }
 
 pub(crate) fn opencode(out: &str) -> Vec<Listed> {
-    out.lines().map(str::trim).filter(|l| l.contains('/') && !l.contains(' ')).map(|l| Listed { name: l.to_string(), label: String::new() }).collect()
+    out.lines().map(str::trim).filter(|l| l.contains('/') && !l.contains(' ')).map(|l| Listed { name: l.to_string(), label: String::new(), efforts: vec![] }).collect()
 }
 
 pub(crate) fn codex() -> Result<Vec<Listed>> {
@@ -92,9 +94,18 @@ pub(crate) fn codex_list(answer: &Value) -> Vec<Listed> {
             if m.get("isDefault").and_then(Value::as_bool) == Some(true) {
                 parts.push("Codex's default".into());
             }
-            Some(Listed { label: join(parts.into_iter().filter(|p| *p != name).collect()), name }).filter(|l| !l.name.is_empty())
+            let efforts = words(m.get("supportedReasoningEfforts"));
+            Some(Listed { label: join(parts.into_iter().filter(|p| *p != name).collect()), name, efforts }).filter(|l| !l.name.is_empty())
         })
         .collect()
+}
+
+/// A list of efforts: plain words (Claude Code), or `{"reasoningEffort": "high", ...}` (Codex).
+/// Only what can be passed back to the CLI.
+fn words(list: Option<&Value>) -> Vec<String> {
+    let word = |v: &Value| v.as_str().or_else(|| v.get("reasoningEffort")?.as_str()).map(|e| e.trim().to_string());
+    let list = list.and_then(Value::as_array).into_iter().flatten().filter_map(word);
+    list.filter(|e| !e.is_empty() && tasktrail_core::capabilities::effort_problem(e).is_none()).collect()
 }
 
 fn join(parts: Vec<String>) -> String {
@@ -161,7 +172,7 @@ mod tests {
     fn reads_claude_codes_model_picker() {
         let answer = json!({"type": "control_response", "response": {"subtype": "success", "request_id": "tasktrail-models", "response": {"models": [
             {"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)", "description": "Opus 5.5 · For complex work"},
-            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "For complex work"},
+            {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus 5.5", "description": "For complex work", "supportedEffortLevels": ["low", "high", "max"]},
             {"value": "claude-opus-4-8", "resolvedModel": "claude-opus-4-8", "displayName": "Opus 4.8", "description": "Older"},
             {"displayName": "no value"}
         ]}}});
@@ -171,6 +182,7 @@ mod tests {
         assert_eq!(list[0].label, "Default (recommended) · claude-opus-5-5 · Opus 5.5 · For complex work");
         assert_eq!(list[1].label, "Opus 5.5 · claude-opus-5-5 · For complex work");
         assert_eq!(list[2].label, "Opus 4.8 · Older", "the full name is the name already");
+        assert_eq!((list[1].efforts.join(" ").as_str(), list[2].efforts.len()), ("low high max", 0));
     }
 
     /// Against the real CLIs (`cargo test -p tasktrail-daemon live_model_lists -- --ignored --nocapture`).
@@ -179,7 +191,7 @@ mod tests {
     fn live_model_lists() {
         let claude = claude().unwrap();
         println!("claude: {:?}", claude.iter().map(|l| format!("{} — {}", l.name, l.label)).collect::<Vec<_>>());
-        assert!(claude.iter().any(|l| l.name == "opus"));
+        assert!(claude.iter().any(|l| l.name == "opus" && l.efforts.iter().any(|e| e == "high")));
         if let Ok(out) = std::process::Command::new(tasktrail_core::agent_cli::argv(Provider::Opencode)[0].clone()).arg("models").output() {
             println!("opencode: {} models", opencode(&String::from_utf8_lossy(&out.stdout)).len());
         }
@@ -188,12 +200,13 @@ mod tests {
     #[test]
     fn reads_codex_and_opencode_lists() {
         let answer = json!({"id": 2, "result": {"data": [
-            {"id": "gpt-5.3-codex", "model": "gpt-5.3-codex", "displayName": "gpt-5.3-codex", "description": "Coding", "isDefault": true},
+            {"id": "gpt-5.3-codex", "model": "gpt-5.3-codex", "displayName": "gpt-5.3-codex", "description": "Coding", "isDefault": true,
+             "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast"}, {"reasoningEffort": "xhigh", "description": ""}, {"reasoningEffort": "Not one"}]},
             {"id": "x", "model": "gpt-5.3", "displayName": "GPT 5.3", "description": ""}
         ], "nextCursor": null}});
         let list = codex_list(&answer);
-        assert_eq!(list[0], Listed { name: "gpt-5.3-codex".into(), label: "Coding · Codex's default".into() });
-        assert_eq!(list[1], Listed { name: "gpt-5.3".into(), label: "GPT 5.3".into() });
+        assert_eq!(list[0], Listed { name: "gpt-5.3-codex".into(), label: "Coding · Codex's default".into(), efforts: vec!["low".into(), "xhigh".into()] });
+        assert_eq!(list[1], Listed { name: "gpt-5.3".into(), label: "GPT 5.3".into(), efforts: vec![] });
         let out = "opencode-go/kimi-k3\nopencode-go/glm-5.4\nsome log line\n";
         assert_eq!(opencode(out).iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["opencode-go/kimi-k3", "opencode-go/glm-5.4"]);
     }

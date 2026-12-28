@@ -309,6 +309,13 @@ impl App {
             }
             return;
         }
+        if let Some(Dialog::Parts { card, .. }) = &self.dialog {
+            let last = self.part_rows(card).len().saturating_sub(1);
+            if let Some(Dialog::Parts { index, .. }) = &mut self.dialog {
+                *index = i.min(last);
+            }
+            return;
+        }
         let rows: Vec<String> = match &self.dialog {
             Some(Dialog::Give(f)) => self.give_choices(&f.board).into_iter().map(|c| c.name).collect(),
             _ => vec![],

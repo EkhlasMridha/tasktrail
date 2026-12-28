@@ -209,6 +209,7 @@ impl Daemon {
             ClientMsg::SetCardPriority { project, card, priority } => self.set_card_priority(&project, &card, priority).map(|()| self.pump_queue()),
             ClientMsg::LeaveQueue { project, card } => self.leave_queue(&project, &card),
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
+            ClientMsg::SetCardEffort { project, card, role, provider, effort } => self.set_card_effort(&project, &card, role, provider, effort),
             ClientMsg::SetCardPrompt { project, card, instruction, template } => self.set_card_prompt(&project, &card, instruction, template),
             ClientMsg::SetCardProvider { project, card, role, provider } => self.set_card_provider(&project, &card, role, provider),
             ClientMsg::SwitchAgent { project, card, role, all, provider, model, now } => {
@@ -421,7 +422,7 @@ impl Daemon {
         // its own prompt as the next message (worker_start.rs).
         let planner = meta.agent(AgentRole::Planner).filter(|_| role == AgentRole::Worker && previous.is_none()).cloned();
         let project_settings = self.projects.get(project).map(|p| p.state.meta.settings.clone()).unwrap_or_default();
-        let chosen = crate::capabilities::for_start(&meta, role, None, &global, &project_settings);
+        let chosen = crate::capabilities::for_start(&meta, role, provider, None, &global, &project_settings);
         let choice = planner.as_ref().map(|p| {
             let plan = store.read_plan(project, card).map(|p| crate::checks::text_hash(&p));
             let talk = crate::worker_start::PlannerTalk {
@@ -603,9 +604,10 @@ impl Daemon {
         let urls = self.task_urls(project, card);
         guard.places.apps = urls.as_ref().map(|u| u.own_hosts()).unwrap_or_default();
         guard.places.curl = role == AgentRole::Reviewer;
-        // A conversation of its own that it goes on with keeps the tools it began with.
+        // A conversation of its own that it goes on with keeps the tools it began with, but
+        // not the effort: that is always the one chosen now.
         let own_talk = previous.as_ref().filter(|_| resume && !continues);
-        let capabilities = own_talk.map_or(chosen, |a| crate::capabilities::of_conversation(&meta, &a.session_id));
+        let capabilities = own_talk.map_or(chosen, |a| crate::capabilities::for_start(&meta, role, provider, Some(&a.session_id), &global, &project_settings));
         guard.browser = crate::browser::guard_for(role, &capabilities, urls.as_ref().ok(), &project_settings);
         let exe = guard.places.tasktrail.replace('\\', "/");
         let address = match (&urls, meta.workspace.is_some()) {
@@ -861,7 +863,7 @@ impl Daemon {
         let flags = provider == Provider::Claude && !crate::slim::known() && {
             let settings = self.projects.get(project).map(|p| p.state.meta.settings.clone()).unwrap_or_default();
             let resumes = meta.agent(role).map(|a| a.session_id.as_str()).filter(|id| !id.is_empty());
-            let either = |id| !crate::capabilities::for_start(meta, role, id, &self.store.global_settings(), &settings).is_default();
+            let either = |id| !crate::capabilities::for_start(meta, role, provider, id, &self.store.global_settings(), &settings).is_default();
             either(None) || either(resumes)
         };
         if facts.is_none() && clone.is_none() && work.is_none() && planner.is_none() && !flags {
@@ -1109,6 +1111,31 @@ impl Daemon {
             Some(m) => c.models.insert(role, m),
             None => c.models.remove(&role),
         };
+        let meta = c.clone();
+        store.save_card(project, &meta)?;
+        self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);
+        Ok(())
+    }
+
+    /// The card's effort for a role on one CLI, from its next start. `None` goes back to what
+    /// the settings say, which never change here: the choice is this card's only.
+    fn set_card_effort(&mut self, project: &str, card: &str, role: AgentRole, provider: Provider, effort: Option<String>) -> Result<()> {
+        let level = effort.map(|e| e.trim().to_string()).unwrap_or_default();
+        if let Some(why) = tasktrail_core::capabilities::effort_problem(&level) {
+            bail!("{why}");
+        }
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
+        if c.effort(role, provider).unwrap_or_default() == level {
+            return Ok(());
+        }
+        if level.is_empty() {
+            c.efforts.remove(&role);
+        } else {
+            c.efforts.insert(role, tasktrail_core::model::CardEffort { provider, level });
+        }
+        c.updated_at = now();
         let meta = c.clone();
         store.save_card(project, &meta)?;
         self.notify(project, &[DaemonMsg::CardChanged { project: project.into(), card: meta }]);

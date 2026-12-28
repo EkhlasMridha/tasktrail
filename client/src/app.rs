@@ -38,6 +38,7 @@ pub mod model_pick;
 pub mod switch;
 pub mod changes;
 pub mod give;
+mod parts;
 pub mod worktree;
 
 use crate::board::{Column, ColumnKind, ProjectModel};
@@ -174,6 +175,8 @@ pub enum Dialog {
     NewAgentType { index: usize },
     /// The cards of one shared worktree (`key`: its folder); `card` is the chosen one.
     Worktree { key: String, card: CardId, index: usize },
+    /// The parts of a card, below the card it is a part of itself.
+    Parts { card: CardId, index: usize },
     /// Choosing a card's branch and worktree.
     Work(Box<crate::work::WorkForm>),
     /// Open the card's branch in other projects of the linked group (`A`).
@@ -590,6 +593,8 @@ impl App {
         let mut all = cards.to_vec();
         for id in cards {
             all.extend(model.cards.get(id).and_then(|c| c.parent.clone()));
+            // The parts show their card's title.
+            all.extend(model.cards.get(id).map(|c| c.parts.clone()).unwrap_or_default().into_iter().filter(|p| model.cards.contains_key(p)));
             all.extend(model.cards.values().filter(|c| c.needs.contains(id)).map(|c| c.id.clone()));
         }
         for id in &all {
@@ -1358,10 +1363,14 @@ impl App {
         // environment first (PLAN.md, Step 2); the card then starts in Work in Progress.
         let needs_workspace = self.model().is_some_and(|m| {
             m.boards.iter().any(|b| b.id == board && b.kind.is_work())
-                && m.cards.get(&card).is_some_and(|c| c.workspace.is_none())
+                // A card with parts is worked on in their branches: it only moves.
+                && m.cards.get(&card).is_some_and(|c| c.workspace.is_none() && c.parts.is_empty())
         });
         if needs_workspace {
             return self.open_work(card);
+        }
+        if let Some(effects) = self.ask_group_move(&card, &board) {
+            return effects;
         }
         // To do → Planning: the Planner is what Planning is for, so ask whether to start it.
         if self.is_todo_to_planning(&card, &board) {
@@ -1533,7 +1542,7 @@ impl App {
             return None;
         }
         let KeyCode::Char(c) = key.code else { return None };
-        if !"cpwWrxovVREXCADTU!QYtO@=".contains(c) {
+        if !"cpMwWrxovVREXCADTU!QYtO@=^".contains(c) {
             return None;
         }
         let card = self.current_card()?;
@@ -1546,6 +1555,7 @@ impl App {
             'Y' => self.open_clone(card),
             't' => self.open_target(card),
             'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
+            'M' => self.open_agent_panel(card, agents::PANEL_MODEL),
             'w' | 'W' | 'r' | 'x' | 'o' | 'v' | 'V' => self.on_key_workspace(key),
             'U' => self.open_log_work(card),
             'R' => self.open_resolver(card),
@@ -1554,6 +1564,7 @@ impl App {
             'D' => self.ask_clean_up(card),
             '!' => self.cycle_priority(card),
             '=' => self.open_worktree(card),
+            '^' => self.open_parts(card),
             _ => self.open_make_task(card),
         })
     }
@@ -1699,6 +1710,9 @@ impl App {
         if matches!(self.dialog, Some(Dialog::Worktree { .. })) {
             return self.on_key_worktree(key);
         }
+        if matches!(self.dialog, Some(Dialog::Parts { .. })) {
+            return self.on_key_parts(key);
+        }
         if matches!(self.dialog, Some(Dialog::Changes(_))) {
             return self.on_key_changes(key);
         }
@@ -1728,7 +1742,7 @@ impl App {
         }
         let Some(dialog) = self.dialog.as_mut() else { return vec![] };
         match dialog {
-            Dialog::Input { .. } | Dialog::SettingsSearch { .. } | Dialog::SettingEdit(_) | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. } | Dialog::Worktree { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
+            Dialog::Input { .. } | Dialog::SettingsSearch { .. } | Dialog::SettingEdit(_) | Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. } | Dialog::NewAgentType { .. } | Dialog::Worktree { .. } | Dialog::Parts { .. } | Dialog::Work(_) | Dialog::MergeChoice { .. } | Dialog::Fetch(_) | Dialog::StatusRule(_) | Dialog::MakeTask(_) | Dialog::Agent(_) | Dialog::AlsoOpen { .. } | Dialog::Cleanup { .. } | Dialog::LogWork(_) | Dialog::Projects { .. } | Dialog::Sessions { .. } | Dialog::SessionLog { .. } | Dialog::CardAgents { .. } | Dialog::Switch(_) | Dialog::Give(_) | Dialog::Changes(_) | Dialog::StopAgent { .. } | Dialog::ConfirmMove { .. } | Dialog::ConfirmPlan { .. } | Dialog::ConfirmBatch { .. } | Dialog::MoveEvent(_) | Dialog::ConfirmMoveEventRemove { .. } | Dialog::ModelPick(_) | Dialog::ArchiveMenu { .. } | Dialog::ArchiveCount { .. } | Dialog::ArchiveConfirm { .. } => {}
             // A long list: a stray key doesn't close it, only Esc, ? or q do. The room the
             // last drawing had says how far it scrolls.
             Dialog::Help { scroll } => {
@@ -2196,7 +2210,8 @@ impl App {
             Some(Dialog::SettingEdit(e)) if e.confirm => return "Enter save · Esc cancel",
             Some(Dialog::SettingEdit(_)) => return "type · Ctrl+U clear · Enter save · Esc cancel",
             Some(Dialog::NewAgentType { .. }) => return "↑↓ choose · Enter or 1-2 go on · Esc cancel",
-            Some(Dialog::Worktree { .. }) => return "↑↓ select · Enter open the task · Esc back",
+            Some(Dialog::Worktree { .. } | Dialog::Parts { .. }) => return "↑↓ select · Enter open the task · Esc back",
+            Some(Dialog::ModelPick(p)) if p.effort.is_some() => return "↑↓ choose · type to search · ←→ effort · Enter save both · Ctrl+R ask the provider again · Esc cancel",
             Some(Dialog::ModelPick(_)) => return "↑↓ choose · type to search · Enter use it · Ctrl+R ask the provider again · Esc cancel",
             Some(Dialog::ConfirmGroupRemove { .. } | Dialog::ConfirmRuleRemove { .. } | Dialog::ConfirmAgentRemove { .. }) => return "y yes · any other key no",
             Some(Dialog::MergeChoice { needs, .. }) if !needs.is_empty() => return "↑↓ or 1/2/3 choose · Enter merge · Esc cancel",
@@ -2216,6 +2231,7 @@ impl App {
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_INSTRUCTION => return "your own words, first in the prompt (optional) · Tab template · Ctrl+S save prompt · Ctrl+R run · Esc cancel",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_TEMPLATE => return "←→ choose · Ctrl+E edit · Ctrl+T new · Ctrl+D default · Del remove · Ctrl+S save prompt · Enter run",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROVIDER => return "←→ Claude · opencode · Codex · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
+            Some(Dialog::Agent(f)) if f.field == agents::PANEL_EFFORT => return "←→ how hard the model thinks, for this card · default: as the settings say · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Agent(_)) => return "type to search · ←→ choose the model · empty: the default · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Work(f)) => {
                 use crate::work::{NewField, WorkTab};
@@ -2318,6 +2334,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("d", "delete the card, with its folder, branch and session history"),
         ("D", "clean up a finished task: worktrees, local branches, port block"),
         ("=", "on a task with a WT strip: list every task that shares its worktree, also ones in other columns or hidden by the filter (a click on the strip too)"),
+        ("^", "on a part (↳ TK-104 on its tile): open the task it belongs to; on a task with parts: list them, wherever they are (a click on those lines too). Moving a task moves its parts with it, and it follows by itself once all its parts are in one column"),
         ("Y", "copy the task onto Planning to do it again on another branch; its agents can read how the first one was done"),
     ]),
     ("How the agents work", &[
@@ -2329,6 +2346,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ("Agents", &[
         ("$", "everything TaskTrail ran for the task (git commands and their output), for when something goes wrong"),
         ("p", "write what the agent is told: your own words, a template and the story. Ctrl+S saves it (the task shows ● ready); Ctrl+T / Ctrl+E write templates"),
+        ("M", "the model and the effort (how hard it thinks) of the task's agent: Ctrl+S saves them, Enter also runs it. The effort is this task's only; a picked model also becomes the default"),
         ("c  (again)", "once a task has had an agent, c lists them: Enter opens one (a stopped one carries on), n opens the run panel to change provider or model, p plans again once the work has started (stop the Worker first), x stops one, H lists earlier runs"),
         ("@", "give the task to one of your own agents, for a job of its own (To do, Ready to merge, your columns and branch columns): it reads the code, does its job and leaves a report; the task stays. It can also take every card that comes to the column. Where an agent proposes changes to cards (new parts, stories, priorities), the same key lists them for you to apply"),
         ("O", "switch the card's agent to another CLI (Claude, opencode, Codex) and carry its work over: between turns at once, else when the turn ends (O again: now); the first choice goes back to the CLI it came from"),

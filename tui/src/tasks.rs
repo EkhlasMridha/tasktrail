@@ -921,7 +921,7 @@ impl Session {
             println!("links     {l}");
         }
         if let Some(p) = &c.parent {
-            println!("part of   {p}");
+            println!("part of   {}", self.view.cards.iter().find(|c| c.id == *p).map_or(p.clone(), |c| format!("{} {}", c.code(), c.title)));
         }
         if c.changes > 0 {
             println!("proposed  {} change{} to look at: `tasktrail task changes {}`", c.changes, if c.changes == 1 { "" } else { "s" }, c.code());
@@ -1186,7 +1186,7 @@ impl Session {
         let name = c.code().to_string();
         let leaving = c.home_board != to.id;
         // What the app asks first, or will not do.
-        if leaving && to.kind.is_work() && c.workspace.is_none() {
+        if leaving && to.kind.is_work() && c.workspace.is_none() && c.parts.is_empty() {
             bail!("{name} has no branch yet: `tasktrail task approve {name}` makes it and starts the Worker (it also moves the card)");
         }
         if leaving {
@@ -1197,7 +1197,22 @@ impl Session {
                 }
             }
         }
-        let into = matches!(to.kind, BoardKind::Destination { .. }) && leaving;
+        // Its parts go along: their agents stop too.
+        let mut todo = tasktrail_core::cardwork::parts_to_move(&self.view.boards, &c, &to.id, |id| self.view.cards.iter().find(|c| c.id == id));
+        let goes = !todo.is_empty();
+        while let Some(part) = todo.pop().filter(|_| !yes) {
+            let Some(p) = self.view.cards.iter().find(|c| c.id == part) else { continue };
+            if let Some(role) = self.view.boards.iter().find(|b| b.id == p.home_board).and_then(|b| AgentRole::of_kind(&b.kind)) {
+                if p.agent(role).is_some_and(|a| a.status == AgentStatus::Working) {
+                    bail!("{} is a part of {name} and moves with it, but the {} is working on it: moving it stops the {}. Add --yes to do it", p.code(), role.name(), role.name());
+                }
+            }
+            todo.extend(tasktrail_core::cardwork::parts_to_move(&self.view.boards, p, &to.id, |id| self.view.cards.iter().find(|c| c.id == id)));
+        }
+        if goes && matches!(to.kind, BoardKind::Destination { .. }) && c.workspace.is_none() {
+            bail!("{name} has no branch of its own: merge its parts into {}, and it moves there with the last one", to.name);
+        }
+        let into = matches!(to.kind, BoardKind::Destination { .. }) && leaving && !(c.workspace.is_none() && !c.parts.is_empty());
         let msg = match (into, merge) {
             (true, Some(how)) => {
                 let with = with.iter().map(|w| self.card_id(w)).collect::<Result<Vec<_>>>()?;

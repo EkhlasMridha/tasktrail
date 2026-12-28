@@ -13,16 +13,21 @@ use tasktrail_core::settings::{GlobalSettings, ProjectSettings};
 use crate::providers::{claude_config_file, codex_home, trust_key};
 use crate::slim::Slim;
 
-/// What the agent starts with. A conversation it goes on with keeps what it began with.
-pub(crate) fn for_start(card: &CardMeta, role: AgentRole, resumes: Option<&str>, global: &GlobalSettings, project: &ProjectSettings) -> Capabilities {
-    match resumes {
+/// What the agent starts with. A conversation it goes on with keeps what it began with,
+/// but for the effort, which is always the one chosen now: the card's, else the project's,
+/// else all projects', else the CLI's own.
+pub(crate) fn for_start(card: &CardMeta, role: AgentRole, provider: Provider, resumes: Option<&str>, global: &GlobalSettings, project: &ProjectSettings) -> Capabilities {
+    let settings = project.capabilities.of(role).over(&global.capabilities.of(role));
+    let effort = card.effort(role, provider).map(str::to_string).or_else(|| settings.effort.clone());
+    let mut caps = match resumes {
         Some(id) => of_conversation(card, id),
         None => {
-            let mut caps = project.capabilities.of(role).over(&global.capabilities.of(role));
-            caps.playwright = role == AgentRole::Reviewer && caps.takes_playwright(crate::browser::has_app(project));
-            caps
+            let playwright = role == AgentRole::Reviewer && settings.takes_playwright(crate::browser::has_app(project));
+            Capabilities { playwright, ..settings }
         }
-    }
+    };
+    caps.effort = effort;
+    caps
 }
 
 /// The Playwright MCP server a Reviewer gets. A fixed version: the first start downloads it,
@@ -284,6 +289,7 @@ fn plain_json(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tasktrail_core::model::CardEffort;
 
     const HELP: &str = "--chrome\n--no-chrome\n--effort <level>\n--strict-mcp-config\n--mcp-config <configs...>\n--disable-slash-commands";
 
@@ -337,7 +343,7 @@ mod tests {
     #[test]
     fn playwright_is_the_reviewers_when_there_is_an_app() {
         let (global, mut project, card) = (GlobalSettings::default(), ProjectSettings::default(), CardMeta::default());
-        let gets = |role, project: &ProjectSettings| for_start(&card, role, None, &global, project).playwright;
+        let gets = |role, project: &ProjectSettings| for_start(&card, role, Provider::Claude, None, &global, project).playwright;
         assert!(!gets(AgentRole::Reviewer, &project));
         project.dev.command = Some("yarn dev".into());
         assert!(gets(AgentRole::Reviewer, &project) && !gets(AgentRole::Worker, &project) && !gets(AgentRole::Planner, &project));
@@ -360,7 +366,33 @@ mod tests {
         let project = ProjectSettings::default();
         let run = |n: u32, id: &str, caps: Value| json!({"n": n, "role": "worker", "session_id": id, "started_at": n, "capabilities": caps});
         let card = CardMeta { sessions: serde_json::from_value(json!([run(1, "a", json!({"browser": "on"})), run(2, "b", Value::Null)])).unwrap(), ..Default::default() };
-        let of = |resumes| for_start(&card, AgentRole::Worker, resumes, &global, &project).browser;
+        let of = |resumes| for_start(&card, AgentRole::Worker, Provider::Claude, resumes, &global, &project).browser;
         assert_eq!((of(None), of(Some("a")), of(Some("b"))), (Toggle::Off, Toggle::On, Toggle::Default));
+    }
+
+    #[test]
+    fn the_effort_is_the_cards_then_the_settings_then_the_clis_own() {
+        let mut global = GlobalSettings::default();
+        global.capabilities.worker.effort = Some("low".into());
+        let project = ProjectSettings::default();
+        let run = json!([{"n": 1, "role": "worker", "session_id": "a", "started_at": 1, "capabilities": {"browser": "on", "effort": "medium"}}]);
+        let mut card = CardMeta { sessions: serde_json::from_value(run).unwrap(), ..Default::default() };
+        let of = |card: &CardMeta, provider, resumes| for_start(card, AgentRole::Worker, provider, resumes, &global, &project).effort.unwrap_or_default();
+        let claude = |card: &CardMeta| [of(card, Provider::Claude, None), of(card, Provider::Claude, Some("a"))];
+        assert_eq!(claude(&card), ["low", "low"], "the settings' now, not what the conversation began with");
+        let own = |level: &str| CardEffort { provider: Provider::Claude, level: level.into() };
+        card.efforts.insert(AgentRole::Worker, own("max"));
+        assert_eq!(claude(&card), ["max", "max"]);
+        assert_eq!(of(&card, Provider::Codex, None), "low", "Codex has its own levels");
+        assert_eq!(for_start(&card, AgentRole::Worker, Provider::Claude, Some("a"), &global, &project).browser, Toggle::On, "the rest stays");
+        // Taken back: the settings' again. Chosen nowhere: the CLI's own.
+        card.efforts.clear();
+        assert_eq!(claude(&card), ["low", "low"]);
+        let none = GlobalSettings::default();
+        assert_eq!(for_start(&card, AgentRole::Worker, Provider::Claude, Some("a"), &none, &project).effort, None);
+        // The project's goes over all projects'.
+        let mut own = ProjectSettings::default();
+        own.capabilities.worker.effort = Some("high".into());
+        assert_eq!(for_start(&card, AgentRole::Worker, Provider::Claude, None, &global, &own).effort.as_deref(), Some("high"));
     }
 }

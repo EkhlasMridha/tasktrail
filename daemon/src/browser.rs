@@ -112,7 +112,7 @@ impl Daemon {
         let global = self.store.global_settings();
         let provider = c.providers.get(&AgentRole::Reviewer).copied().unwrap_or(global.provider);
         let resumes = c.agent(AgentRole::Reviewer).filter(|a| a.provider == provider).map(|a| a.session_id.as_str()).filter(|id| !id.is_empty());
-        let caps = crate::capabilities::for_start(c, AgentRole::Reviewer, resumes, &global, &p.state.meta.settings);
+        let caps = crate::capabilities::for_start(c, AgentRole::Reviewer, provider, resumes, &global, &p.state.meta.settings);
         shares_browser(&caps, provider, &p.state.meta.settings)
     }
 

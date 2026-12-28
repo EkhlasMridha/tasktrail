@@ -35,8 +35,8 @@ pub(crate) fn nothing_changed(head_at_send_back: &str, now: Option<(&str, bool)>
 /// The worktree's HEAD, and whether it has no uncommitted changes.
 pub(crate) fn worktree_state(dir: &Path) -> Option<(String, bool)> {
     let head = git(dir, &["rev-parse", "HEAD"]).ok()?.trim().to_string();
-    let status = git(dir, &["status", "--porcelain"]).ok()?;
-    Some((head, status.trim().is_empty()))
+    let files = tasktrail_core::leftovers::uncommitted_work(dir).ok()?;
+    Some((head, files.is_empty()))
 }
 
 /// One line on why the card went back, for the timeline: the findings' first line that

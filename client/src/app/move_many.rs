@@ -123,14 +123,20 @@ impl App {
             let leaves = c.home_board != board;
             if leaves && c.workspace.is_some() && matches!(kind, BoardKind::Planning | BoardKind::Todo) {
                 stay.push(format!("{code} has its branch, so it can't go back to {name}"));
-            } else if kind.is_work() && c.workspace.is_none() {
+            } else if kind.is_work() && c.workspace.is_none() && c.parts.is_empty() {
                 stay.push(format!("{code} needs its branch first (w)"));
             } else {
                 if self.is_todo_to_planning(card, &board) {
                     planners.push(card.clone());
                 }
-                if let Some(role) = self.working_agent_leaving(card, &board) {
-                    stops.push(format!("the {} on {code}", role.name()));
+                // Its parts go along: their agents stop too, each named once.
+                for id in std::iter::once(card.clone()).chain(self.parts_moving(card, &board)) {
+                    if let Some(role) = self.working_agent_leaving(&id, &board) {
+                        let stop = format!("the {} on {}", role.name(), m.cards.get(&id).map_or(id.as_str(), |c| c.code()));
+                        if !stops.contains(&stop) {
+                            stops.push(stop);
+                        }
+                    }
                 }
                 going.push(card.clone());
             }
@@ -171,7 +177,11 @@ impl App {
                 return vec![];
             }
         };
-        let mut out = vec![Effect::Send(ClientMsg::MoveCards { project: project.clone(), cards, board })];
+        // One card (with its parts) moves as one card does: the daemon says what went along.
+        let mut out = vec![Effect::Send(match &cards[..] {
+            [card] => ClientMsg::MoveCard { project: project.clone(), card: card.clone(), board, index: None },
+            _ => ClientMsg::MoveCards { project: project.clone(), cards, board },
+        })];
         let mut notes: Vec<String> = note.into_iter().collect();
         if plan && !planners.is_empty() {
             if let Some(why) = self.provider_problem(self.default_provider()) {

@@ -148,6 +148,10 @@ pub fn draw_tiles(frame: &mut Frame, ctx: &TileCtx, inner: Rect, hits: &mut Hits
             if r.stop > 0 && code_row {
                 hits.add(Rect { x: end - 1, y: rect.y + top, width: 1, height: 1 }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('Q')) });
             }
+            // The link to the card it is a part of opens it; the line of its parts lists them.
+            for y in [r.up_row, r.parts_row].into_iter().flatten().filter(|y| (*y as usize) < shown) {
+                hits.add(Rect { y: rect.y + y, height: 1, ..rect }, Target::CardKey { col: ctx.index, row: i, key: Key::plain(KeyCode::Char('^')) });
+            }
             // On Work in Progress and Review the B: line opens the worktree in the editor.
             if let Some(b) = r.branch_row.filter(|b| (*b as usize) < shown) {
                 let editor = KeyCode::Char('v');
@@ -171,6 +175,9 @@ struct Right {
     branch_row: Option<u16>,
     /// The first line is the shared-worktree strip.
     strip: bool,
+    /// The rows of the link to the card it is a part of, and of its own parts.
+    up_row: Option<u16>,
+    parts_row: Option<u16>,
 }
 
 /// The stop button after the agent chip on a tile whose agent runs.
@@ -217,7 +224,7 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     if let Some(from) = &card.clone_of {
         left.push(Span::styled(format!(" ⧉ {from}"), bg.fg(tones.text)));
     }
-    let mut right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16, branch_row: None, strip: false };
+    let mut right = Right { chip: tw::width(&status) as u16, stop: stop_w as u16, branch_row: None, strip: false, up_row: None, parts_row: None };
     let mut chip = vec![Span::styled(status, bg.patch(status_style))];
     if card.live {
         // Grey: red on every card at work would hide the one that failed.
@@ -245,6 +252,19 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
         lines.push(row(bar.clone(), vec![Span::styled(text, title_style)], vec![], inner, bg));
     }
 
+    // The card it is a part of, as a link (the strip above is about the worktree).
+    if let Some((code, title)) = &card.part_of {
+        // With parts of its own, the link lists both.
+        right.up_row = Some(lines.len() as u16);
+        let link = bg.fg(KEY).add_modifier(Modifier::UNDERLINED);
+        let room = inner.saturating_sub(tw::width(code) + 3);
+        let mut spans = vec![Span::styled("↳ ", bg.fg(tones.label)), Span::styled(code.clone(), link)];
+        if room > 6 && !title.is_empty() {
+            spans.push(Span::styled(format!(" {}", clip(title, room)), bg.fg(tones.text)));
+        }
+        lines.push(row(bar.clone(), spans, vec![], inner, bg));
+    }
+
     // Then what is going on: read before the lines that never change.
     if let Some(context) = context_line(ctx, card, selected, bg, inner) {
         lines.push(row(bar.clone(), context, vec![], inner, bg));
@@ -254,7 +274,13 @@ fn card_tile(ctx: &TileCtx, card: &CardRow, width: usize, selected: bool) -> (Ve
     let waiting = (card.changes > 0 && card.waits.is_some()).then(|| format!("{} to look at", card.changes));
     let links: Vec<String> = waiting.into_iter().chain(card.links.clone()).collect();
     if !links.is_empty() {
-        lines.push(row(bar.clone(), vec![Span::styled(links.join(" · "), bg.fg(tones.text))], vec![], inner, bg));
+        let style = if card.has_parts {
+            right.parts_row = Some(lines.len() as u16);
+            bg.fg(KEY).add_modifier(Modifier::UNDERLINED)
+        } else {
+            bg.fg(tones.text)
+        };
+        lines.push(row(bar.clone(), vec![Span::styled(links.join(" · "), style)], vec![], inner, bg));
     }
 
     // Its VivaOS project (PLAN-38), on a line of its own on every column, so a mixed

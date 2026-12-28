@@ -126,6 +126,9 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Planner model · Claude", "/models/planner", claude_model(), "writes the plan. Enter picks one of the models your Claude Code offers"),
     f("Worker model · Claude", "/models/worker", claude_model(), "does the work"),
     f("Reviewer model · Claude", "/models/reviewer", claude_model(), "reviews the work and runs the tests"),
+    f("Planner: effort", "/capabilities/planner/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
+    f("Worker: effort", "/capabilities/worker/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
+    f("Reviewer: effort", "/capabilities/reviewer/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
     adv("Planner model · opencode", "/opencode/planner", opencode_model(), "Enter picks one of the models `opencode models` lists; empty: opencode's own default"),
     adv("Worker model · opencode", "/opencode/worker", opencode_model(), "empty: opencode's own default"),
     adv("Reviewer model · opencode", "/opencode/reviewer", opencode_model(), "empty: opencode's own default"),
@@ -143,15 +146,12 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Back after the reset", "/agents/back_after_reset", Kind::Bool, "agents switched away at a usage limit go back to their CLI by themselves after the reset, between turns (off: TaskTrail offers it)"),
     adv("Planner: browser", "/capabilities/planner/browser", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
     adv("Planner: MCP servers", "/capabilities/planner/mcp", Kind::List, "only these servers, by name; none; all; empty: as the CLI is set up. Counts for new sessions"),
-    adv("Planner: effort", "/capabilities/planner/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
     adv("Planner: skills", "/capabilities/planner/skills", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: starts without skills and slash commands (Claude and opencode)"),
     adv("Worker: browser", "/capabilities/worker/browser", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
     adv("Worker: MCP servers", "/capabilities/worker/mcp", Kind::List, "only these servers, by name; none; all; empty: as the CLI is set up. Counts for new sessions"),
-    adv("Worker: effort", "/capabilities/worker/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
     adv("Worker: skills", "/capabilities/worker/skills", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: starts without skills and slash commands (Claude and opencode)"),
     adv("Reviewer: browser", "/capabilities/reviewer/browser", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
     adv("Reviewer: MCP servers", "/capabilities/reviewer/mcp", Kind::List, "only these servers, by name; none; all; empty: as the CLI is set up. Counts for new sessions"),
-    adv("Reviewer: effort", "/capabilities/reviewer/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
     adv("Reviewer: skills", "/capabilities/reviewer/skills", Kind::Choice(&TOGGLES), "default: as the CLI is set up. off: starts without skills and slash commands (Claude and opencode)"),
     adv("Fetcher model · Claude", "/models/fetcher", claude_model(), "reads a tracker card (always Claude)"),
     adv("Resolver model · Claude", "/models/resolver", claude_model(), "helps with merge conflicts (always Claude)"),
@@ -324,6 +324,7 @@ pub fn is_unset(v: &Value) -> bool {
 /// When a saved change counts, for the fields where that is known.
 pub fn takes_effect(path: &str) -> Option<&'static str> {
     match path {
+        p if p.starts_with("/capabilities/") && p.ends_with("/effort") => Some("Counts from each agent's next start. A card's own effort goes over it."),
         p if p.starts_with("/capabilities/") => Some("Counts for new sessions."),
         "/worktree_agents" | "/agents/max_workers" | "/agents/max_browser" => Some("Applies at once: a higher limit starts waiting agents."),
         "/data_folder" => Some("Counts after TaskTrail restarts."),

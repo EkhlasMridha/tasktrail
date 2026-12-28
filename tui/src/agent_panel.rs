@@ -9,7 +9,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use tasktrail_client::app::agents::{
-    AgentForm, RunKind, TemplateEditor, EDIT_KIND, EDIT_NAME, EDIT_TEXT, PANEL_INSTRUCTION, PANEL_MODEL, PANEL_PROVIDER, PANEL_TEMPLATE,
+    AgentForm, RunKind, TemplateEditor, EDIT_KIND, EDIT_NAME, EDIT_TEXT, PANEL_EFFORT, PANEL_INSTRUCTION, PANEL_MODEL, PANEL_PROVIDER, PANEL_TEMPLATE,
 };
 use tasktrail_client::app::App;
 use tasktrail_client::keys::Key;
@@ -53,8 +53,9 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     };
     let is_default = f.template.is_some() && f.template.as_deref() == app.default_template(f.kind);
 
-    let [head, _, role, provider_row, model_row, run_row, _, prompt_head, label, text, template_row, preview, story_row, _, note, buttons] =
+    let [head, _, role, provider_row, model_row, effort_row, run_row, _, prompt_head, label, text, template_row, preview, story_row, _, note, buttons] =
         Layout::vertical([
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -136,6 +137,26 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     if focused_model && !model_text.is_empty() {
         set_cursor(frame, model_row, (LABEL + 2 + f.model.cursor_cells()) as u16, 0);
     }
+
+    // Effort: this card's only.
+    let runs_on = f.model_name().or_else(|| app.default_model(f.provider, f.role)).unwrap_or_default();
+    let efforts = app.effort_choices(f.provider, &runs_on);
+    let effort = match f.effort.as_str() {
+        "" if efforts.is_empty() => "none".to_string(),
+        "" => format!("default ({})", app.default_effort(f.role).unwrap_or_else(|| "its own".into())),
+        level => level.to_string(),
+    };
+    let hint = if efforts.is_empty() {
+        format!("  {} takes no effort", if f.provider == Provider::Opencode || runs_on.is_empty() { f.provider.name() } else { &runs_on })
+    } else if !f.effort.is_empty() && !efforts.contains(&f.effort) {
+        format!("  ⚠ {runs_on} takes {}", efforts.join(", "))
+    } else {
+        format!("  {} · this card only", efforts.join(" "))
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![label_span(" Effort", f.field == PANEL_EFFORT && !editing), choice(PANEL_EFFORT, &effort), Span::styled(hint, Style::default().fg(FAINT))])),
+        effort_row,
+    );
 
     // What Run will do: can't (not installed), resume, or a new session.
     let run_line = match app.provider_problem(f.provider) {
@@ -266,7 +287,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), buttons);
 
-    // Choices the mouse can step (provider, model: fields 0 and 1).
+    // Choices the mouse can step (provider, model, effort: fields 0 to 2).
     let line_of = |r: Rect| (r.y - inner.y) as usize;
     if !editing {
         choice_hits(
@@ -275,6 +296,7 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
             &[
                 (line_of(provider_row), LABEL as u16, tw::width(&format!("‹ {provider} ›")) as u16),
                 (line_of(model_row), LABEL as u16, tw::width(&format!("‹ {model} ›")) as u16),
+                (line_of(effort_row), LABEL as u16, tw::width(&format!("‹ {effort} ›")) as u16),
             ],
         );
     }

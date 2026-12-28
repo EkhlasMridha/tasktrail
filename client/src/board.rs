@@ -164,6 +164,10 @@ pub struct CardRow {
     pub changes: u32,
     /// Its parts and what it needs first: "2/5 parts done · needs TT-3".
     pub links: Option<String>,
+    /// The card it is a part of: its code and title. Not the cards that share its worktree.
+    pub part_of: Option<(String, String)>,
+    /// It has parts of its own.
+    pub has_parts: bool,
     /// Its Commit & log run, while it runs: what it is doing (filled in by the app).
     pub committing: Option<tasktrail_proto::AgentStatus>,
     /// Sent back by the Reviewer: this round, of at most that many (PLAN-29, 29.9).
@@ -328,6 +332,8 @@ impl ProjectModel {
             report: c.guest_here().is_some_and(|g| g.done && g.report),
             changes: c.changes,
             links: tasktrail_core::cardwork::links_line(c, |id| self.is_done(id)),
+            part_of: c.parent.as_ref().map(|p| self.cards.get(p).map_or_else(|| (p.clone(), String::new()), |o| (o.code().to_string(), o.title.clone()))),
+            has_parts: !c.parts.is_empty(),
             committing: None,
             round: (c.review_rounds > 0).then(|| (c.review_rounds, self.meta.settings.review_rounds + c.extra_rounds)),
             unreviewed: tasktrail_core::review::warning(c),

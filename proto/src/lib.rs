@@ -22,7 +22,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 23;
+pub const PROTOCOL_VERSION: u32 = 24;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -289,6 +289,9 @@ pub enum ClientMsg {
     SetCardPrompt { project: ProjectId, card: CardId, instruction: Option<String>, template: Option<String> },
     /// The card's model for a role (`None`: the default); it also becomes the default.
     SetCardModel { project: ProjectId, card: CardId, role: AgentRole, model: Option<String> },
+    /// How hard the card's agent thinks on a CLI (`None`: as the settings say), from its next
+    /// start. Only this card's: the settings stay as they are.
+    SetCardEffort { project: ProjectId, card: CardId, role: AgentRole, provider: Provider, effort: Option<String> },
     /// The card's provider for a role (`None`: the default one). A change clears the card's
     /// model for the role; send SetCardModel after it.
     SetCardProvider { project: ProjectId, card: CardId, role: AgentRole, provider: Option<Provider> },
@@ -738,6 +741,9 @@ pub struct ProviderInfo {
     /// How the provider describes a model ("Opus 5.5 · claude-opus-5-5 · ..."), by name.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub labels: std::collections::BTreeMap<String, String>,
+    /// The efforts a model takes, as the provider lists them, by the model's name.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub efforts: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl ProviderInfo {

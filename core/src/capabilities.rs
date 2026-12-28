@@ -39,6 +39,12 @@ pub struct Capabilities {
 /// The MCP server's name, for the settings and the CLIs.
 pub const PLAYWRIGHT: &str = "playwright";
 
+/// Why an effort can't be passed to a CLI.
+pub fn effort_problem(effort: &str) -> Option<&'static str> {
+    let e = effort.trim();
+    (!e.is_empty() && !e.chars().all(|c| c.is_ascii_lowercase())).then_some("an effort is one word, like high")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoleCapabilities {
@@ -68,7 +74,7 @@ impl RoleCapabilities {
             if c.mcp.len() > 1 && c.mcp.iter().any(|n| matches!(n.as_str(), "all" | "none")) {
                 out.push(format!("the {role}'s MCP servers: give names, or only all or none"));
             }
-            if c.effort.as_deref().map(str::trim).is_some_and(|e| !e.is_empty() && !e.chars().all(|c| c.is_ascii_lowercase())) {
+            if c.effort.as_deref().and_then(effort_problem).is_some() {
                 out.push(format!("the {role}'s effort is one word, like high"));
             }
         }

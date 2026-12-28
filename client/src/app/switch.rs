@@ -90,7 +90,11 @@ impl App {
 
     /// The Run agent panel changed a running agent's CLI: switch now, or only from its
     /// next start (PLAN-30.md, 30.17a).
-    pub(super) fn ask_switch_now(&mut self, card: CardId, role: AgentRole, provider: Provider, model: Option<String>, later: Vec<ClientMsg>) {
+    pub(super) fn ask_switch_now(&mut self, card: CardId, role: AgentRole, provider: Provider, model: Option<String>, effort: Option<ClientMsg>, later: Vec<ClientMsg>) {
+        // An effort chosen with it is on the card before the switch.
+        let now = effort.zip(self.project_id()).map(|(effort, project)| {
+            vec![effort, ClientMsg::SwitchAgent { project, card: card.clone(), role: Some(role), all: false, provider, model: model.clone(), now: false }]
+        });
         let shown = model.clone().or_else(|| self.default_model(provider, role)).unwrap_or_else(|| "its default model".into());
         let options = vec![
             SwitchOption {
@@ -100,7 +104,7 @@ impl App {
                 role: Some(role),
                 all: false,
                 now: false,
-                later: vec![],
+                later: now.unwrap_or_default(),
             },
             SwitchOption { label: format!("Only from its next start (it keeps running on {} now)", self.model().and_then(|m| m.cards.get(&card)).map(|c| self.card_provider(c, role).name()).unwrap_or("its CLI")), provider, model, role: Some(role), all: false, now: false, later },
         ];
@@ -219,6 +223,7 @@ impl App {
                     self.message = Some(match (starts, switches) {
                         (true, _) => format!("Starting the {} on {}…", f_role(&o), o.provider.name()),
                         (false, 0) => format!("{card}: the {} uses {} from its next start", f_role(&o), o.provider.name()),
+                        (false, 1) => format!("Switching to {}…", o.provider.name()),
                         (false, n) => format!("Switching {n} agents to {}…", o.provider.name()),
                     });
                     return o.later.into_iter().map(Effect::Send).collect();
@@ -246,7 +251,7 @@ mod tests {
     use tasktrail_proto::{CliSwitch, ProviderInfo, SwitchReason};
 
     fn providers(app: &mut App, codex_missing: bool) {
-        let info = |provider, problem: Option<&str>| ProviderInfo { provider, version: Some("1".into()), problem: problem.map(str::to_string), models: vec![], labels: Default::default() };
+        let info = |provider, problem: Option<&str>| ProviderInfo { provider, version: Some("1".into()), problem: problem.map(str::to_string), models: vec![], labels: Default::default(), efforts: Default::default() };
         let list = vec![info(Provider::Claude, None), info(Provider::Opencode, None), info(Provider::Codex, codex_missing.then_some("not installed"))];
         app.on_daemon(DaemonMsg::Providers { list });
     }

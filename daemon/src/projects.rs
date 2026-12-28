@@ -124,6 +124,7 @@ impl Daemon {
             | ClientMsg::ResumeSession { .. }
             | ClientMsg::GetSessionLog { .. }
             | ClientMsg::SetCardModel { .. }
+            | ClientMsg::SetCardEffort { .. }
             | ClientMsg::SetCardProvider { .. }
             | ClientMsg::SwitchAgent { .. }
             | ClientMsg::ListProviders { .. }
@@ -525,7 +526,9 @@ impl Daemon {
     /// One card to `board`, as a client asks it: to a destination column a merge (Step 6);
     /// back to a work column whose worktree is gone a reopen (Step 7); else a move.
     /// `boards`: send the boards after the move (a batch sends them once at its end).
-    fn move_one(&mut self, client: ClientId, project: &str, card: &str, board: &str, index: Option<usize>, boards: bool) -> Result<()> {
+    /// The card's parts go along (`groups`).
+    pub(crate) fn move_one(&mut self, client: ClientId, project: &str, card: &str, board: &str, index: Option<usize>, boards: bool) -> Result<()> {
+        let parts = self.parts_going(project, card, board);
         let to_destination = self.projects.get(project).is_some_and(|p| {
             let home = p.state.cards.get(card).map(|c| c.home_board.as_str());
             p.state.board(board).is_some_and(|b| matches!(b.kind, BoardKind::Destination { .. })) && home != Some(board)
@@ -534,15 +537,30 @@ impl Daemon {
             p.state.board(board).is_some_and(|b| b.kind.is_work())
                 && p.state.cards.get(card).and_then(|c| c.workspace.as_ref()).is_some_and(|w| !std::path::Path::new(&w.worktree).exists())
         });
-        if to_destination {
+        // A card without a branch whose parts are all there has nothing to merge: it only moves.
+        let empty = parts.is_empty() && self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.workspace.is_none() && !c.parts.is_empty());
+        if to_destination && !parts.is_empty() {
+            self.merge_group(client, project, card, parts, board)
+        } else if to_destination && !empty {
             self.request_merge(client, project, card, board, None, Vec::new())
         } else if reopen {
-            self.reopen(client, project, card)
+            self.reopen(client, project, card)?;
+            if !parts.is_empty() {
+                self.move_parts(client, project, card, parts, board);
+                self.boards_after_batch(project);
+            }
+            Ok(())
         } else {
             let from = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map(|c| c.home_board.clone());
             let moved = self.move_card_with(project, card, board, index, boards);
             if moved.is_ok() && from.as_deref() != Some(board) {
                 self.arrived_by_hand(project, card, board);
+                if !parts.is_empty() {
+                    self.move_parts(client, project, card, parts, board);
+                    if boards {
+                        self.boards_after_batch(project);
+                    }
+                }
             }
             moved
         }
@@ -649,6 +667,7 @@ impl Daemon {
                 self.sync_tracker_status(project, card, crate::tracker::StatusMove::Working);
             }
             self.guest_arrives(project, card);
+            self.parent_follows(project, card);
         }
         Ok(())
     }

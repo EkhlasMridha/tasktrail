@@ -655,6 +655,19 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             Style::default().fg(Color::Indexed(141)),
         ));
     }
+    // The card it is a part of, and its own parts: links that `^` and a click open.
+    let links_from = lines.len();
+    let link = Style::default().fg(Color::Indexed(117)).add_modifier(Modifier::UNDERLINED);
+    if let Some(p) = &card.parent {
+        let (code, title) = app.model().and_then(|m| m.cards.get(p)).map_or_else(|| (p.clone(), "(no longer on the board)".to_string()), |c| (c.code().to_string(), c.title.clone()));
+        let key = if card.parts.is_empty() { "  ^ opens it" } else { "" };
+        lines.push(Line::from(vec![Span::styled(" ↳ part of ", Style::default().fg(DIM)), Span::styled(code, link), Span::raw(format!(" {}", clip(&title, 50))), Span::styled(key, Style::default().fg(DIM))]));
+    }
+    if !card.parts.is_empty() {
+        let done = card.parts.iter().filter(|id| app.model().is_some_and(|m| m.is_done(id))).count();
+        lines.push(Line::from(vec![Span::styled(" ⊞ ", Style::default().fg(DIM)), Span::styled(format!("{done}/{} parts done", card.parts.len()), link), Span::styled("  ^ lists them", Style::default().fg(DIM))]));
+    }
+    let links = links_from..lines.len();
     // The task's time (29.8): a panel on the right when there is room, else at the top.
     let time = time_panel(app, card);
     let (area, side) = if area.width >= 100 {
@@ -936,7 +949,8 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             .or_else(|| record.filter(|r| r.provider == provider && !r.model.is_empty()).map(|r| r.model.clone()))
             .or_else(|| app.default_model(provider, role))
             .unwrap_or_else(|| "default".into());
-        let model = format!("{} · {model}", provider.name());
+        let effort = card.effort(role, provider).map(str::to_string).or_else(|| app.default_effort(role)).filter(|_| provider != tasktrail_proto::Provider::Opencode);
+        let model = format!("{} · {model}{}", provider.name(), effort.map(|e| format!(" · {e}")).unwrap_or_default());
         let (state, style) = match (&live, record) {
             (Some(s), _) => {
                 let mut t = s.status.label();
@@ -975,14 +989,11 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
     let field = |name: &str, text: String| Line::from(vec![Span::styled(format!(" {name:<12}"), Style::default().fg(DIM)), Span::raw(text)]);
     let linked = |ids: &[String]| {
         let one = |id: &String| {
-            let title = app.model().and_then(|m| m.cards.get(id)).map_or(String::new(), |c| format!(" {}", clip(&c.title, 30)));
-            format!("{}{id}{title}", if app.model().is_some_and(|m| m.is_done(id)) { "✓ " } else { "" })
+            let name = app.model().and_then(|m| m.cards.get(id)).map_or_else(|| id.clone(), |c| format!("{} {}", c.code(), clip(&c.title, 30)));
+            format!("{}{name}", if app.model().is_some_and(|m| m.is_done(id)) { "✓ " } else { "" })
         };
         ids.iter().map(one).collect::<Vec<_>>().join(" · ")
     };
-    if let Some(p) = &card.parent {
-        lines.push(field("Part of", linked(std::slice::from_ref(p)).trim_start_matches("✓ ").to_string()));
-    }
     if !card.parts.is_empty() {
         lines.push(field("Parts", linked(&card.parts)));
     }
@@ -1070,6 +1081,8 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
             select::Part::Other
         }
     };
+    let rows_before = |n: usize| textview::wrap(lines[..n].to_vec(), area.width, part).len();
+    let links = if links.is_empty() { 0..0 } else { rows_before(links.start)..rows_before(links.end) };
     let wrapped = textview::wrap(lines, area.width, part);
     let rows: Vec<select::TextRow> = wrapped.iter().map(|(_, r)| r.clone()).collect();
     let shown: Vec<Line> = wrapped.into_iter().skip(view.scroll as usize).take(area.height as usize).map(|(l, _)| l).collect();
@@ -1078,8 +1091,25 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         textview::paint_selection(frame.buffer_mut(), area, &rows, view.scroll as usize, sel);
     }
     hits.add(area, Target::Text { row: 0, col: 0 });
+    for y in links.filter_map(|r| r.checked_sub(view.scroll as usize)).filter(|y| *y < area.height as usize) {
+        hits.add(Rect { y: area.y + y as u16, height: 1, ..area }, Target::Key(tasktrail_client::keys::Key::plain(tasktrail_client::keys::KeyCode::Char('^'))));
+    }
     *app.text_rows.borrow_mut() = rows;
     app.text_height.set(area.height);
+}
+
+/// Cards as rows of a dialog: the code, the title, and the column each is on.
+fn member_lines(members: &[tasktrail_client::app::worktree::MemberRow], index: usize, first: usize, room: usize, width: usize) -> Vec<Line<'static>> {
+    let code_w = members.iter().map(|r| tw::width(&r.code)).max().unwrap_or(0);
+    let row = |(i, r): (usize, &tasktrail_client::app::worktree::MemberRow)| {
+        let place = if r.filtered { format!("{} · filtered", r.column) } else { r.column.clone() };
+        let title_w = width.saturating_sub(code_w + tw::width(&place) + 7);
+        let title = clip(&r.title, title_w);
+        let style = if i == index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
+        let mark = if i == index { ">" } else { " " };
+        Line::styled(format!(" {mark} {}  {}  {place} ", tw::pad(&r.code, code_w), tw::pad(&title, title_w)), style)
+    };
+    members.iter().enumerate().skip(first).take(room).map(row).collect()
 }
 
 /// The time panel's lines: a heading with its keys, then label and value rows.
@@ -1442,6 +1472,29 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             frame.render_widget(Clear, rect);
             frame.render_widget(Paragraph::new(lines).block(dialog_block("A new agent")), rect);
         }
+        Dialog::Parts { card, index } => {
+            let Some(c) = app.model().and_then(|m| m.cards.get(card)) else { return };
+            let members = app.part_rows(card);
+            let width = area.width.saturating_sub(6).clamp(30, 90);
+            let room = usize::from(area.height.saturating_sub(4)).max(1);
+            let first = (index + 1).saturating_sub(room);
+            let marks = usize::from(c.parent.as_ref().is_some_and(|p| members.first().is_some_and(|r| r.id == *p)));
+            let mut lines = member_lines(&members, *index, first, room, usize::from(width - 2));
+            if marks == 1 && first == 0 {
+                if let Some(l) = lines.first_mut() {
+                    l.spans.push(Span::styled("↑", Style::default().fg(DIM)));
+                }
+            }
+            let rect = centered(area, width, lines.len() as u16 + 2);
+            hits.add(rect, Target::Dialog);
+            let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
+            for (y, i) in (first..members.len()).take(room).enumerate() {
+                hits.line(inner, y, Target::Row(i));
+            }
+            let title = format!("{} · {} parts", c.code(), members.len() - marks);
+            frame.render_widget(Clear, rect);
+            frame.render_widget(Paragraph::new(lines).block(dialog_block(&title)), rect);
+        }
         Dialog::Worktree { key, card, index } => {
             let Some(group) = app.model().and_then(|m| m.group(key)) else { return };
             let members = app.worktree_members(key);
@@ -1459,15 +1512,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             // As many rows as fit, the chosen one among them.
             let room = usize::from(area.height.saturating_sub(4)).saturating_sub(head).max(1);
             let first = (index + 1).saturating_sub(room);
-            let code_w = members.iter().map(|r| tw::width(&r.code)).max().unwrap_or(0);
-            for (i, r) in members.iter().enumerate().skip(first).take(room) {
-                let place = if r.filtered { format!("{} · filtered", r.column) } else { r.column.clone() };
-                let title_w = inner_w.saturating_sub(code_w + tw::width(&place) + 7);
-                let title = clip(&r.title, title_w);
-                let style = if i == *index { Style::default().bg(SELECTED_BG).add_modifier(Modifier::BOLD) } else { Style::default() };
-                let mark = if i == *index { ">" } else { " " };
-                lines.push(Line::styled(format!(" {mark} {}  {}  {place} ", tw::pad(&r.code, code_w), tw::pad(&title, title_w)), style));
-            }
+            lines.extend(member_lines(&members, *index, first, room, inner_w));
             let rect = centered(area, width, lines.len() as u16 + 2);
             hits.add(rect, Target::Dialog);
             let inner = rect.inner(Margin { horizontal: 1, vertical: 1 });
@@ -2148,14 +2193,16 @@ fn draw_model_pick(frame: &mut Frame, app: &App, pick: &tasktrail_client::app::m
         Some(_) => format!(" {} match", rows.iter().filter(|r| !r.typed).count()),
     };
     let width = area.width.saturating_sub(6).clamp(40, 110);
-    let height = (rows.len() as u16 + 7).clamp(9, area.height.saturating_sub(2));
+    let height = (rows.len() as u16 + 7 + pick.effort.is_some() as u16).clamp(9, area.height.saturating_sub(2));
     let rect = centered(area, width, height);
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let block = dialog_block(&pick.label);
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let [applies, search, said, _, list, buttons] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let effort_h = pick.effort.is_some() as u16;
+    let [applies, effort_row, search, said, _, list, buttons] =
+        Layout::vertical([Constraint::Length(1), Constraint::Length(effort_h), Constraint::Length(1), Constraint::Length(1), Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     let scope = match (&pick.project, app.model()) {
         (Some(_), Some(m)) => m.meta.name.clone(),
         _ => "all projects".into(),
@@ -2166,6 +2213,22 @@ fn draw_model_pick(frame: &mut Frame, app: &App, pick: &tasktrail_client::app::m
     };
     frame.render_widget(Paragraph::new(Line::styled(clip(&format!(" Applies to {scope} · Now: {now}"), applies.width as usize), Style::default().fg(ACCENT))), applies);
     save_cancel(frame, buttons, hits);
+    if let Some(e) = &pick.effort {
+        use tasktrail_client::keys::{Key, KeyCode};
+        let label = " Effort ";
+        let value = format!("‹ {} ›", if e.level.is_empty() { "default" } else { &e.level });
+        let (x, w) = (effort_row.x + label.len() as u16, tw::width(&value) as u16);
+        for (x, key) in [(x, KeyCode::Left), (x + w - 2, KeyCode::Right)] {
+            hits.add(Rect { x, width: 2, ..effort_row }.intersection(effort_row), Target::Key(Key::plain(key)));
+        }
+        let model = rows.get(pick.cursor).and_then(|r| r.value.clone()).unwrap_or_default();
+        let takes = app.effort_choices(pick.provider, &model);
+        let takes = if takes.is_empty() { format!("{model} takes no effort") } else { format!("{} · ← → · from the next start, on Claude and Codex", takes.join(" ")) };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![Span::styled(label, Style::default().fg(DIM)), Span::styled(value, Style::default().bg(SELECTED_BG)), Span::styled(format!("  {takes}"), Style::default().fg(DIM))])),
+            effort_row,
+        );
+    }
 
     let prompt = " Search ";
     let w = (search.width as usize).saturating_sub(prompt.len() + 2);
@@ -3642,6 +3705,46 @@ mod tests {
         assert!(short.contains('>'), "{short}");
     }
 
+    /// PLAN.md, 47: a part links to its card, on the tile and in the task view.
+    #[test]
+    fn a_part_links_to_its_card() {
+        use tasktrail_client::mouse::Mouse;
+        let mut p = tasktrail_client::board::fixtures::sample(4);
+        let mut top = p.cards["TT-1"].clone();
+        top.parts = vec!["TT-2".into(), "TT-3".into()];
+        p.put_card(top);
+        for id in ["TT-2", "TT-3"] {
+            let mut c = p.cards[id].clone();
+            c.parent = Some("TT-1".into());
+            p.put_card(c);
+        }
+        let mut app = App::new(Some("/r".into()), None);
+        let cards = p.cards.values().cloned().collect();
+        app.on_daemon(tasktrail_proto::DaemonMsg::ProjectOpened { project: tasktrail_proto::ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards } });
+        let up = Key::plain(KeyCode::Char('^'));
+        let (s, hits) = drawn(&app, 200, 40);
+        assert_eq!(s.matches("↳ TT-1 Task number 0").count(), 2, "{s}");
+        assert!(screen(&app, 80, 24).contains("↳ TT-1"));
+        // A click on it opens the card, where the parts are a link too.
+        let (x, y) = find(&s, "↳ TT-1");
+        let link = hits.at(x + 3, y).unwrap().1;
+        assert!(matches!(link, Target::CardKey { key, .. } if key == up), "{link:?}");
+        app.on_mouse(Mouse::click(link));
+        let (s, hits) = drawn(&app, 120, 40);
+        assert!(s.contains("TT-1") && s.contains("0/2 parts done"), "{s}");
+        let (x, y) = find(&s, "0/2 parts done");
+        assert_eq!(hits.at(x, y).unwrap().1, Target::Key(up));
+        app.on_mouse(Mouse::click(Target::Key(up)));
+        for (w, h) in [(120, 40), (60, 8)] {
+            let s = screen(&app, w, h);
+            assert!(s.contains("TT-1 · 2 parts") && s.contains("> TT-2"), "{s}");
+        }
+        app.on_key(Key::plain(KeyCode::Enter));
+        let (s, hits) = drawn(&app, 120, 40);
+        let (x, y) = find(&s, "part of TT-1");
+        assert_eq!(hits.at(x, y).unwrap().1, Target::Key(up), "{s}");
+    }
+
     /// PLAN-39: the two ways to archive, the picks on the board, and the archive view.
     #[test]
     fn archive_screens() {
@@ -4851,7 +4954,7 @@ mod tests {
         assert!(screen(&app, 110, 30).contains("making the worktree"));
         app.on_key(Key::plain(KeyCode::Char('p')));
         let (s, hits) = drawn(&app, 110, 30);
-        assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("[instruction] [template] [story]"), "{s}");
+        assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("‹ default (its own) ›  low medium high") && s.contains("[instruction] [template] [story]"), "{s}");
         assert!(s.contains("1 Instruction") && s.contains("2 Template") && s.contains("3 Story") && s.contains("A template is optional"), "{s}");
         let (x, y) = find(&s, "▶ Run the Planner");
         assert_eq!(hits.at(x + 1, y).map(|(_, t)| t), Some(Target::Key(AgentForm::RUN)), "{s}");
@@ -4865,6 +4968,7 @@ mod tests {
             problem: (!ok).then(|| "not installed: the `codex` command was not found".into()),
             models: vec![],
             labels: Default::default(),
+            efforts: Default::default(),
         };
         use tasktrail_proto::Provider;
         app.on_daemon(DaemonMsg::Providers { list: vec![found(Provider::Claude, true), found(Provider::Opencode, true), found(Provider::Codex, false)] });
@@ -5366,12 +5470,13 @@ mod tests {
             problem: None,
             models: vec!["default".into(), "opus".into(), "claude-opus-4-8".into()],
             labels,
+            efforts: [("opus".to_string(), vec!["low".to_string(), "max".to_string()])].into(),
         };
         app.on_daemon(DaemonMsg::Providers { list: vec![claude] });
         app.settings.row = app.settings_fields(Tab::Global).iter().position(|f| f.path == "/models/planner").unwrap();
         app.on_key(Key::plain(KeyCode::Enter));
         let s = screen(&app, 100, 30);
-        for text in ["Planner model · Claude", "3 models, as Claude lists them", "✓ opus", "Opus 5.5 · claude-opus-5-5 · For complex work", "claude-opus-4-8", "ask the provider again"] {
+        for text in ["Planner model · Claude", "3 models, as Claude lists them", "✓ opus", "Opus 5.5 · claude-opus-5-5 · For complex work", "claude-opus-4-8", "ask the provider again", "Effort ‹ default ›  low max"] {
             assert!(s.contains(text), "{text:?}:\n{s}");
         }
         app.on_key(Key::plain(KeyCode::Esc));

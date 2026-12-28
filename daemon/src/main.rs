@@ -7,6 +7,7 @@ mod archive;
 mod grid;
 mod gate;
 mod guard;
+mod groups;
 mod guests;
 mod worktree_tags;
 mod changes;

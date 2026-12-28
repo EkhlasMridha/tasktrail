@@ -4,8 +4,9 @@
 //! threads and its results come back as [`MergeEvent`]s. Placements are checked against
 //! git (local and `origin`) on refresh.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use tasktrail_core::model::{now, AgentRole, AgentStatus, BoardKind, CardStage, MergeMode, Picked, Placement, PlacementState};
@@ -17,6 +18,12 @@ use tracing::{info, warn};
 
 use crate::projects::timeline;
 use crate::state::{ClientId, Daemon, Event};
+
+/// The lock that lets one merge at a time run in a repo.
+fn merge_lock(repo: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+    LOCKS.lock().unwrap_or_else(|e| e.into_inner()).entry(repo.to_path_buf()).or_default().clone()
+}
 
 pub enum MergeEvent {
     Progress { client: ClientId, project: ProjectId, card: CardId, text: String },
@@ -398,7 +405,11 @@ impl Daemon {
             };
             let tree = PathBuf::from(&ws.worktree);
             let mut picked = None;
+            let one = merge_lock(&ctx.primary);
             let result = (|| {
+                // Merges in one repo run one after another: each starts from the branch as the
+                // one before left it.
+                let _one = one.lock().unwrap_or_else(|e| e.into_inner());
                 // Only the task's own commits: picked onto a helper branch, merged from there.
                 let from = if own_only {
                     let inc = merge::incoming(&ctx.primary, &ws.branch, &into, &tags, fork.as_deref(), untagged)?;
@@ -753,6 +764,7 @@ impl Daemon {
             }
             self.on_moved(project, card, &from, &home);
             self.guest_arrives(project, card);
+            self.parent_follows(project, card);
         }
         Ok(())
     }

@@ -570,7 +570,7 @@ impl Daemon {
         let events = self.events.clone();
         let session = session.clone();
         tokio::task::spawn_blocking(move || {
-            let clean = tasktrail_core::proc::git(Path::new(&tree), &["status", "--porcelain"]).is_ok_and(|o| o.trim().is_empty());
+            let clean = tasktrail_core::leftovers::uncommitted_work(Path::new(&tree)).is_ok_and(|files| files.is_empty());
             let _ = events.blocking_send(Event::CommitTurnDone { session, clean });
         });
     }

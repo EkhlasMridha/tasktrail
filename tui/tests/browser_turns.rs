@@ -13,7 +13,7 @@ use tasktrail_client::conn::{self, Connected};
 use tasktrail_core::model::CardMeta;
 use tasktrail_core::capabilities::Toggle;
 use tasktrail_core::review::TestResult;
-use tasktrail_proto::{AgentAction, AgentRole, ClientKind, ClientMsg, DaemonMsg, GlobalSettings, WorkChoice};
+use tasktrail_proto::{Provider, AgentAction, AgentRole, ClientKind, ClientMsg, DaemonMsg, GlobalSettings, WorkChoice};
 
 struct Daemon {
     child: Child,
@@ -237,10 +237,13 @@ fn reviewers_take_turns_in_the_browser() {
         // A Planner without a browser: Claude Code isn't given one, and a call is refused.
         c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Planned".into(), story: "As CSV.".into(), request: None, id: None });
         let DaemonMsg::CardChanged { card, .. } = next(&mut c, "CardChanged", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.title == "Planned")).await else { unreachable!() };
+        // Its own effort, which the settings leave to the CLI.
+        c.link.send(ClientMsg::SetCardEffort { project: p.clone(), card: card.id.clone(), role: AgentRole::Planner, provider: Provider::Claude, effort: Some("max".into()) });
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: card.id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
         let planner = session_of(&mut c, &card.id, AgentRole::Planner).await;
         let planned = card_when(&mut c, &p, &card.id, "the Planner's run", |m| m.session(1).is_some()).await;
-        assert!(args_of(&out, &planned.session(1).unwrap().session_id).contains("--no-chrome"));
+        let args = args_of(&out, &planned.session(1).unwrap().session_id);
+        assert!(args.contains("--no-chrome") && args.contains("--effort max"), "{args}");
         assert!(opens(&planner, "http://localhost:1").contains("The browser is off for you"));
 
         // Two tasks in Review: the second Reviewer waits for the first one's testing.

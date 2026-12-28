@@ -106,7 +106,13 @@ impl Daemon {
         if p.state.meta.settings.commit.action().is_none() {
             return;
         }
-        let LogTime::Time(secs) = time_left(meta, &p.state.meta.settings.worklog.buffer, now()) else { return };
+        let LogTime::Time(secs) = time_left(meta, &p.state.meta.settings.worklog.buffer, now()) else {
+            // No time to log: what is left uncommitted is still committed, or the next card
+            // in a shared worktree would wait for it.
+            let meta = meta.clone();
+            self.commit_leftovers(project, &meta);
+            return;
+        };
         if let Err(e) = self.start_commit_log(project, card, 120, 30, "Ready to merge: logging the task's time", LogTime::Time(secs)) {
             warn!(card, "commit & log didn't start for the time: {e:#}");
             timeline(&self.store, project, card, now(), "commit-log", &format!("the time wasn't logged: {e:#}"));

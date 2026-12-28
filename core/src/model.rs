@@ -252,6 +252,14 @@ impl CardStage {
 
 /// What every board view needs about a card. The story, plan and timeline are read only
 /// when the card is opened (PLAN.md, section 2: load lazily).
+/// A card's effort for one of its agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardEffort {
+    /// The CLI it was chosen for: each has its own levels, so it counts only there.
+    pub provider: Provider,
+    pub level: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardMeta {
     /// Always the local id: `TT-XXXXXX` (or `NV-XXXXXX` with the VivaOS adapter).
@@ -277,6 +285,9 @@ pub struct CardMeta {
     /// model in `models` belongs to the role's provider here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<AgentRole, Provider>,
+    /// How hard this card's agents think, instead of what the settings say.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub efforts: BTreeMap<AgentRole, CardEffort>,
     /// The destination branches the task is in, or being merged into (PLAN.md, Step 7).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<Placement>,
@@ -1091,6 +1102,11 @@ impl CardMeta {
     /// An agent given the card that only reads its code.
     pub fn only_reads(&self, role: AgentRole) -> bool {
         self.guest_here().is_some_and(|g| g.role == role && g.reads_only)
+    }
+
+    /// The card's own effort for an agent on this CLI; `None`: as the settings say.
+    pub fn effort(&self, role: AgentRole, provider: Provider) -> Option<&str> {
+        self.efforts.get(&role).filter(|e| e.provider == provider && !e.level.is_empty()).map(|e| e.level.as_str())
     }
 
     /// The built-in roles, then the user's agents this card has had (PLAN.md 23.7, item 6).

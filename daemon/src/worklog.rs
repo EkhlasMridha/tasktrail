@@ -3,7 +3,7 @@
 //! time. TaskTrail does it itself, so it doesn't depend on a Commit & log run having
 //! something to commit. What VivaOS didn't take stays due on the card, and is tried again.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tasktrail_core::model::{duration_text, now, utc_time, CardMeta, WorklogEntry, READY};
@@ -154,13 +154,13 @@ impl Daemon {
 
     /// A card that came to Ready to merge with changes not committed: Commit & log commits
     /// them, as it did when it still logged the time.
-    fn commit_leftovers(&mut self, project: &str, card: &CardMeta) {
+    pub(crate) fn commit_leftovers(&mut self, project: &str, card: &CardMeta) {
         let on = self.projects.get(project).is_some_and(|p| p.state.meta.settings.commit.action().is_some());
         let Some(tree) = card.workspace.as_ref().map(|w| w.worktree.clone()).filter(|_| on) else { return };
         let events = self.events.clone();
         let (project, card) = (project.to_string(), card.id.clone());
         tokio::task::spawn_blocking(move || {
-            let dirty = tasktrail_core::proc::git(Path::new(&tree), &["status", "--porcelain"]).is_ok_and(|o| !o.trim().is_empty());
+            let dirty = !crate::shared::uncommitted(&tree).is_empty();
             if dirty {
                 let _ = events.blocking_send(Event::Tracker(TrackerEvent::Leftovers { project, card }));
             }

@@ -66,13 +66,23 @@ fn worktree_key(project: &str, worktree: &str) -> String {
     format!("{project}/{}", worktree.replace('\\', "/").trim_end_matches('/').to_lowercase())
 }
 
-/// Whether the worktree has uncommitted changes (untracked files count).
-pub(crate) fn is_dirty(worktree: &str) -> bool {
+/// The work in the worktree that isn't committed (new files count, tools' caches don't).
+pub(crate) fn uncommitted(worktree: &str) -> Vec<String> {
     let dir = Path::new(worktree);
     if !dir.exists() {
-        return false;
+        return vec![];
     }
-    tasktrail_core::proc::git(dir, &["status", "--porcelain"]).is_ok_and(|o| !o.trim().is_empty())
+    tasktrail_core::leftovers::uncommitted_work(dir).unwrap_or_default()
+}
+
+/// The files in a few words: the first one's name, and how many more.
+fn some_files(files: &[String]) -> String {
+    let name = |path: &String| path.trim_end_matches('/').rsplit('/').next().unwrap_or_default().to_string();
+    match files {
+        [] => String::new(),
+        [one] => format!(": {}", name(one)),
+        [first, more @ ..] => format!(": {} and {} more", name(first), more.len()),
+    }
 }
 
 /// Of the cards sharing a worktree, the one whose agent (Worker or Reviewer) started there
@@ -91,7 +101,7 @@ pub(crate) enum Block {
     /// Another card's agent (or its Commit & log) works there now.
     Busy { card: String, code: String, role: &'static str, session: Option<String> },
     /// Another card's agent left uncommitted changes.
-    Dirty { code: String },
+    Dirty { code: String, files: Vec<String> },
     /// Another card waits for the worktree, ahead in the queue: it goes first.
     Ahead { code: String },
 }
@@ -100,7 +110,7 @@ impl Block {
     pub(crate) fn text(&self) -> String {
         match self {
             Block::Busy { code, role, .. } => format!("waits for {code}'s {role} {MARK}"),
-            Block::Dirty { code } => format!("waits on {code}'s uncommitted changes {MARK}"),
+            Block::Dirty { code, files } => format!("waits on {code}'s uncommitted changes{} {MARK}", some_files(files)),
             Block::Ahead { code } => format!("waits for {code}, ahead in the queue {MARK}"),
         }
     }
@@ -183,9 +193,12 @@ impl Daemon {
             Some(last) if all.iter().any(|c| &c.id == last) => last.clone(),
             _ => last_agent_card(&all)?.to_string(),
         };
-        if last != card && is_dirty(&worktree) {
-            let code = all.iter().find(|c| c.id == last).map(|c| c.code().to_string()).unwrap_or(last);
-            return Some(Block::Dirty { code });
+        if last != card {
+            let files = uncommitted(&worktree);
+            if !files.is_empty() {
+                let code = all.iter().find(|c| c.id == last).map(|c| c.code().to_string()).unwrap_or(last);
+                return Some(Block::Dirty { code, files });
+            }
         }
         None
     }
@@ -322,7 +335,7 @@ mod tests {
         assert_eq!(last_agent_card(&[a.clone(), b.clone()]), Some("TT-B"), "the Planner doesn't work in the worktree");
         b.agents = vec![AgentRecord { status: AgentStatus::Queued, ..rec(AgentRole::Reviewer, 30) }];
         assert_eq!(last_agent_card(&[a, b]), Some("TT-A"), "a queued agent hasn't started");
-        assert_eq!(Block::Dirty { code: "TT-A".into() }.text(), "waits on TT-A's uncommitted changes (shared worktree)");
+        assert_eq!(Block::Dirty { code: "TT-A".into(), files: vec!["src/a.ts".into(), "b.ts".into()] }.text(), "waits on TT-A's uncommitted changes: a.ts and 1 more (shared worktree)");
         assert!(is_worktree_wait(&Block::Busy { card: "c".into(), code: "TT-A".into(), role: "Worker", session: None }.text()));
     }
 

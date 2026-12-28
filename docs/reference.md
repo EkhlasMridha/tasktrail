@@ -313,7 +313,8 @@ A card is **● ready** once its prompt has been saved with a template and the c
 - Inside an agent's terminal, every key goes to the agent. Press **Ctrl+]** to go back.
 - **`a`** lists the open project's sessions with their status. Sessions keep running when TaskTrail is closed.
 - **`P`** switches this window to another project. The list shows each project's running and waiting sessions; **Enter** (or its number) opens it here. Agents in every project keep running, and their notifications still appear.
-- The **Model** row of the Run agent panel (**`p`**, or **`c`** then **`n`**) changes the model of the card's agent. The choice also becomes that provider's default for the role.
+- The **Model** row of the Run agent panel (**`M`**, **`p`**, or **`c`** then **`n`**) changes the model of the card's agent. The choice also becomes that provider's default for the role.
+- The **Effort** row below it sets how hard the model thinks, for this card's agent only: the settings stay as they are. It offers what the provider lists for the chosen model, and *default* follows the settings: the project's effort, else the one for all projects, else the CLI's own. It counts from the agent's next start, also when that resumes its conversation, and only on the provider it was chosen for. opencode takes no effort. **Ctrl+S** saves without starting the agent.
 - Starting an agent that has run before **resumes its earlier conversation**, as long as the provider and model are the same.
 - **The Worker carries on the Planner's conversation.** The Worker's first start resumes the Planner's conversation on the Worker's own model, with the Worker's prompt as the next message, so it knows how the plan was worked out. It isn't told to read its brief again, since the plan and the story are already in that conversation, unless the plan was changed by hand after the Planner wrote it. This needs the same provider for both. The card's timeline says *carries on the Planner's conversation*. **Settings → All projects → Worker's first start** (`agents.worker_start`) chooses:
   - `always` (the default): carry it on whenever the CLI still has it.
@@ -358,11 +359,11 @@ With **Commit & log action** set to a Claude skill such as `/commit-log` (`commi
 |---|---|---|---|
 | Browser | `--chrome`, `--no-chrome` | off only | off only |
 | MCP servers: names (`playwright` is TaskTrail's own for the Reviewer), `none` or `all` | only those, from its own config | the others are off | the others' tools are hidden |
-| Effort | `--effort` | `model_reasoning_effort` | not supported |
+| Effort (a card can choose its own: **`M`**) | `--effort` | `model_reasoning_effort` | not supported |
 | Skills off | `--disable-slash-commands` | not supported | skill loading is refused |
 
 - **Off is always kept.** With the browser off, TaskTrail also refuses calls to browser tools, whichever CLI or MCP server they come from.
-- **Counts for new sessions.** A session that is resumed keeps what it began with, since other tools would make the CLI read the whole conversation again. For the same reason, the `adaptive` start only carries on the Planner's conversation when the Worker's choices are the same. With `always`, give both the same.
+- **Counts for new sessions.** A session that is resumed keeps what it began with, since other tools would make the CLI read the whole conversation again. Only the effort is always the one chosen now: the card's, else the project's, else the one for all projects, else the CLI's own. For the same reason, the `adaptive` start only carries on the Planner's conversation when the Worker's choices are the same. With `always`, give both the same.
 - **What can't be followed is said:** in the Run agent panel, and on the card's timeline when the agent starts (an older Claude Code without the flag, a server that isn't in its config).
 - **MCP servers and secrets.** For Claude Code, the chosen servers' entries are copied to a file in the session's daemon folder, which is deleted when the session ends. claude.ai connectors can't be chosen by name: any choice but `all` leaves them out.
 
@@ -548,6 +549,16 @@ Agents work on cards with the same `tasktrail task` commands you have. **`s`** �
 - **New cards** become **parts** of the card the agent works on. They take its target branch and priority, land at the top of To do in order, and start no agent. With VivaOS they are local cards. A run makes 20 at most.
 - **Parts and needs** show on the tile (*2/5 parts done · needs TT-13*) and in the card view. They hold no agent back. A card on a branch column, or archived, counts as done.
 
+### Cards with parts
+
+A card can be split into parts (`tasktrail task link TT-16 --parent TK-0104`, or an agent's proposal). This group has nothing to do with a [shared worktree](#shared-worktrees): parts can each have a branch of their own, and cards that share a worktree need no common parent.
+
+- **Seeing it:** a part's tile has a link under its title, **↳ TK-0104 Add print option…**, and the card it belongs to says **2/9 parts done**. Click either one, or press **`^`**: on a part it opens the card it belongs to, on a card with parts it lists them, also those in other columns or hidden by the filter. Both links are at the top of the task view too.
+- **Moving the card moves its parts.** Moving on takes the parts that are behind the new column; moving back takes those past it. A part that is already further in that direction stays, so approved work isn't pulled back. Each part moves as if you moved it by hand: the agent of the column it leaves stops (you are asked first when one is working), and the new column's agent may start in a part that has its worktree. A part that can't go stays, and the message says why.
+- **When all parts are in one column, the card goes there too,** however they got there. It starts no agent. It stays while one of its own agents is working, while it has an open merge, or, for a branch column, while its own branch isn't merged there; its timeline says so.
+- **Without a branch of its own** the card still moves to Work in Progress and on. Moving it onto a branch column merges its parts, after one question, and the card follows when the last one is in. A part without a branch is named and stays.
+- What an agent moves with `tasktrail task move` takes no parts along.
+
 ### Agent sessions, commits and the team
 
 Everything an agent did stays on its card.
@@ -571,7 +582,7 @@ TaskTrail runs agents through the CLI of your choice:
 | **Codex** | `npm i -g @openai/codex` | one of the models Codex lists; empty uses Codex's own default |
 
 - **The default provider** is set in **Settings → All projects → Agent provider** (`s`), along with each provider's Planner, Worker and Reviewer models.
-- **Models are picked from the provider's own list.** **Enter** on a model setting (also the Fetcher, Resolver and Commit & log models) lists the models that provider offers you right now, each with the provider's description; TaskTrail keeps no list of its own. Type to narrow it, **Enter** uses the highlighted one, **Ctrl+R** asks the provider again. opencode and Codex settings also offer the provider's own default. A name the provider doesn't list can still be typed and used as it is. The same list fills the Model row of the Run agent panel and the resolver's model choice (**`M`**).
+- **Models are picked from the provider's own list.** **Enter** on a model setting (also the Fetcher, Resolver and Commit & log models) lists the models that provider offers you right now, each with the provider's description; TaskTrail keeps no list of its own. Type to narrow it, **Enter** uses the highlighted one, **Ctrl+R** asks the provider again. opencode and Codex settings also offer the provider's own default. A name the provider doesn't list can still be typed and used as it is. On a Claude or Codex model of the Planner, Worker or Reviewer, **← →** also choose the agent's **effort**, saved with **Enter** (one setting for both providers: `capabilities.<role>.effort`). The same list fills the Model row of the Run agent panel and the resolver's model choice (**`M`**).
 - **A card's provider** is set in the Run agent panel's **Provider** row (**← →**). Each card and role can use a different provider, so one task can run on Claude while another runs on opencode. Changing a card's provider starts a new session; the earlier one stays in the card's timeline. Changing it while that agent runs asks whether to switch it now (below) or only from its next start.
 - **Switching an agent to another CLI at any time** (**`O`** on any card, in any column; the Run agent panel; `tasktrail task switch`). A small picker lists the CLIs that run on this computer, each with its model for that agent: first the CLI it switched from last ("Back to Claude"), then the others, and "all agents of this card". The switch is for the card's running agent, else its next one. The agent's work carries over:
   - *Running and between turns* (idle, or waiting for you): its terminal closes and it starts on the new CLI at once.
@@ -673,7 +684,7 @@ Several cards can work on one branch in one worktree, for example a feature spli
 - **Cards in your main checkout** take turns the same way: when several cards work in the main checkout (you picked the branch that is checked out there), their agents work there one at a time too. The hand-over below doesn't apply there, since your own edits live in that folder.
 - **Together instead:** **Settings → This project → Agents at once in one worktree** (`worktree_agents`) sets how many of these agents work in one folder at once: `1` (the default) one by one, `2` or more that many, `0` all at once. Raising it starts the waiting ones at once. The Worker limit still counts each of them.
 - **Making room:** an agent that has been idle for a minute, with nobody looking at it, is closed so the next one can start. **`c`** resumes it later.
-- **Hand-over:** one by one, after another card's agent, the next one starts only once the worktree has no uncommitted changes. The tile says **waits on TT-12's uncommitted changes** until then.
+- **Hand-over:** one by one, after another card's agent, the next one starts by itself once the worktree has no uncommitted changes. The tile says **waits on TT-12's uncommitted changes: page.tsx** until then. Caches that tools leave behind (`*.tsbuildinfo`, `.eslintcache`, `__pycache__` and the like) don't count. What is left when a card reaches Ready to merge is committed by Commit & log, if the project has one.
 - **Own commits:** every commit is tagged with the card whose agent made it, so each card keeps its own commit list. Agents are told which cards share the branch and to work only on their own task. The Reviewer reviews only the card's own commits, not the whole branch.
 - **Cleaning up:** **`D`** keeps the worktree and branch until the last card sharing them is done.
 - **Seeing who shares:** each of these cards has a strip across the top of its tile, such as `:+ WT-01 · checkout · 3 cards`. The number, its glyphs (one per digit) and the colour stay with the folder, also after you reopen the project. **`=`**, or a click on the strip, lists every card in the folder, also ones in other columns or hidden by the filter; **Enter** or a double-click opens one. Cards in your main checkout, merged cards and archived cards aren't counted.
@@ -788,6 +799,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `n` | New task |
 | `e` | Edit the card's title and story |
 | `=` | List the tasks that share this card's worktree |
+| `^` | Open the task this one is a part of, or list a task's own parts |
 | `m`, then `← →` and `Enter` | Move the card to another column (or `m` then `1`-`9`) |
 | `m`, then `↑ ↓` and `Space` | On the board: pick more cards of the same column to move with it (**`a`** picks them all, **`Esc`** cancels). They move together and keep their order; cards that can't go (no branch for Work in Progress, a branch for Planning) stay and are named, and one question covers agents that stop, merges and Planners |
 | `Shift+← →` / `H L` | Move the card to the previous / next column |
@@ -806,7 +818,7 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 | `c` | Open the card's agent, or the Run agent panel |
 | `@` | Give the card to one of your agents, or a column's cards (see [Giving a card to an agent](#giving-a-card-to-an-agent)); on a card with proposed changes, look at them |
 | `O` | Switch the card's agent to another CLI (Claude, opencode, Codex) and carry its work over; again while it waits for the turn's end: switch now |
-| `M` | Change the model of the card's agent |
+| `M` | Change the model and the effort of the card's agent |
 | `!` | Change the card's priority: normal → high → low (waiting Workers start by priority, then first come) |
 | `V` | Run the project's checks in the worktree |
 | `U` | Log time on the VivaOS task (the agents' unlogged time is suggested) |
@@ -879,7 +891,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | Key | Action |
 |---|---|
 | `Tab` / `↑ ↓` | Next / previous field |
-| `← →` | Choose the provider, model or template |
+| `← →` | Choose the provider, model, effort or template |
 | `Ctrl+S` | Save the prompt |
 | `Ctrl+R` / `Enter` | Save and run the agent |
 | `Ctrl+T` / `Ctrl+E` | New template / edit the chosen template |

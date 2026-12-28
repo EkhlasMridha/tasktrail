@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::AgentRole;
+use crate::model::{AgentRole, Board, BoardId, CardId, CardMeta};
 
 /// What a command does to cards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -317,7 +317,7 @@ pub fn prompt_line(exe: &str, cards: &CardWork, role: AgentRole) -> Option<Strin
 }
 
 /// What a card's links say on its tile: `2/5 parts done · needs TT-13`. `None`: nothing.
-pub fn links_line(card: &crate::model::CardMeta, done: impl Fn(&str) -> bool) -> Option<String> {
+pub fn links_line(card: &CardMeta, done: impl Fn(&str) -> bool) -> Option<String> {
     let mut says = vec![];
     if !card.parts.is_empty() {
         says.push(format!("{}/{} parts done", card.parts.iter().filter(|p| done(p)).count(), card.parts.len()));
@@ -329,9 +329,59 @@ pub fn links_line(card: &crate::model::CardMeta, done: impl Fn(&str) -> bool) ->
     (!says.is_empty()).then(|| says.join(" · "))
 }
 
+/// The parts that go along when the user moves `card` to `to` (PLAN.md, 47): on the way
+/// forward those behind that column, on the way back those past it. A part that is further
+/// in the direction of the move already stays, so approved work isn't pulled back.
+pub fn parts_to_move<'a>(boards: &[Board], card: &CardMeta, to: &str, get: impl Fn(&str) -> Option<&'a CardMeta>) -> Vec<CardId> {
+    let place = |id: &str| boards.iter().position(|b| b.id == id);
+    let (Some(from), Some(target)) = (place(&card.home_board), place(to)) else { return vec![] };
+    let goes = |c: &CardMeta| place(&c.home_board).is_some_and(|at| if target > from { at < target } else { target < from && at > target });
+    card.parts.iter().filter(|id| get(id).is_some_and(goes)).cloned().collect()
+}
+
+/// The column all of a card's parts are on, when that is one column and the card isn't there:
+/// it goes there too. Parts no longer on the board (archived) don't count.
+pub fn parts_column<'a>(card: &CardMeta, get: impl Fn(&str) -> Option<&'a CardMeta>) -> Option<BoardId> {
+    let mut at = card.parts.iter().filter_map(|id| get(id)).map(|c| &c.home_board);
+    let first = at.next()?;
+    (at.all(|b| b == first) && *first != card.home_board).then(|| first.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_groups_cards_move_the_way_its_parent_does() {
+        use crate::model::{ProjectMeta, PLANNING, READY, REVIEW, TODO, WIP};
+        use crate::project::ProjectState;
+        let meta = ProjectMeta { id: "p".into(), name: "r".into(), repo_path: "/r".into(), origin: None, created_at: 0, settings: Default::default(), last_prefix: None, last_source: None, last_env: None, worktree_tags: Default::default() };
+        let mut p = ProjectState::new(meta);
+        let ids: Vec<CardId> = (0..4).map(|i| p.create_card(&format!("c{i}"), 0).unwrap().id).collect();
+        let (top, parts) = (ids[0].clone(), ids[1..].to_vec());
+        p.cards.get_mut(&top).unwrap().parts = parts.clone();
+        for (id, at) in ids.iter().zip([PLANNING, TODO, REVIEW, READY]) {
+            p.move_card(id, at, None, 0).unwrap();
+        }
+        let moved = |p: &ProjectState, to: &str| parts_to_move(&p.boards, &p.cards[&top], to, |id| p.cards.get(id));
+        assert_eq!(moved(&p, WIP), parts[..1], "those further on stay");
+        assert_eq!(moved(&p, READY), parts[..2]);
+        assert_eq!(moved(&p, TODO), parts[1..], "back: those past it");
+        assert!(moved(&p, PLANNING).is_empty() && moved(&p, "gone").is_empty());
+
+        let column = |p: &ProjectState| parts_column(&p.cards[&top], |id| p.cards.get(id));
+        assert_eq!(column(&p), None, "they are on three columns");
+        for id in &parts {
+            p.move_card(id, READY, None, 0).unwrap();
+        }
+        assert_eq!(column(&p).as_deref(), Some(READY));
+        p.move_card(&top, READY, None, 0).unwrap();
+        assert_eq!(column(&p), None, "it is there");
+        for id in &parts {
+            p.delete_card(id).unwrap();
+        }
+        assert_eq!(column(&p), None, "no part left on the board");
+    }
 
     fn words(s: &str) -> Vec<String> {
         s.split(' ').map(str::to_string).collect()

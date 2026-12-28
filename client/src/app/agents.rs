@@ -15,10 +15,11 @@ use crate::text::{TextArea, TextInput};
 /// The Run agent panel's fields, top to bottom.
 pub const PANEL_PROVIDER: usize = 0;
 pub const PANEL_MODEL: usize = 1;
+pub const PANEL_EFFORT: usize = 2;
 /// The prompt's parts in its own order: instruction, then template (then the story).
-pub const PANEL_INSTRUCTION: usize = 2;
-pub const PANEL_TEMPLATE: usize = 3;
-const PANEL_FIELDS: usize = 4;
+pub const PANEL_INSTRUCTION: usize = 3;
+pub const PANEL_TEMPLATE: usize = 4;
+const PANEL_FIELDS: usize = 5;
 
 /// The template editor's fields.
 pub const EDIT_NAME: usize = 0;
@@ -41,6 +42,8 @@ pub struct AgentForm {
     /// What was typed on the Model row: ← → go through the provider's models that
     /// contain it.
     pub query: String,
+    /// How hard the model thinks, for this card only; empty: as the settings say.
+    pub effort: String,
     /// The prompt's template; `None`: none chosen (the card isn't ready).
     pub template: Option<String>,
     /// The prompt's first part, the user's own words (optional).
@@ -54,6 +57,7 @@ pub struct AgentForm {
     /// As the panel opened, to send only what changed.
     provider0: Provider,
     model0: String,
+    effort0: String,
     instruction0: String,
     template0: Option<String>,
     ready0: bool,
@@ -215,6 +219,48 @@ impl App {
         self.provider_info(provider)?.labels.get(model).map(String::as_str)
     }
 
+    /// The efforts a model takes (empty: the provider's own default), as the provider lists
+    /// them; before it did, or when its CLI lists none, the ones every CLI has.
+    pub fn effort_choices(&self, provider: Provider, model: &str) -> Vec<String> {
+        if provider == Provider::Opencode {
+            return vec![];
+        }
+        let Some(info) = self.provider_info(provider).filter(|i| !i.efforts.is_empty()) else {
+            return ["low", "medium", "high"].map(String::from).to_vec();
+        };
+        if let Some(own) = info.efforts.get(model) {
+            return own.clone();
+        }
+        if info.models.iter().any(|m| m == model) {
+            return vec![];
+        }
+        // A typed name, or the provider's own default: what any of its models takes.
+        let mut all: Vec<String> = Vec::new();
+        for e in info.models.iter().filter_map(|m| info.efforts.get(m)).flatten() {
+            if !all.contains(e) {
+                all.push(e.clone());
+            }
+        }
+        all
+    }
+
+    /// The effort before or after `now`: the default (empty), then what the model takes.
+    pub(super) fn step_effort(&self, provider: Provider, model: &str, now: &str, back: bool) -> String {
+        let mut list = vec![String::new()];
+        list.extend(self.effort_choices(provider, model));
+        let n = list.len();
+        let at = list.iter().position(|e| e == now).unwrap_or(0);
+        list.swap_remove(if back { (at + n - 1) % n } else { (at + 1) % n })
+    }
+
+    /// The effort an agent has when its card chooses none: the project's, else all
+    /// projects'; `None`: as the CLI is set up.
+    pub fn default_effort(&self, role: AgentRole) -> Option<String> {
+        let own = self.model()?.meta.settings.capabilities.of(role);
+        let global = self.config.as_ref().map(|c| c.settings.capabilities.of(role)).unwrap_or_default();
+        own.over(&global).effort
+    }
+
     /// Why a provider can't run (not installed); `None` while unknown or when it runs.
     pub fn provider_problem(&self, provider: Provider) -> Option<String> {
         self.provider_info(provider).and_then(|i| i.problem.clone())
@@ -256,6 +302,7 @@ impl App {
         let role = self.agent_role(&card);
         let provider = self.card_provider(&meta, role);
         let model = meta.models.get(&role).cloned().unwrap_or_default();
+        let effort = meta.effort(role, provider).unwrap_or_default().to_string();
         let blocked = match role {
             AgentRole::Worker | AgentRole::Reviewer | AgentRole::Custom(_) if meta.workspace.is_none() && !meta.works_here(role) => Some("no workspace yet: w picks its branch first".to_string()),
             _ => None,
@@ -278,6 +325,7 @@ impl App {
             provider,
             model: TextInput::new(&model),
             query: String::new(),
+            effort: effort.clone(),
             template,
             instruction: TextArea::new(&instruction),
             editor: None,
@@ -285,6 +333,7 @@ impl App {
             blocked,
             provider0: provider,
             model0: model,
+            effort0: effort,
             instruction0: instruction,
             template0: meta.template.clone(),
             ready0: meta.prompt_ready,
@@ -384,6 +433,22 @@ impl App {
                 f.provider = provider;
                 f.model = TextInput::new(&model);
                 f.query.clear();
+                // Each CLI has its own levels.
+                f.effort = if provider == f.provider0 { f.effort0.clone() } else { String::new() };
+            }
+            KeyCode::Left | KeyCode::Right if f.field == PANEL_EFFORT => {
+                let (provider, role, now) = (f.provider, f.role, f.effort.clone());
+                let model = f.model_name().or_else(|| self.default_model(provider, role)).unwrap_or_default();
+                if self.effort_choices(provider, &model).is_empty() {
+                    self.message = Some(match provider {
+                        Provider::Opencode => "opencode takes no effort from TaskTrail".into(),
+                        _ => format!("{model} takes no effort"),
+                    });
+                }
+                let next = self.step_effort(provider, &model, &now, key.code == KeyCode::Left);
+                if let Some(Dialog::Agent(f)) = self.dialog.as_mut() {
+                    f.effort = next;
+                }
             }
             KeyCode::Left | KeyCode::Right if f.field == PANEL_MODEL => {
                 let back = key.code == KeyCode::Left;
@@ -562,6 +627,10 @@ impl App {
         if f.provider != f.provider0 && model.is_some() || f.provider == f.provider0 && model.as_deref().unwrap_or("") != f.model0.trim() {
             out.push(Effect::Send(ClientMsg::SetCardModel { project: project.clone(), card: f.card.clone(), role: f.role, model: model.clone() }));
         }
+        let effort = Some(f.effort.clone()).filter(|e| !e.is_empty());
+        let set_effort = if f.provider == f.provider0 { f.effort != f.effort0 } else { effort.is_some() };
+        let set_effort = set_effort.then(|| ClientMsg::SetCardEffort { project: project.clone(), card: f.card.clone(), role: f.role, provider: f.provider, effort });
+        out.extend(set_effort.clone().map(Effect::Send));
         if switching {
             // The provider and model wait for the answer: now, or from its next start.
             later = out.drain(..).filter_map(|e| match e {
@@ -583,7 +652,7 @@ impl App {
         }
         self.dialog = None;
         if switching {
-            self.ask_switch_now(f.card.clone(), f.role, f.provider, model, later);
+            self.ask_switch_now(f.card.clone(), f.role, f.provider, model, set_effort, later);
             return out;
         }
         // The Planner plans from the code: a card with no worktree gets one first.
@@ -613,6 +682,7 @@ impl App {
         } else {
             self.message = Some(match &f.template {
                 _ if !prompt_sent && out.is_empty() => format!("{}: nothing changed", f.card),
+                _ if !prompt_sent && running => format!("{}: saved; it counts from the {}'s next start", f.card, f.role.name()),
                 _ if !prompt_sent => format!("{}: saved", f.card),
                 // The daemon says so when the card has no story (it alone knows for sure).
                 Some(t) => format!("{}: prompt saved with \"{t}\"", f.card),
@@ -822,6 +892,7 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Char('p')));
         app.on_paste("Keep the API.".into());
         providers(&mut app, false);
+        app.on_key(Key::plain(KeyCode::BackTab)); // effort
         app.on_key(Key::plain(KeyCode::BackTab)); // model
         app.on_key(Key::plain(KeyCode::Right)); // default, as Claude lists it
         app.on_key(Key::plain(KeyCode::Right)); // opus
@@ -851,6 +922,7 @@ mod tests {
             problem: problem.map(str::to_string),
             models: models.iter().map(|m| m.to_string()).collect(),
             labels: Default::default(),
+            efforts: models.iter().filter(|m| ["default", "opus", "sonnet"].contains(m)).map(|m| (m.to_string(), vec!["low".into(), "max".into()])).collect(),
         };
         let list = vec![
             info(Provider::Claude, &["default", "opus", "sonnet", "haiku"], None),
@@ -881,6 +953,46 @@ mod tests {
         assert!(matches!(msgs[0], ClientMsg::SetCardProvider { provider: Some(Provider::Opencode), .. }), "{msgs:?}");
         assert!(matches!(msgs[1], ClientMsg::SetCardModel { model: Some(m), .. } if m == "openai/gpt-6"), "{msgs:?}");
         assert!(matches!(msgs[2], ClientMsg::StartAgent { .. }), "{msgs:?}");
+    }
+
+    #[test]
+    fn the_panel_sets_an_effort_for_this_card_only() {
+        let (mut app, mut p) = open_app(&["a"]);
+        let card = app.selected_card().unwrap();
+        config(&mut app, &[], None);
+        providers(&mut app, false);
+        // M opens it on the model; the effort is right below.
+        app.on_key(Key::plain(KeyCode::Char('M')));
+        assert_eq!(panel(&app).field, PANEL_MODEL);
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Left)); // the last one opus takes
+        assert_eq!((panel(&app).field, panel(&app).effort.as_str()), (PANEL_EFFORT, "max"));
+        let effects = app.on_key(AgentForm::SAVE);
+        let msgs = sent(&effects);
+        assert!(matches!(msgs[..], [ClientMsg::SetCardEffort { role: AgentRole::Planner, provider: Provider::Claude, effort: Some(e), .. }] if e == "max"), "{msgs:?}");
+
+        // The card's own now; back to the default takes it off.
+        p.cards.get_mut(&card).unwrap().efforts.insert(AgentRole::Planner, tasktrail_core::model::CardEffort { provider: Provider::Claude, level: "max".into() });
+        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        app.on_key(Key::plain(KeyCode::Char('M')));
+        app.on_key(Key::plain(KeyCode::Down));
+        assert_eq!(panel(&app).effort, "max");
+        app.on_key(Key::plain(KeyCode::Right));
+        let effects = app.on_key(AgentForm::SAVE);
+        assert!(matches!(sent(&effects)[..], [ClientMsg::SetCardEffort { effort: None, .. }]), "{effects:?}");
+
+        // Another CLI doesn't take it over, and opencode has none to choose.
+        app.on_key(Key::plain(KeyCode::Char('M')));
+        app.on_key(Key::plain(KeyCode::Up));
+        app.on_key(Key::plain(KeyCode::Right)); // opencode
+        assert_eq!(panel(&app).effort, "");
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Down));
+        app.on_key(Key::plain(KeyCode::Right));
+        assert!(panel(&app).effort.is_empty() && app.message.as_deref().unwrap().contains("no effort"), "{:?}", app.message);
+        assert!(app.effort_choices(Provider::Claude, "haiku").is_empty(), "listed without any");
+        assert_eq!(app.effort_choices(Provider::Claude, "claude-opus-9"), ["low", "max"], "a typed name: any of them");
+        assert_eq!(app.effort_choices(Provider::Codex, ""), ["low", "medium", "high"], "none listed");
     }
 
     #[test]
