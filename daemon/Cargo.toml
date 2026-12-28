@@ -32,5 +32,5 @@ unicode-width = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 tauri-winrt-notification.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }
 widestring.workspace = true

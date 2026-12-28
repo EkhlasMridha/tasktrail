@@ -346,8 +346,8 @@ pub struct Daemon {
     pub(crate) waiting_commits: Vec<crate::limit::WaitingCommit>,
     /// Worklogs on their way to VivaOS, or to be tried again, by `project/card`.
     pub(crate) worklog_tries: HashMap<String, crate::worklog::Try>,
-    /// The screen each agent showed when its limit was found, so the same message isn't
-    /// taken for a new limit after the reset.
+    /// The limit message on each agent's screen when the limit was over, so it isn't taken
+    /// for a new one.
     pub(crate) limit_screens: HashMap<SessionId, u64>,
     /// Text to type into a session once it is idle (a resumed agent takes no prompt).
     pub(crate) pending_input: HashMap<SessionId, crate::review::PendingInput>,

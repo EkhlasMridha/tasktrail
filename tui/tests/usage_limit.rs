@@ -75,7 +75,7 @@ fn hook(session: &str, json: &str) {
 fn fake(root: &Path, name: &str) -> PathBuf {
     if cfg!(windows) {
         let path = root.join(format!("{name}.cmd"));
-        std::fs::write(&path, "@echo off\r\necho %* > \"%FAKE_OUT%\\args-%RANDOM%%RANDOM%.txt\"\r\nif exist \"%FAKE_OUT%\\say\" type \"%FAKE_OUT%\\say\"\r\nping -n 60 127.0.0.1 >nul\r\n").unwrap();
+        std::fs::write(&path, "@echo off\r\necho %* > \"%FAKE_OUT%\\args-%RANDOM%%RANDOM%.txt\"\r\nif exist \"%FAKE_OUT%\\say\" type \"%FAKE_OUT%\\say\"\r\nping -n 150 127.0.0.1 >nul\r\n").unwrap();
         path
     } else {
         let path = root.join(format!("{name}.sh"));
@@ -263,6 +263,19 @@ fn claudes_usage_limit_pauses_the_agents_until_the_reset() {
             assert!(Instant::now() < deadline, "the usage limit's wait never ended: {:?}", card.waits_log);
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
+
+        // Another limit, with hours to go. The user logs in to another account: it is over.
+        let config = root.join("claude-home").join(".claude.json");
+        let log_in = |id: &str| {
+            let mut v: serde_json::Value = std::fs::read_to_string(&config).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| serde_json::json!({}));
+            v["oauthAccount"] = serde_json::json!({"accountUuid": id, "organizationUuid": "org"});
+            std::fs::write(&config, v.to_string()).unwrap();
+        };
+        log_in("first");
+        hook(&wb.id, r#"{"hook_event_name":"StopFailure","error":"rate_limit","error_details":"5-hour limit reached, resets in 4h"}"#);
+        next(&mut c, "limited again", |m| matches!(m, DaemonMsg::Limits { list } if list.len() == 1)).await;
+        log_in("second");
+        next(&mut c, "the new account has no limit", |m| matches!(m, DaemonMsg::Limits { list } if list.is_empty())).await;
         let _ = b;
     });
     let _ = std::fs::remove_dir_all(&root);

@@ -235,38 +235,52 @@ impl Daemon {
         if let Some(block) = pick_block(busy, limit, |b| self.idle_holder(b).is_some()) {
             return Some(block);
         }
-        // The hand-over: one by one in a worktree of their own, the next starts on a clean
-        // worktree (a Planner changes nothing in it). Not in the main checkout, where your own edits live too.
+        // The hand-over: one by one, the next starts on a clean worktree.
+        let (last, files) = self.left_in_tree(project, card, role)?;
+        if last == card {
+            return None;
+        }
+        let code = mates.iter().find(|c| c.id == last).map(|c| c.code().to_string()).unwrap_or(last);
+        Some(Block::Dirty { code, files })
+    }
+
+    /// The uncommitted changes in `card`'s worktree, and the card whose agent left them.
+    /// `None`: it is clean, or `role` doesn't take over there one by one (a Planner changes
+    /// nothing in it; in the main checkout your own edits live too).
+    fn left_in_tree(&self, project: &str, card: &str, role: AgentRole) -> Option<(String, Vec<String>)> {
+        let limit = self.worktree_limit(project)?;
+        let works = role.works_in_tree();
         let me = self.projects.get(project)?.state.cards.get(card)?.clone();
         let ws = me.workspace.as_ref()?;
         if limit != 1 || ws.in_primary || !works {
             return None;
         }
         let worktree = ws.worktree.clone();
-        let mut all = mates;
+        let mut all = self.turn_mates(project, card, role);
         all.push(me);
         let last = match self.worktree_last.get(&worktree_key(project, &worktree)) {
             Some(last) if all.iter().any(|c| &c.id == last) => last.clone(),
             _ => last_agent_card(&all)?.to_string(),
         };
-        if last != card {
-            let files = uncommitted(&worktree);
-            if !files.is_empty() {
-                let code = all.iter().find(|c| c.id == last).map(|c| c.code().to_string()).unwrap_or(last);
-                return Some(Block::Dirty { code, files });
-            }
-        }
-        None
+        let files = uncommitted(&worktree);
+        (!files.is_empty()).then_some((last, files))
+    }
+
+    /// `card`'s own unfinished work is in the worktree: the cards ahead of it can't start
+    /// until it is committed, so it doesn't line up behind them.
+    pub(crate) fn has_work_there(&self, project: &str, card: &str, role: AgentRole) -> bool {
+        self.left_in_tree(project, card, role).is_some_and(|(last, _)| last == card)
     }
 
     /// A card working in the same folder already waits in the queue: a new agent of
-    /// `card` lines up behind it (first come, first served). Not when they all run at once.
+    /// `card` lines up behind it (first come, first served). Not when they all run at once,
+    /// nor when its own work is what the other one waits on.
     pub(crate) fn sharer_waiting(&self, project: &str, card: &str, role: AgentRole) -> Option<Block> {
         self.worktree_limit(project)?;
         let mates = self.turn_mates(project, card, role);
         let w = self.queue.iter().find(|w| w.project == project && take_turns(w.role, role) && mates.iter().any(|s| s.id == w.card))?;
         let code = mates.iter().find(|s| s.id == w.card).map(|s| s.code().to_string())?;
-        Some(Block::Ahead { code })
+        (!self.has_work_there(project, card, role)).then_some(Block::Ahead { code })
     }
 
     /// The card's turn among the cards waiting to work in its folder, from 1 (PLAN-36):

@@ -170,6 +170,33 @@ fn the_next_card_starts_once_the_work_is_committed() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
 
+        // A goes on with its own work: it doesn't line up behind B, which waits on that.
+        c.link.send(start(&a));
+        let DaemonMsg::SessionStarted { info: again } = next(&mut c, "A's Worker again", running(a.clone())).await else { unreachable!() };
+        c.link.send(ClientMsg::KillSession { session: again.id.clone() });
+        next(&mut c, "it stopped", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.id == again.id && !info.status.is_running())).await;
+
+        // Nor when it has to queue after B, for a place.
+        let other = make(&mut c, "C", Some(WorkChoice::New { source: "main".into(), branch: "feature/c".into(), prefix: "feature".into() })).await;
+        c.link.send(start(&other));
+        let DaemonMsg::SessionStarted { info: worker_c } = next(&mut c, "C's Worker", running(other.clone())).await else { unreachable!() };
+        let limit = async |c: &mut Connected, n: u32| {
+            c.link.send(ClientMsg::GetConfig);
+            let DaemonMsg::Config { mut settings, .. } = next(c, "Config", |m| matches!(m, DaemonMsg::Config { .. })).await else { unreachable!() };
+            settings.agents.max_workers = n;
+            c.link.send(ClientMsg::SetGlobalSettings { settings: Box::new(settings) });
+            next(c, "the limit", move |m| matches!(m, DaemonMsg::Config { settings, .. } if settings.agents.max_workers == n)).await;
+        };
+        limit(&mut c, 1).await;
+        c.link.send(start(&a));
+        next(&mut c, "A queued", |m| matches!(m, DaemonMsg::AgentQueued { .. })).await;
+        c.link.send(ClientMsg::KillSession { session: worker_c.id.clone() });
+        let DaemonMsg::SessionChanged { info: from_queue } = next(&mut c, "A's Worker from the queue", running(a.clone())).await else { unreachable!() };
+        assert!(card_json(&b).contains("uncommitted changes: page.tsx (shared"), "{}", card_json(&b));
+        c.link.send(ClientMsg::KillSession { session: from_queue.id.clone() });
+        next(&mut c, "it stopped", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.id == from_queue.id && !info.status.is_running())).await;
+        limit(&mut c, 0).await;
+
         // It is committed: B starts by itself, whatever cache a tool left there.
         git(&tree, &["add", "page.tsx"]);
         git(&tree, &["commit", "-q", "-m", "page"]);

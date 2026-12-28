@@ -243,7 +243,9 @@ impl Daemon {
             // A card waiting for the same worktree is ahead of it: it goes first (unless
             // the project lets them all work there at once, PLAN-36).
             let sharers = if self.worktree_limit(&project).is_some() { self.turn_mates(&project, &card, role) } else { Vec::new() };
-            if let Some(ahead) = skipped.iter().find(|(p, c, r)| *p == project && crate::shared::take_turns(*r, role) && sharers.iter().any(|s| s.id == *c)) {
+            let ahead = skipped.iter().find(|(p, c, r)| *p == project && crate::shared::take_turns(*r, role) && sharers.iter().any(|s| s.id == *c));
+            // Not when that one waits on this card's own unfinished work: neither would start.
+            if let Some(ahead) = ahead.filter(|_| !self.has_work_there(&project, &card, role)) {
                 let code = sharers.iter().find(|s| s.id == ahead.1).map(|s| s.code().to_string()).unwrap_or_default();
                 let text = self.worktree_wait(&project, &card, &crate::shared::Block::Ahead { code });
                 self.set_waits(&project, &card, Some(text));

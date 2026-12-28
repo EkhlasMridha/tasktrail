@@ -26,8 +26,8 @@ fn own_continue() -> Duration {
     Duration::from_secs(secs)
 }
 
-/// A screen's text, to tell a limit message already handled from a new one.
-fn screen_key(text: &str) -> u64 {
+/// A limit message, to tell one already handled from a new one.
+fn line_key(text: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
@@ -41,6 +41,8 @@ const SCREEN_LINES: usize = 8;
 pub(crate) struct Limit {
     pub(crate) resets_at: Option<u64>,
     pub(crate) resets: Option<String>,
+    /// Claude's account at its limit: another one isn't.
+    pub(crate) account: Option<String>,
     /// The agents waiting on it.
     pub(crate) agents: Vec<(ProjectId, CardId, AgentRole)>,
 }
@@ -76,10 +78,59 @@ pub(crate) fn failure_text(payload: &serde_json::Value) -> String {
 /// it is known in time (`resets in 2h 10m`, or Claude's `…|<unix time>`), and as written
 /// (`resets 3pm`). `None` when the screen shows no limit.
 pub(crate) fn limit_on_screen(provider: Provider, screen: &str, now: u64) -> Option<(Option<u64>, Option<String>)> {
+    limit_line(provider, screen).map(|hit| reset_of(hit, now))
+}
+
+fn limit_line(provider: Provider, screen: &str) -> Option<&str> {
     let lines: Vec<&str> = screen.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     let tail = &lines[lines.len().saturating_sub(SCREEN_LINES)..];
-    let hit = tail.iter().rev().find(|l| is_limit_line(provider, l))?;
-    Some(reset_of(hit, now))
+    tail.iter().rev().find(|l| is_limit_line(provider, l)).copied()
+}
+
+/// The account Claude Code is logged in to.
+fn claude_account() -> Option<String> {
+    let text = std::fs::read_to_string(crate::providers::claude_config_file().ok()?).ok()?;
+    let account = &serde_json::from_str::<serde_json::Value>(&text).ok()?["oauthAccount"];
+    let id = account["accountUuid"].as_str()?;
+    Some(format!("{id}/{}", account["organizationUuid"].as_str().unwrap_or_default()))
+}
+
+/// Seconds since midnight on this computer's clock.
+#[cfg(windows)]
+fn local_clock() -> Option<u64> {
+    // SAFETY: `t` is a valid SYSTEMTIME to write to, and all zeros is one.
+    let mut t = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    Some(u64::from(t.wHour) * 3600 + u64::from(t.wMinute) * 60 + u64::from(t.wSecond))
+}
+
+#[cfg(not(windows))]
+fn local_clock() -> Option<u64> {
+    None
+}
+
+/// Seconds until a reset said as a time of day (`8:40pm`, `3pm (Asia/Dhaka)`), at `clock`
+/// seconds since midnight. One less than an hour ago has just come.
+fn until_clock(text: &str, clock: u64) -> Option<u64> {
+    let word = text.split_whitespace().next()?.to_lowercase();
+    let half = ["am", "pm"].into_iter().find(|h| word.ends_with(h));
+    let digits = half.map_or(word.as_str(), |h| word.trim_end_matches(h));
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?),
+        None => (half.and(digits.parse::<u64>().ok())?, 0),
+    };
+    let h = match half {
+        Some(_) if !(1..=12).contains(&h) => return None,
+        Some("pm") => h % 12 + 12,
+        Some(_) => h % 12,
+        None => h,
+    };
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let day = 24 * 3600;
+    let left = (h * 3600 + m * 60 + day - clock % day) % day;
+    Some(if left > day - 3600 { 0 } else { left })
 }
 
 fn is_limit_line(provider: Provider, line: &str) -> bool {
@@ -98,7 +149,7 @@ fn is_limit_line(provider: Provider, line: &str) -> bool {
         // Their wording is to be checked on the user's machine.
         Provider::Opencode | Provider::Codex => l.contains("rate limit") && (l.contains("try again") || l.contains("reset")),
     };
-    (says_limit && (l.contains("reset") || l.contains("upgrade") || l.contains('|') || l.contains("try again"))) || more
+    (says_limit && (l.contains("reset") || l.contains("upgrade") || l.contains('|') || l.contains("try again") || l.contains("set to continue automatically"))) || more
 }
 
 /// The reset a limit line names.
@@ -120,7 +171,7 @@ pub(crate) fn reset_of(line: &str, now: u64) -> (Option<u64>, Option<String>) {
             }
         }
     }
-    for lead in ["resets at ", "reset at ", "resets ", "will reset at "] {
+    for lead in ["resets at ", "reset at ", "resets ", "will reset at ", "continue automatically at "] {
         if let Some(i) = lower.find(lead) {
             let rest = line[i + lead.len()..].trim();
             let end = rest.find(['.', '·', '∙', '|', '\u{2022}']).unwrap_or(rest.len());
@@ -212,6 +263,13 @@ impl Daemon {
     /// The watchdog's look at the agents' screens: a limit message Claude Code's hook didn't
     /// report (an older version), or Codex's or opencode's.
     pub(crate) fn check_limits_on_screen(&mut self) {
+        // The user logged in to another account: the limit was the old one's.
+        if let Some(old) = self.limits.get(&Provider::Claude).and_then(|l| l.account.clone()) {
+            if claude_account().is_some_and(|new| new != old) {
+                info!("Claude Code is logged in to another account");
+                self.on_limit_reset(Provider::Claude);
+            }
+        }
         let found: Vec<(SessionId, Provider, Option<u64>, Option<String>)> = self
             .agent_links
             .keys()
@@ -223,10 +281,11 @@ impl Daemon {
                 let provider = self.provider_of(id)?;
                 let text = s.screen_text();
                 // The message of a limit already handled stays on screen after the reset.
-                if self.limit_screens.get(id) == Some(&screen_key(&text)) {
+                let line = limit_line(provider, &text)?;
+                if self.limit_screens.get(id) == Some(&line_key(line)) {
                     return None;
                 }
-                let (at, said) = limit_on_screen(provider, &text, now())?;
+                let (at, said) = reset_of(line, now());
                 Some((id.clone(), provider, at, said))
             })
             .collect();
@@ -242,9 +301,7 @@ impl Daemon {
         if matches!(s.info.status, AgentStatus::Limited { .. }) {
             return;
         }
-        let key = screen_key(&s.screen_text());
-        self.limit_screens.insert(session.clone(), key);
-        let Some(s) = self.sessions.get_mut(session) else { return };
+        let resets_at = resets_at.or_else(|| Some(now() + until_clock(resets.as_deref()?, local_clock()?)?));
         let old = std::mem::replace(&mut s.info.status, AgentStatus::Limited { provider, resets_at, resets: resets.clone() });
         s.info.last_event = Some(s.info.status.label());
         let info = s.info.clone();
@@ -252,7 +309,8 @@ impl Daemon {
         self.broadcast_ui(&DaemonMsg::SessionChanged { info });
         self.on_agent_status(session);
         let first = !self.limits.contains_key(&provider);
-        let limit = self.limits.entry(provider).or_default();
+        let account = if first && provider == Provider::Claude { claude_account() } else { None };
+        let limit = self.limits.entry(provider).or_insert_with(|| Limit { account, ..Default::default() });
         if limit.resets_at.is_none() && resets_at.is_some() {
             limit.resets_at = resets_at;
             if let Some(at) = resets_at {
@@ -317,6 +375,14 @@ impl Daemon {
         let Some(limit) = self.limits.remove(&provider) else { return };
         info!(provider = provider.key(), "usage limit over");
         self.broadcast_limits();
+        // Its message may stay on the screens a while: it isn't a new limit.
+        let said: Vec<(SessionId, u64)> = self
+            .agent_links
+            .keys()
+            .filter(|id| self.provider_of(id) == Some(provider))
+            .filter_map(|id| Some((id.clone(), line_key(limit_line(provider, &self.sessions.get(id)?.screen_text())?))))
+            .collect();
+        self.limit_screens.extend(said);
         // The agents still waiting on it: carry on, unless they do by themselves.
         let waiting: Vec<SessionId> = self
             .agent_links
@@ -417,10 +483,22 @@ mod tests {
         assert_eq!(limit_on_screen(Provider::Claude, screen, now), Some((Some(now + 2 * 3600 + 600), None)));
         assert_eq!(limit_on_screen(Provider::Claude, "Claude AI usage limit reached|1765700000", now), Some((Some(1_765_700_000), None)));
         assert_eq!(limit_on_screen(Provider::Codex, "■ You've hit your usage limit. Try again in 45 minutes.", now), Some((Some(now + 45 * 60), None)));
+        let screen = "\u{273b} Usage limit reached \u{b7} set to continue automatically at 8:40pm\n> \n";
+        assert_eq!(limit_on_screen(Provider::Claude, screen, now), Some((None, Some("8:40pm".into()))), "Claude Code winds down by itself");
         // Talk about limits, and an old message scrolled far up, are not a limit.
         assert_eq!(limit_on_screen(Provider::Claude, "I raised the rate limit in config.rs and the tests pass.", now), None);
         let old = format!("Claude usage limit reached. resets 3pm\n{}", "line\n".repeat(20));
         assert_eq!(limit_on_screen(Provider::Claude, &old, now), None);
+    }
+
+    #[test]
+    fn a_time_of_day_is_the_next_one() {
+        let at = |h: u64, m: u64| h * 3600 + m * 60;
+        assert_eq!(until_clock("8:40pm", at(18, 22)), Some(at(2, 18)));
+        assert_eq!(until_clock("3am (Asia/Dhaka)", at(23, 0)), Some(at(4, 0)));
+        assert_eq!((until_clock("12am", at(23, 0)), until_clock("20:40", at(20, 0))), (Some(at(1, 0)), Some(at(0, 40))));
+        assert_eq!(until_clock("8:40pm", at(20, 45)), Some(0), "it has just come");
+        assert_eq!((until_clock("Jan 5 at 3pm", 0), until_clock("5", 0), until_clock("13pm", 0)), (None, None, None));
     }
 
     #[test]
