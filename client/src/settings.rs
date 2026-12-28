@@ -22,6 +22,8 @@ pub enum Kind {
     /// A model, picked from the ones the provider lists (Enter opens the list). `optional`:
     /// it may be empty, for the provider's own default.
     Model { provider: Provider, optional: bool },
+    /// An agent's effort, picked from the levels its model offers; empty: the default.
+    Effort,
 }
 
 const fn claude_model() -> Kind {
@@ -108,15 +110,15 @@ pub const PROJECT_FIELDS: &[FieldDef] = &[
     adv("Review gate", "/review_gate", Kind::Choice(&ReviewGate::ALL), "enforce: a card is approved only when its tests passed on exactly this code, everything is committed and nothing blocking is open. warn: it moves on anyway and the timeline says what was missing"),
     adv("Planner: browser", "/capabilities/planner/browser", Kind::Choice(&TOGGLES), "default: as All projects says. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
     adv("Planner: MCP servers", "/capabilities/planner/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
-    adv("Planner: effort", "/capabilities/planner/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as All projects says"),
+    adv("Planner: effort", "/capabilities/planner/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as All projects says"),
     adv("Planner: skills", "/capabilities/planner/skills", Kind::Choice(&TOGGLES), "default: as All projects says. off: starts without skills and slash commands (Claude and opencode)"),
     adv("Worker: browser", "/capabilities/worker/browser", Kind::Choice(&TOGGLES), "default: as All projects says. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
     adv("Worker: MCP servers", "/capabilities/worker/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
-    adv("Worker: effort", "/capabilities/worker/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as All projects says"),
+    adv("Worker: effort", "/capabilities/worker/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as All projects says"),
     adv("Worker: skills", "/capabilities/worker/skills", Kind::Choice(&TOGGLES), "default: as All projects says. off: starts without skills and slash commands (Claude and opencode)"),
     adv("Reviewer: browser", "/capabilities/reviewer/browser", Kind::Choice(&TOGGLES), "default: as All projects says. off: no browser tools (Claude in Chrome, Playwright and the like). Counts for new sessions"),
     adv("Reviewer: MCP servers", "/capabilities/reviewer/mcp", Kind::List, "only these servers, by name; none; all; empty: as All projects says. Counts for new sessions"),
-    adv("Reviewer: effort", "/capabilities/reviewer/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as All projects says"),
+    adv("Reviewer: effort", "/capabilities/reviewer/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as All projects says"),
     adv("Reviewer: skills", "/capabilities/reviewer/skills", Kind::Choice(&TOGGLES), "default: as All projects says. off: starts without skills and slash commands (Claude and opencode)"),
     f("Tracker adapter", "/adapter", Kind::Choice(&Adapter::ALL), "none: tasks live only in TaskTrail. vivaos: also load and update VivaOS cards"),
 ];
@@ -126,9 +128,9 @@ pub const GLOBAL_FIELDS: &[FieldDef] = &[
     f("Planner model · Claude", "/models/planner", claude_model(), "writes the plan. Enter picks one of the models your Claude Code offers"),
     f("Worker model · Claude", "/models/worker", claude_model(), "does the work"),
     f("Reviewer model · Claude", "/models/reviewer", claude_model(), "reviews the work and runs the tests"),
-    f("Planner: effort", "/capabilities/planner/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
-    f("Worker: effort", "/capabilities/worker/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
-    f("Reviewer: effort", "/capabilities/reviewer/effort", Kind::OptText, "how hard the model thinks, by the CLI's own name for it: low, medium, high… (Claude and Codex); empty: as the CLI is set up"),
+    f("Planner: effort", "/capabilities/planner/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as the CLI is set up"),
+    f("Worker: effort", "/capabilities/worker/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as the CLI is set up"),
+    f("Reviewer: effort", "/capabilities/reviewer/effort", Kind::Effort, "how hard the model thinks, on Claude and Codex. Enter picks one of the levels the agent's model offers; default: as the CLI is set up"),
     adv("Planner model · opencode", "/opencode/planner", opencode_model(), "Enter picks one of the models `opencode models` lists; empty: opencode's own default"),
     adv("Worker model · opencode", "/opencode/worker", opencode_model(), "empty: opencode's own default"),
     adv("Reviewer model · opencode", "/opencode/reviewer", opencode_model(), "empty: opencode's own default"),
@@ -367,7 +369,7 @@ pub fn set_text(value: &mut Value, def: &FieldDef, text: &str) -> Result<(), Str
     let text = text.trim();
     let new = match def.kind {
         Kind::Text | Kind::Model { optional: false, .. } => Value::String(text.into()),
-        Kind::OptText | Kind::Model { optional: true, .. } => {
+        Kind::OptText | Kind::Effort | Kind::Model { optional: true, .. } => {
             if text.is_empty() {
                 Value::Null
             } else {

@@ -991,7 +991,10 @@ impl App {
                 ));
             }
             DaemonMsg::Queue { list } => self.queue = list,
-            DaemonMsg::Providers { list } => self.providers = Some(list),
+            DaemonMsg::Providers { list } => {
+                self.providers = Some(list);
+                self.refresh_effort_edit();
+            }
             msg @ DaemonMsg::Switched { .. } => self.on_switched(&msg),
             DaemonMsg::Jobs { jobs } => self.jobs = jobs,
             DaemonMsg::JobProgress { job, step, done, total, bytes } => {

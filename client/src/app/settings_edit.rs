@@ -2,7 +2,7 @@
 //! what became of it (`Saving…`, saved, or why not).
 
 use serde_json::Value;
-use tasktrail_proto::{ClientMsg, GlobalSettings, ProjectId, ProjectSettings};
+use tasktrail_proto::{AgentRole, ClientMsg, GlobalSettings, ProjectId, ProjectSettings, Provider};
 
 use super::{App, Dialog, Effect};
 use crate::keys::{Key, KeyCode};
@@ -56,6 +56,7 @@ pub fn option_label(value: &Value) -> String {
     match value {
         Value::Bool(b) => if *b { "on" } else { "off" }.into(),
         Value::String(s) => s.clone(),
+        Value::Null => "default".into(),
         other => other.to_string(),
     }
 }
@@ -114,6 +115,7 @@ impl App {
         };
         let options: Option<Vec<Value>> = match def.kind {
             Kind::Bool => Some(vec![Value::Bool(true), Value::Bool(false)]),
+            Kind::Effort => Some(self.effort_options(def.path, &was)),
             Kind::Choice(all) => Some(all.iter().map(|o| Value::String((*o).into())).collect()),
             _ => None,
         };
@@ -127,7 +129,50 @@ impl App {
         };
         let project = self.settings_owner(tab);
         self.dialog = Some(Dialog::SettingEdit(Box::new(SettingEdit { project, tab, def, was, editor, error, confirm: false })));
+        if def.kind == Kind::Effort {
+            return self.want_providers();
+        }
         vec![]
+    }
+
+    /// The CLI and model an effort setting's levels come from: the agent's model on the
+    /// provider in use (opencode takes no effort, so Claude's then).
+    pub fn effort_model(&self, path: &str) -> Option<(Provider, String)> {
+        let role = match path {
+            "/capabilities/planner/effort" => AgentRole::Planner,
+            "/capabilities/worker/effort" => AgentRole::Worker,
+            "/capabilities/reviewer/effort" => AgentRole::Reviewer,
+            _ => return None,
+        };
+        let provider = Some(self.default_provider()).filter(|p| *p != Provider::Opencode).unwrap_or_default();
+        Some((provider, self.default_model(provider, role).unwrap_or_default()))
+    }
+
+    /// The default, then the levels the model offers; the value now stays in the list also
+    /// when the model doesn't offer it.
+    fn effort_options(&self, path: &str, was: &Value) -> Vec<Value> {
+        let levels = self.effort_model(path).map(|(p, m)| self.effort_choices(p, &m)).unwrap_or_default();
+        let mut out = vec![Value::Null];
+        out.extend(levels.into_iter().map(Value::String));
+        if was.as_str() != Some("") && !out.contains(was) {
+            out.push(was.clone());
+        }
+        out
+    }
+
+    /// The providers' lists came: an open effort setting offers the model's own levels.
+    pub(super) fn refresh_effort_edit(&mut self) {
+        let Some(Dialog::SettingEdit(edit)) = &self.dialog else { return };
+        if edit.def.kind != Kind::Effort {
+            return;
+        }
+        let options = self.effort_options(edit.def.path, &edit.was);
+        if let Some(Dialog::SettingEdit(edit)) = &mut self.dialog {
+            if let Editor::Choice { options: old, cursor } = &mut edit.editor {
+                *cursor = options.iter().position(|o| *o == old[*cursor]).unwrap_or(0);
+                *old = options;
+            }
+        }
     }
 
     /// Sends one field, after the checks the whole settings must pass; `Err`: why not.
@@ -304,6 +349,30 @@ mod tests {
         // Space flips an on/off setting at once.
         let mut app = settings_open("/ports/enabled");
         assert_eq!(change(&press(&mut app, KeyCode::Char(' '))).2, Value::Bool(false));
+    }
+
+    #[test]
+    fn an_effort_is_picked_from_what_the_model_offers() {
+        use tasktrail_proto::ProviderInfo;
+        let mut app = settings_open("/capabilities/worker/effort");
+        let labels = |app: &App| {
+            let Some(Dialog::SettingEdit(e)) = &app.dialog else { panic!("{:?}", app.dialog) };
+            let Editor::Choice { options, .. } = &e.editor else { panic!("typed text: {e:?}") };
+            options.iter().map(option_label).collect::<Vec<_>>()
+        };
+        // Nothing listed yet: the daemon is asked, and the open list follows its answer.
+        let effects = press(&mut app, KeyCode::Enter);
+        assert!(matches!(effects[..], [Effect::Send(ClientMsg::ListProviders { .. })]), "{effects:?}");
+        let (provider, model) = app.effort_model("/capabilities/worker/effort").unwrap();
+        let levels: Vec<String> = ["low", "medium", "high", "max"].map(String::from).to_vec();
+        let info = ProviderInfo { provider, version: Some("1".into()), problem: None, models: vec![model.clone(), "tiny".into()], labels: Default::default(), efforts: [(model, levels)].into() };
+        app.on_daemon(DaemonMsg::Providers { list: vec![info] });
+        assert_eq!(labels(&app), ["default", "low", "medium", "high", "max"]);
+        for _ in 0..4 {
+            press(&mut app, KeyCode::Down);
+        }
+        let (path, was, value, _) = change(&press(&mut app, KeyCode::Enter));
+        assert_eq!((path.as_str(), was, value), ("/capabilities/worker/effort", Value::Null, Value::from("max")));
     }
 
     #[test]

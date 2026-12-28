@@ -2797,6 +2797,10 @@ fn draw_setting_edit(frame: &mut Frame, app: &App, edit: &SettingEdit, area: Rec
     } else if let Some(when) = cfg::takes_effect(edit.def.path) {
         below.push(Line::styled(format!(" {when}"), dim));
     }
+    if let Some((provider, model)) = app.effort_model(edit.def.path) {
+        let model = if model.is_empty() { "its default model" } else { &model };
+        below.push(Line::styled(format!(" These are the levels of {model} on {}.", provider.name()), dim));
+    }
     if !edit.def.help.is_empty() {
         below.push(Line::styled(format!(" {}", edit.def.help), dim));
     }
