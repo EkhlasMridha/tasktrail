@@ -856,6 +856,16 @@ Press **`?`** in TaskTrail for this list. Card keys act on the selected card, an
 
 What you copy is what was drawn: no left margin, wrapped lines joined, tables as cells. Copies go to the system clipboard and, over SSH, to your terminal (OSC 52). **Copy on select** in Settings → All projects copies when you let go of the mouse.
 
+#### Copy and paste in the task dialog (new and edit)
+
+| Key | Action |
+|---|---|
+| `Ctrl+V`, `Shift+Insert`, right-click | Paste; a selection is replaced. Line breaks stay in the story and become spaces in the title |
+| drag, **Shift+arrows**, **Shift+Home** / **End** | Select text (double-click a word, triple-click all) |
+| `Ctrl+A` | Select the whole field |
+| `Ctrl+C`, `Ctrl+Insert`, right-click on a selection | Copy |
+| `Ctrl+X`, `Shift+Delete` | Cut |
+
 #### Branch and dev server
 
 | Key | Action |

@@ -13,6 +13,7 @@ mod give;
 mod hits;
 mod input;
 mod markdown;
+mod paste;
 mod project;
 mod tasks;
 mod textview;

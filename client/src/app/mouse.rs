@@ -36,8 +36,11 @@ impl App {
         if let Some(out) = self.on_text_mouse(&m) {
             return out;
         }
+        if let Some(out) = self.on_typed_mouse(&m) {
+            return out;
+        }
         match m.kind {
-            MouseKind::RightDown => vec![],
+            MouseKind::RightDown => self.on_right_press(m.target),
             MouseKind::ScrollUp | MouseKind::ScrollDown => self.on_wheel(m.target, m.kind == MouseKind::ScrollUp),
             MouseKind::Down => self.on_press(m.target, m.double),
             MouseKind::Drag => {
@@ -206,7 +209,7 @@ impl App {
                     v.r.focus = pane;
                 }
             }
-            Target::Terminal { .. } | Target::Text { .. } => {}
+            Target::Terminal { .. } | Target::Text { .. } | Target::Typed { .. } => {}
         }
         vec![]
     }
@@ -405,7 +408,7 @@ impl App {
         }
     }
 
-    fn select_field(&mut self, i: usize) {
+    pub(super) fn select_field(&mut self, i: usize) {
         match &mut self.dialog {
             Some(Dialog::Task(f)) => f.focus = match i {
                 0 => Field::Title,

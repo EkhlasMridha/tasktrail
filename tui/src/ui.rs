@@ -1821,6 +1821,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let title_w = ti.width.saturating_sub(2) as usize;
             let (title, title_x) = form.title.view(title_w);
             frame.render_widget(Paragraph::new(format!(" {title}")).bg(SELECTED_BG), ti);
+            typed_line(frame, hits, ti, &form.title, title_x, 0);
             let mut number_cursor = None;
             if new {
                 let [nl, ni, nh] = Layout::vertical([Constraint::Length(1), Constraint::Length(1), Constraint::Length(2)]).areas(numbers);
@@ -1829,6 +1830,7 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                 let nw = ni.width.saturating_sub(2) as usize;
                 let (number, number_x) = form.number.view(nw);
                 frame.render_widget(Paragraph::new(format!(" {number}")).bg(SELECTED_BG), ni);
+                typed_line(frame, hits, ni, &form.number, number_x, 2);
                 number_cursor = Some((ni, 1 + number_x as u16));
                 if form.asking_code {
                     frame.render_widget(Paragraph::new(format!(" {}", tasktrail_client::app::TASK_CODE_QUESTION)).fg(Color::Yellow).wrap(Wrap { trim: false }), nh);
@@ -1841,12 +1843,18 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             let width = wrap_width(sa);
             form.story.set_width(width);
             let (rows, (row, col)) = form.story.layout(width);
-            let skip = row.saturating_sub(sa.height.saturating_sub(1) as usize);
+            let skip = form.story.first_row(row, rows.len(), sa.height.max(1) as usize);
             // Shown as typed, coloured by its Markdown, so the cursor lines up with the text.
             let source = form.story.lines();
             let code = crate::markdown::code_lines(&source);
             let story: Vec<Line> = rows.iter().skip(skip).map(|r| crate::markdown::source_line(&r.text, code[r.line])).collect();
             frame.render_widget(Paragraph::new(Text::from(story)).bg(Color::Indexed(235)), sa);
+            for (y, r) in rows.iter().skip(skip).take(sa.height as usize).enumerate() {
+                if let Some(cells) = form.story.selection_cells(r) {
+                    paint_typed(frame, Rect { y: sa.y + y as u16, height: 1, ..sa }, cells);
+                }
+            }
+            hits.add(Rect { x: sa.x + 1, width: sa.width.saturating_sub(1), ..sa }, Target::Typed { index: 1, row: skip, col: 0 });
             match form.focus {
                 Field::Title => set_cursor(frame, ti, 1 + title_x as u16, 0),
                 Field::Number => {
@@ -3328,6 +3336,23 @@ pub(crate) fn wrap_width(rect: Rect) -> usize {
     rect.width.saturating_sub(2).max(1) as usize
 }
 
+/// Shows the selected `cells` of a field's row; the text starts one cell in.
+fn paint_typed(frame: &mut Frame, row: Rect, (from, to): (usize, usize)) {
+    let cell = |c: usize| row.x + (1 + c).min(row.width as usize) as u16;
+    let rect = Rect { x: cell(from), width: cell(to) - cell(from), ..row };
+    frame.buffer_mut().set_style(rect, Style::default().add_modifier(Modifier::REVERSED));
+}
+
+/// The selection of a one-line field drawn in `row`, and where the mouse finds its text.
+/// `cursor_x` is the cell its cursor was drawn at.
+fn typed_line(frame: &mut Frame, hits: &mut Hits, row: Rect, input: &tasktrail_client::text::TextInput, cursor_x: usize, index: usize) {
+    let scrolled = input.cursor_cells().saturating_sub(cursor_x);
+    if let Some((from, to)) = input.selection_cells() {
+        paint_typed(frame, row, (from.saturating_sub(scrolled), to.saturating_sub(scrolled)));
+    }
+    hits.add(Rect { x: row.x + 1, width: row.width.saturating_sub(1), ..row }, Target::Typed { index, row: 0, col: scrolled });
+}
+
 pub(crate) fn set_cursor(frame: &mut Frame, area: Rect, x: u16, y: u16) {
     if x < area.width && y < area.height {
         frame.set_cursor_position(Position { x: area.x + x, y: area.y + y });
@@ -3867,6 +3892,26 @@ mod tests {
         });
         let s = screen(&app, 160, 16);
         assert!(s.contains("Login page") && s.contains("plan it"), "a new task waits on To do, and says what comes next:\n{s}");
+    }
+
+    #[test]
+    fn a_selection_in_the_task_dialog_shows_and_follows_the_mouse() {
+        use tasktrail_client::mouse::{Mouse, MouseKind, Target};
+        let mut app = App::new(Some("/r".into()), None);
+        app.dialog = Some(Dialog::Task(tasktrail_client::app::TaskForm::new_task()));
+        app.on_paste("Fix login".into());
+        let (s, hits) = drawn(&app, 120, 30);
+        let (x, y) = find(&s, "Fix login");
+        assert_eq!(hits.at(x, y).map(|h| h.1), Some(Target::Typed { index: 0, row: 0, col: 0 }));
+        app.on_mouse(Mouse::click(Target::Typed { index: 0, row: 0, col: 4 }));
+        app.on_mouse(Mouse::new(MouseKind::Drag, Target::Typed { index: 0, row: 0, col: 9 }));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| {
+            draw(f, &app);
+        })
+        .unwrap();
+        let lit: Vec<u16> = (0..120).filter(|c| term.backend().buffer()[(*c, y)].modifier.contains(Modifier::REVERSED)).collect();
+        assert_eq!(lit, (x + 4..x + 9).collect::<Vec<_>>());
     }
 
     #[test]

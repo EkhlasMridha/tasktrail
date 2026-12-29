@@ -27,13 +27,29 @@ fn has_system() -> bool {
     (env("DISPLAY") || env("WAYLAND_DISPLAY")) && !env("SSH_CONNECTION") && !env("SSH_TTY")
 }
 
-fn system_copy(text: &str) -> Result<(), String> {
+fn with_system<T>(f: impl FnOnce(&mut arboard::Clipboard) -> Result<T, arboard::Error>) -> Result<T, String> {
     let mut slot = SYSTEM.lock().map_err(|_| "the clipboard is busy".to_string())?;
     let clip = slot.get_or_insert_with(|| arboard::Clipboard::new().map_err(|e| e.to_string()));
     match clip {
-        Ok(c) => c.set_text(text.to_string()).map_err(|e| e.to_string()),
+        Ok(c) => f(c).map_err(|e| e.to_string()),
         Err(e) => Err(e.clone()),
     }
+}
+
+fn system_copy(text: &str) -> Result<(), String> {
+    with_system(|c| c.set_text(text.to_string()))
+}
+
+/// The text on the system clipboard (empty when it holds something else). An error where
+/// there is none to read, as over SSH: the terminal's own paste key works there.
+pub fn text() -> Result<String, String> {
+    if !has_system() {
+        return Err("no system clipboard here".into());
+    }
+    with_system(|c| match c.get_text() {
+        Err(arboard::Error::ContentNotAvailable) => Ok(String::new()),
+        got => got,
+    })
 }
 
 /// Writes OSC 52 to `out` and, when `system`, sets the system clipboard. An error only

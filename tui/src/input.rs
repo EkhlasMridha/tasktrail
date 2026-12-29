@@ -52,6 +52,16 @@ pub struct Clicks {
     last: Option<(u16, u16, Instant, u8)>,
     /// The task view's text area, while a drag that started in it goes on (29.4).
     text_drag: Option<Rect>,
+    /// The same for a form's field, with the text position its first cell showed at the
+    /// press: the field may scroll while the drag goes on.
+    typed_drag: Option<(Rect, Target)>,
+}
+
+/// The place in a field's text under the cell (`x`, `y`), the nearest one when outside.
+fn typed_at(rect: Rect, first: Target, x: u16, y: u16) -> Target {
+    let Target::Typed { index, row, col } = first else { return first };
+    let along = |first: usize, at: u16, start: u16, len: u16| (first as i64 + (i64::from(at) - i64::from(start)).clamp(-1, i64::from(len))).max(0) as usize;
+    Target::Typed { index, row: along(row, y, rect.y, rect.height), col: along(col, x, rect.x, rect.width) }
 }
 
 /// Two presses on the same cell this close together are a double click.
@@ -78,13 +88,28 @@ impl Clicks {
             let col = x.saturating_sub(rect.x).min(rect.width.saturating_sub(1));
             return Some(Mouse::new(kind, Target::Text { row, col }));
         }
+        if let (Some((rect, first)), MouseKind::Drag | MouseKind::Up) = (self.typed_drag, kind) {
+            if kind == MouseKind::Up {
+                self.typed_drag = None;
+            }
+            return Some(Mouse::new(kind, typed_at(rect, first, x, y)));
+        }
         let (rect, target) = hits.at(x, y)?;
+        let typed = matches!(target, Target::Typed { .. });
+        if typed && matches!(kind, MouseKind::Drag | MouseKind::Up) {
+            // The drag started somewhere else.
+            return None;
+        }
+        if kind == MouseKind::Down {
+            self.typed_drag = typed.then_some((rect, target));
+        }
         // The live window wants the cell under the pointer; so does the task view's text.
         let target = match target {
             Target::Terminal { .. } => Target::Terminal { col: x - rect.x, row: y - rect.y },
             Target::Text { .. } => Target::Text { row: (y - rect.y) as i16, col: x - rect.x },
-            t => t,
+            t => typed_at(rect, t, x, y),
         };
+        let text = typed || matches!(target, Target::Text { .. });
         let (mut double, mut triple) = (false, false);
         if kind == MouseKind::Down {
             let count = match self.last {
@@ -92,10 +117,10 @@ impl Clicks {
                 _ => 1,
             };
             double = count == 2;
-            // A third press is a triple click in the task view's text; elsewhere it starts
+            // A third press is a triple click in the task view's text and in fields; elsewhere it starts
             // over rather than making another double click.
-            triple = count == 3 && matches!(target, Target::Text { .. });
-            self.last = if count == 3 || (count == 2 && !matches!(target, Target::Text { .. })) { None } else { Some((x, y, now, count)) };
+            triple = count == 3 && text;
+            self.last = if count == 3 || (count == 2 && !text) { None } else { Some((x, y, now, count)) };
             self.text_drag = matches!(target, Target::Text { .. }).then_some(rect);
         }
         Some(Mouse { kind, target, double, triple })
@@ -110,6 +135,23 @@ mod tests {
 
     fn ev(kind: MouseEventKind, x: u16, y: u16) -> MouseEvent {
         MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE }
+    }
+
+    #[test]
+    fn a_drag_in_a_field_stays_with_it() {
+        let mut hits = Hits::default();
+        // A field scrolled by 20 cells.
+        hits.add(Rect::new(5, 3, 10, 1), Target::Typed { index: 0, row: 0, col: 20 });
+        let mut c = Clicks::default();
+        let t0 = Instant::now();
+        let at = |c: &mut Clicks, kind, x, y| c.mouse(ev(kind, x, y), &hits, t0).map(|m| m.target);
+        let left = MouseButton::Left;
+        let typed = |row, col| Some(Target::Typed { index: 0, row, col });
+        assert_eq!(at(&mut c, MouseEventKind::Drag(left), 7, 3), None, "started elsewhere");
+        assert_eq!(at(&mut c, MouseEventKind::Down(left), 7, 3), typed(0, 22));
+        assert_eq!(at(&mut c, MouseEventKind::Drag(left), 0, 9), typed(1, 19), "one past the edge");
+        assert_eq!(at(&mut c, MouseEventKind::Up(left), 9, 3), typed(0, 24));
+        assert_eq!(at(&mut c, MouseEventKind::Drag(left), 9, 3), None);
     }
 
     #[test]

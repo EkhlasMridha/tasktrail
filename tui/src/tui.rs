@@ -4,7 +4,7 @@ use std::io::stdout;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event};
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::backend::CrosstermBackend;
@@ -17,7 +17,7 @@ use tokio::sync::mpsc;
 use crate::backend::Pinned;
 use crate::hits::Hits;
 use crate::input::{self, Clicks};
-use crate::ui;
+use crate::{paste, ui};
 
 /// At most one frame per 16 ms (PLAN.md, section 2: draw only on change, max 60 fps).
 const FRAME: Duration = Duration::from_millis(16);
@@ -99,10 +99,10 @@ async fn event_loop(
     mut inbox: mpsc::Receiver<tasktrail_proto::DaemonMsg>,
 ) -> Result<()> {
     // crossterm's reader blocks, so it gets its own thread.
-    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Event>();
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel::<Vec<Event>>();
     std::thread::spawn(move || {
-        while let Ok(ev) = event::read() {
-            if input_tx.send(ev).is_err() {
+        while let Ok(batch) = paste::read() {
+            if input_tx.send(batch).is_err() {
                 break;
             }
         }
@@ -150,9 +150,9 @@ async fn event_loop(
         let next_frame = tokio::time::Instant::from_std(last_draw + if urgent { FRAME } else { DAEMON_FRAME });
 
         tokio::select! {
-            ev = input_rx.recv() => {
-                let Some(ev) = ev else { return Ok(()) };
-                if handle_input(terminal, app, &link, &mut pointer, ev)? { return Ok(()) }
+            batch = input_rx.recv() => {
+                let Some(batch) = batch else { return Ok(()) };
+                if handle_batch(terminal, app, &link, &mut pointer, batch)? { return Ok(()) }
                 dirty = true;
                 urgent = true;
                 last_input = Instant::now();
@@ -174,8 +174,8 @@ async fn event_loop(
         }
 
         // Take everything else that is already waiting before drawing once.
-        while let Ok(ev) = input_rx.try_recv() {
-            if handle_input(terminal, app, &link, &mut pointer, ev)? {
+        while let Ok(batch) = input_rx.try_recv() {
+            if handle_batch(terminal, app, &link, &mut pointer, batch)? {
                 return Ok(());
             }
             dirty = true;
@@ -197,6 +197,18 @@ async fn event_loop(
 struct Pointer {
     hits: Hits,
     clicks: Clicks,
+}
+
+/// Keys that came together. A live window gets them as they are, paste marks included: its
+/// program looks for pastes itself. Returns true when the app should quit.
+fn handle_batch(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, batch: Vec<Event>) -> Result<bool> {
+    let batch = if app.attached.is_some() { batch } else { paste::events(batch, app.takes_paste()) };
+    for ev in batch {
+        if handle_input(terminal, app, link, pointer, ev)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns true when the app should quit.
@@ -246,6 +258,16 @@ fn apply(link: &Link, app: &mut App, effects: Vec<Effect>) -> bool {
                     app.message = Some(format!("Copied, but no clipboard was reachable: {e}"));
                 }
             }
+            Effect::Paste => match crate::clipboard::text() {
+                Ok(text) if text.is_empty() => app.message = Some("The clipboard holds no text".into()),
+                Ok(text) => {
+                    let effects = app.on_paste(text);
+                    if apply(link, app, effects) {
+                        return true;
+                    }
+                }
+                Err(e) => app.message = Some(format!("Couldn't read the clipboard ({e}): use your terminal's paste key")),
+            },
             Effect::Quit => return true,
             Effect::OpenFolder(path) => {
                 if let Err(e) = crate::tools::open_folder(&path) {

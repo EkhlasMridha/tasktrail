@@ -95,6 +95,9 @@ pub enum Target {
     /// The task view's text, at this row and column of the text area. While a drag that
     /// started in the text goes on, `row` can be above (-1) or below the area: it scrolls.
     Text { row: i16, col: u16 },
+    /// The text of a form's field: the row and the cell of the whole text, scrolled-off
+    /// parts included. Only where the form selects text with the mouse.
+    Typed { index: usize, row: usize, col: usize },
 }
 
 /// The keys a hint chip's label stands for, with where each is in the label (char

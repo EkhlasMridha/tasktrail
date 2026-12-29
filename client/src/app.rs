@@ -10,6 +10,7 @@ use tasktrail_proto::{
 };
 
 pub mod settings_edit;
+mod form_text;
 mod settings_screen;
 pub mod rules_screen;
 pub mod links_screen;
@@ -58,6 +59,8 @@ pub enum Effect {
     Copy(String),
     /// Open a folder in Explorer, Finder or the file manager (PLAN-32 32.3.9).
     OpenFolder(String),
+    /// Read the system clipboard and hand its text to [`App::on_paste`].
+    Paste,
     /// Run `tasktrail <args>` in a new terminal window (`w` on the Background jobs screen).
     NewWindow(Vec<String>),
 }
@@ -1144,6 +1147,9 @@ impl App {
         if self.attached.is_some() {
             return self.on_key_attached(key);
         }
+        if form_text::is_paste_key(&key) && self.takes_paste() {
+            return vec![Effect::Paste];
+        }
         if self.dialog.is_some() {
             return self.on_key_dialog(key);
         }
@@ -1950,11 +1956,8 @@ impl App {
                     KeyCode::Tab => form.focus = form.next_field(false),
                     KeyCode::BackTab => form.focus = form.next_field(true),
                     _ => {
-                        match form.focus {
-                            Field::Title => form.title.on_key(&key),
-                            Field::Number => form.number.on_key(&key),
-                            Field::Story => form.story.on_key(&key),
-                        };
+                        let edit = form.edit(&key);
+                        return self.after_edit(edit);
                     }
                 }
             }
@@ -1977,24 +1980,25 @@ impl App {
         if let Some(id) = &self.attached {
             return vec![Effect::Send(ClientMsg::TermInput { session: id.clone(), data: text })];
         }
+        let text = form_text::clean(&text);
         if self.screen == Screen::Resolver && self.paste_resolver(&text) {
             return vec![];
         }
         match &mut self.dialog {
-            Some(Dialog::Task(form)) if !form.loading => match form.focus {
-                Field::Title => form.title.insert_str(&text.replace(['\r', '\n'], " ")),
+            Some(Dialog::Task(form)) if !form.loading && !form.asking_code => match form.focus {
+                Field::Title => form.title.insert_str(&form_text::one_line(&text)),
                 Field::Number => form.number.insert_str(text.trim()),
                 Field::Story => form.story.insert_str(&text),
             },
             Some(Dialog::AddColumn(form)) => {
-                form.input_mut().insert_str(&text.replace(['\r', '\n'], " "));
+                form.input_mut().insert_str(&form_text::one_line(&text));
             }
             Some(Dialog::Fetch(f)) => {
                 f.query.insert_str(text.trim());
                 f.in_list = false;
             }
             Some(Dialog::Agent(f)) => match &mut f.editor {
-                Some(e) if e.field == agents::EDIT_NAME => e.name.insert_str(&text.replace(['\r', '\n'], " ")),
+                Some(e) if e.field == agents::EDIT_NAME => e.name.insert_str(&form_text::one_line(&text)),
                 Some(e) => {
                     e.field = agents::EDIT_TEXT;
                     e.text.insert_str(&text);
@@ -2004,11 +2008,11 @@ impl App {
                     f.instruction.insert_str(&text);
                 }
             },
-            Some(Dialog::RenameProject { name }) => name.insert_str(&text.replace(['\r', '\n'], " ")),
+            Some(Dialog::RenameProject { name }) => name.insert_str(&form_text::one_line(&text)),
             Some(Dialog::Changes(_)) => self.paste_changes(&text),
             Some(Dialog::SettingEdit(edit)) => {
                 if let settings_edit::Editor::Text(input) = &mut edit.editor {
-                    input.insert_str(&text.replace(['\r', '\n'], " "));
+                    input.insert_str(&form_text::one_line(&text));
                     (edit.error, edit.confirm) = (None, false);
                 }
             }
@@ -2018,7 +2022,7 @@ impl App {
             }
             Some(Dialog::Give(f)) if f.what == give::GiveFor::Card => {
                 f.field = give::GiveField::Note;
-                f.note.insert_str(&text.replace(['\r', '\n'], " "));
+                f.note.insert_str(&form_text::one_line(&text));
             }
             _ if self.filtering => {
                 self.filter.insert_str(&text);
@@ -2185,8 +2189,8 @@ impl App {
             None if self.screen == Screen::Archive && self.archive.searching => return "type a number or title · Enter done · Esc clear",
             None if self.screen == Screen::Archive => return "↑↓ move · Enter select · u unarchive · Esc back · ←→ page · / search · Tab all branches · * page",
             Some(Dialog::Task(f)) if f.asking_code => return "y make it a local task · n change the number",
-            Some(Dialog::Task(f)) if f.editing.is_none() => return "Tab title/number/story · Enter (in title or number) or Ctrl+S save · Esc cancel",
-            Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Esc cancel",
+            Some(Dialog::Task(f)) if f.editing.is_none() => return "Tab title/number/story · Enter (in title or number) or Ctrl+S save · Ctrl+C/X/V copy, cut, paste · Esc cancel",
+            Some(Dialog::Task(_)) => return "Tab title/story · Enter (in title) or Ctrl+S save · Ctrl+C/X/V copy, cut, paste · Esc cancel",
             Some(Dialog::AddColumn(f)) => {
                 return match f.kind {
                     crate::columns::ColumnType::Branch => "Tab regular column · type to filter · ↑↓ pick the branch · Enter add · Esc cancel",
@@ -2505,7 +2509,7 @@ pub(crate) mod tests {
         (app, p)
     }
 
-    fn key(c: char) -> Key {
+    pub(crate) fn key(c: char) -> Key {
         Key::plain(KeyCode::Char(c))
     }
 
