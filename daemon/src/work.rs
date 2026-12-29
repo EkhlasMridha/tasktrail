@@ -26,6 +26,8 @@ pub enum WorkEvent {
     RepoBranches { client: ClientId, project: ProjectId, result: Result<BranchList, String> },
     /// `client`: who asked; `None`: TaskTrail did it by itself, and every window hears.
     Progress { client: Option<ClientId>, project: ProjectId, card: CardId, text: String },
+    /// How far a worktree is that TaskTrail makes by itself.
+    Making { project: ProjectId, card: CardId, text: String },
     /// The editor command ran for the card's worktree: the timeline says so (29.7 A).
     EditorOpened { project: ProjectId, card: CardId, editor: String },
     Started {
@@ -269,7 +271,7 @@ impl Daemon {
         let id = card.id.clone();
         let story = store.read_story(&project, &from);
         let card = p.state.set_has_story(&id, !story.trim().is_empty())?;
-        store.save_card(&project, &card)?;
+        store.save_new_card(&project, &card)?;
         store.save_boards(&p.state)?;
         store.write_story(&project, &id, &story)?;
         // The original's plan is the clone's first draft: its Planner adapts it.
@@ -300,6 +302,13 @@ impl Daemon {
         }
         let after = crate::agents::AfterRemake { role: AgentRole::Planner, cols, rows, client: Some(client) };
         self.after_remake.insert(key(&project, &card), after);
+        // Being made already (asked before the window left the project, say): the Planner
+        // starts in that one.
+        if self.making.contains_key(&key(&project, &card)) {
+            self.send_making(client, &project);
+            self.send(client, &DaemonMsg::Notice { text: format!("{card}'s worktree is already being made: its Planner starts there when it is ready") });
+            return Ok(());
+        }
         let shared = matches!(choice, WorkChoice::Share { .. });
         let result = self.start_work(client, project.clone(), card.clone(), choice, true);
         if result.is_err() {
@@ -332,14 +341,14 @@ impl Daemon {
                 return Ok(());
             }
         }
-        if !self.busy.insert(key(&project, &card)) {
+        if !self.begin_making(&project, &card) {
             bail!("{card}'s workspace is already being made");
         }
         let made = self.work_ctx(&project);
         let (ctx, destinations, _) = match made {
             Ok(m) => m,
             Err(e) => {
-                self.busy.remove(&key(&project, &card));
+                self.end_making(&project, &card);
                 return Err(e);
             }
         };
@@ -488,14 +497,14 @@ impl Daemon {
     /// who asked (`None`: an agent's start found the folder gone).
     pub(crate) fn remake(&mut self, client: Option<ClientId>, project: &str, card: &str, why: Remade) -> Result<()> {
         let old = self.card_workspace(project, card)?;
-        if !self.busy.insert(key(project, card)) {
+        if !self.begin_making(project, card) {
             bail!("{card}'s workspace is already being made");
         }
         let made = self.work_ctx(project);
         let (ctx, destinations, _) = match made {
             Ok(m) => m,
             Err(e) => {
-                self.busy.remove(&key(project, card));
+                self.end_making(project, card);
                 return Err(e);
             }
         };
@@ -701,7 +710,9 @@ impl Daemon {
                 Ok(list) => self.send(client, &DaemonMsg::RepoBranches { project, list }),
                 Err(message) => self.send(client, &DaemonMsg::Error { message }),
             },
+            WorkEvent::Making { project, card, text } => self.making_is_at(&project, &card, &text),
             WorkEvent::Progress { client, project, card, text } => {
+                self.making_is_at(&project, &card, &text);
                 self.tell(client, &DaemonMsg::WorkProgress { project, card, text })
             }
             WorkEvent::Notice { client, text } => self.send(client, &DaemonMsg::Notice { text }),
@@ -710,7 +721,7 @@ impl Daemon {
                 self.editor_launched_here(&project, &card);
             }
             WorkEvent::Started { client, project, card, prefix, source, remade, stay, result } => {
-                self.busy.remove(&key(&project, &card));
+                self.end_making(&project, &card);
                 let outcome = result.map_err(anyhow::Error::msg).and_then(|(ws, notes)| {
                     self.adopt_workspace(&project, &card, ws, prefix, source, remade, stay)?;
                     Ok(notes)
@@ -727,6 +738,7 @@ impl Daemon {
                     }
                     Err(e) => {
                         let message = format!("{e:#}");
+                        timeline(&self.store, &project, &card, now(), "workspace", &format!("the worktree wasn't made: {message}"));
                         if client.is_some() || !self.after_remake.contains_key(&key(&project, &card)) {
                             self.tell(client, &DaemonMsg::Error { message: message.clone() });
                         }
@@ -747,11 +759,46 @@ impl Daemon {
         }
     }
 
-    /// To the client that asked, or to every window when TaskTrail did it by itself.
+    /// To the client that asked, or to every window when TaskTrail did it by itself or the
+    /// one that asked is closed.
     fn tell(&mut self, client: Option<ClientId>, msg: &DaemonMsg) {
-        match client {
+        match client.filter(|c| self.clients.contains_key(c)) {
             Some(client) => self.send(client, msg),
             None => self.broadcast_ui(msg),
+        }
+    }
+
+    /// Takes the card for making its worktree, and says so in every window on the project;
+    /// `false`: something is at work on it already.
+    pub(crate) fn begin_making(&mut self, project: &str, card: &str) -> bool {
+        if !self.busy.insert(key(project, card)) {
+            return false;
+        }
+        let text = "creating the worktree…".to_string();
+        self.making.insert(key(project, card), text.clone());
+        self.notify(project, &[DaemonMsg::Making { project: project.into(), card: card.into(), text: Some(text) }]);
+        true
+    }
+
+    /// The card's worktree is made, or wasn't.
+    pub(crate) fn end_making(&mut self, project: &str, card: &str) {
+        self.busy.remove(&key(project, card));
+        self.making.remove(&key(project, card));
+        self.notify(project, &[DaemonMsg::Making { project: project.into(), card: card.into(), text: None }]);
+    }
+
+    fn making_is_at(&mut self, project: &str, card: &str, text: &str) {
+        let Some(at) = self.making.get_mut(&key(project, card)) else { return };
+        *at = text.to_string();
+        self.notify(project, &[DaemonMsg::Making { project: project.into(), card: card.into(), text: Some(text.into()) }]);
+    }
+
+    /// The project's worktrees being made now, for a window that has just opened it.
+    pub(crate) fn send_making(&mut self, client: ClientId, project: &str) {
+        let now: Vec<(CardId, String)> =
+            self.making.iter().filter_map(|(k, text)| Some((k.strip_prefix(project)?.strip_prefix('/')?.to_string(), text.clone()))).collect();
+        for (card, text) in now {
+            self.send(client, &DaemonMsg::Making { project: project.into(), card, text: Some(text) });
         }
     }
 

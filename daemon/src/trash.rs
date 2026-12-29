@@ -35,6 +35,10 @@ pub(crate) fn retry_move(store: &Store, project: &str, card: &str, job: &str, li
     let start = Instant::now();
     let mut wait = Duration::from_millis(250);
     loop {
+        // A new card took the id meanwhile (it was imported again): its folder stays.
+        if store.card_dir(project, card).exists() && !store.is_deleting(project, card, job) {
+            return Some(store.trashed_card(project, card, job));
+        }
         match store.trash_card(project, card, job) {
             Ok(p) => return Some(p),
             Err(e) if start.elapsed() >= limit => {

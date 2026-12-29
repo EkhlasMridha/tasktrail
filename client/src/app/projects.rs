@@ -89,6 +89,7 @@ impl App {
         self.setting_up = None;
         self.quick_form = None;
         self.busy.clear();
+        self.making.clear();
         self.fetching.clear();
         self.resolver = None;
         self.status_rules = None;

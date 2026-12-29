@@ -777,15 +777,14 @@ impl Daemon {
     /// `stay`: the card stays on Planning (its Planner plans in the worktree), else it goes
     /// on to Work in Progress.
     pub(crate) fn auto_workspace(&mut self, project: &str, card: &str, source: Option<&str>, stay: bool) -> Result<()> {
-        let key = format!("{project}/{card}");
-        if !self.busy.insert(key.clone()) {
+        if !self.begin_making(project, card) {
             bail!("its workspace is already being made");
         }
         let made = self.work_ctx(project);
         let (ctx, destinations, mut linked) = match made {
             Ok(m) => m,
             Err(e) => {
-                self.busy.remove(&key);
+                self.end_making(project, card);
                 return Err(e);
             }
         };
@@ -809,12 +808,15 @@ impl Daemon {
         let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
             let _shell = tasktrail_core::proc::log_to(shell);
+            let mut progress = |text: &str| {
+                let _ = events.blocking_send(Event::Work(WorkEvent::Making { project: project.clone(), card: card.clone(), text: text.to_string() }));
+            };
             let result = (|| -> Result<_> {
                 let list = tasktrail_setup::branch_list(&ctx, &linked, &destinations)?;
                 let source = pick_source(&list, &wanted, given)?;
                 let branch = default_branch(&list, &source, &prefix, env.as_deref(), &code, &pattern)?;
                 let choice = Choice::New { source: source.clone(), branch };
-                let made = crate::work::make_workspace(&ctx, &choice, &destinations, &exe, worktree_card.as_ref(), &mut |_| {})?;
+                let made = crate::work::make_workspace(&ctx, &choice, &destinations, &exe, worktree_card.as_ref(), &mut progress)?;
                 Ok((made, source))
             })()
             .map_err(|e| format!("{e:#}"));
@@ -830,7 +832,7 @@ impl Daemon {
     /// The default branch was made (or not): the card goes to Work in Progress, or with
     /// `stay` it stays on Planning and its Planner starts there.
     pub(crate) fn on_auto_workspace(&mut self, project: String, card: String, prefix: String, source: String, stay: bool, result: Result<(tasktrail_core::model::Workspace, Vec<String>), String>) {
-        self.busy.remove(&format!("{project}/{card}"));
+        self.end_making(&project, &card);
         if stay {
             return self.on_planning_workspace(&project, &card, prefix, source, result);
         }

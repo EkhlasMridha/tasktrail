@@ -692,7 +692,7 @@ impl Daemon {
         };
         let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
         let id = card.id.clone();
-        store.save_card(project, &card)?;
+        store.save_new_card(project, &card)?;
         store.write_story(project, &card.id, story)?;
         store.save_boards(&p.state)?;
         timeline(&store, project, &card.id, at, "created", what);

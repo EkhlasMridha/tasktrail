@@ -366,6 +366,9 @@ pub struct App {
     pub jobs_screen: jobs_screen::JobsScreen,
     /// The card whose workspace is being made.
     pub setting_up: Option<CardId>,
+    /// The worktrees the daemon is making in the open project, and how far each is: also
+    /// ones asked for before this window opened it.
+    pub making: std::collections::HashMap<CardId, String>,
     /// Quick start (`W`) waiting for the branches, with no dialog shown.
     pub quick_form: Option<Box<crate::work::WorkForm>>,
     /// Work in flight per card, shown on its tile.
@@ -636,7 +639,7 @@ impl App {
             row.provider = s.provider.or(row.provider);
         }
         row.committing = mine().find(|s| s.role.is_none() && tasktrail_proto::is_commit_session(s)).map(|s| s.status.clone());
-        if !self.busy.is_empty() || self.setting_up.is_some() {
+        if !self.busy.is_empty() || !self.making.is_empty() || self.setting_up.is_some() {
             row.busy = self.busy_text(&row.id);
         }
         let project = model.meta.id.as_str();
@@ -687,7 +690,7 @@ impl App {
                 }
                 row.committing = cs.commit.map(|s| s.status.clone());
             }
-            if !self.busy.is_empty() || self.setting_up.is_some() {
+            if !self.busy.is_empty() || !self.making.is_empty() || self.setting_up.is_some() {
                 row.busy = self.busy_text(&row.id);
             }
             row.queued = queued.get(row.id.as_str()).map(|q| q.0);
@@ -952,7 +955,9 @@ impl App {
             }
             DaemonMsg::Branches { card, list, .. } => effects.extend(self.on_branches(card, list)),
             // Shown on the card's tile.
-            DaemonMsg::WorkProgress { .. } | DaemonMsg::MergeDone { .. } => {}
+            DaemonMsg::WorkProgress { .. } | DaemonMsg::Making { .. } | DaemonMsg::MergeDone { .. } => {}
+            // Of a project this window has left.
+            DaemonMsg::WorkDone { project, .. } if self.project_id().as_deref() != Some(project.as_str()) => {}
             DaemonMsg::WorkDone { card, notes, .. } => {
                 self.setting_up = None;
                 let ws = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.clone());

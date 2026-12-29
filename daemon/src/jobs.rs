@@ -593,7 +593,7 @@ fn run_work(store: &tasktrail_core::store::Store, job: &Job, work: &Work, report
         }
         Work::CardFolder { path, cli, card } => {
             let mut out = Outcome::default();
-            if let Some((p, c)) = card.as_ref().filter(|(p, c)| store.card_dir(p, c).exists()) {
+            if let Some((p, c)) = card.as_ref().filter(|(p, c)| store.is_deleting(p, c, &job.id)) {
                 if crate::trash::retry_move(store, p, c, &job.id, PATIENCE).is_none() {
                     let dir = store.card_dir(p, c);
                     let holder = tasktrail_setup::holders::describe(&tasktrail_setup::holders::find(&dir, None));

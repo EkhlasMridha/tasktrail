@@ -241,6 +241,39 @@ impl Store {
         r
     }
 
+    /// A card that is new on the board. Its id may have been a deleted card's (a VivaOS task
+    /// imported again): the writer gave up on that folder then, and takes it up again here,
+    /// or nothing about the new card would ever be saved. `card.json` is written at once, so
+    /// a delete of the old card still finishing sees the folder is another card's now.
+    pub fn save_new_card(&self, project: &str, card: &CardMeta) -> Result<()> {
+        // The deleted card's folder couldn't be moved yet: once more, so that the new one
+        // doesn't start with its files.
+        if let Some(job) = self.deleting_job(project, &card.id) {
+            if let Err(e) = self.trash_card(project, &card.id, &job) {
+                tracing::warn!(project, card = card.id, "the deleted card's folder is still there: {e:#}");
+            }
+        }
+        self.forget_card(project, &card.id);
+        self.remember_card(project, &card.id);
+        write_json(&self.card_dir(project, &card.id).join("card.json"), card)
+    }
+
+    /// The delete a card's `card.json` is marked with (`mark_deleting`).
+    fn deleting_job(&self, project: &str, card: &str) -> Option<String> {
+        let v = read_json::<serde_json::Value>(&self.card_dir(project, card).join("card.json")).ok()?;
+        v.get(DELETING)?.as_str().map(String::from)
+    }
+
+    /// Whether the folder in `cards/` is still the one delete `job` is to remove: not when
+    /// a new card has the id (its `card.json` has no mark of that delete).
+    pub fn is_deleting(&self, project: &str, card: &str, job: &str) -> bool {
+        let dir = self.card_dir(project, card);
+        match dir.join("card.json").exists() {
+            true => self.deleting_job(project, card).as_deref() == Some(job),
+            false => dir.exists(),
+        }
+    }
+
     /// Puts the card's newest `card.json` on disk and drops anything still waiting, so its
     /// folder can be moved.
     pub(crate) fn settle_card(&self, project: &str, card: &CardMeta) -> Result<()> {
@@ -658,10 +691,23 @@ mod tests {
         store.save_boards(&p).unwrap();
         assert!(!store.load("host-a-b").unwrap().cards.contains_key(&doomed.id));
         assert_eq!(store.deleting_cards("host-a-b"), vec![(doomed.id.clone(), "j7".to_string())]);
+        assert!(store.is_deleting("host-a-b", &doomed.id, "j7"));
         let t = store.trash_card("host-a-b", &doomed.id, "j7").unwrap();
         assert!(t.join("card.json").exists() && !store.card_dir("host-a-b", &doomed.id).exists());
         assert_eq!(store.trash_entries("host-a-b"), vec![(t.clone(), "j7".to_string())]);
         assert!(store.load("host-a-b").unwrap().cards.get(&doomed.id).is_none());
+
+        // A new card with a deleted card's id is saved, behind the caller too, and that
+        // delete, still finishing, leaves its folder alone.
+        let mut behind = store.clone();
+        behind.write_behind();
+        behind.save_card("host-a-b", &doomed).unwrap();
+        behind.mark_deleting("host-a-b", &doomed.id, "j8").unwrap();
+        behind.save_new_card("host-a-b", &CardMeta { title: "Again".into(), ..doomed.clone() }).unwrap();
+        assert!(!behind.is_deleting("host-a-b", &doomed.id, "j8"));
+        behind.save_card("host-a-b", &CardMeta { title: "Again, changed".into(), ..doomed.clone() }).unwrap();
+        assert_eq!(behind.load("host-a-b").unwrap().cards[&doomed.id].title, "Again, changed");
+        behind.delete_card("host-a-b", &doomed.id).unwrap();
 
         // Unticked session history is kept, readable.
         std::fs::create_dir_all(store.sessions_dir("host-a-b", &card.id)).unwrap();

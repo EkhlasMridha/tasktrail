@@ -46,6 +46,9 @@ impl App {
         if let Some(b) = self.busy.get(card) {
             return Some(b.text.clone());
         }
+        if let Some(text) = self.making.get(card) {
+            return Some(text.clone());
+        }
         (self.setting_up.as_deref() == Some(card)).then(|| "creating the worktree…".to_string())
     }
 
@@ -58,6 +61,7 @@ impl App {
 
     pub fn animating(&self) -> bool {
         !self.busy.is_empty()
+            || !self.making.is_empty()
             || !self.fetching.is_empty()
             || self.setting_up.is_some()
             || self.sessions.iter().any(|s| s.card.is_some() && s.role.is_some() && s.status == tasktrail_proto::AgentStatus::Working)
@@ -75,6 +79,16 @@ impl App {
                     self.busy.retain(|c, b| !(*c == card && b.until == Until::Session));
                 }
             }
+            // Of a project this window has left: its cards can have the same ids.
+            DaemonMsg::Making { project, .. } | DaemonMsg::WorkProgress { project, .. } | DaemonMsg::WorkDone { project, .. } if self.project_id().as_deref() != Some(project.as_str()) => {}
+            DaemonMsg::Making { card, text: Some(text), .. } => {
+                self.making.insert(card.clone(), text.clone());
+            }
+            DaemonMsg::Making { card, text: None, .. } => {
+                self.making.remove(card);
+            }
+            // A connection made again, or a project opened: the daemon says what it is making.
+            DaemonMsg::ProjectOpened { .. } => self.making.clear(),
             DaemonMsg::WorkProgress { card, text, .. } => {
                 self.busy.insert(card.clone(), Busy { text: text.clone(), until: Until::WorkDone });
             }

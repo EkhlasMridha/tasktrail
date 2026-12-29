@@ -65,7 +65,8 @@ impl App {
     pub fn planner_needs_branch(&self, card: &str) -> bool {
         let Some(m) = self.model() else { return false };
         let no_default = m.meta.settings.default_source.as_deref().map(str::trim).is_none_or(str::is_empty);
-        no_default && m.cards.get(card).is_some_and(|c| c.workspace.is_none() && c.stage == tasktrail_proto::CardStage::Planning)
+        // Being made already: the daemon starts the Planner in that one.
+        no_default && !self.making.contains_key(card) && m.cards.get(card).is_some_and(|c| c.workspace.is_none() && c.stage == tasktrail_proto::CardStage::Planning)
     }
 
     /// The branch dialog for a card's worktree on Planning: its Planner starts there.
@@ -80,7 +81,7 @@ impl App {
 
     fn open_work_as(&mut self, card: CardId, quick: bool) -> Vec<Effect> {
         let (Some(project), Some(m)) = (self.project_id(), self.model()) else { return vec![] };
-        if self.setting_up.as_ref() == Some(&card) {
+        if self.setting_up.as_ref() == Some(&card) || self.making.contains_key(&card) {
             self.message = Some(format!("{card}'s workspace is being made"));
             return vec![];
         }
@@ -527,6 +528,30 @@ mod tests {
         assert_eq!((c.as_str(), source.as_str()), (card.as_str(), "develop"), "the first branch to start from");
         assert!(app.dialog.is_none());
         assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("making the worktree, then the Planner…"));
+    }
+
+    #[test]
+    fn a_worktree_still_being_made_is_not_asked_for_again() {
+        // The window left the project and came back: the daemon says what it is making.
+        let (mut app, p) = no_default_source(&["Login page"]);
+        let card = app.selected_card().unwrap();
+        let making = |project: &str, text: Option<&str>| tasktrail_proto::DaemonMsg::Making { project: project.into(), card: card.clone(), text: text.map(String::from) };
+        app.on_daemon(making("other", Some("Setting up…")));
+        assert_eq!(app.busy_text(&card), None, "another project's card with the same id");
+        app.on_daemon(making(&p.meta.id, Some("Setting up env files and ports…")));
+        assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("Setting up env files and ports…"));
+        // An error about something else doesn't make it look stopped.
+        app.on_daemon(tasktrail_proto::DaemonMsg::Error { message: "no".into() });
+        assert!(app.busy_text(&card).is_some());
+        // W asks for no branch, and c starts the Planner in the worktree being made.
+        assert!(app.on_key(Key::plain(KeyCode::Char('W'))).is_empty());
+        assert!(app.dialog.is_none() && app.message.as_deref().unwrap().contains("being made"), "{:?}", app.message);
+        let effects = app.on_key(Key::plain(KeyCode::Char('c')));
+        assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: tasktrail_proto::AgentRole::Planner, .. }]), "{effects:?}");
+        assert!(app.dialog.is_none());
+        app.busy.clear();
+        app.on_daemon(making(&p.meta.id, None));
+        assert_eq!(app.busy_text(&card), None);
     }
 
     #[test]

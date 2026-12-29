@@ -321,6 +321,7 @@ impl Daemon {
                         cards: loaded.state.cards.values().cloned().collect(),
                     };
                     self.send(client, &DaemonMsg::ProjectOpened { project: view });
+                    self.send_making(client, &id);
                     let list = self.queue_list();
                     self.send(client, &DaemonMsg::Queue { list });
                 }
@@ -408,7 +409,8 @@ impl Daemon {
             .map(|(id, _)| id.clone())
             .collect();
         for id in old {
-            if self.has_live_agents(&id) {
+            // A worktree (or merge) under way ends on its card, so the project stays.
+            if self.has_live_agents(&id) || self.busy.iter().any(|k| k.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('/'))) {
                 if let Some(p) = self.projects.get_mut(&id) {
                     p.idle_since = None;
                 }
@@ -466,7 +468,7 @@ impl Daemon {
             None => p.state.create_card(title, at)?,
         };
         let card = p.state.set_has_story(&card.id, !story.trim().is_empty())?;
-        store.save_card(project, &card)?;
+        store.save_new_card(project, &card)?;
         store.write_story(project, &card.id, story)?;
         store.save_boards(&p.state)?;
         timeline(&store, project, &card.id, at, "created", "local task");

@@ -252,6 +252,8 @@ pub struct Daemon {
     pub(crate) store: tasktrail_core::store::Store,
     /// Cards whose workspace is being made (`project/card`).
     pub(crate) busy: HashSet<String>,
+    /// Of those, the worktrees being made, and how far each is (`DaemonMsg::Making`).
+    pub(crate) making: HashMap<String, String>,
     /// Sessions that are card agents.
     pub(crate) agent_links: HashMap<SessionId, crate::agents::AgentLink>,
     /// Cards on their way past the review gate (`project`, `card`).
@@ -378,6 +380,7 @@ impl Daemon {
                 store
             },
             busy: HashSet::new(),
+            making: HashMap::new(),
             agent_links: HashMap::new(),
             passing: HashMap::new(),
             browser: Vec::new(),
@@ -618,8 +621,14 @@ impl Daemon {
                     self.stop_unchecked(&session, crate::guard::UNCHECKED);
                 }
             }
-            Event::Work(event) => self.on_work_event(event),
-            Event::Merge(event) => self.on_merge_event(event),
+            Event::Work(event) => {
+                self.on_work_event(event);
+                self.schedule_idle_check();
+            }
+            Event::Merge(event) => {
+                self.on_merge_event(event);
+                self.schedule_idle_check();
+            }
             Event::Tracker(event) => self.on_tracker_event(event),
             Event::Linked(event) => self.on_linked_event(event),
             Event::Providers(list) => self.on_providers(list),
@@ -1234,7 +1243,8 @@ impl Daemon {
     fn is_idle(&self) -> bool {
         let ui = self.clients.values().any(|c| c.kind == ClientKind::Ui);
         let running = self.sessions.values().any(|s| s.pty.is_some());
-        !ui && !running && self.queue.is_empty()
+        // A worktree being made, or a merge, is finished first, with no window too.
+        !ui && !running && self.queue.is_empty() && self.busy.is_empty()
     }
 
     fn schedule_idle_check(&mut self) {

@@ -22,7 +22,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -486,6 +486,9 @@ pub enum DaemonMsg {
     RepoBranches { project: ProjectId, list: BranchList },
     /// A step of making a workspace, to show while it runs.
     WorkProgress { project: ProjectId, card: CardId, text: String },
+    /// The daemon is making the card's worktree, and how far it is; `None`: it is done, or
+    /// failed. To every window on the project, and to one that opens it meanwhile.
+    Making { project: ProjectId, card: CardId, text: Option<String> },
     /// A workspace is ready (the card itself comes as CardChanged); notes to show.
     WorkDone { project: ProjectId, card: CardId, notes: Vec<String> },
     /// A merge ran to its end (merged, conflicts or failed): its progress text goes.
