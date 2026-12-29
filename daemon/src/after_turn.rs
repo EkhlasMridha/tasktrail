@@ -110,7 +110,7 @@ impl Daemon {
     fn look_at_turn(&self, session: &SessionId, turn: u64, ended: bool) {
         let Some(link) = self.agent_links.get(session) else { return };
         let Some(ws) = self.projects.get(&link.project).and_then(|p| p.state.cards.get(&link.card)).and_then(|c| c.workspace.clone()) else { return };
-        let code = link.role == AgentRole::Reviewer && !ws.in_primary && self.sharers(&link.project, &link.card).is_empty();
+        let code = self.job_in(link) == AgentRole::Reviewer && !ws.in_primary && self.sharers(&link.project, &link.card).is_empty();
         let (events, session) = (self.events.clone(), session.clone());
         self.git_lane.run(move || {
             if let Some(seen) = Seen::read(Path::new(&ws.worktree), &ws.branch, code) {
@@ -143,7 +143,7 @@ impl Daemon {
     /// counted until it is undone or the card gets a new round; a change between turns is
     /// the user's.
     fn review_turn(&mut self, session: &SessionId, seen: &Seen, ended: bool) {
-        let Some(link) = self.agent_links.get(session).filter(|l| l.role == AgentRole::Reviewer).cloned() else { return };
+        let Some(link) = self.agent_links.get(session).filter(|l| self.job_in(l) == AgentRole::Reviewer).cloned() else { return };
         let Some(code) = seen.code.clone() else { return };
         self.edit_card(&link.project, &link.card, |c| {
             let Some(r) = c.review.as_mut().filter(|_| c.home_board == REVIEW) else { return false };

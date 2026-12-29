@@ -946,7 +946,7 @@ mod tests {
         c.stage = CardStage::WorkInProgress;
         c.home_board = "review".into();
         assert!(!c.is_finished(&state.boards), "Review");
-        state.boards.push(tasktrail_core::model::Board { id: "mine".into(), name: "Mine".into(), kind: tasktrail_core::model::BoardKind::Regular, card_ids: vec![], minimized: false });
+        state.boards.push(tasktrail_core::model::Board { id: "mine".into(), name: "Mine".into(), kind: tasktrail_core::model::BoardKind::Regular, card_ids: vec![], minimized: false, setup: Default::default() });
         c.home_board = "mine".into();
         assert!(!c.is_finished(&state.boards), "a column of yours counts only once merged");
     }

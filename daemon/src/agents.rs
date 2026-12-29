@@ -132,6 +132,17 @@ impl Daemon {
     pub(crate) fn on_agent_message(&mut self, client: ClientId, msg: ClientMsg) {
         let result = match msg {
             ClientMsg::StartAgent { project, card, role, cols, rows } => {
+                // "The Planner", "the Worker", "the Reviewer" of a column another agent was
+                // given is that agent.
+                let job = role;
+                let role = if role.is_custom() { role } else { self.agent_for(&project, role) };
+                // The same agent may work on the column the card is on: the job asked for says
+                // where it goes.
+                if role != job {
+                    if let Err(e) = self.bring_to_job(&project, &card, job) {
+                        return self.send(client, &DaemonMsg::Error { message: format!("{e:#}") });
+                    }
+                }
                 // At a send-back brake, `c` on the Worker is one more round (PLAN-29, 29.9).
                 self.one_more_round(&project, &card, role);
                 // A finished card, before the move takes it off its board (PLAN-30.md, 30.15b).
@@ -173,6 +184,11 @@ impl Daemon {
                         if let Some(p) = self.preparing.get_mut(&(project.clone(), card.clone(), role)) {
                             p.client = Some(client);
                         }
+                        // Or it goes on when its last run has ended.
+                        let ending = self.agent_session(&card, role).filter(|id| self.switch_restarts.contains_key(id));
+                        if let Some(id) = ending {
+                            self.restart_asked.insert(id, client);
+                        }
                     }
                 })
             }
@@ -183,8 +199,9 @@ impl Daemon {
                 Err(e) => Err(e),
             },
             ClientMsg::Replan { project, card, cols, rows } => {
-                self.note_finished(&project, &card, AgentRole::Planner);
-                let started = self.begin_replan(&project, &card).and_then(|()| self.start_agent(&project, &card, AgentRole::Planner, cols, rows, false));
+                let planner = self.agent_for(&project, AgentRole::Planner);
+                self.note_finished(&project, &card, planner);
+                let started = self.begin_replan(&project, &card).and_then(|()| self.start_agent(&project, &card, planner, cols, rows, false));
                 if started.is_err() {
                     self.replans.remove(&(project.clone(), card.clone()));
                 }
@@ -254,12 +271,29 @@ impl Daemon {
     pub(crate) fn agent_may_run(&self, project: &str, card: &str, role: AgentRole) -> Result<()> {
         let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
         let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
-        let own = role.board();
+        let own = p.state.board_of(role, c).unwrap_or_else(|| role.board().to_string());
         if c.works_here(role) {
             return Ok(());
         }
         let name = |id: &str| p.state.board(id).map(|b| b.name.clone()).unwrap_or_else(|| id.to_string());
-        bail!("the {} works only on {}, and {} is on {}", role.name(), name(own), c.code(), name(&c.home_board))
+        bail!("the {} works only on {}, and {} is on {}", role.name(), name(&own), c.code(), name(&c.home_board))
+    }
+
+    /// The card goes to the column with this job, when it is on another one.
+    fn bring_to_job(&mut self, project: &str, card: &str, job: AgentRole) -> Result<()> {
+        let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
+        let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
+        let Some(to) = p.state.boards.iter().find(|b| b.job() == Some(job)).map(|b| b.id.clone()) else { return Ok(()) };
+        if c.home_board == to || c.guest_here().is_some() {
+            return Ok(());
+        }
+        if job == AgentRole::Planner && c.stage != CardStage::Planning {
+            bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
+        }
+        if job != AgentRole::Planner && c.workspace.is_none() {
+            bail!("{card} has no branch yet: w (or W) makes it, then the work can start");
+        }
+        self.move_card(project, card, &to, None)
     }
 
     /// The user starts an agent on a card that is on another board: the card moves to the
@@ -268,24 +302,25 @@ impl Daemon {
     pub(crate) fn bring_to_board(&mut self, project: &str, card: &str, role: AgentRole) -> Result<()> {
         let p = self.projects.get(project).with_context(|| format!("no project {project}"))?;
         let c = p.state.cards.get(card).with_context(|| format!("no card {card}"))?;
-        let own = role.board();
+        let own = p.state.board_of(role, c).unwrap_or_else(|| role.board().to_string());
+        let job = p.state.board(&own).and_then(|b| b.job()).unwrap_or(role);
         if c.works_here(role) {
             return Ok(());
         }
-        if p.state.board(own).is_none() && role.is_custom() {
+        if p.state.board(&own).is_none() && role.is_custom() {
             bail!("the {} has no board of its own: give it a card with @ on a board without an agent", role.name());
         }
-        if p.state.board(own).is_none() {
+        if p.state.board(&own).is_none() {
             bail!("there is no board for the {} in this project", role.name());
         }
-        if role == AgentRole::Planner && c.stage != CardStage::Planning {
+        if job == AgentRole::Planner && c.stage != CardStage::Planning {
             bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
         }
-        if role != AgentRole::Planner && c.workspace.is_none() {
+        if job != AgentRole::Planner && c.workspace.is_none() {
             bail!("{card} has no branch yet: w (or W) makes it, then the {} can start", role.name());
         }
         info!(project, card, role = role.name(), to = own, "the user starts an agent off its board: the card moves to it first");
-        self.move_card(project, card, own, None)
+        self.move_card(project, card, &own, None)
     }
 
     /// Starts (or resumes) a card's agent; a running one is returned as it is. A Worker
@@ -294,9 +329,11 @@ impl Daemon {
     pub(crate) fn start_agent(&mut self, project: &str, card: &str, role: AgentRole, cols: u16, rows: u16, from_queue: bool) -> Result<Started> {
         let _timed = tasktrail_core::metrics::timer("start_agent");
         // A re-plan (`Replan`): the Planner runs once on a card that is past Planning.
-        let replan = role == AgentRole::Planner && self.replans.contains(&(project.to_string(), card.to_string()));
+        let replan = role == self.agent_for(project, AgentRole::Planner) && self.replans.contains(&(project.to_string(), card.to_string()));
+        // What it does this time: the job of the column, or its own.
+        let job = if replan { AgentRole::Planner } else { self.job_of(project, card, role) };
         let stage = self.project_mut(project)?.state.cards.get(card).map(|c| c.stage);
-        if role == AgentRole::Planner && !replan && stage.is_some_and(|s| s != CardStage::Planning) {
+        if job == AgentRole::Planner && !replan && stage.is_some_and(|s| s != CardStage::Planning) {
             bail!("planning is locked while {card} is past Planning: re-plan it from its agents (c, then p) to plan again from where the work is");
         }
         // Only on its own board: the queue, an arrival or a remake may come after a move.
@@ -304,6 +341,12 @@ impl Daemon {
             self.agent_may_run(project, card, role)?;
         }
         if let Some(id) = self.agent_session(card, role) {
+            // Stopped by the move to another column it also works on: it goes on once that
+            // run has ended.
+            if self.stopped_agents.contains(&id) && self.was_given_column(project, role) {
+                self.switch_restarts.insert(id, (cols, rows));
+                return Ok(Started::Preparing);
+            }
             return Ok(Started::Session(id));
         }
         // Already being prepared: it starts when its facts come back.
@@ -312,7 +355,7 @@ impl Daemon {
         }
         // The Planner plans from the code as it is: a card on Planning with no worktree
         // gets one first (from the default source branch), then the Planner starts in it.
-        if role == AgentRole::Planner && !replan {
+        if job == AgentRole::Planner && !replan && self.makes_branch(project, card) {
             let has_ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.workspace.is_some());
             if !has_ws {
                 return self.make_then_plan(project, card, cols, rows);
@@ -323,7 +366,7 @@ impl Daemon {
         // Every agent but the Planner works in the card's worktree: a folder that went
         // missing is made again from the card's branch first, then the agent starts. (One
         // given the card reads the main checkout then.)
-        if role != AgentRole::Planner && guest.is_none() {
+        if job != AgentRole::Planner && guest.is_none() {
             let ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).and_then(|c| c.workspace.clone());
             if let Some(ws) = ws.filter(|w| !w.in_primary && !std::path::Path::new(&w.worktree).exists()) {
                 return self.remake_then_start(project, card, role, cols, rows, &ws.branch);
@@ -331,7 +374,7 @@ impl Daemon {
         }
         // A card waits once: a Planner asked for while another of its agents waits starts at once.
         let waiting = self.queue.iter().find(|w| w.project == project && w.card == card).map(|w| w.role);
-        let queues = !from_queue && !(role == AgentRole::Planner && waiting.is_some_and(|w| w != role));
+        let queues = !from_queue && !(job == AgentRole::Planner && waiting.is_some_and(|w| w != role));
         if queues {
             if let Some(pos) = self.queue_position(project, card) {
                 return Ok(Started::Queued(pos));
@@ -445,7 +488,8 @@ impl Daemon {
         // The Worker's first start may carry on the Planner's conversation on the Worker's
         // model (same CLI only): it knows the plan as the Planner worked it out, and gets
         // its own prompt as the next message (worker_start.rs).
-        let planner = meta.agent(AgentRole::Planner).filter(|_| role == AgentRole::Worker && previous.is_none() && shared.is_none()).cloned();
+        let planning = self.agent_for(project, AgentRole::Planner);
+        let planner = meta.agent(planning).filter(|_| job == AgentRole::Worker && planning != role && previous.is_none() && shared.is_none()).cloned();
         let project_settings = self.projects.get(project).map(|p| p.state.meta.settings.clone()).unwrap_or_default();
         let chosen = crate::capabilities::for_start(&meta, role, provider, None, &global, &project_settings);
         let choice = planner.as_ref().map(|p| {
@@ -454,7 +498,7 @@ impl Daemon {
                 same_cli: p.provider == provider,
                 saved: resumable(&meta, p.provider, &p.session_id),
                 // One that was told to stop is on its way out.
-                in_use: self.agent_session(card, AgentRole::Planner).is_some_and(|id| !self.stopped_agents.contains(&id)),
+                in_use: self.agent_session(card, planning).is_some_and(|id| !self.stopped_agents.contains(&id)),
                 same_model: p.model == model,
                 same_tools: crate::capabilities::of_conversation(&meta, &p.session_id) == chosen,
                 edited: meta.plan_seen.is_some() && plan.is_some() && plan != meta.plan_seen,
@@ -472,8 +516,8 @@ impl Daemon {
             None => choice.map(|(_, why)| why),
         };
         // Where the Worker may not have the Planner's conversation, the plan hands over more.
-        let hands_over = role == AgentRole::Planner && {
-            let worker = meta.providers.get(&AgentRole::Worker).copied().unwrap_or(global.provider);
+        let hands_over = job == AgentRole::Planner && {
+            let worker = meta.providers.get(&self.agent_for(project, AgentRole::Worker)).copied().unwrap_or(global.provider);
             worker != provider || !group.is_empty() || global.agents.worker_start() != tasktrail_core::settings::WorkerStart::Always
         };
         // The user's own instructions for this agent replace its job (agents\<agent>.md).
@@ -481,7 +525,10 @@ impl Daemon {
         let exe = crate::review::slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
         // What the agents after the Planner work from, out of the card's channel.
         let brief = || brief_part(&meta.title, store.read_plan(project, card).as_deref(), &store.read_story(project, card), &dir, &exe);
-        let (cwd, prompt, own) = match role {
+        if role.is_custom() && job != role && !self.custom_agents(project).iter().any(|a| a.role() == role) {
+            bail!("there is no agent called {} in the rules any more (Settings → Agent rules)", role.name());
+        }
+        let (cwd, prompt, own) = match job {
             AgentRole::Planner => {
                 if meta.stage != CardStage::Planning && !replan {
                     bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
@@ -592,14 +639,17 @@ impl Daemon {
         let back_on = back_on.then(|| tasktrail_core::team::back_on(role, &meta, &dir));
         // The user's rules for this agent (PLAN.md, 23.2): its job goes into the prompt, its
         // permissions only to the guard, which checks every tool call.
-        let (mut rules, mut guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir)?;
+        // The column whose restrictions hold beside the agent's rules (PLAN-47); a re-plan
+        // is Planning's work, wherever the card is.
+        let column = if replan { tasktrail_core::model::PLANNING.to_string() } else { meta.home_board.clone() };
+        let (mut rules, mut guard) = agent_rules(&store, project, card, role, &cwd, &checkout, &dir, Some(column))?;
         // A worktree whose node_modules are hard links to a stored copy: installs go through
         // `tasktrail deps run`, so shared files are never rewritten (PLAN-31, 31.3.6).
         if meta.workspace.as_ref().and_then(|w| w.deps.as_ref()).is_some_and(|d| d.hard_links && d.shared) {
             guard.builtin.push(tasktrail_core::rules::deps_rule());
             rules.rules.push(tasktrail_core::rules::deps_rule());
         }
-        if role == AgentRole::Reviewer && self.holds_diff(project, card, provider) {
+        if job == AgentRole::Reviewer && self.holds_diff(project, card, provider) {
             guard.set_testing(true);
         }
         if meta.only_reads(role) {
@@ -637,20 +687,20 @@ impl Daemon {
         // workspace (PLAN-29, 29.10).
         let urls = self.task_urls(project, card);
         guard.places.apps = urls.as_ref().map(|u| u.own_hosts()).unwrap_or_default();
-        guard.places.curl = role == AgentRole::Reviewer;
+        guard.places.curl = job == AgentRole::Reviewer;
         // A conversation of its own that it goes on with keeps the tools it began with, but
         // not the effort: that is always the one chosen now.
         let capabilities = own_talk.as_ref().map_or(chosen, |a| crate::capabilities::for_start(&meta, role, provider, Some(&a.session_id), &global, &project_settings));
-        guard.browser = crate::browser::guard_for(role, &capabilities, urls.as_ref().ok(), &project_settings);
+        guard.browser = crate::browser::guard_for(job, &capabilities, urls.as_ref().ok(), &project_settings);
         let exe = guard.places.tasktrail.replace('\\', "/");
         let address = match (&urls, meta.workspace.is_some()) {
             (_, false) => String::new(),
-            (u, true) => format!("\n{}", tasktrail_core::urls::prompt_line(u.as_ref().ok(), u.as_ref().err().map_or("", |w| w.as_str()), matches!(role, AgentRole::Worker | AgentRole::Reviewer), &exe)),
+            (u, true) => format!("\n{}", tasktrail_core::urls::prompt_line(u.as_ref().ok(), u.as_ref().err().map_or("", |w| w.as_str()), matches!(job, AgentRole::Worker | AgentRole::Reviewer), &exe)),
         };
-        let address = if role == AgentRole::Reviewer && urls.is_ok() { format!("{address} `curl` to that address runs too.") } else { address };
+        let address = if job == AgentRole::Reviewer && urls.is_ok() { format!("{address} `curl` to that address runs too.") } else { address };
         let address = format!("{address}{}", crate::capabilities::browser_line(&capabilities, provider));
         // Who sizes the task, for the buffer of its logged time (PLAN-29, 29.8).
-        let size = tasktrail_core::tasktime::size_prompt(&exe, &role, meta.size.as_ref()).map(|l| format!("\n{l}")).unwrap_or_default();
+        let size = tasktrail_core::tasktime::size_prompt(&exe, &job, meta.size.as_ref()).map(|l| format!("\n{l}")).unwrap_or_default();
         // A new conversation where this role (or the card) worked before (PLAN-30.md, 30.15a,
         // 30.15b, 30.17a), after the role's own prompt and before the rules: after a switch,
         // the hand-over; on a finished card, its earlier work; else one line naming the
@@ -666,7 +716,7 @@ impl Daemon {
             (ContextKind::EarlierWork, _) => crate::context::earlier_work(&meta, &sessions_dir, &exe),
             (ContextKind::Pointer, _) => earlier_part(&meta, role, false, &exe).or_else(|| {
                 // A Worker with a conversation of its own: where the Planner's is.
-                let planned = role == AgentRole::Worker && meta.sessions.iter().any(|s| s.role == AgentRole::Planner);
+                let planned = job == AgentRole::Worker && meta.sessions.iter().any(|s| s.role == planning && planning != role);
                 planned.then(|| tasktrail_core::context::planner_line(&exe, &meta))
             }),
             _ => None,
@@ -730,8 +780,13 @@ impl Daemon {
         // One that a restart must not lose is on the card as well.
         let kept = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.next_steps.contains_key(&role));
         let mut prompt = prompt;
+        // Its own conversation, but from a column with another job: it gets these instructions.
+        let new_job = own_talk.is_some() && meta.jobs.get(&role).copied().unwrap_or(role) != job;
+        if new_job {
+            prompt = format!("{NEW_JOB}\n\n{prompt}");
+        }
         // A new session, or another's carried on: the prompt goes in at the start.
-        let sends_prompt = own_talk.is_none();
+        let sends_prompt = own_talk.is_none() || new_job;
         // The prompt has its instructions; a resumed conversation has the ones it was given,
         // or unknown ones (a run from before they were kept), which nothing is said about.
         let had = if sends_prompt { Some(parts.key()) } else { meta.sessions.iter().rev().find(|s| s.role == role && s.session_id == session_id).and_then(|s| s.instructions.clone()) };
@@ -872,9 +927,18 @@ impl Daemon {
                 _ => false,
             });
         }
+        self.edit_card(project, card, |c| {
+            let was = c.jobs.get(&role).copied();
+            if job == role {
+                c.jobs.remove(&role);
+            } else {
+                c.jobs.insert(role, job);
+            }
+            was != c.jobs.get(&role).copied()
+        });
         self.replans.remove(&(project.to_string(), card.to_string()));
         self.agent_links.insert(id.clone(), AgentLink { project: project.into(), card: card.into(), role, run, pending: None, replan });
-        if role == AgentRole::Reviewer {
+        if job == AgentRole::Reviewer {
             self.browser_started(&id);
         }
         let what = if shared.is_some() {
@@ -902,7 +966,8 @@ impl Daemon {
     /// `None` when it needs nothing (a Planner, most Workers' first start).
     fn prepare_inputs(&self, project: &str, meta: &CardMeta, role: AgentRole, provider: Provider) -> Option<PrepareJob> {
         let ws = meta.workspace.clone().filter(|w| std::path::Path::new(&w.worktree).exists());
-        let facts = match (&role, &ws) {
+        let job = self.job_of(project, &meta.id, role);
+        let facts = match (&job, &ws) {
             (AgentRole::Reviewer, Some(w)) => {
                 let checks = self.projects.get(project).map(|p| p.state.meta.settings.checks.clone());
                 Some((w.clone(), checks))
@@ -913,8 +978,8 @@ impl Daemon {
         let repo = self.projects.get(project).map(|p| p.state.meta.repo_path.clone()).unwrap_or_default();
         let clone = meta.cloned_from.as_deref().and_then(|from| self.projects.get(project)?.state.cards.get(from)?.workspace.clone()).map(|w| (repo, w));
         let work = meta.switches.get(&role).filter(|s| s.pending).and(ws.clone()).map(|w| w.worktree);
-        let may_continue = role == AgentRole::Worker && ran_before(meta, role).is_none() && self.store.global_settings().agents.worker_start() != tasktrail_core::settings::WorkerStart::Never;
-        let planner = meta.agent(AgentRole::Planner).filter(|p| may_continue && p.provider == provider).map(|p| p.session_id.clone());
+        let may_continue = job == AgentRole::Worker && ran_before(meta, role).is_none() && self.store.global_settings().agents.worker_start() != tasktrail_core::settings::WorkerStart::Never;
+        let planner = meta.agent(self.agent_for(project, AgentRole::Planner)).filter(|p| may_continue && p.provider == provider).map(|p| p.session_id.clone());
         let flags = provider == Provider::Claude && !crate::slim::known() && {
             let settings = self.projects.get(project).map(|p| p.state.meta.settings.clone()).unwrap_or_default();
             let resumes = meta.agent(role).map(|a| a.session_id.as_str()).filter(|id| !id.is_empty());
@@ -979,7 +1044,7 @@ impl Daemon {
     fn make_then_plan(&mut self, project: &str, card: &str, cols: u16, rows: u16) -> Result<Started> {
         let key = format!("{project}/{card}");
         let client = self.after_remake.get(&key).and_then(|a| a.client);
-        self.after_remake.insert(key.clone(), AfterRemake { role: AgentRole::Planner, cols, rows, client });
+        self.after_remake.insert(key.clone(), AfterRemake { role: self.agent_for(project, AgentRole::Planner), cols, rows, client });
         // Already being made (by the branch dialog, or an earlier start): the Planner waits.
         if !self.busy.contains(&key) {
             if let Err(e) = self.auto_workspace(project, card, None, true) {
@@ -1121,11 +1186,12 @@ impl Daemon {
                 warn!(card = link.card, "agent status not saved: {e:#}");
             }
         }
-        if stopped && !was_idle && link.role == AgentRole::Planner {
+        let job = if link.replan { AgentRole::Planner } else { self.job_of(&link.project, &link.card, link.role) };
+        if stopped && !was_idle && job == AgentRole::Planner {
             self.pick_up_plan(&link.project, &link.card);
         }
         // Who works and who waits for the user decides whose turn in the browser it is.
-        if link.role == AgentRole::Reviewer {
+        if job == AgentRole::Reviewer {
             self.refresh_browser();
         }
     }
@@ -1346,7 +1412,8 @@ impl Daemon {
             return;
         }
         // The Planner talks with the user until the plan is right: its turns end often.
-        if link.role == AgentRole::Planner {
+        let job = if link.replan { AgentRole::Planner } else { self.job_of(&link.project, &link.card, link.role) };
+        if job == AgentRole::Planner {
             return;
         }
         if self.waits_for_browser(session) {
@@ -1357,7 +1424,7 @@ impl Daemon {
         if card.is_some_and(|c| c.works_here(link.role) && c.waits.is_none() && !c.guest_here().is_some_and(|g| g.done)) {
             let who = link.role.name();
             info!(card = link.card, role = who, "the agent stopped without a verdict");
-            let (why, toast) = match link.role {
+            let (why, toast) = match job {
                 AgentRole::Reviewer => ("the Reviewer stopped without approving or sending it back".to_string(), "The Reviewer stopped without a verdict: it needs you".to_string()),
                 AgentRole::Worker => ("the Worker stopped without saying it is done".to_string(), "The Worker stopped without saying it is done: it needs you".to_string()),
                 _ => (format!("the {who} stopped without saying it is done or sending it back"), format!("The {who} stopped without saying it is done: it needs you")),
@@ -1403,7 +1470,7 @@ impl Daemon {
             return false;
         }
         let to = self.next_board(project, AgentRole::Worker);
-        let link = self.agent_session(card, AgentRole::Worker).and_then(|id| self.agent_links.get(&id).cloned());
+        let link = self.agent_session(card, self.agent_for(project, AgentRole::Worker)).and_then(|id| self.agent_links.get(&id).cloned());
         info!(card, "the Worker is done and checked: the card moves to {to}");
         if let Err(e) = self.move_card(project, card, &to, None) {
             warn!(card, "not moved to {to}: {e:#}");
@@ -1770,6 +1837,7 @@ fn agent_rules(
     cwd: &str,
     repo: &str,
     dir: &std::path::Path,
+    board: Option<String>,
 ) -> Result<(tasktrail_core::rules::RoleRules, tasktrail_core::rules::GuardSession)> {
     use tasktrail_core::rules;
     let data = store.data_dir();
@@ -1799,12 +1867,17 @@ fn agent_rules(
         builtin,
         browser: Default::default(),
         back_on: false,
+        board,
+        boards: store.project_dir(project).join("boards.json"),
     };
     Ok((merged, guard))
 }
 
 /// The user's own instructions for an agent (`agents\\<agent>.md`), with the task's values
 /// in its placeholders.
+/// What an agent is told when its conversation goes on on a column with another job.
+const NEW_JOB: &str = "This task moved to another column, and your job on it changed with it. What follows replaces the instructions for your last job; what you know about the task still holds.";
+
 fn own_job(raw: Option<&str>, role: AgentRole, meta: &CardMeta, cwd: &str, repo: &str, dir: &std::path::Path) -> Option<String> {
     let raw = raw?;
     let slash = |p: std::path::PathBuf| p.display().to_string().replace('\\', "/");

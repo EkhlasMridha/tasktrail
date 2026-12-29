@@ -645,7 +645,8 @@ impl Session {
                 let id = self.card_id(&card)?;
                 let role = AgentRole::custom(&agent);
                 // On its own column it is started like the built-in ones.
-                let own = !role.is_custom() || self.fetch(&id).await?.card.home_board == role.board();
+                let home = self.fetch(&id).await?.card.home_board;
+                let own = !role.is_custom() || self.view.boards.iter().any(|b| b.id == home && b.agent() == Some(role));
                 if own {
                     if note.is_some() {
                         bail!("--note is for one of your agents on a board without an agent; the {} reads the task's instruction (`p` in the app)", role.name());
@@ -1186,12 +1187,11 @@ impl Session {
         let name = c.code().to_string();
         let leaving = c.home_board != to.id;
         // What the app asks first, or will not do.
-        if leaving && to.kind.is_work() && c.workspace.is_none() && c.parts.is_empty() {
+        if leaving && to.branch_need() == tasktrail_proto::BranchNeed::Required && c.workspace.is_none() && c.parts.is_empty() {
             bail!("{name} has no branch yet: `tasktrail task approve {name}` makes it and starts the Worker (it also moves the card)");
         }
         if leaving {
-            let home = self.view.boards.iter().find(|b| b.id == c.home_board).map(|b| b.kind.clone());
-            if let Some(role) = home.as_ref().and_then(AgentRole::of_kind) {
+            if let Some(role) = self.view.boards.iter().find(|b| b.id == c.home_board).and_then(|b| b.agent()) {
                 if c.agent(role).is_some_and(|a| a.status == AgentStatus::Working) && !yes {
                     bail!("the {} is working on {name}: moving it stops the {}. Add --yes to do it", role.name(), role.name());
                 }
@@ -1202,7 +1202,7 @@ impl Session {
         let goes = !todo.is_empty();
         while let Some(part) = todo.pop().filter(|_| !yes) {
             let Some(p) = self.view.cards.iter().find(|c| c.id == part) else { continue };
-            if let Some(role) = self.view.boards.iter().find(|b| b.id == p.home_board).and_then(|b| AgentRole::of_kind(&b.kind)) {
+            if let Some(role) = self.view.boards.iter().find(|b| b.id == p.home_board).and_then(|b| b.agent()) {
                 if p.agent(role).is_some_and(|a| a.status == AgentStatus::Working) {
                     bail!("{} is a part of {name} and moves with it, but the {} is working on it: moving it stops the {}. Add --yes to do it", p.code(), role.name(), role.name());
                 }
@@ -1310,6 +1310,8 @@ impl Session {
     /// Starts the agent with `msg`, and says how that went.
     async fn start_with(&mut self, id: &str, role: AgentRole, msg: ClientMsg) -> Result<()> {
         self.send(msg);
+        // "The Planner" or "the Worker" of a column another agent was given is that agent.
+        let role = self.view.boards.iter().find(|b| !role.is_custom() && b.job() == Some(role)).and_then(|b| b.agent()).unwrap_or(role);
         enum Got {
             Running,
             Queued(u32),
@@ -1358,8 +1360,9 @@ impl Session {
     /// The task's worktree is being made: waits for it, then for its Planner.
     async fn wait_planner(&mut self, id: &str) -> Result<()> {
         let wanted = id.to_string();
+        let planner = self.view.boards.iter().find(|b| b.job() == Some(AgentRole::Planner)).and_then(|b| b.agent()).unwrap_or(AgentRole::Planner);
         self.wait(SLOW, "the worktree, then the Planner", move |m| match m {
-            DaemonMsg::SessionStarted { info } if info.card.as_deref() == Some(wanted.as_str()) && info.role == Some(AgentRole::Planner) => Some(()),
+            DaemonMsg::SessionStarted { info } if info.card.as_deref() == Some(wanted.as_str()) && info.role == Some(planner) => Some(()),
             _ => None,
         })
         .await?;

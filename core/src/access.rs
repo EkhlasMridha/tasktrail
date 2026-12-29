@@ -357,6 +357,7 @@ impl Access {
         }
         let real = Real::new(places);
         let blocked = |kind, subject: &str, what: String| Block {
+            column: None,
             rule: BLOCK_RULE.into(),
             kind,
             subject: subject.into(),
@@ -370,6 +371,7 @@ impl Access {
             }
             if let Some(row) = hit(&self.read_only, places, &real, t).filter(|_| t.act != Act::Read) {
                 return Some(Block {
+                    column: None,
                     rule: READ_ONLY_RULE.into(),
                     kind: RuleKind::Write,
                     subject: t.path.clone(),
@@ -386,6 +388,7 @@ impl Access {
             return None;
         }
         let unlisted = |kind, subject: &str, what: String| Block {
+            column: None,
             rule: LIST_RULE.into(),
             kind,
             subject: subject.into(),

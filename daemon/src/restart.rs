@@ -234,7 +234,7 @@ impl Daemon {
                     // One whose verdict is carried out below is done. A Worker still gets the
                     // checks' failures, if it has its conversation (a new one would start over).
                     let done = |a: &tasktrail_core::model::AgentRecord| c.verdict.as_ref().is_some_and(|v| v.role == a.role && !matches!(v.request, AgentAction::Stay { .. }));
-                    for a in c.agents.iter().filter(|a| was_running(&a.status) && (!done(a) || (a.role == AgentRole::Worker && crate::agents::resumable(c, a.provider, &a.session_id)))) {
+                    for a in c.agents.iter().filter(|a| was_running(&a.status) && (!done(a) || (a.role == state.agent_for(AgentRole::Worker) && crate::agents::resumable(c, a.provider, &a.session_id)))) {
                         runs += 1;
                         if a.status == AgentStatus::Queued {
                             // Not in the saved order (an older daemon's): after those that are,
@@ -291,7 +291,7 @@ impl Daemon {
             self.arrive(&project, &card, &board, Some(text), resume);
         }
         for (project, card) in reviews {
-            if self.agent_session(&card, AgentRole::Reviewer).is_none() {
+            if self.agent_session(&card, self.agent_for(&project, AgentRole::Reviewer)).is_none() {
                 self.review_after_wait(&project, &card, Some("TaskTrail restarted while the Reviewer waited for Commit & log: the Reviewer starts"));
             }
         }
@@ -307,7 +307,7 @@ impl Daemon {
         if !c.works_here(role) {
             return skip(self, "the card is on another board now");
         }
-        if role == AgentRole::Planner && c.stage != CardStage::Planning {
+        if self.job_of(project, card, role) == AgentRole::Planner && c.stage != CardStage::Planning {
             return skip(self, "planning is locked once the work has begun (c, then p plans again)");
         }
         let dir = self.store.card_dir(project, card);

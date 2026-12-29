@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tasktrail_client::conn::{self, Connected};
-use tasktrail_proto::{BoardKind, ClientKind, ClientMsg, DaemonMsg, ProjectView, Stage};
+use tasktrail_proto::{BoardKind, ClientKind, ClientMsg, DaemonMsg, ProjectView, Stage, BranchNeed, ReturnRule};
 
 /// Long enough for a first `git` call on a cold disk and a daemon start.
 const TIMEOUT: Duration = Duration::from_secs(15);
@@ -109,7 +109,10 @@ pub fn board_list() -> Result<()> {
                 BoardKind::Regular => "regular",
                 BoardKind::Agent { .. } => "agent",
             };
-            let agent = view.meta.settings.board_agents.get(&b.id).map(|a| format!(" · {}{}", a.agent, if a.on_arrival { "" } else { " (by hand)" })).unwrap_or_default();
+            let agent = match &b.setup.agent {
+                Some(agent) => format!(" · {agent}"),
+                None => view.meta.settings.board_agents.get(&b.id).map(|a| format!(" · {}{}", a.agent, if a.on_arrival { "" } else { " (by hand)" })).unwrap_or_default(),
+            };
             println!("  {}. {:<24} {:<18} {} card(s){agent}", i + 1, b.name, kind, b.card_ids.len());
         }
         Ok(())
@@ -160,6 +163,68 @@ pub fn board_agent(board: &str, agent: &str, on_arrival: bool) -> Result<()> {
             Some(a) => format!("The {} works on {}, on the cards you give it (`tasktrail task agent <card> {}`).", a.agent, b.name, a.agent),
             None => format!("{} has no agent.", b.name),
         });
+        Ok(())
+    })
+}
+
+/// What `tasktrail board set` changes; `None`: left as it is.
+pub struct BoardChange {
+    pub name: Option<String>,
+    pub agent: Option<String>,
+    pub branch: Option<String>,
+    pub returns: Option<String>,
+    pub rules: Option<std::path::PathBuf>,
+    pub default_rules: bool,
+}
+
+pub fn board_set(board: &str, to: BoardChange) -> Result<()> {
+    let rules = match &to.rules {
+        Some(path) => {
+            let text = std::fs::read_to_string(path).with_context(|| format!("can't read {}", path.display()))?;
+            Some(Box::new(toml::from_str::<tasktrail_core::rules::RoleRules>(&text).with_context(|| format!("{} isn't a column's rules", path.display()))?))
+        }
+        None => None,
+    };
+    crate::runtime()?.block_on(async {
+        let (mut c, view) = open().await?;
+        let b = view.boards.iter().find(|b| b.id == board || b.name.eq_ignore_ascii_case(board)).with_context(|| {
+            let names: Vec<&str> = view.boards.iter().map(|b| b.name.as_str()).collect();
+            format!("no column called {board} (there are: {})", names.join(", "))
+        })?;
+        let mut setup = b.setup.clone();
+        if let Some(agent) = &to.agent {
+            setup.agent = Some(agent.trim().to_string()).filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("default"));
+        }
+        if let Some(branch) = &to.branch {
+            setup.branch = Some(match branch.as_str() {
+                "not-needed" => BranchNeed::NotNeeded,
+                "made-here" => BranchNeed::MadeHere,
+                _ => BranchNeed::Required,
+            });
+        }
+        if let Some(returns) = &to.returns {
+            setup.returns = Some(match returns.as_str() {
+                "always" => ReturnRule::Always,
+                "until-branched" => ReturnRule::NotOnceBranched,
+                _ => ReturnRule::NeverOnceLeft,
+            });
+        }
+        if to.default_rules {
+            setup.rules = None;
+        }
+        if rules.is_some() {
+            setup.rules = rules.clone();
+        }
+        let name = to.name.clone().unwrap_or_else(|| b.name.clone());
+        let id = b.id.clone();
+        c.link.send(ClientMsg::SetBoard { project: view.meta.id.clone(), board: id.clone(), name, setup });
+        let now = wait(&mut c, |m| match m {
+            DaemonMsg::BoardsChanged { project, boards } if *project == view.meta.id => boards.iter().find(|b| b.id == id).cloned(),
+            _ => None,
+        })
+        .await?;
+        let agent = now.setup.agent.as_deref().map(|a| format!(", worked by the {a}")).unwrap_or_default();
+        println!("{}: branch {}, come back {}{agent}{}.", now.name, now.branch_need().label(), now.returns().label(), if now.setup.rules.is_some() { ", with its own restrictions" } else { "" });
         Ok(())
     })
 }

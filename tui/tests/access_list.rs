@@ -132,6 +132,8 @@ fn links_follow_the_agents_and_done_waits_for_unlisted_changes() {
         builtin: vec![],
         browser: Default::default(),
         back_on: false,
+        board: None,
+        boards: Default::default(),
     };
     let at = GuardSession::path(&daemon_dir, SESSION);
     std::fs::create_dir_all(at.parent().unwrap()).unwrap();

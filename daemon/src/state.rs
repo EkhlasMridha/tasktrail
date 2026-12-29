@@ -340,6 +340,8 @@ pub struct Daemon {
     pub(crate) pending_switches: HashMap<SessionId, crate::switch::PendingSwitch>,
     /// Agents stopped for a switch: they start again on the new CLI once they have ended.
     pub(crate) switch_restarts: HashMap<SessionId, (u16, u16)>,
+    /// Who asked for an agent that starts again once its last run has ended.
+    pub(crate) restart_asked: HashMap<SessionId, ClientId>,
     /// The CLIs at their usage limit (PLAN-30.md, 30.17b).
     pub(crate) limits: HashMap<tasktrail_core::model::Provider, crate::limit::Limit>,
     /// Commit & log runs waiting for Claude's limit to reset (decision 21).
@@ -423,6 +425,7 @@ impl Daemon {
             applying: false,
             pending_switches: HashMap::new(),
             switch_restarts: HashMap::new(),
+            restart_asked: HashMap::new(),
             limits: HashMap::new(),
             waiting_commits: Vec::new(),
             worklog_tries: HashMap::new(),

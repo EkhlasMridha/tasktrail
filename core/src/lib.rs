@@ -4,6 +4,7 @@ pub mod access;
 pub mod agent_cli;
 pub mod agent_files;
 pub mod archive;
+pub mod board_rules;
 pub mod browser;
 pub mod capabilities;
 pub mod channel;

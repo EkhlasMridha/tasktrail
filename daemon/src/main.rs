@@ -97,7 +97,10 @@ fn main() {
         Err(e) => error!("the data folder couldn't be moved: {e:#}"),
     }
     let config = state::Config { idle_exit: Duration::from_secs(idle_exit), scrollback };
-    if let Err(e) = run(config) {
+    // As the CLI does: the loop holds whole cards, on more than the main thread's 1 MB.
+    let worker = std::thread::Builder::new().name("main".into()).stack_size(8 * 1024 * 1024).spawn(move || run(config)).expect("starting a thread");
+    let result = worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    if let Err(e) = result {
         error!("daemon stopped: {e:#}");
         eprintln!("tasktraild: {e:#}");
         std::process::exit(1);

@@ -130,12 +130,12 @@ fn a_clone_gets_its_worktree_on_planning_and_the_originals_work_as_context() {
 
         // A clone can't work on the original's own branch.
         let same = WorkChoice::Existing { branch: "feature/a".into(), use_primary: false };
-        c.link.send(ClientMsg::CloneCard { project: p.clone(), card: original.id.clone(), choice: same });
+        c.link.send(ClientMsg::CloneCard { project: p.clone(), card: original.id.clone(), board: "planning".into(), choice: Some(same) });
         next(&mut c, "error: same branch", |m| matches!(m, DaemonMsg::Error { message } if message.contains("needs another branch"))).await;
 
         // The clone, from client-b: on Planning, with its worktree made and the story copied.
         let choice = WorkChoice::New { source: "client-b".into(), branch: "feature/b".into(), prefix: "feature".into() };
-        c.link.send(ClientMsg::CloneCard { project: p.clone(), card: original.id.clone(), choice });
+        c.link.send(ClientMsg::CloneCard { project: p.clone(), card: original.id.clone(), board: "planning".into(), choice: Some(choice) });
         let from = original.id.clone();
         let DaemonMsg::CardChanged { card: clone, .. } = next(&mut c, "the clone", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.cloned_from.as_deref() == Some(from.as_str()))).await else { unreachable!() };
         let id = clone.id.clone();

@@ -557,7 +557,7 @@ pub fn merge(global: &RulesFile, project: Option<&RulesFile>, role: RulesRole) -
 
 /// The rules the permissions make go first; a rule written by hand with the same name
 /// takes its place.
-fn with_permissions(mut out: RoleRules, role: RulesRole, off: &[String]) -> RoleRules {
+pub(crate) fn with_permissions(mut out: RoleRules, role: RulesRole, off: &[String]) -> RoleRules {
     let mut p = out.permissions.resolve();
     let mut git = None;
     if out.access.as_ref().is_some_and(|a| a.mode == access::Mode::Everything) {
@@ -709,6 +709,8 @@ pub struct Block {
     pub subject: String,
     /// The rule's message, placeholders filled; empty if it has none.
     pub message: String,
+    /// The column whose restriction it is (PLAN-47); `None`: the agent's rules.
+    pub column: Option<String>,
 }
 
 impl Block {
@@ -721,7 +723,11 @@ impl Block {
             RuleKind::Shell => format!("the command `{}`", self.subject),
             RuleKind::Git => format!("`git {}`", self.subject),
         };
-        let head = format!("Stopped by TaskTrail: the user's rule \"{}\" for the {} doesn't allow {what}.", self.rule, role.name());
+        let whose = match &self.column {
+            Some(column) => format!("the {column} column's rule \"{}\"", self.rule),
+            None => format!("the user's rule \"{}\" for the {}", self.rule, role.name()),
+        };
+        let head = format!("Stopped by TaskTrail: {whose} doesn't allow {what}.");
         if self.message.trim().is_empty() {
             format!("{head} Don't try another way to do the same thing; carry on with what is allowed, or tell the user what you need.")
         } else {
@@ -739,7 +745,8 @@ impl Block {
         };
         let what: String = what.chars().take(100).collect();
         // The choice it comes from, so the user knows where to change it (PLAN-29, 29.6).
-        format!("{what}, by {}", crate::permissions::stopped_by(&self.rule))
+        let column = self.column.as_ref().map(|c| format!(" of the {c} column")).unwrap_or_default();
+        format!("{what}, by {}{column}", crate::permissions::stopped_by(&self.rule))
     }
 }
 
@@ -925,13 +932,27 @@ pub fn check_role(role_rules: &RoleRules, role: RulesRole, places: &Places, cwd:
         .or_else(|| check_cards(role_rules, role, &calls, &look))
 }
 
+/// A column's restrictions against a tool call: its rules, its access list and the card
+/// actions it turns off. Messages name the agent `role`.
+pub(crate) fn check_restrictions(rules: &RoleRules, cards: &CardWork, role: RulesRole, places: &Places, cwd: &str, payload: &Value) -> Option<Block> {
+    let calls = calls(payload);
+    let look = Look::at(places, cwd, &calls);
+    check_look(&rules.rules, places, &calls, &look).or_else(|| rules.access.as_ref()?.check(role, places, &look.doings)).or_else(|| {
+        look.tasks.iter().find_map(|args| {
+            let group = crate::cardwork::off_here(cards, args)?;
+            let message = crate::cardwork::no(role, group).replacen("The user's rules don't", "This column's rules don't", 1);
+            Some(Block { rule: CARDS_RULE.into(), kind: RuleKind::Shell, subject: format!("tasktrail task {}", args.join(" ")), message, column: None })
+        })
+    })
+}
+
 /// The name of TaskTrail's rule for what an agent does to cards.
 pub const CARDS_RULE: &str = "work on cards";
 
 /// `tasktrail task …`, whatever else the agent may run (PLAN.md, 45.5). The daemon decides
 /// by the session that asks, so a command that hides its session is refused.
 fn check_cards(rules: &RoleRules, role: RulesRole, calls: &[Call], look: &Look) -> Option<Block> {
-    let block = |subject: String, message: String| Some(Block { rule: CARDS_RULE.into(), kind: RuleKind::Shell, subject, message });
+    let block = |subject: String, message: String| Some(Block { rule: CARDS_RULE.into(), kind: RuleKind::Shell, subject, message, column: None });
     if let Some(line) = calls.iter().find_map(|c| if let Call::Shell(c) = c { hides_session(c).then_some(c) } else { None }) {
         return block(collapse(line), "TaskTrail has to know which agent runs its commands: leave TASKTRAIL_SESSION and TASKTRAIL_ROLE as they are.".into());
     }
@@ -1019,7 +1040,7 @@ fn check_look(rules: &[Rule], places: &Places, calls: &[Call], look: &Look) -> O
             let own_curl = || places.curl && *kind == RuleKind::Shell && is_own_curl(&words(subject), places);
             let outside = !denied_only && !rule.only.is_empty() && !rule.only.iter().any(|p| matches(p, false)) && !own_curl();
             if denied || outside {
-                return Some(Block { rule: rule.label(), kind: *kind, subject: shown.as_ref().unwrap_or(subject).clone(), message: places.fill(&rule.message) });
+                return Some(Block { rule: rule.label(), kind: *kind, subject: shown.as_ref().unwrap_or(subject).clone(), message: places.fill(&rule.message), column: None });
             }
         }
     }
@@ -1883,6 +1904,12 @@ pub struct GuardSession {
     /// when it resumes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub back_on: bool,
+    /// The column it works on, whose restrictions hold beside its rules (PLAN-47), and the
+    /// project's `boards.json` they are read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    #[serde(default)]
+    pub boards: PathBuf,
 }
 
 /// The name of TaskTrail's shared dependencies rule.
@@ -2006,6 +2033,16 @@ impl GuardSession {
         }
     }
 
+    /// The column it works on, as it is set now.
+    pub fn column(&self) -> Result<Option<crate::model::Board>> {
+        self.board.as_deref().map(|id| crate::board_rules::read_board(&self.boards, id)).transpose()
+    }
+
+    /// The data folder, where the rules for all projects are.
+    fn data_of_global(&self) -> &Path {
+        self.global_rules.parent().unwrap_or(Path::new(""))
+    }
+
     /// The rules as they are now.
     pub fn rules(&self) -> Result<RoleRules> {
         let mut r = load(&self.global_rules, Some(&self.project_rules), self.role)?;
@@ -2025,7 +2062,15 @@ impl GuardSession {
             return Ok(Some(block));
         }
         let cwd = payload["cwd"].as_str().unwrap_or("");
-        Ok(check_role(&rules, self.role, &self.places, cwd, payload))
+        // The column's rules must read: without them the call is refused.
+        let board = self.column()?;
+        if let Some(block) = check_role(&rules, self.role, &self.places, cwd, payload) {
+            return Ok(Some(block));
+        }
+        let Some(board) = board else { return Ok(None) };
+        let global = read_global(self.data_of_global())?;
+        let project = read(&self.project_rules)?;
+        Ok(crate::board_rules::check(&board, &global, project.as_ref(), self.role, &self.places, cwd, payload))
     }
 }
 
@@ -2069,6 +2114,7 @@ pub fn unclear_removal(places: &Places, payload: &Value) -> Option<Block> {
     let refused = if removed.is_empty() { names_one } else { filled || removed.iter().any(|p| unclear(p)) };
     refused.then(|| Block {
         rule: REMOVAL_RULE.into(),
+        column: None,
         kind: RuleKind::Shell,
         subject: line,
         message: "It could remove more than you mean. Name each file or folder to remove by its full path, without variables, and not a whole checkout, home folder or drive. If that isn't possible, tell the user.".into(),

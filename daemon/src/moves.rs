@@ -8,7 +8,7 @@
 
 use anyhow::{bail, Context, Result};
 use tasktrail_core::findings;
-use tasktrail_core::model::{now, AgentRole, BoardKind, CardStage, Verdict, PLANNING, READY, WIP};
+use tasktrail_core::model::{now, AgentRole, BranchNeed, CardStage, Verdict, PLANNING, READY, WIP};
 use tasktrail_core::naming::{self, BranchParts};
 use tasktrail_core::rules::{self, Arrival, Moves, RulesRole};
 use tasktrail_proto::{AgentAction, DaemonMsg, SessionId};
@@ -95,7 +95,38 @@ impl Daemon {
 
     /// The agent that works on a board of the project.
     pub(crate) fn role_of_board(&self, project: &str, board: &str) -> Option<AgentRole> {
-        self.projects.get(project).and_then(|p| p.state.board(board)).and_then(|b| AgentRole::of_kind(&b.kind))
+        self.projects.get(project).and_then(|p| p.state.board(board)).and_then(|b| b.agent())
+    }
+
+    /// What `role` is doing on this card: the job of the column it works on there, which is
+    /// its own unless the column was given to it (or a re-plan is running).
+    pub(crate) fn job_of(&self, project: &str, card: &str, role: AgentRole) -> AgentRole {
+        if role == self.agent_for(project, AgentRole::Planner) && self.replans.contains(&(project.to_string(), card.to_string())) {
+            return AgentRole::Planner;
+        }
+        let Some(p) = self.projects.get(project) else { return role };
+        let Some(c) = p.state.cards.get(card) else { return role };
+        p.state.board(&c.home_board).filter(|b| b.agent() == Some(role)).and_then(|b| b.job()).unwrap_or(role)
+    }
+
+    /// The job of an agent's run: a re-plan is the Planner's, whatever column the card is on.
+    pub(crate) fn job_in(&self, link: &AgentLink) -> AgentRole {
+        if link.replan { AgentRole::Planner } else { self.job_of(&link.project, &link.card, link.role) }
+    }
+
+    /// The job done on a board.
+    pub(crate) fn job_at(&self, project: &str, board: &str) -> Option<AgentRole> {
+        self.projects.get(project).and_then(|p| p.state.board(board)).and_then(|b| b.job())
+    }
+
+    /// The user gave this agent some column's job (PLAN-47).
+    pub(crate) fn was_given_column(&self, project: &str, role: AgentRole) -> bool {
+        self.projects.get(project).is_some_and(|p| p.state.boards.iter().any(|b| b.setup.agent.is_some() && b.agent() == Some(role)))
+    }
+
+    /// Who does a job in this project.
+    pub(crate) fn agent_for(&self, project: &str, job: AgentRole) -> AgentRole {
+        self.projects.get(project).map_or(job, |p| p.state.agent_for(job))
     }
 
     /// Where `done` (the Reviewer: `approve`) moves the agent's card: the next board of
@@ -159,19 +190,21 @@ impl Daemon {
         let boards: Vec<(String, String)> =
             self.projects.get(&link.project).map(|p| p.state.boards.iter().map(|b| (b.id.clone(), b.name.clone())).collect()).unwrap_or_default();
         let name = |id: &str| boards.iter().find(|(b, _)| b == id).map(|(_, n)| n.clone()).unwrap_or_else(|| id.to_string());
-        let role = link.role;
+        // Who asks, and the job it does here: what it may ask follows the job.
+        let agent = link.role;
+        let role = self.job_in(&link);
         let code = meta.code().to_string();
         // A size goes on the card wherever it is (PLAN-29, 29.8).
         if let AgentAction::Size { size, why } = &action {
-            return self.agent_set_size(&link.project, &link.card, role, size, why);
+            return self.agent_set_size(&link.project, &link.card, agent, size, why);
         }
         // Its progress, wherever the card is.
         if let AgentAction::State { text } = &action {
-            return self.agent_set_state(&link.project, &link.card, role, text);
+            return self.agent_set_state(&link.project, &link.card, agent, text);
         }
         let own_board = role.board();
-        let guest = meta.guest_here().filter(|g| g.role == role).is_some();
-        if !meta.works_here(role) && !link.replan {
+        let guest = meta.guest_here().filter(|g| g.role == agent).is_some();
+        if !meta.works_here(agent) && !link.replan {
             bail!(
                 "{code} is on {} now, not on {}: only the user moves it from there. End your turn and tell them.",
                 name(&meta.home_board),
@@ -184,7 +217,7 @@ impl Daemon {
         let moves = self.moves_of(&link.project, role);
         let next_board = self.next_board(&link.project, role);
         let at = now();
-        let who = role.name();
+        let who = agent.name();
         let team = "(`tasktrail team` shows what each agent may do.)";
         let answer = match &action {
             AgentAction::Size { .. } => unreachable!("sized above"),
@@ -284,9 +317,8 @@ impl Daemon {
                         name(&target)
                     );
                 }
-                let to_planning = self.projects.get(&link.project).and_then(|p| p.state.board(&target)).is_some_and(|b| b.kind == BoardKind::Planning);
-                if to_planning && meta.workspace.is_some() {
-                    bail!("Not moved: {code} has its branch already, so it can't go back to Planning. End your turn and tell the user.");
+                if let Some(why) = self.projects.get(&link.project).and_then(|p| p.state.board(&target)).and_then(|b| b.return_refusal(&meta)) {
+                    bail!("Not moved: {why}. End your turn and tell the user.");
                 }
                 if findings.as_ref().is_some_and(|f| f.trim().is_empty()) {
                     bail!("The findings are empty: say what needs fixing.");
@@ -481,7 +513,8 @@ impl Daemon {
             self.guest_done(link);
             return true;
         }
-        if action == AgentAction::Done && link.role.is_custom() {
+        let job = self.job_in(link);
+        if action == AgentAction::Done && job.is_custom() {
             // It is satisfied: what it found before is dealt with.
             let by = link.role.name().to_string();
             self.edit_ledger(&link.project, &link.card, |l| l.close(&by, 0));
@@ -494,16 +527,16 @@ impl Daemon {
                 self.pass_gate(link, false);
                 true
             }
-            AgentAction::Done if link.role == AgentRole::Planner => {
+            AgentAction::Done if job == AgentRole::Planner => {
                 self.planner_done(link);
                 true
             }
             // Past Review, only the reviewed code goes on to Ready to merge.
-            AgentAction::Done if link.role.is_custom() && self.next_board(&link.project, link.role) == READY => {
+            AgentAction::Done if job.is_custom() && self.next_board(&link.project, job) == READY => {
                 self.pass_gate(link, false);
                 true
             }
-            AgentAction::Done if link.role.is_custom() => {
+            AgentAction::Done if job.is_custom() => {
                 self.move_on(link);
                 true
             }
@@ -574,7 +607,7 @@ impl Daemon {
         let text = format!("The user changed the plan. Run `{show}` to read it before you go on, and follow it where it differs from what you had.");
         self.toast(crate::watch::Toast::Finished, &self.agent_session_of(link).unwrap_or_default(), "The plan is updated: the Worker will read it");
         // Its job is done: it stops, so one agent works on the card at a time again.
-        self.leave_board(&link.project, &link.card, AgentRole::Planner);
+        self.leave_board(&link.project, &link.card, link.role);
         self.arrived_with(&link.project, &link.card, WIP, Some(text));
     }
 
@@ -598,6 +631,8 @@ impl Daemon {
     pub(crate) fn send_back(&mut self, link: &AgentLink, to: &str, findings: Option<String>, by: &str) {
         let store = self.store.clone();
         let Some(target) = self.board_id(&link.project, to) else { return };
+        // Read while the card is still on the column it is sent back from.
+        let job = self.job_in(link);
         let name = self.board_name(&link.project, &target);
         if let Err(e) = self.move_card(&link.project, &link.card, &target, None) {
             warn!(card = link.card, "not sent back: {e:#}");
@@ -605,8 +640,8 @@ impl Daemon {
             return;
         }
         self.note_run_move(link, &target);
-        let reviews = link.role != AgentRole::Worker && link.role != AgentRole::Planner;
-        let text = findings.clone().or_else(|| (link.role == AgentRole::Reviewer).then(|| self.review_text(link))).filter(|t| !t.trim().is_empty());
+        let reviews = job != AgentRole::Worker && job != AgentRole::Planner;
+        let text = findings.clone().or_else(|| (job == AgentRole::Reviewer).then(|| self.review_text(link))).filter(|t| !t.trim().is_empty());
         if let Some(text) = text {
             self.take_findings(link, by, &text);
         }
@@ -639,7 +674,7 @@ impl Daemon {
             timeline(&store, &link.project, &link.card, now(), "agent", &format!("the {} sent it back to {name}{with}", link.role.name()));
         }
         // Back to an agent that looked before (the Reviewer): its next round.
-        if target != WIP && self.role_of_board(&link.project, &target).is_some_and(|r| r == AgentRole::Reviewer || r.is_custom()) {
+        if target != WIP && self.job_at(&link.project, &target).is_some_and(|r| r == AgentRole::Reviewer || r.is_custom()) {
             self.start_review(&link.project, &link.card);
             return;
         }
@@ -653,10 +688,11 @@ impl Daemon {
     /// the user. Returns whether it moved.
     pub(crate) fn move_on(&mut self, link: &AgentLink) -> bool {
         let store = self.store.clone();
-        let next = self.next_board(&link.project, link.role);
+        let job = self.job_in(link);
+        let next = self.next_board(&link.project, job);
         let name = self.board_name(&link.project, &next);
         let who = link.role.name();
-        let what = if link.role == AgentRole::Reviewer { "approved" } else { "is done" };
+        let what = if job == AgentRole::Reviewer { "approved" } else { "is done" };
         // At Ready to merge the rounds start again (reset first, so the card arrives settled).
         // Not before: the user's agents after Review count against the same cap, so the
         // Worker and an agent can't send a card back and forth for ever.
@@ -679,7 +715,7 @@ impl Daemon {
         if next == READY {
             self.reset_rounds(&link.project, &link.card);
             self.close_others(&link.project, &link.card);
-            let text = if link.role == AgentRole::Reviewer { "the Reviewer approved it: ready to merge".to_string() } else { format!("the {who} is done: ready to merge") };
+            let text = if job == AgentRole::Reviewer { "the Reviewer approved it: ready to merge".to_string() } else { format!("the {who} is done: ready to merge") };
             timeline(&store, &link.project, &link.card, now(), "agent", &text);
             if let Some(id) = self.agent_session_of(link) {
                 let mut toast = text.clone();
@@ -713,8 +749,7 @@ impl Daemon {
     /// first on the board (`y` starts the Planner), and an agent other than the Planner
     /// works in the card's worktree, so a card without one only moves.
     pub(crate) fn arrived_by_hand(&mut self, project: &str, card: &str, board: &str) {
-        let Some(role) = self.role_of_board(project, board) else { return };
-        if role == AgentRole::Planner || self.agent_acts {
+        if self.role_of_board(project, board).is_none() || self.job_at(project, board) == Some(AgentRole::Planner) || self.agent_acts {
             return;
         }
         let has_ws = self.projects.get(project).and_then(|p| p.state.cards.get(card)).is_some_and(|c| c.workspace.is_some());
@@ -729,7 +764,19 @@ impl Daemon {
         if let Some(text) = &followup {
             self.keep_step(project, card, role, text);
         }
-        if let Some(id) = self.agent_session(card, role) {
+        let running = self.agent_session(card, role);
+        // Stopped by the move that brought the card here, its agent the same on both columns:
+        // it goes on once that run has ended, with this column's job.
+        if let Some(id) = running.as_ref().filter(|id| self.stopped_agents.contains(*id) && self.was_given_column(project, role)) {
+            if let Some(text) = followup {
+                self.followups.insert((card.to_string(), role), text);
+            }
+            if start {
+                self.switch_restarts.insert(id.clone(), (AUTO_COLS, AUTO_ROWS));
+            }
+            return;
+        }
+        if let Some(id) = running {
             if let Some(text) = followup {
                 // Kept until the agent is idle, however long it stays busy (PLAN-29, 29.9).
                 self.queue_followup(&id, text);
@@ -765,9 +812,50 @@ impl Daemon {
     /// A new card on Planning: the Planner starts if Planning's `on_arrival` says so and
     /// the card has a story to plan from.
     pub(crate) fn created(&mut self, project: &str, card: &str) {
+        self.branch_on_arrival(project, card);
         let has_story = !self.store.read_story(project, card).trim().is_empty();
         if has_story && !self.agent_acts {
             self.arrived(project, card, PLANNING);
+        }
+    }
+
+    /// A card that stays where it was made (a clone), now that it is ready: the board's
+    /// agent starts as if the user had moved it there; Planning's as for a new card.
+    pub(crate) fn clone_arrived(&mut self, project: &str, card: &str) {
+        let Some(board) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).map(|c| c.home_board.clone()) else { return };
+        if board == PLANNING {
+            self.created(project, card);
+        } else {
+            self.arrived_by_hand(project, card, &board);
+        }
+    }
+
+    /// Whether the card's board makes its branch ("made here").
+    pub(crate) fn makes_branch(&self, project: &str, card: &str) -> bool {
+        self.projects.get(project).is_some_and(|p| {
+            p.state.cards.get(card).and_then(|c| p.state.board(&c.home_board)).is_some_and(|b| b.branch_need() == BranchNeed::MadeHere)
+        })
+    }
+
+    /// A card came to a board that makes the branch and has no agent to wait for it: it is
+    /// made now, from the default source branch. Without one, the window asks.
+    pub(crate) fn branch_on_arrival(&mut self, project: &str, card: &str) {
+        if !self.makes_branch(project, card) {
+            return;
+        }
+        let Some(p) = self.projects.get(project) else { return };
+        let Some(c) = p.state.cards.get(card) else { return };
+        let no_agent = self.role_of_board(project, &c.home_board).is_none();
+        let has_source = p.state.meta.settings.default_source.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if !no_agent || c.workspace.is_some() || !c.parts.is_empty() || c.stage != CardStage::Planning {
+            return;
+        }
+        if !has_source {
+            self.set_waits(project, card, Some("its branch is made on this column, but no default source branch is set (Settings)".into()));
+            return;
+        }
+        if let Err(e) = self.auto_workspace(project, card, None, true) {
+            self.workspace_failed(project, card, &format!("{e:#}"));
         }
     }
 
@@ -860,8 +948,10 @@ impl Daemon {
                 match self.adopt_workspace(project, card, ws, Some(prefix), Some(source.clone()), None, true) {
                     Ok(()) => {
                         let more = if notes.is_empty() { String::new() } else { format!(" · {}", notes.join(" · ")) };
-                        timeline(&self.store.clone(), project, card, now(), "workspace", &format!("{branch} from {source}: the Planner plans there"));
-                        self.broadcast_ui(&DaemonMsg::Notice { text: format!("{card}: worktree made on {branch} from {source}; the Planner starts there{more}") });
+                        let planner = self.after_remake.contains_key(&format!("{project}/{card}"));
+                        let (noted, next) = if planner { (": the Planner plans there", "; the Planner starts there") } else { ("", "") };
+                        timeline(&self.store.clone(), project, card, now(), "workspace", &format!("{branch} from {source}{noted}"));
+                        self.broadcast_ui(&DaemonMsg::Notice { text: format!("{card}: worktree made on {branch} from {source}{next}{more}") });
                         Ok(())
                     }
                     Err(e) => Err(format!("{e:#}")),

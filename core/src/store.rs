@@ -107,7 +107,7 @@ impl Store {
         &self.data
     }
 
-    pub(crate) fn project_dir(&self, id: &str) -> PathBuf {
+    pub fn project_dir(&self, id: &str) -> PathBuf {
         self.data.join("projects").join(id)
     }
 

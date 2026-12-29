@@ -177,7 +177,7 @@ impl Daemon {
         if !matches!(action, AgentAction::Approve | AgentAction::Tested { result: TestResult::Passed | TestResult::Failed, .. }) {
             return false;
         }
-        let Some(link) = self.agent_links.get(session).filter(|l| l.role == AgentRole::Reviewer) else { return false };
+        let Some(link) = self.agent_links.get(session).filter(|l| self.job_in(l) == AgentRole::Reviewer) else { return false };
         self.read_gate(&link.project, &link.card, GateFor::Ask { client, session: session.clone(), action: action.clone(), stamp })
     }
 
@@ -238,7 +238,7 @@ impl Daemon {
 
     /// The running Reviewer's guard follows where the review stands.
     pub(crate) fn sync_testing_rule(&self, project: &str, card: &str) {
-        let Some(id) = self.agent_session(card, AgentRole::Reviewer) else { return };
+        let Some(id) = self.agent_session(card, self.agent_for(project, AgentRole::Reviewer)) else { return };
         let provider = self.sessions.get(&id).and_then(|s| s.info.provider).unwrap_or_default();
         let holds = self.holds_diff(project, card, provider);
         self.edit_guard(&id, |g| {
@@ -357,7 +357,7 @@ impl Daemon {
     /// The agent's turn ended and its card is to move on past Review: the code is compared
     /// once more first. Its request stays on the card meanwhile, for a restart.
     pub(crate) fn pass_gate(&mut self, link: &AgentLink, checked: bool) {
-        let request = if link.role == AgentRole::Reviewer { AgentAction::Approve } else { AgentAction::Done };
+        let request = if self.job_in(link) == AgentRole::Reviewer { AgentAction::Approve } else { AgentAction::Done };
         let verdict = Some(Verdict { role: link.role, request, replan: false });
         self.edit_card(&link.project, &link.card, |c| std::mem::replace(&mut c.verdict, verdict.clone()) != verdict);
         let since = Instant::now();
@@ -382,7 +382,7 @@ impl Daemon {
         }
         let Some(Passing { link, checked, .. }) = self.passing.remove(&key) else { return };
         // The user moved the card or answered the agent meanwhile: that stands.
-        let still = self.gate_card(project, card).is_some_and(|c| c.home_board == link.role.board() && c.verdict.as_ref().is_some_and(|v| v.role == link.role));
+        let still = self.gate_card(project, card).is_some_and(|c| c.works_here(link.role) && c.verdict.as_ref().is_some_and(|v| v.role == link.role));
         if !still {
             return;
         }
@@ -391,7 +391,7 @@ impl Daemon {
             self.set_waits(project, card, Some("git didn't say which code is in the worktree, so the card didn't move on: m moves it".into()));
             return;
         };
-        if link.role != AgentRole::Reviewer {
+        if self.job_in(&link) != AgentRole::Reviewer {
             self.pass_after_review(&link, &facts);
             return;
         }
@@ -506,7 +506,7 @@ impl Daemon {
         }
         self.note_run_move(link, REVIEW);
         self.sync_testing_rule(&project, &card);
-        let ran = self.gate_card(&project, &card).is_some_and(|c| c.agent(AgentRole::Reviewer).is_some());
+        let ran = self.gate_card(&project, &card).is_some_and(|c| c.agent(self.agent_for(&project, AgentRole::Reviewer)).is_some());
         let text = "The code changed after you approved it. Test it again, record that with `tasktrail agent tested`, review what changed, rewrite your review, then approve the card or send it back.";
         self.arrive(&project, &card, REVIEW, ran.then(|| text.to_string()), true);
     }
@@ -518,10 +518,11 @@ impl Daemon {
         if c.home_board != REVIEW || !c.verdict.as_ref().is_some_and(|v| v.request == AgentAction::Approve) {
             return false;
         }
-        let run = c.sessions.iter().rev().find(|s| s.role == AgentRole::Reviewer).map_or(0, |s| s.n);
+        let reviewer = self.agent_for(project, AgentRole::Reviewer);
+        let run = c.sessions.iter().rev().find(|s| s.role == reviewer).map_or(0, |s| s.n);
         let (rounds, setting) = (c.review_rounds, self.projects.get(project).map_or(3, |p| p.state.meta.settings.review_rounds));
         let max = crate::sendback::round_cap(setting, c);
-        let link = AgentLink { project: project.into(), card: card.into(), role: AgentRole::Reviewer, run, pending: None, replan: false };
+        let link = AgentLink { project: project.into(), card: card.into(), role: reviewer, run, pending: None, replan: false };
         if checks.state != CheckState::Failed {
             self.pass_gate(&link, true);
             return true;

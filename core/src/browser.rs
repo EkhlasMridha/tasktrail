@@ -104,7 +104,7 @@ impl BrowserGuard {
     /// Why a tool call may not run, if it drives the browser.
     pub fn check(&self, payload: &Value) -> Option<Block> {
         let tool = payload["tool_name"].as_str().filter(|t| is_browser_tool(t))?;
-        let stop = |rule: &str, subject: &str, message: String| Some(Block { rule: rule.into(), kind: RuleKind::Tool, subject: subject.into(), message });
+        let stop = |rule: &str, subject: &str, message: String| Some(Block { rule: rule.into(), kind: RuleKind::Tool, subject: subject.into(), message, column: None });
         if self.off {
             return stop(OFF_RULE, tool, "The browser is off for you (Settings → browser). Carry on without it.".into());
         }

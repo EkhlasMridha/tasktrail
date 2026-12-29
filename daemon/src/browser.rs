@@ -82,7 +82,7 @@ impl Daemon {
     /// A Reviewer that tests in the shared browser now or is about to, or that wanted it
     /// while it reads the code.
     fn tests_in_browser(&self, id: &SessionId, link: &AgentLink) -> Option<Phase> {
-        if link.role != AgentRole::Reviewer {
+        if self.job_in(link) != AgentRole::Reviewer {
             return None;
         }
         let project = self.projects.get(&link.project)?;
@@ -108,7 +108,7 @@ impl Daemon {
         let me = (project, card);
         let mut cards: Vec<(&str, &str)> = self.browser.iter().filter(|id| self.keeps_browser(id)).filter_map(|id| self.agent_links.get(id)).map(|l| (l.project.as_str(), l.card.as_str())).collect();
         // One being prepared has its turn already.
-        cards.extend(self.preparing.keys().filter(|(p, c, r)| *r == AgentRole::Reviewer && self.starts_in_browser(p, c)).map(|(p, c, _)| (p.as_str(), c.as_str())));
+        cards.extend(self.preparing.keys().filter(|(p, c, r)| *r == self.agent_for(p, AgentRole::Reviewer) && self.starts_in_browser(p, c)).map(|(p, c, _)| (p.as_str(), c.as_str())));
         let domain = self.login_domain(project, card);
         let (project, card) = *cards.iter().rev().find(|c| **c != me && (turns == BrowserTurns::OneByOne || self.login_domain(c.0, c.1) == domain))?;
         let code = self.card_of(project, card).map_or_else(|| card.to_string(), |c| c.code().to_string());
@@ -124,15 +124,16 @@ impl Daemon {
             return false;
         }
         let global = self.store.global_settings();
-        let provider = c.providers.get(&AgentRole::Reviewer).copied().unwrap_or(global.provider);
-        let resumes = c.agent(AgentRole::Reviewer).filter(|a| a.provider == provider).map(|a| a.session_id.as_str()).filter(|id| !id.is_empty());
-        let caps = crate::capabilities::for_start(c, AgentRole::Reviewer, provider, resumes, &global, &p.state.meta.settings);
+        let reviewer = self.agent_for(project, AgentRole::Reviewer);
+        let provider = c.providers.get(&reviewer).copied().unwrap_or(global.provider);
+        let resumes = c.agent(reviewer).filter(|a| a.provider == provider).map(|a| a.session_id.as_str()).filter(|id| !id.is_empty());
+        let caps = crate::capabilities::for_start(c, reviewer, provider, resumes, &global, &p.state.meta.settings);
         shares_browser(&caps, provider, &p.state.meta.settings)
     }
 
     /// Why an agent can't start yet: another Reviewer tests in the browser.
     pub(crate) fn browser_wait(&self, project: &str, card: &str, role: AgentRole) -> Option<String> {
-        if role != AgentRole::Reviewer || !self.starts_in_browser(project, card) {
+        if role != self.agent_for(project, AgentRole::Reviewer) || !self.starts_in_browser(project, card) {
             return None;
         }
         self.browser_taken(project, card)
@@ -201,7 +202,7 @@ impl Daemon {
         let mut reviewers: Vec<(SessionId, bool)> = self
             .agent_links
             .iter()
-            .filter(|(id, l)| l.role == AgentRole::Reviewer && self.sessions.get(*id).is_some_and(|s| s.pty.is_some()))
+            .filter(|(id, l)| self.job_in(l) == AgentRole::Reviewer && self.sessions.get(*id).is_some_and(|s| s.pty.is_some()))
             .map(|(id, l)| (id.clone(), self.tests_in_browser(id, l).is_some()))
             .collect();
         reviewers.sort();

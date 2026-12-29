@@ -222,7 +222,7 @@ impl Daemon {
             bail!("{card} has an open merge: finish or cancel it first");
         }
         if confirm {
-            if self.agent_session(card, AgentRole::Worker).is_some() {
+            if self.agent_session(card, self.agent_for(project, AgentRole::Worker)).is_some() {
                 bail!("{card}'s Worker is running in the worktree: stop it first");
             }
             if self.sessions.values().any(|s| s.info.card.as_deref() == Some(card) && s.info.role.is_none() && s.pty.is_some()) {

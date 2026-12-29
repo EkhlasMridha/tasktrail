@@ -113,6 +113,7 @@ impl App {
         let Some(m) = self.model() else { return vec![] };
         let Some(target) = m.boards.iter().find(|b| b.id == board) else { return vec![] };
         let (name, kind) = (target.name.clone(), target.kind.clone());
+        let target = target.clone();
         let mut going: Vec<CardId> = Vec::new();
         let mut stay: Vec<String> = Vec::new();
         let mut planners: Vec<CardId> = Vec::new();
@@ -121,9 +122,9 @@ impl App {
             let Some(c) = m.cards.get(card) else { continue };
             let code = c.code().to_string();
             let leaves = c.home_board != board;
-            if leaves && c.workspace.is_some() && matches!(kind, BoardKind::Planning | BoardKind::Todo) {
-                stay.push(format!("{code} has its branch, so it can't go back to {name}"));
-            } else if kind.is_work() && c.workspace.is_none() && c.parts.is_empty() {
+            if let Some(why) = target.return_refusal(c) {
+                stay.push(why);
+            } else if leaves && target.branch_need() == tasktrail_proto::BranchNeed::Required && c.workspace.is_none() && c.parts.is_empty() {
                 stay.push(format!("{code} needs its branch first (w)"));
             } else {
                 if self.is_todo_to_planning(card, &board) {

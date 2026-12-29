@@ -75,8 +75,10 @@ pub struct WorkForm {
     /// Cards with a worktree of their own this card can work in too.
     pub shares: Vec<ShareOption>,
     pub share: usize,
-    /// Cloning `card` (`Y`): the branch is the clone's, made now; the clone stays on Planning.
+    /// Cloning `card` (`Y`): the branch is the clone's, made now; the clone stays where it goes.
     pub clone: bool,
+    /// The column the clone goes to.
+    pub clone_to: String,
     /// The original's branch, when cloning: the clone can't work on it.
     pub original_branch: Option<String>,
     /// The user typed the clone's feature: it is used as typed.
@@ -132,6 +134,7 @@ impl WorkForm {
             shares: Vec::new(),
             share: 0,
             clone: false,
+            clone_to: tasktrail_core::model::PLANNING.to_string(),
             original_branch: None,
             feature_typed: false,
             plan: false,

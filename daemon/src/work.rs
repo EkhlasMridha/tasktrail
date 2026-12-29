@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use tasktrail_core::model::{now, AgentRole, BoardKind, CardStage, Linked, Workspace, WIP};
 use tasktrail_proto::{
-    BranchList, CardId, ClientMsg, DaemonMsg, OpenTarget, ProjectId, SessionId, WorkChoice,
+    BoardId, BranchList, CardId, ClientMsg, DaemonMsg, OpenTarget, ProjectId, SessionId, WorkChoice,
 };
 use tasktrail_core::settings::SetupProvider;
 use tasktrail_setup::{commit_hook, dev, mother, Choice, Ctx};
@@ -150,7 +150,7 @@ impl Daemon {
             ClientMsg::GetBranches { project, card } => self.get_branches(client, project, card),
             ClientMsg::ListBranches { project } => self.list_branches(client, project),
             ClientMsg::StartWork { project, card, choice } => self.start_work(client, project, card, choice, false),
-            ClientMsg::CloneCard { project, card, choice } => self.clone_card(client, project, card, choice),
+            ClientMsg::CloneCard { project, card, board, choice } => self.clone_card(client, project, card, board, choice),
             ClientMsg::PrepareWork { project, card, choice, cols, rows } => self.prepare_work(client, project, card, choice, cols, rows),
             ClientMsg::RunDev { project, card } => self.run_dev(client, project, card),
             ClientMsg::StopDev { project, card } => self.stop_dev(client, &project, &card),
@@ -249,23 +249,27 @@ impl Daemon {
         Ok(())
     }
 
-    /// A clone of the card on Planning (see `ClientMsg::CloneCard`): the card with its story
-    /// and plan, then its worktree from `choice`; it stays on Planning.
-    fn clone_card(&mut self, client: ClientId, project: ProjectId, from: CardId, choice: WorkChoice) -> Result<()> {
-        if matches!(choice, WorkChoice::Share { .. }) {
+    /// A clone of the card on `board` (see `ClientMsg::CloneCard`): the card with its story
+    /// and plan, then its worktree from `choice`; it stays there.
+    fn clone_card(&mut self, client: ClientId, project: ProjectId, from: CardId, board: BoardId, choice: Option<WorkChoice>) -> Result<()> {
+        if matches!(choice, Some(WorkChoice::Share { .. })) {
             bail!("a clone works on a branch of its own: choose its source branch (or an existing branch)");
         }
         let store = self.store.clone();
         let p = self.project_mut(&project)?;
         let original = p.state.cards.get(&from).with_context(|| format!("no card {from}"))?.clone();
         let code = original.code().to_string();
-        if let (WorkChoice::Existing { branch, .. }, Some(ws)) = (&choice, &original.workspace) {
+        let to = p.state.board(&board).with_context(|| format!("no board {board}"))?;
+        if choice.is_none() && to.branch_need() != tasktrail_core::model::BranchNeed::NotNeeded {
+            bail!("a clone on {} needs its branch: choose its source branch", to.name);
+        }
+        if let (Some(WorkChoice::Existing { branch, .. }), Some(ws)) = (&choice, &original.workspace) {
             if *branch == ws.branch {
                 bail!("{code} works on {branch}: its clone needs another branch");
             }
         }
         let at = now();
-        let card = p.state.clone_card(&from, at)?;
+        let card = p.state.clone_card(&from, &board, at)?;
         let id = card.id.clone();
         let story = store.read_story(&project, &from);
         let card = p.state.set_has_story(&id, !story.trim().is_empty())?;
@@ -284,6 +288,10 @@ impl Daemon {
             DaemonMsg::CardChanged { project: project.clone(), card },
             DaemonMsg::BoardsChanged { project: project.clone(), boards },
         ]);
+        let Some(choice) = choice else {
+            self.clone_arrived(&project, &id);
+            return Ok(());
+        };
         self.send(client, &DaemonMsg::WorkProgress { project: project.clone(), card: id.clone(), text: format!("clone of {code}: creating the worktree…") });
         self.start_work(client, project, id, choice, true)
     }
@@ -298,8 +306,12 @@ impl Daemon {
         if c.workspace.is_some() {
             bail!("{card} has its worktree already: c starts its Planner");
         }
-        let after = crate::agents::AfterRemake { role: AgentRole::Planner, cols, rows, client: Some(client) };
-        self.after_remake.insert(key(&project, &card), after);
+        // On a board without an agent only the worktree is made.
+        let planner = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).and_then(|c| self.job_at(&project, &c.home_board)) == Some(AgentRole::Planner);
+        if planner {
+            let after = crate::agents::AfterRemake { role: self.agent_for(&project, AgentRole::Planner), cols, rows, client: Some(client) };
+            self.after_remake.insert(key(&project, &card), after);
+        }
         let shared = matches!(choice, WorkChoice::Share { .. });
         let result = self.start_work(client, project.clone(), card.clone(), choice, true);
         if result.is_err() {
@@ -720,7 +732,7 @@ impl Daemon {
                         self.tell(client, &DaemonMsg::WorkDone { project: project.clone(), card: card.clone(), notes });
                         // A clone's worktree is ready: Planning may start its Planner, there.
                         if stay {
-                            self.created(&project, &card);
+                            self.clone_arrived(&project, &card);
                         }
                         // An agent that found the folder gone starts now.
                         self.started_after_remake(&project, &card, Ok(()));
@@ -777,7 +789,7 @@ impl Daemon {
             let (m, from) = p.state.move_card(card, WIP, None, at)?;
             meta = m;
             if from != WIP {
-                left = p.state.board(&from).and_then(|b| AgentRole::of_kind(&b.kind)).or(guest);
+                left = p.state.board(&from).and_then(|b| b.agent()).or(guest);
             }
             moved = Some(p.state.board(&from).map(|b| b.name.clone()).unwrap_or(from));
         }

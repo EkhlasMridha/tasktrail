@@ -505,7 +505,8 @@ impl Daemon {
         let _timed = tasktrail_core::metrics::timer("start_review");
         let Some(meta) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned() else { return };
         let Some(role) = self.role_of_board(project, &meta.home_board) else { return };
-        if !(role == AgentRole::Reviewer || role.is_custom()) {
+        let job = self.job_of(project, card, role);
+        if !(job == AgentRole::Reviewer || job.is_custom()) {
             return;
         }
         // An agent that ran before on this card gets the next round; a new one, its prompt.
@@ -524,7 +525,7 @@ impl Daemon {
                 });
             }
             None => {
-                let followup = again.then(|| round_prompt(&meta, role, &ReviewFacts::default()));
+                let followup = again.then(|| round_prompt(&meta, job, &ReviewFacts::default()));
                 info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
                 self.arrived_with(project, card, &meta.home_board.clone(), followup);
             }
@@ -536,10 +537,11 @@ impl Daemon {
     pub(crate) fn on_review_facts(&mut self, project: &str, card: &str, facts: ReviewFacts) {
         let Some(meta) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned() else { return };
         let Some(role) = self.role_of_board(project, &meta.home_board) else { return };
-        if !(role == AgentRole::Reviewer || role.is_custom()) {
+        let job = self.job_of(project, card, role);
+        if !(job == AgentRole::Reviewer || job.is_custom()) {
             return;
         }
-        let followup = Some(round_prompt(&meta, role, &facts));
+        let followup = Some(round_prompt(&meta, job, &facts));
         info!(project, card, round = meta.review_rounds + 1, role = role.name(), "the work is checked: the next agent looks at it");
         self.arrived_with(project, card, &meta.home_board.clone(), followup);
     }
@@ -594,7 +596,7 @@ impl Daemon {
             self.set_waits(project, card, None);
         }
         // Started by the user meanwhile: nothing more to do.
-        if self.agent_session(card, AgentRole::Reviewer).is_some() {
+        if self.agent_session(card, self.agent_for(project, AgentRole::Reviewer)).is_some() {
             return;
         }
         if let Some(why) = why {

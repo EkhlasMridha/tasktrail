@@ -468,7 +468,7 @@ fn closes_on_outside_click(d: &Dialog) -> bool {
     if let Dialog::Changes(f) = d {
         return f.edit.is_none() && f.comment.is_none();
     }
-    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::SettingEdit(_) | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::Give(_) | Dialog::AddColumn(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_) | Dialog::ArchiveCount { .. })
+    !matches!(d, Dialog::Task(_) | Dialog::Input { .. } | Dialog::SettingEdit(_) | Dialog::RenameProject { .. } | Dialog::Fetch(_) | Dialog::Give(_) | Dialog::AddColumn(_) | Dialog::BoardSettings(_) | Dialog::Work(_) | Dialog::Agent(_) | Dialog::LogWork(_) | Dialog::ModelPick(_) | Dialog::ArchiveCount { .. })
 }
 
 #[cfg(test)]

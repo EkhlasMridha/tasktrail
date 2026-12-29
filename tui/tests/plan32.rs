@@ -67,7 +67,7 @@ fn has_ref(repo: &Path, r: &str) -> bool {
 /// A clone of `original` with a worktree on `branch`; its worktree folder.
 async fn card_with_worktree(c: &mut Connected, p: &str, original: &str, branch: &str) -> (String, PathBuf) {
     let choice = WorkChoice::New { source: "main".into(), branch: branch.into(), prefix: "feature".into() };
-    c.link.send(ClientMsg::CloneCard { project: p.into(), card: original.into(), choice });
+    c.link.send(ClientMsg::CloneCard { project: p.into(), card: original.into(), board: "planning".into(), choice: Some(choice) });
     let want = branch.to_string();
     let DaemonMsg::CardChanged { card, .. } = next(c, "the clone", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.workspace.as_ref().is_some_and(|w| w.branch == want) && !card.workspace.as_ref().unwrap().worktree.is_empty())).await else { unreachable!() };
     let id = card.id.clone();

@@ -11,12 +11,12 @@ use tasktrail_client::select;
 use tasktrail_client::width as tw;
 use tasktrail_client::app::{App, Dialog, Field, ProjectStatus, Screen, HELP};
 use tasktrail_client::board::{Column, ColumnKind};
-use tasktrail_client::columns::{AddColumnForm, ColumnType};
+use tasktrail_client::columns::{AddColumnForm, BoardField, BoardForm, ColumnType, LIMITS};
 use tasktrail_client::mouse::Target;
 use tasktrail_client::app::settings_edit::{option_label, Editor, SaveState, SettingEdit};
 use tasktrail_client::settings::{self as cfg, GroupRow, Tab};
 use tasktrail_client::work::{NewField, WorkForm, WorkTab};
-use tasktrail_proto::{AgentRole, Placement, PlacementState};
+use tasktrail_proto::{AgentRole, BranchNeed, Placement, PlacementState};
 use tasktrail_proto::{self as proto, AgentStatus, CellStyle};
 
 use crate::hits::Hits;
@@ -1784,6 +1784,27 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
             set_cursor(frame, input, 1 + cursor_x as u16, 0);
         }
         Dialog::AddColumn(form) => draw_add_column_dialog(frame, form, area, hits),
+        Dialog::BoardSettings(form) => draw_board_settings(frame, form, area, hits),
+        Dialog::CloneTo { card, boards, index } => {
+            let rect = centered(area, area.width.saturating_sub(6).clamp(30, 56), (boards.len() as u16 + 3).min(area.height));
+            hits.add(rect, Target::Dialog);
+            frame.render_widget(Clear, rect);
+            let title = format!("Clone {card} onto");
+            let block = dialog_block(&title);
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            let first = index.saturating_sub(inner.height.saturating_sub(1) as usize);
+            let lines: Vec<Line> = boards
+                .iter()
+                .enumerate()
+                .skip(first)
+                .map(|(i, (_, name))| {
+                    let style = if i == *index { Style::default().bg(SELECTED_BG) } else { Style::default() };
+                    Line::styled(format!(" {name}"), style)
+                })
+                .collect();
+            frame.render_widget(Paragraph::new(lines), inner);
+        }
         Dialog::Task(form) => {
             let width = area.width.saturating_sub(8).clamp(30, 100);
             let height = area.height.saturating_sub(4).clamp(10, 30);
@@ -1857,6 +1878,57 @@ fn draw_dialog(frame: &mut Frame, app: &App, dialog: &Dialog, area: Rect, hits: 
                 Field::Story => set_cursor(frame, sa, 1 + col as u16, (row - skip) as u16),
             }
         }
+    }
+}
+
+/// A column's name, and what it does about branches and tasks coming back.
+fn draw_board_settings(frame: &mut Frame, form: &BoardForm, area: Rect, hits: &mut Hits) {
+    let height = (form.fields().len() as u16 + 5).min(area.height);
+    let rect = centered(area, area.width.saturating_sub(6).clamp(40, 76), height);
+    hits.add(rect, Target::Dialog);
+    frame.render_widget(Clear, rect);
+    let title = format!("{} column", form.of.name);
+    let block = dialog_block(&title);
+    let inner = block.inner(rect).inner(Margin { horizontal: 1, vertical: 0 });
+    frame.render_widget(block, rect);
+    let row = |field: BoardField, label: &str, value: String| {
+        let on = form.field == field;
+        let style = if on { Style::default().bg(SELECTED_BG) } else { Style::default() };
+        Line::from(vec![
+            Span::styled(format!("{label:<14}"), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
+            Span::styled(if on && field != BoardField::Name { format!("‹ {value} ›") } else { format!("  {value}") }, style),
+        ])
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for field in form.fields() {
+        lines.push(match field {
+            BoardField::Name => row(field, "Name", form.name.text().to_string()),
+            BoardField::Branch => row(field, "Branch", form.branch.label().to_string()),
+            BoardField::Return => row(field, "Come back", form.returns.label().to_string()),
+            BoardField::Agent => row(field, "Agent", form.agent.clone().unwrap_or_else(|| "the column's own".into())),
+            BoardField::Limit(i) => row(field, LIMITS[i].0, LIMITS[i].1[form.limit_at(i)].to_string()),
+        });
+    }
+    let about = match form.field {
+        BoardField::Name => "Cards, commands and agents are unaffected by a new name.",
+        BoardField::Branch => match form.branch {
+            BranchNeed::NotNeeded => "A task here needs no branch.",
+            BranchNeed::MadeHere => "A task without a branch gets one here, from the default source branch.",
+            BranchNeed::Required => "A task moves here only once it has its branch.",
+        },
+        BoardField::Return => "Whether a task that is elsewhere can be moved back to this column.",
+        BoardField::Agent => "Who does this column's job, with their model, rules and conversation. The same agent on two columns keeps one conversation per task.",
+        BoardField::Limit(_) => "Holds any agent here, beside its own rules. A column never allows more.",
+    };
+    // The rows scroll on a short screen; what the chosen one means stays below.
+    let [body, foot] = Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(inner);
+    let at = form.fields().iter().position(|f| *f == form.field).unwrap_or(0) as u16;
+    let top = at.saturating_sub(body.height.saturating_sub(1));
+    frame.render_widget(Paragraph::new(lines).scroll((top, 0)), body);
+    frame.render_widget(Paragraph::new(about).fg(DIM).wrap(Wrap { trim: false }), foot);
+    if form.field == BoardField::Name {
+        let (_, x) = form.name.view(inner.width.saturating_sub(16) as usize);
+        set_cursor(frame, inner, 16 + x as u16, 0);
     }
 }
 
@@ -3671,6 +3743,22 @@ mod tests {
         term.draw(|f| hits = draw(f, app)).unwrap();
         let buf = term.backend().buffer();
         ((0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n").collect(), hits)
+    }
+
+    #[test]
+    fn a_columns_settings_are_drawn() {
+        let p = tasktrail_client::board::fixtures::sample(1);
+        let mut app = App::new(None, None);
+        for (board, field, values) in [("todo", "Name", "not needed"), ("planning", "Branch", "made here")] {
+            let b = p.boards.iter().find(|b| b.id == board).unwrap();
+            app.dialog = Some(Dialog::BoardSettings(Box::new(tasktrail_client::columns::BoardForm::new(b, vec![]))));
+            for (w, h) in [(100, 30), (44, 12)] {
+                let text = screen(&app, w, h);
+                for want in [format!("{} column", b.name), field.to_string(), values.to_string()] {
+                    assert!(text.contains(&want), "{want} at {w}x{h}:\n{text}");
+                }
+            }
+        }
     }
 
     #[test]

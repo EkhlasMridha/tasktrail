@@ -227,6 +227,7 @@ impl Daemon {
             ClientMsg::AddColumn { project, name } => self.change_boards(&project, |p| p.add_regular(&name).map(|_| ())),
             ClientMsg::RenameProject { project, name } => self.rename_project(&project, &name),
             ClientMsg::RemoveBoard { project, board } => self.remove_board(&project, &board),
+            ClientMsg::SetBoard { project, board, name, setup } => self.set_board(&project, &board, &name, setup),
             ClientMsg::MinimizeBoard { project, board, minimized } => {
                 self.change_boards(&project, |p| p.set_minimized(&board, minimized))
             }
@@ -627,6 +628,7 @@ impl Daemon {
         let at = now();
         let guest = p.state.cards.get(card).and_then(|c| c.guest_here()).map(|g| g.role);
         let was_merged = p.state.cards.get(card).is_some_and(|c| c.stage == tasktrail_core::model::CardStage::Merged);
+        let had_work = p.state.cards.get(card).is_some_and(|c| c.stage == tasktrail_core::model::CardStage::WorkInProgress && c.sessions.iter().any(|s| s.role == p.state.agent_for(AgentRole::Worker)));
         let (meta, from) = p.state.move_card(card, board, index, at)?;
         store.save_card(project, &meta)?;
         // A batch saves and sends the boards once at its end.
@@ -642,22 +644,30 @@ impl Daemon {
         // and its agents carry on as they were.
         let kind = p.state.board(&meta.home_board).map(|b| b.kind.clone());
         let home = meta.home_board.clone();
+        // Back to planning with its work begun (a board's Return setting allows it): the
+        // Worker is told to read the plan again when it next goes on.
+        let planned_again = had_work && from != home && meta.stage == tasktrail_core::model::CardStage::Planning;
         let to_wip = kind == Some(BoardKind::WorkInProgress);
         if to_wip && was_merged {
             timeline(&store, project, card, at, "reopened", "back to Work in Progress in its worktree");
         }
         // Every agent works on its own board only (PLAN.md 27): the agent of the board the
         // card leaves stops (c resumes it once the card is back), or stops waiting for a slot.
-        let left = (from != home).then(|| p.state.board(&from).and_then(|b| tasktrail_core::model::AgentRole::of_kind(&b.kind)).or(guest)).flatten();
+        let left = (from != home).then(|| p.state.board(&from).and_then(|b| b.agent()).or(guest)).flatten();
         let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta }];
         if send_boards {
             msgs.push(DaemonMsg::BoardsChanged { project: project.into(), boards });
         }
         self.notify(project, &msgs);
+        if planned_again {
+            let worker = self.agent_for(project, AgentRole::Worker);
+            self.keep_step(project, card, worker, "The card went back to planning since you last worked on it. Read the plan again before you go on, and follow it where it differs from what you had.");
+        }
         if let Some(role) = left {
             self.leave_board(project, card, role);
         }
         if from != home {
+            self.branch_on_arrival(project, card);
             self.on_moved(project, card, &from, &home);
             self.look_at_review(project, card);
             if home == tasktrail_core::model::REVIEW {
@@ -971,6 +981,28 @@ impl Daemon {
         if empty {
             self.change_boards(project, |p| p.remove_board(board).map(|_| ()))?;
         }
+        Ok(())
+    }
+
+    /// A board's name and settings, at once or not at all. Cards on it whose stage the
+    /// new settings change are saved too.
+    fn set_board(&mut self, project: &str, board: &str, name: &str, setup: tasktrail_core::model::BoardSetup) -> Result<()> {
+        let store = self.store.clone();
+        let p = self.project_mut(project)?;
+        let mut state = p.state.clone();
+        if state.board(board).is_some_and(|b| b.name != name.trim()) {
+            state.rename_board(board, name)?;
+        }
+        state.set_board_setup(board, setup)?;
+        let changed: Vec<_> = state.cards.values().filter(|c| p.state.cards.get(&c.id) != Some(*c)).cloned().collect();
+        p.state = state;
+        store.save_boards(&p.state)?;
+        let mut msgs = vec![DaemonMsg::BoardsChanged { project: project.into(), boards: p.state.boards.clone() }];
+        for card in changed {
+            store.save_card(project, &card)?;
+            msgs.push(DaemonMsg::CardChanged { project: project.into(), card });
+        }
+        self.notify(project, &msgs);
         Ok(())
     }
 

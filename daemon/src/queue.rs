@@ -92,7 +92,7 @@ impl Daemon {
     /// A task already under way: its Reviewer, its Worker sent back by the Reviewer, or the
     /// user's own board agent after the Worker. It goes before Workers that haven't started.
     fn under_way(&self, w: &Waiting) -> bool {
-        match &w.role {
+        match &self.job_of(&w.project, &w.card, w.role) {
             AgentRole::Reviewer | AgentRole::Custom(_) => true,
             AgentRole::Worker => self.projects.get(&w.project).and_then(|p| p.state.cards.get(&w.card)).is_some_and(|c| c.review_rounds > 0),
             _ => false,
@@ -131,7 +131,7 @@ impl Daemon {
             self.put_back(&w);
         }
         // A re-plan that waited is off.
-        if w.role == AgentRole::Planner {
+        if w.role == self.agent_for(&w.project, AgentRole::Planner) {
             self.replans.remove(&(w.project.clone(), w.card.clone()));
         }
         self.clear_worktree_wait(project, card);

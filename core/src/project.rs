@@ -34,17 +34,18 @@ impl ProjectState {
     /// boards (`tasktrail init`).
     pub fn new(meta: ProjectMeta) -> Self {
         let boards = vec![
-            Board { id: TODO.into(), name: "To do".into(), kind: BoardKind::Todo, card_ids: vec![], minimized: false },
-            Board { id: PLANNING.into(), name: "Planning".into(), kind: BoardKind::Planning, card_ids: vec![], minimized: false },
+            Board { id: TODO.into(), name: "To do".into(), kind: BoardKind::Todo, card_ids: vec![], minimized: false, setup: Default::default() },
+            Board { id: PLANNING.into(), name: "Planning".into(), kind: BoardKind::Planning, card_ids: vec![], minimized: false, setup: Default::default() },
             Board {
                 id: WIP.into(),
                 name: "Work in Progress".into(),
                 kind: BoardKind::WorkInProgress,
                 card_ids: vec![],
                 minimized: false,
+                setup: Default::default(),
             },
-            Board { id: REVIEW.into(), name: "Review".into(), kind: BoardKind::Review, card_ids: vec![], minimized: false },
-            Board { id: READY.into(), name: "Ready to merge".into(), kind: BoardKind::ReadyToMerge, card_ids: vec![], minimized: false },
+            Board { id: REVIEW.into(), name: "Review".into(), kind: BoardKind::Review, card_ids: vec![], minimized: false, setup: Default::default() },
+            Board { id: READY.into(), name: "Ready to merge".into(), kind: BoardKind::ReadyToMerge, card_ids: vec![], minimized: false, setup: Default::default() },
         ];
         ProjectState { meta, boards, cards: HashMap::new(), last_task: 0 }
     }
@@ -176,12 +177,17 @@ impl ProjectState {
         Ok(card)
     }
 
-    /// A clone of a card on Planning: the same task, to be done again on another source
+    /// A clone of a card on `board`: the same task, to be done again on another source
     /// branch. It takes the original's title, prompt, models, efforts, providers and priority; its
     /// own branch, agents, sessions, commits and tracker link start empty (one tracker
     /// task stays on one card). The story and plan files are the caller's to copy.
-    pub fn clone_card(&mut self, from: &str, at: u64) -> Result<CardMeta> {
+    pub fn clone_card(&mut self, from: &str, board: &str, at: u64) -> Result<CardMeta> {
         let original = self.cards.get(from).with_context(|| format!("no card {from}"))?.clone();
+        let to = self.board_index(board)?;
+        if matches!(self.boards[to].kind, BoardKind::Destination { .. }) {
+            bail!("{} is a branch column: a clone isn't merged yet", self.boards[to].name);
+        }
+        let stage = self.stage_of(board).unwrap_or(CardStage::Planning);
         let mut card = self.create_card(&original.title, at)?;
         card.cloned_from = Some(original.id.clone());
         card.instruction = original.instruction.clone();
@@ -193,17 +199,18 @@ impl ProjectState {
         card.priority = original.priority;
         card.review_gate = original.review_gate;
         self.cards.insert(card.id.clone(), card.clone());
-        // A clone is planned already: it goes on Planning, right below the original when
-        // that is there, so the two are seen together; else at the top, as the newest.
+        // Right below the original when that is there, so the two are seen together; else
+        // at the top, as the newest.
         for b in &mut self.boards {
             b.card_ids.retain(|c| *c != card.id);
         }
-        let i = self.board_index(PLANNING)?;
-        let ids = &mut self.boards[i].card_ids;
+        let ids = &mut self.boards[to].card_ids;
         let at = ids.iter().position(|c| *c == original.id).map_or(0, |at| at + 1);
         ids.insert(at, card.id.clone());
         let mut moved = card.clone();
-        moved.home_board = PLANNING.into();
+        moved.home_board = board.into();
+        moved.stage = stage;
+        moved.board_agent = self.standing_in(board);
         self.cards.insert(moved.id.clone(), moved.clone());
         let card = moved;
         Ok(card)
@@ -283,10 +290,10 @@ impl ProjectState {
         let to_i = self.board_index(to)?;
         let card = self.cards.get(id).with_context(|| format!("no card {id}"))?;
         let from = card.home_board.clone();
-        // A card that went to Work in Progress has its branch: it doesn't go back to
-        // planning, it goes to Review (PLAN.md, section 21).
-        if matches!(self.boards[to_i].kind, BoardKind::Planning | BoardKind::Todo) && from != to && card.workspace.is_some() {
-            bail!("{id} has been in Work in Progress (it has its branch): it can't go back to {}; move it to Review instead", self.boards[to_i].name);
+        // By default a card with its branch doesn't go back to planning (PLAN.md,
+        // section 21): the board's Return setting.
+        if let Some(why) = self.boards[to_i].return_refusal(card) {
+            bail!("{why}");
         }
         let stays = self.boards[to_i].card_ids.iter().position(|c| c == id);
         for b in &mut self.boards {
@@ -295,9 +302,14 @@ impl ProjectState {
         let list = &mut self.boards[to_i].card_ids;
         let index = index.or(stays).unwrap_or(0).min(list.len());
         list.insert(index, id.to_string());
-        let stage = CardStage::of(&self.boards[to_i].kind);
+        let stage = self.stage_of(to);
+        let agent = self.standing_in(to);
         let card = self.card_mut(id)?;
+        card.board_agent = agent;
         if card.home_board != to {
+            if !card.left_boards.contains(&from) {
+                card.left_boards.push(from.clone());
+            }
             card.waits = None;
             card.guest = None;
             // A request from its old board isn't for this one.
@@ -316,6 +328,106 @@ impl ProjectState {
         }
         card.updated_at = at;
         Ok((card.clone(), from))
+    }
+
+    /// The column where `role` would work on this card: the one it is on when that is
+    /// this agent's, else the first that is.
+    pub fn board_of(&self, role: AgentRole, card: &CardMeta) -> Option<BoardId> {
+        let mine = |b: &&Board| b.agent() == Some(role);
+        self.board(&card.home_board).filter(mine).or_else(|| self.board(role.board()).filter(mine)).or_else(|| self.boards.iter().find(mine)).map(|b| b.id.clone())
+    }
+
+    /// Who does a job: the agent on the column that has it.
+    pub fn agent_for(&self, job: AgentRole) -> AgentRole {
+        self.boards.iter().find(|b| b.job() == Some(job)).and_then(|b| b.agent()).unwrap_or(job)
+    }
+
+    /// `board_agent` of a card on this column.
+    fn standing_in(&self, id: &str) -> Option<AgentRole> {
+        self.board(id).filter(|b| b.setup.agent.is_some()).and_then(|b| b.agent())
+    }
+
+    /// The stage a card on this board is at; `None`: it keeps the stage it had. A board
+    /// that requires a branch is in progress, one before the first such board is planning.
+    pub fn stage_of(&self, id: &str) -> Option<CardStage> {
+        let at = self.boards.iter().position(|b| b.id == id)?;
+        let board = &self.boards[at];
+        if matches!(board.kind, BoardKind::Destination { .. }) {
+            return Some(CardStage::Merged);
+        }
+        if board.branch_need() == BranchNeed::Required {
+            return Some(CardStage::WorkInProgress);
+        }
+        let after_work = self.boards[..at].iter().any(|b| !matches!(b.kind, BoardKind::Destination { .. }) && b.branch_need() == BranchNeed::Required);
+        (!after_work).then_some(CardStage::Planning)
+    }
+
+    /// Changes a board's settings (PLAN-47). Boards that require a branch come after those
+    /// that make it or don't need it.
+    pub fn set_board_setup(&mut self, id: &str, setup: BoardSetup) -> Result<()> {
+        let i = self.board_index(id)?;
+        if let Some(need) = setup.branch {
+            if let Some(why) = self.boards[i].branch_problem(need) {
+                bail!("{why}");
+            }
+        }
+        if setup.agent.is_some() && !self.boards[i].takes_agent() {
+            bail!("{}'s agent can't be changed here: Planning, Work in Progress and Review can have another", self.boards[i].name);
+        }
+        if let Some(rules) = setup.rules.as_deref() {
+            if matches!(self.boards[i].kind, BoardKind::Destination { .. }) {
+                bail!("{} is a branch column: no agent works there", self.boards[i].name);
+            }
+            if let Some(why) = crate::board_rules::problem(rules) {
+                bail!("{why}");
+            }
+        }
+        let before = std::mem::replace(&mut self.boards[i].setup, setup);
+        let general: Vec<&Board> = self.boards.iter().filter(|b| !matches!(b.kind, BoardKind::Destination { .. })).collect();
+        let first_required = general.iter().position(|b| b.branch_need() == BranchNeed::Required);
+        let last_made = general.iter().rposition(|b| b.branch_need() == BranchNeed::MadeHere);
+        if let (Some(required), Some(made)) = (first_required, last_made) {
+            if made > required {
+                let why = format!("{} requires a branch, so it can't come before {}, which makes it", general[required].name, general[made].name);
+                self.boards[i].setup = before;
+                bail!("{why}");
+            }
+        }
+        // Cards already there take the stage and agent the board now stands for.
+        for b in 0..self.boards.len() {
+            let (bid, ids) = (self.boards[b].id.clone(), self.boards[b].card_ids.clone());
+            let (stage, agent) = (self.stage_of(&bid), self.standing_in(&bid));
+            for c in ids {
+                if let Some(c) = self.cards.get_mut(&c) {
+                    c.stage = stage.unwrap_or(c.stage);
+                    c.board_agent = agent;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Renames a board. Its id stays, so cards and commands are unaffected. An agent's
+    /// column is named in the agent's rules, a branch column after its branch.
+    pub fn rename_board(&mut self, id: &str, name: &str) -> Result<()> {
+        let i = self.board_index(id)?;
+        let name = name.trim();
+        match self.boards[i].kind {
+            BoardKind::Agent { .. } => bail!("{} belongs to an agent: rename its column in Agent rules", self.boards[i].name),
+            BoardKind::Destination { .. } => bail!("{} is named after its branch", self.boards[i].name),
+            _ => {}
+        }
+        if name.is_empty() {
+            bail!("a column needs a name");
+        }
+        if name.chars().count() > MAX_COLUMN_NAME {
+            bail!("a column name is at most {MAX_COLUMN_NAME} characters");
+        }
+        if self.boards.iter().enumerate().any(|(j, b)| j != i && b.name.eq_ignore_ascii_case(name)) {
+            bail!("there is already a column called {name}");
+        }
+        self.boards[i].name = name.to_string();
+        Ok(())
     }
 
     /// Replaces the project's settings, if they are usable.
@@ -393,6 +505,7 @@ impl ProjectState {
             kind: BoardKind::Destination { branch: branch.to_string(), stage },
             card_ids: vec![],
             minimized: false,
+            setup: Default::default(),
         });
         self.sort_boards();
         Ok(id)
@@ -415,7 +528,7 @@ impl ProjectState {
         if id == "col:" || self.board(&id).is_some() {
             bail!("pick another name: '{name}' clashes with a column there is");
         }
-        self.boards.push(Board { id: id.clone(), name: name.to_string(), kind: BoardKind::Regular, card_ids: vec![], minimized: false });
+        self.boards.push(Board { id: id.clone(), name: name.to_string(), kind: BoardKind::Regular, card_ids: vec![], minimized: false, setup: Default::default() });
         self.sort_boards();
         Ok(id)
     }
@@ -492,7 +605,7 @@ impl ProjectState {
                     b.kind = kind;
                     b.name = column.to_string();
                 }
-                None => self.boards.push(Board { id, name: column.to_string(), kind, card_ids: vec![], minimized: false }),
+                None => self.boards.push(Board { id, name: column.to_string(), kind, card_ids: vec![], minimized: false, setup: Default::default() }),
             }
         }
         // In the order the agents are given, within each place.
@@ -585,10 +698,11 @@ impl ProjectState {
             let i = self.boards.iter().position(|b| b.id == home).unwrap_or(0);
             self.boards[i].card_ids.push(id);
         }
-        for b in &self.boards {
-            let stage = CardStage::of(&b.kind);
+        let stages: Vec<(Option<CardStage>, Option<AgentRole>)> = self.boards.iter().map(|b| (self.stage_of(&b.id), self.standing_in(&b.id))).collect();
+        for (b, (stage, agent)) in self.boards.iter().zip(stages) {
             for id in &b.card_ids {
                 if let Some(c) = self.cards.get_mut(id) {
+                    c.board_agent = agent;
                     c.home_board = b.id.clone();
                     if let Some(stage) = stage {
                         c.stage = stage;
@@ -684,7 +798,7 @@ mod tests {
         o.models.insert(crate::model::AgentRole::Worker, "opus".into());
         o.review_rounds = 2;
         o.tracker = Some(crate::model::Tracker { adapter: "vivaos".into(), code: "ST-1".into(), project: "p".into(), kind: Default::default(), id: None, fetched_at: None });
-        let c = p.clone_card(&a.id, 5).unwrap();
+        let c = p.clone_card(&a.id, PLANNING, 5).unwrap();
         assert_ne!(c.id, a.id);
         assert_eq!((c.title.as_str(), c.cloned_from.as_deref(), c.stage), ("Invoice export", Some(a.id.as_str()), crate::model::CardStage::Planning));
         assert_eq!((c.instruction.as_deref(), c.template.as_deref(), c.prompt_ready), (Some("Keep the API."), Some("Story plan"), true));
@@ -697,9 +811,9 @@ mod tests {
         // Cloning a card that is on Planning puts the clone right below it.
         p.move_card(&a.id, PLANNING, Some(0), 6).unwrap();
         p.move_card(&b.id, PLANNING, None, 6).unwrap();
-        let d = p.clone_card(&a.id, 7).unwrap();
+        let d = p.clone_card(&a.id, PLANNING, 7).unwrap();
         assert_eq!(p.board(PLANNING).unwrap().card_ids, vec![b.id, a.id.clone(), d.id, c.id.clone()], "right below the original");
-        assert!(p.clone_card("TT-NONE", 6).is_err());
+        assert!(p.clone_card("TT-NONE", PLANNING, 6).is_err());
     }
 
     #[test]
@@ -730,6 +844,75 @@ mod tests {
         // Review and back are fine.
         p.move_card(&c.id, REVIEW, None, 4).unwrap();
         p.move_card(&c.id, WIP, None, 5).unwrap();
+    }
+
+    fn workspace() -> Workspace {
+        Workspace {
+            branch: "feature/task".into(),
+            worktree: "/w".into(),
+            origin: WorkspaceOrigin::Existing,
+            fork_point: None,
+            env: None,
+            port: None,
+            domain: None,
+            host: None,
+            host_unlisted: false,
+            provider: Default::default(),
+            installed: false,
+            in_primary: false,
+            created: true,
+            missing: false,
+            deps: None,
+        }
+    }
+
+    #[test]
+    fn the_return_setting_decides_what_comes_back() {
+        let mut p = project();
+        let c = p.create_card("t", 1).unwrap();
+        p.move_card(&c.id, WIP, None, 2).unwrap();
+        p.card_mut(&c.id).unwrap().workspace = Some(workspace());
+        assert!(p.move_card(&c.id, PLANNING, None, 3).is_err(), "as it starts");
+        let set = |returns| BoardSetup { returns: Some(returns), ..Default::default() };
+        p.set_board_setup(PLANNING, set(ReturnRule::Always)).unwrap();
+        let (m, _) = p.move_card(&c.id, PLANNING, None, 4).unwrap();
+        assert_eq!(m.stage, CardStage::Planning, "planned again, keeping its branch");
+        p.set_board_setup(WIP, set(ReturnRule::NeverOnceLeft)).unwrap();
+        let e = p.move_card(&c.id, WIP, None, 5).unwrap_err();
+        assert!(e.to_string().contains("Return setting"), "{e}");
+        // A card that never left it is free to be reordered there.
+        let d = p.create_card("d", 6).unwrap();
+        p.move_card(&d.id, WIP, None, 7).unwrap();
+        p.move_card(&d.id, WIP, Some(0), 8).unwrap();
+    }
+
+    #[test]
+    fn making_the_branch_moves_from_board_to_board() {
+        let mut p = project();
+        let set = |branch| BoardSetup { branch: Some(branch), ..Default::default() };
+        p.set_board_setup(TODO, set(BranchNeed::MadeHere)).unwrap();
+        p.set_board_setup(PLANNING, set(BranchNeed::NotNeeded)).unwrap();
+        assert_eq!(p.board(TODO).unwrap().branch_need(), BranchNeed::MadeHere);
+        assert!(p.set_board_setup(TODO, set(BranchNeed::Required)).is_ok(), "nothing before it makes one");
+        p.set_board_setup(TODO, BoardSetup::default()).unwrap();
+        p.set_board_setup(PLANNING, BoardSetup::default()).unwrap();
+        assert!(p.set_board_setup(TODO, set(BranchNeed::Required)).unwrap_err().to_string().contains("can't come before"));
+        assert!(p.set_board_setup(WIP, set(BranchNeed::NotNeeded)).is_err(), "the Worker works in a worktree");
+        assert!(p.set_board_setup(PLANNING, set(BranchNeed::Required)).is_err());
+        assert_eq!(p.stage_of(READY), Some(CardStage::WorkInProgress));
+        assert_eq!(p.stage_of(PLANNING), Some(CardStage::Planning));
+    }
+
+    #[test]
+    fn any_general_board_takes_a_new_name() {
+        let mut p = project();
+        p.rename_board(PLANNING, " Design ").unwrap();
+        assert_eq!(p.board(PLANNING).unwrap().name, "Design");
+        assert!(p.rename_board(WIP, "design").is_err() && p.rename_board(WIP, " ").is_err());
+        p.add_destination("main", Stage::Production).unwrap();
+        assert!(p.rename_board("dest:main", "x").is_err());
+        let json = serde_json::to_string(&p.boards).unwrap();
+        assert!(!json.contains("setup"), "a board nobody set up is written as before");
     }
 
     #[test]

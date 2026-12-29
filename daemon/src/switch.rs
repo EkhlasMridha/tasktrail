@@ -225,11 +225,21 @@ impl Daemon {
     /// An agent stopped for a switch has ended: it starts again on its new CLI.
     pub(crate) fn after_switch_exit(&mut self, session: &SessionId) {
         let Some((cols, rows)) = self.switch_restarts.remove(session) else { return };
+        let asked = self.restart_asked.remove(session);
         let Some(link) = self.agent_links.get(session).cloned() else { return };
         match self.start_agent(&link.project, &link.card, link.role, cols, rows, false) {
             Ok(crate::agents::Started::Session(id)) => {
                 if let Some(info) = self.sessions.get(&id).map(|s| s.info.clone()) {
+                    // The one who asked hears that it started, the command line included.
+                    if let Some(client) = asked {
+                        self.send(client, &DaemonMsg::SessionStarted { info: info.clone() });
+                    }
                     self.broadcast_ui(&DaemonMsg::SessionChanged { info });
+                }
+            }
+            Ok(crate::agents::Started::Preparing) => {
+                if let Some(p) = self.preparing.get_mut(&(link.project.clone(), link.card.clone(), link.role)) {
+                    p.client = asked;
                 }
             }
             Ok(_) => {}

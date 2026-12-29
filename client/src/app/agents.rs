@@ -112,14 +112,18 @@ impl App {
         match meta {
             None => AgentRole::Planner,
             Some(c) if c.guest_here().is_some_and(|g| !g.done) => c.guest_here().expect("checked").role,
-            Some(c) if c.stage == CardStage::Planning => AgentRole::Planner,
-            Some(c) if c.home_board == tasktrail_core::model::REVIEW => AgentRole::Reviewer,
+            Some(c) if c.stage == CardStage::Planning => self.agent_doing(AgentRole::Planner),
             Some(c) => model
                 .and_then(|m| m.boards.iter().find(|b| b.id == c.home_board))
-                .and_then(|b| AgentRole::of_kind(&b.kind))
-                .filter(|r| r.is_custom())
-                .unwrap_or(AgentRole::Worker),
+                .and_then(|b| b.agent())
+                .filter(|r| *r != AgentRole::Planner)
+                .unwrap_or_else(|| self.agent_doing(AgentRole::Worker)),
         }
+    }
+
+    /// Who does a job in the open project: the agent of the column that has it.
+    pub fn agent_doing(&self, job: AgentRole) -> AgentRole {
+        self.model().and_then(|m| m.boards.iter().find(|b| b.job() == Some(job)).and_then(|b| b.agent())).unwrap_or(job)
     }
 
     /// The place of the card's Worker in the queue (1: next), in the open project.
@@ -292,7 +296,8 @@ impl App {
     pub fn moves_for(&self, card: &str, role: AgentRole) -> Option<String> {
         let m = self.model()?;
         let c = m.cards.get(card)?;
-        let own = role.board();
+        let mine = |b: &&tasktrail_proto::Board| b.agent() == Some(role);
+        let own = m.boards.iter().find(|b| b.id == role.board() && mine(b)).or_else(|| m.boards.iter().find(mine)).map_or_else(|| role.board().to_string(), |b| b.id.clone());
         (!c.works_here(role)).then(|| m.boards.iter().find(|b| b.id == own).map(|b| b.name.clone()).unwrap_or_else(|| own.to_string()))
     }
 
@@ -664,7 +669,7 @@ impl App {
             return out;
         }
         // The Planner plans from the code: a card with no worktree gets one first.
-        if run && f.role == tasktrail_proto::AgentRole::Planner && self.planner_needs_branch(&f.card) {
+        if run && f.role == self.agent_doing(AgentRole::Planner) && self.planner_needs_branch(&f.card) {
             out.extend(self.open_plan_work(f.card.clone()));
             return out;
         }
@@ -680,7 +685,7 @@ impl App {
         if run {
             let (cols, rows) = self.term_area;
             self.focus = Some(f.card.clone());
-            let what = if f.role == tasktrail_proto::AgentRole::Planner && self.has_no_worktree(&f.card) {
+            let what = if f.role == self.agent_doing(AgentRole::Planner) && self.has_no_worktree(&f.card) {
                 "making the worktree, then the Planner…".to_string()
             } else {
                 format!("starting the {}…", f.role.name())

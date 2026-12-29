@@ -152,6 +152,10 @@ pub enum Dialog {
     Delete(Box<delete_dialog::DeleteDialog>),
     /// Adding a column (`b`): a branch, or a regular one.
     AddColumn(Box<crate::columns::AddColumnForm>),
+    /// `Y`: which column the clone of `card` goes to (name of each: `boards`).
+    CloneTo { card: CardId, boards: Vec<(BoardId, String)>, index: usize },
+    /// A column's name and settings (`,`).
+    BoardSettings(Box<crate::columns::BoardForm>),
     ConfirmRemoveBoard {
         board: BoardId,
         name: String,
@@ -957,7 +961,7 @@ impl App {
                 self.setting_up = None;
                 let ws = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.workspace.clone());
                 // Work in Progress may have started its Worker by itself (PLAN.md, 23.1).
-                let worker = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.agent(tasktrail_proto::AgentRole::Worker)).map(|a| a.status.clone());
+                let worker = self.model().and_then(|m| m.cards.get(&card)).and_then(|c| c.agent(self.agent_doing(tasktrail_proto::AgentRole::Worker))).map(|a| a.status.clone());
                 let next = match worker {
                     Some(tasktrail_proto::AgentStatus::Queued) => "its Worker waits for a slot",
                     Some(tasktrail_proto::AgentStatus::Starting | tasktrail_proto::AgentStatus::Working | tasktrail_proto::AgentStatus::Idle) => "its Worker started",
@@ -1290,6 +1294,21 @@ impl App {
                     self.message = Some("To do, Planning, Work in Progress, Review and Ready to merge always stay (z minimizes one): only columns you added can be removed.".into());
                 }
             }
+            KeyCode::Char(',') if cols[self.col].kind != ColumnKind::Destination => {
+                let id = cols[self.col].board_id.clone();
+                let board = self.model().and_then(|m| m.boards.iter().find(|b| b.id == id));
+                if let Some(board) = board.cloned() {
+                    let here = self.project_id();
+                    let agents = self.rules.as_ref().map_or_else(Vec::new, |view| {
+                        let own = here.as_ref().filter(|p| view.project.as_ref() == Some(*p)).map(|_| &view.project_rules);
+                        tasktrail_core::rules::agents(&view.global, own).iter().map(|a| a.name.trim().to_string()).collect()
+                    });
+                    self.dialog = Some(Dialog::BoardSettings(Box::new(crate::columns::BoardForm::new(&board, agents))));
+                    if !self.rules.as_ref().is_some_and(|v| v.project == here) {
+                        return vec![Effect::Send(ClientMsg::GetRules { project: here })];
+                    }
+                }
+            }
             KeyCode::Char('N') => {
                 let name = self.model().map(|m| m.meta.name.clone()).unwrap_or_default();
                 self.dialog = Some(Dialog::RenameProject { name: TextInput::new(&name) });
@@ -1359,18 +1378,15 @@ impl App {
         let Some(project) = self.project_id() else { return vec![] };
         // A card with its branch doesn't go back to Planning (PLAN.md, section 21); the
         // daemon refuses it too, this just says so at once.
-        let back_to_planning = self.model().is_some_and(|m| {
-            m.boards.iter().any(|b| b.id == board && matches!(b.kind, tasktrail_proto::BoardKind::Planning | tasktrail_proto::BoardKind::Todo))
-                && m.cards.get(&card).is_some_and(|c| c.workspace.is_some() && c.home_board != board)
-        });
-        if back_to_planning {
-            self.message = Some(format!("{card} has its branch: it can't go back to Planning; move it to Review instead"));
+        let refused = self.model().and_then(|m| m.boards.iter().find(|b| b.id == board)?.return_refusal(m.cards.get(&card)?));
+        if let Some(why) = refused {
+            self.message = Some(why);
             return vec![];
         }
         // To Work in Progress (or Review) without a workspace: choose the branch and
         // environment first (PLAN.md, Step 2); the card then starts in Work in Progress.
         let needs_workspace = self.model().is_some_and(|m| {
-            m.boards.iter().any(|b| b.id == board && b.kind.is_work())
+            m.boards.iter().any(|b| b.id == board && b.branch_need() == tasktrail_proto::BranchNeed::Required)
                 // A card with parts is worked on in their branches: it only moves.
                 && m.cards.get(&card).is_some_and(|c| c.workspace.is_none() && c.parts.is_empty())
         });
@@ -1402,7 +1418,7 @@ impl App {
         if c.home_board == board {
             return None;
         }
-        let role = m.boards.iter().find(|b| b.id == c.home_board).and_then(|b| tasktrail_proto::AgentRole::of_kind(&b.kind)).or_else(|| c.guest_here().map(|g| g.role))?;
+        let role = m.boards.iter().find(|b| b.id == c.home_board).and_then(|b| b.agent()).or_else(|| c.guest_here().map(|g| g.role))?;
         self.agent_sessions(card).iter().any(|s| s.role == Some(role) && s.status == tasktrail_proto::AgentStatus::Working).then_some(role)
     }
 
@@ -1560,7 +1576,7 @@ impl App {
             '@' if self.changes_on(&card) > 0 => self.open_changes(card),
             '@' => self.open_give(Some(card), self.col),
             'Q' => self.stop_key(card),
-            'Y' => self.open_clone(card),
+            'Y' => self.ask_clone_board(card),
             't' => self.open_target(card),
             'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
             'M' => self.open_agent_panel(card, agents::PANEL_MODEL),
@@ -1839,6 +1855,28 @@ impl App {
                     name.on_key(&key);
                 }
             },
+            Dialog::CloneTo { card, boards, index } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *index = index.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *index = (*index + 1).min(boards.len().saturating_sub(1)),
+                KeyCode::Enter => {
+                    let (card, board) = (card.clone(), boards.get(*index).map(|b| b.0.clone()));
+                    self.dialog = None;
+                    if let Some(board) = board {
+                        return self.clone_to(card, board);
+                    }
+                }
+                _ => self.dialog = None,
+            },
+            Dialog::BoardSettings(form) => match form.on_key(&key) {
+                crate::columns::BoardResult::Stay => {}
+                crate::columns::BoardResult::Cancel => self.dialog = None,
+                crate::columns::BoardResult::Submit { name, setup } => {
+                    let board = form.board.clone();
+                    self.dialog = None;
+                    let Some(project) = project else { return vec![] };
+                    return vec![Effect::Send(ClientMsg::SetBoard { project, board, name, setup })];
+                }
+            },
             Dialog::AddColumn(form) => match form.on_key(&key) {
                 ColumnResult::Stay => {}
                 ColumnResult::Cancel => self.dialog = None,
@@ -1983,6 +2021,9 @@ impl App {
             },
             Some(Dialog::AddColumn(form)) => {
                 form.input_mut().insert_str(&text.replace(['\r', '\n'], " "));
+            }
+            Some(Dialog::BoardSettings(form)) if form.field == crate::columns::BoardField::Name => {
+                form.name.insert_str(&text.replace(['\r', '\n'], " "));
             }
             Some(Dialog::Fetch(f)) => {
                 f.query.insert_str(text.trim());
@@ -2189,6 +2230,8 @@ impl App {
                 }
             }
             Some(Dialog::RenameProject { .. }) => return "type the new name · Enter save · Esc cancel",
+            Some(Dialog::CloneTo { .. }) => return "↑↓ choose the column · Enter clone there · Esc cancel",
+            Some(Dialog::BoardSettings(_)) => return "↑↓ field · ←→ choose · Enter save · Esc cancel",
             Some(Dialog::Delete(d)) if d.only_the_card() => return "y or Enter delete · any other key cancels",
             Some(Dialog::Delete(d)) if d.rows().len() == 1 => return "Space or 1 tick · Enter delete · Esc cancel",
             Some(Dialog::Delete(d)) if d.rows().len() == 2 => return "Space or 1-2 tick · Enter delete · Esc cancel",
@@ -2250,14 +2293,14 @@ impl App {
                 return match f.tab {
                     _ if f.on_tabs => "←→ choose · Tab next section · Enter go in · Esc cancel",
                     WorkTab::New => match f.field {
-                        NewField::Source if f.clone => "Tab next section · ↑↓ pick the start · type to filter · Enter clone onto Planning with this branch · Esc cancel",
+                        NewField::Source if f.clone => "Tab next section · ↑↓ pick the start · type to filter · Enter clone with this branch · Esc cancel",
                         NewField::Source if f.plan => "Tab next section · ↑↓ pick the start · type to filter · Enter create the worktree, then the Planner · Esc cancel",
                         NewField::Source => "Tab next section · ↑↓ pick the start · type to filter · Enter create the branch · Esc cancel",
                         NewField::Env => "Tab next section · ←→ choose the environment · Enter create · Esc cancel",
                         NewField::Prefix => "Tab next section · type the prefix · Enter create · Esc cancel",
                         NewField::Feature => "Tab next section · type the clone's feature · Enter create · Esc cancel",
                     },
-                    WorkTab::Existing if f.clone => "↑↓ select · type to filter · Enter clone onto Planning on it · Tab the tabs above · Esc cancel",
+                    WorkTab::Existing if f.clone => "↑↓ select · type to filter · Enter clone on it · Tab the tabs above · Esc cancel",
                     WorkTab::Existing => "↑↓ select · type to filter · Enter use it · Tab the tabs above · Esc cancel",
                     WorkTab::Share if f.keep.is_some() => "↑↓ select · Enter choose (one agent works there at a time) · Esc cancel",
                     WorkTab::Share => "↑↓ select · Enter share its worktree (one agent works there at a time) · Tab the tabs above · Esc cancel",
@@ -2322,6 +2365,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("c", "run an agent on the task. On a new task it starts the Planner, which reads your code and writes a plan"),
         ("W", "approve the plan: makes the task's branch and worktree, and the Worker starts coding"),
         ("m", "move the task to another column (or drag it with the mouse); a branch column merges it there"),
+        (",", "the column's settings: its name, whether it needs or makes a task's branch, and whether tasks can come back to it (not for branch columns)"),
         ("Enter", "open the task to see its plan, changes and status"),
         ("s", "settings: this project, all projects, linked groups, agent rules, board events. / searches them all by name, everyday words or CLI key; Enter opens a setting, Space flips an on/off one. Rarely used settings stay hidden until you press a"),
         ("?  /  q", "this help  /  quit (agents keep running)"),
@@ -2347,7 +2391,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
         ("D", "clean up a finished task: worktrees, local branches, port block"),
         ("=", "on a task with a WT strip: list every task that shares its worktree, also ones in other columns or hidden by the filter (a click on the strip too)"),
         ("^", "on a part (↳ TK-104 on its tile): open the task it belongs to; on a task with parts: list them, wherever they are (a click on those lines too). Moving a task moves its parts with it, and it follows by itself once all its parts are in one column"),
-        ("Y", "copy the task onto Planning to do it again on another branch; its agents can read how the first one was done"),
+        ("Y", "clone the task into a column you choose, to do it again on another branch; its agents can read how the first one was done"),
     ]),
     ("How the agents work", &[
         ("One column each", "the Planner works on Planning, the Worker on Work in Progress, the Reviewer on Review; moving a task away stops that agent (c resumes it)"),

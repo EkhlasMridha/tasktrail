@@ -159,7 +159,7 @@ impl Daemon {
     /// The user started the Worker (`c`) on a card stopped at a brake: one more round is
     /// allowed; a card still in Review goes back with its findings as a new round.
     pub(crate) fn one_more_round(&mut self, project: &str, card: &str, role: AgentRole) {
-        if role != AgentRole::Worker {
+        if role != self.agent_for(project, AgentRole::Worker) {
             return;
         }
         let Some(meta) = self.projects.get(project).and_then(|p| p.state.cards.get(card)).cloned() else { return };
@@ -187,8 +187,8 @@ impl Daemon {
             self.edit_ledger(project, card, |l| [REVIEWER, CHECKS].iter().for_each(|by| l.sent(by)));
             let exe = tasktrail_core::paths::sibling_exe("tasktrail").display().to_string().replace('\\', "/");
             let text = crate::review::findings_prompt("Reviewer", meta.code(), round, max, &exe);
-            self.keep_step(project, card, AgentRole::Worker, &text);
-            self.followups.insert((card.to_string(), AgentRole::Worker), text);
+            self.keep_step(project, card, role, &text);
+            self.followups.insert((card.to_string(), role), text);
         }
         timeline(&self.store.clone(), project, card, now(), "agent", &format!("you started one more round (round {round} of {max})"));
     }

@@ -44,7 +44,32 @@ impl App {
         self.open_work_as(card, true)
     }
 
-    /// `Y`: clone the card onto Planning, to do the same task again on another source
+    /// `Y`: asks which column the clone goes to, the cursor on Planning.
+    pub(super) fn ask_clone_board(&mut self, card: CardId) -> Vec<Effect> {
+        let Some(m) = self.model() else { return vec![] };
+        let boards: Vec<(tasktrail_proto::BoardId, String)> =
+            m.boards.iter().filter(|b| !matches!(b.kind, tasktrail_proto::BoardKind::Destination { .. })).map(|b| (b.id.clone(), b.name.clone())).collect();
+        let index = boards.iter().position(|(id, _)| id == tasktrail_core::model::PLANNING).unwrap_or(0);
+        self.dialog = Some(Dialog::CloneTo { card, boards, index });
+        vec![]
+    }
+
+    /// The column is chosen: the branch dialog first when a task there needs a branch.
+    pub(super) fn clone_to(&mut self, card: CardId, board: tasktrail_proto::BoardId) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        let Some(b) = self.model().and_then(|m| m.boards.iter().find(|b| b.id == board)) else { return vec![] };
+        if b.branch_need() == tasktrail_proto::BranchNeed::NotNeeded {
+            self.message = Some(format!("Cloning {card} onto {}…", b.name));
+            return vec![Effect::Send(ClientMsg::CloneCard { project, card, board, choice: None })];
+        }
+        let out = self.open_clone(card);
+        if let Some(Dialog::Work(f)) = &mut self.dialog {
+            f.clone_to = board;
+        }
+        out
+    }
+
+    /// Clone the card, to do the same task again on another source
     /// branch (another client's version). The dialog picks the clone's branch and
     /// environment as for any card; its worktree is made at once, so moving it to Work in
     /// Progress later makes nothing new.
@@ -65,7 +90,9 @@ impl App {
     pub fn planner_needs_branch(&self, card: &str) -> bool {
         let Some(m) = self.model() else { return false };
         let no_default = m.meta.settings.default_source.as_deref().map(str::trim).is_none_or(str::is_empty);
-        no_default && m.cards.get(card).is_some_and(|c| c.workspace.is_none() && c.stage == tasktrail_proto::CardStage::Planning)
+        // Only where Planning makes the branch (PLAN-47): else its Planner reads the checkout.
+        let made_there = m.boards.iter().find(|b| b.kind == tasktrail_proto::BoardKind::Planning).is_none_or(|b| b.branch_need() == tasktrail_proto::BranchNeed::MadeHere);
+        no_default && made_there && m.cards.get(card).is_some_and(|c| c.workspace.is_none() && c.stage == tasktrail_proto::CardStage::Planning)
     }
 
     /// The branch dialog for a card's worktree on Planning: its Planner starts there.
@@ -147,12 +174,13 @@ impl App {
                 }
             }
             FormResult::Submit(choice) => {
-                let (card, clone, plan) = (form.card.clone(), form.clone, form.plan);
+                let (card, clone, plan, clone_to) = (form.card.clone(), form.clone, form.plan, form.clone_to.clone());
                 self.dialog = None;
                 let Some(project) = self.project_id() else { return vec![] };
                 if clone {
-                    self.message = Some(format!("Cloning {card} onto Planning…"));
-                    return vec![Effect::Send(ClientMsg::CloneCard { project, card, choice })];
+                    let name = self.model().and_then(|m| m.boards.iter().find(|b| b.id == clone_to)).map(|b| b.name.clone()).unwrap_or_else(|| clone_to.clone());
+                    self.message = Some(format!("Cloning {card} onto {name}…"));
+                    return vec![Effect::Send(ClientMsg::CloneCard { project, card, board: clone_to, choice: Some(choice) })];
                 }
                 if plan {
                     let (cols, rows) = self.term_area;
@@ -433,7 +461,9 @@ mod tests {
     fn y_clones_the_card_onto_planning_with_a_branch_of_its_own() {
         let (mut app, mut p) = open_app(&["Invoice export"]);
         let card = app.selected_card().unwrap();
-        let effects = app.on_key(Key::plain(KeyCode::Char('Y')));
+        app.on_key(Key::plain(KeyCode::Char('Y')));
+        assert!(matches!(&app.dialog, Some(Dialog::CloneTo { .. })), "{:?}", app.dialog);
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
         assert!(matches!(sent(&effects)[..], [ClientMsg::GetBranches { .. }]), "{effects:?}");
         let Some(Dialog::Work(form)) = &app.dialog else { panic!("{:?}", app.dialog) };
         assert!(form.clone && form.shares.is_empty(), "a clone works on a branch of its own");
@@ -443,12 +473,12 @@ mod tests {
             app.on_key(Key::plain(KeyCode::Char(ch)));
         }
         let effects = app.on_key(Key::plain(KeyCode::Enter));
-        let [ClientMsg::CloneCard { card: from, choice: WorkChoice::New { source, .. }, .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.dialog) };
+        let [ClientMsg::CloneCard { card: from, choice: Some(WorkChoice::New { source, .. }), .. }] = sent(&effects)[..] else { panic!("{effects:?} {:?}", app.dialog) };
         assert_eq!((from, source.as_str()), (&card, "main"));
         assert!(app.setting_up.is_none(), "the original isn't getting a workspace");
 
         // The clone comes, on Planning with its worktree: the message says so.
-        let mut clone = p.clone_card(&card, 2).unwrap();
+        let mut clone = p.clone_card(&card, "planning", 2).unwrap();
         clone.workspace = Some(tasktrail_proto::Workspace {
             branch: "feature/dev@x".into(),
             worktree: "/w".into(),

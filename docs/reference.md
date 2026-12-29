@@ -252,6 +252,26 @@ The bar at the bottom of the screen always shows the keys that fit where you are
 - **Branch lines:** a card with a worktree shows **`S:`**, the branch it was made from, and **`B:`**, its worktree's branch, on lines of their own under the title, also while an agent works. With no known source (an existing branch whose fork point wasn't found) only **`B:`** shows. On Work in Progress and Review a click on **`B:`** opens the worktree in your editor.
 - **Regular columns:** your own columns, such as *QA* (`b`, then choose *regular*).
 
+#### A column's settings
+
+Press **`,`** on a column (not a branch column) to set it up. **↑↓** choose the row, **←→** change it, **Enter** saves.
+
+| Setting | Values | Starts as |
+|---|---|---|
+| **Name** | any name no other column has. Cards, commands and agents are unaffected. An agent's column is named in **Agent rules**. | |
+| **Branch** | **not needed**; **made here**: a task without a branch gets one, from the default source branch (without one, Planning opens the branch dialog, and a column with no agent says so on the task); **required**: a task moves in only once it has its branch | Planning: made here. Work in Progress, Review, Ready to merge and agents' columns: required. Others: not needed |
+| **Come back** | **always**; **not once it has a branch**; **never once it has left** (counted from when this version first moved the task) | To do and Planning: not once it has a branch. Others: always |
+| **Agent** (Planning, Work in Progress, Review) | the column's own, or one of your agents | the column's own |
+| **Restrictions** (files, reading, secrets, commands, git, web, and what may be done to cards) | **no limit**, or a narrower choice | Planning and Review: write notes, commands read and test, git read, as their agents start. Others: none |
+
+- **To make the branch earlier**, set To do to *made here* and Planning to *not needed*. The Planner then works in that worktree. With Planning at *not needed* and no earlier column making one, the Planner reads your checkout.
+- A column that requires a branch comes after those that make it. Work in Progress, Review and agents' columns always require one, because their agents work in the worktree.
+- **A task that comes back to Planning with its branch** keeps the branch and worktree, its plan is approved again, and the Worker is told to read the new plan.
+
+**Another agent on a column.** The job stays with the column (plan on Planning, do the work on Work in Progress, review on Review); the agent brings its model, its own instructions, its rules and its conversation. Give the same agent two columns and each task keeps one conversation across them: when the task moves on, the agent is told its new job. The agent's own permissions apply, so one that does the work needs rules that let it write and commit. A column's moves stay those of its job (**Agent rules**). `default` gives the column back.
+
+**A column's restrictions** hold for whichever agent is there, on top of the agent's own rules: the stricter of the two counts, and a column never allows more. They are only restrictions: instructions and `.md` files belong to agents. The screen has the choices; an access list and rules of your own go in a file for `tasktrail board set <column> --rules <file.toml>`, written as `[permissions]`, `[cards]`, `[access]` and `[[rules]]` are in `rules.toml`.
+
 Each tile shows the task id, its title, the agent's status (`⟳ working`, `? waiting for you`, `○ idle`, `✓ done`), its VivaOS project when it has one, and, once it has a branch, the branch and the branch it was made from. The line right under the title says what is happening now, or what waits for you and the key for it. Colour is kept for state: green goes well, yellow waits, red failed, cyan is done; the details are grey.
 
 ### The task workflow
@@ -753,6 +773,8 @@ Ten worktrees of a Node project normally hold ten copies of nearly the same `nod
 
 ### Cloning a task for another branch
 
+**`Y`** first asks which column the clone goes to (the cursor starts on Planning). A column that makes or requires a branch opens the branch dialog; on any other the clone is made without one. A branch column can't be chosen.
+
 Some projects keep a version of the code per client or per release, so a change done on one branch can't simply be merged or cherry-picked into another. **`Y`** clones the task to have it done again there, with the same workflow.
 
 - **Any card can be cloned**, also one already merged into a branch column.
@@ -923,6 +945,7 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 | `tasktrail board add <branch> [--stage dev\|staging\|production\|other]` | Add a destination branch column. The stage is guessed from the name when left out. |
 | `tasktrail board remove <branch>` | Remove an empty destination column. |
 | `tasktrail board agent <board> <agent\|none> [--start arrival\|hand]` | The agent that takes the cards of a board with none of its own. |
+| `tasktrail board set <column> [--name …] [--agent <name>\|default] [--branch not-needed\|made-here\|required] [--return always\|until-branched\|never] [--rules <file>\|--default-rules]` | A column's settings. |
 | `tasktrail config show` | Print the project's and the global settings. |
 | `tasktrail config set <key> <value> [--global]` | Change a setting (see [Configuration](#configuration)). |
 | `tasktrail config group …` | Manage linked groups: `list`, `add`, `remove`, `mother`, `add-project`, `remove-project`, `link`, `unlink`, `ports`. |
@@ -1091,7 +1114,7 @@ Updating TaskTrail keeps this folder. `tasktrail uninstall` asks before deleting
 | Codex doesn't report its status, or is stopped right after it starts | Run `tasktrail codex-hooks` and trust TaskTrail's hooks with `/hooks`. |
 | An agent won't start: *"the agent rules need fixing first"* | Fix the rule it names under **`s`** → **Agent rules**, or in the file `tasktrail rules path` shows. |
 | An agent keeps being stopped by a rule | Its card's timeline lists each stopped call. Change the rule, or tell the agent another way to do the job. |
-| A card won't go back to Planning | Once a task has its branch, it can only move between Work in Progress, Review, Ready to merge and the branch columns. |
+| A card won't go back to Planning | By default a task with its branch can't go back to Planning or To do. The column's **Come back** setting (`,`) changes that. |
 | *"isn't a model name"* | Model names contain no spaces, for example `opus` or `openai/gpt-5`. Clear the Model field to use the default. |
 | Bangla (or Hindi, Thai, Arabic…) letters look broken: vowel signs on dotted circles, letters not joined | The terminal draws these letters, not TaskTrail. Use an up-to-date [Windows Terminal](https://aka.ms/terminal) rather than the old console window (conhost), which can't join them at all, and leave its **Text measurement** setting on *Grapheme clusters*. Windows Terminal takes the letters from a font that has them (Nirmala UI comes with Windows). TaskTrail measures such text by letter and puts everything after it back in its own column, so borders and columns stay lined up even when the terminal draws a letter wider or narrower than expected. |
 | The installer can't replace a file | Close TaskTrail and any running agents, then run the installer again. |

@@ -117,7 +117,7 @@ fn moving_a_card_removes_its_worktree_then_its_branch() {
         c.link.send(ClientMsg::CreateCard { project: p.clone(), title: "Invoice export".into(), story: "Export invoices.".into(), request: None, id: None });
         let DaemonMsg::CardChanged { card: original, .. } = next(&mut c, "the card", |m| matches!(m, DaemonMsg::CardChanged { .. })).await else { unreachable!() };
         let choice = WorkChoice::New { source: "main".into(), branch: "feature/b".into(), prefix: "feature".into() };
-        c.link.send(ClientMsg::CloneCard { project: p.clone(), card: original.id.clone(), choice });
+        c.link.send(ClientMsg::CloneCard { project: p.clone(), card: original.id.clone(), board: "planning".into(), choice: Some(choice) });
         let from = original.id.clone();
         let DaemonMsg::CardChanged { card: clone, .. } =
             next(&mut c, "the clone", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.cloned_from.as_deref() == Some(from.as_str()))).await

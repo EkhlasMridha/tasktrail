@@ -259,6 +259,25 @@ pub fn is_new(card: &str) -> bool {
     card.strip_prefix("new-").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// A column's limit on one group of actions (PLAN-47): what it leaves out is no limit.
+pub fn limit(cards: &CardWork, group: Group) -> Answer {
+    let set = cards.group(group).or_else(|| cards.work.filter(|_| Group::SET.contains(&group)).map(|w| w.answer(group)));
+    set.unwrap_or(Answer::Yes)
+}
+
+/// The group a column turns off that `tasktrail task <args>` needs.
+pub fn off_here(cards: &CardWork, args: &[String]) -> Option<Group> {
+    let group = group_of(args)?;
+    let sub = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or_default();
+    let off = match (group, sub) {
+        (Group::Run, "checks" | "dev") => false,
+        (_, "edit" | "delete") if args.iter().any(|a| is_new(a)) => false,
+        (Group::Move, _) => limit(cards, Group::Move) == Answer::No && limit(cards, Group::Merge) == Answer::No,
+        _ => limit(cards, group) == Answer::No,
+    };
+    off.then_some(group)
+}
+
 /// Why the hook stops `tasktrail task <args>` for this agent; `None`: the daemon decides.
 pub fn refused(cards: &CardWork, role: AgentRole, args: &[String]) -> Option<String> {
     let Some(group) = group_of(args) else {

@@ -154,6 +154,77 @@ pub struct Board {
     /// Shown as a thin strip with its name written down it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub minimized: bool,
+    /// What the user set on this board instead of what its kind starts with (PLAN-47).
+    #[serde(default, skip_serializing_if = "BoardSetup::is_unset")]
+    pub setup: BoardSetup,
+}
+
+/// A board's own settings (PLAN-47). `None`: as a board of its kind starts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoardSetup {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<BranchNeed>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returns: Option<ReturnRule>,
+    /// The column's own restrictions, beside its agent's rules. `None`: what it starts
+    /// with (`board_rules::starting`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rules: Option<Box<crate::rules::RoleRules>>,
+    /// Who does this column's job, instead of the agent of its kind: the same job, with
+    /// that agent's model, rules and conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+impl BoardSetup {
+    pub fn is_unset(&self) -> bool {
+        *self == BoardSetup::default()
+    }
+}
+
+/// What a board does about a card's branch and worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BranchNeed {
+    NotNeeded,
+    /// A card without one gets it here: before the board's agent starts, or on arrival.
+    MadeHere,
+    /// A card moves in only once it has one.
+    Required,
+}
+
+impl BranchNeed {
+    pub const ALL: [BranchNeed; 3] = [BranchNeed::NotNeeded, BranchNeed::MadeHere, BranchNeed::Required];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BranchNeed::NotNeeded => "not needed",
+            BranchNeed::MadeHere => "made here",
+            BranchNeed::Required => "required",
+        }
+    }
+}
+
+/// Whether a card that left a board can come back to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReturnRule {
+    Always,
+    NotOnceBranched,
+    NeverOnceLeft,
+}
+
+impl ReturnRule {
+    pub const ALL: [ReturnRule; 3] = [ReturnRule::Always, ReturnRule::NotOnceBranched, ReturnRule::NeverOnceLeft];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ReturnRule::Always => "always",
+            ReturnRule::NotOnceBranched => "not once it has a branch",
+            ReturnRule::NeverOnceLeft => "never once it has left",
+        }
+    }
 }
 
 impl BoardKind {
@@ -203,6 +274,68 @@ pub struct Guest {
 impl Board {
     pub fn destination_id(branch: &str) -> BoardId {
         format!("dest:{branch}")
+    }
+
+    /// The agent that works here.
+    pub fn agent(&self) -> Option<AgentRole> {
+        let job = self.job()?;
+        Some(self.setup.agent.as_deref().map_or(job, AgentRole::custom))
+    }
+
+    /// What is done here: the Planner's, the Worker's or the Reviewer's job, or an agent
+    /// column's own. It goes with the column, whoever does it.
+    pub fn job(&self) -> Option<AgentRole> {
+        AgentRole::of_kind(&self.kind)
+    }
+
+    /// Whether another agent can be given this column's job.
+    pub fn takes_agent(&self) -> bool {
+        matches!(self.kind, BoardKind::Planning | BoardKind::WorkInProgress | BoardKind::Review)
+    }
+
+    pub fn branch_need(&self) -> BranchNeed {
+        self.setup.branch.unwrap_or(match self.kind {
+            BoardKind::Planning => BranchNeed::MadeHere,
+            _ if self.kind.is_work() => BranchNeed::Required,
+            _ => BranchNeed::NotNeeded,
+        })
+    }
+
+    pub fn returns(&self) -> ReturnRule {
+        self.setup.returns.unwrap_or(match self.kind {
+            BoardKind::Todo | BoardKind::Planning => ReturnRule::NotOnceBranched,
+            _ => ReturnRule::Always,
+        })
+    }
+
+    /// Why this card can't be moved onto the board, by its Return setting.
+    pub fn return_refusal(&self, card: &CardMeta) -> Option<String> {
+        if card.home_board == self.id {
+            return None;
+        }
+        let code = card.code();
+        match self.returns() {
+            ReturnRule::NotOnceBranched if card.workspace.is_some() => {
+                Some(format!("{code} has its branch: it can't go back to {}; move it to Review instead", self.name))
+            }
+            ReturnRule::NeverOnceLeft if card.left_boards.contains(&self.id) => {
+                Some(format!("{code} has left {name}: it can't come back ({name}'s Return setting)", name = self.name))
+            }
+            _ => None,
+        }
+    }
+
+    /// Why this board can't have that Branch setting.
+    pub fn branch_problem(&self, need: BranchNeed) -> Option<String> {
+        let name = &self.name;
+        match (&self.kind, need) {
+            (BoardKind::Destination { .. }, _) => Some(format!("{name} is a branch column: cards are merged into it")),
+            (BoardKind::Planning, BranchNeed::Required) => Some(format!("{name}'s Planner works on cards that aren't in progress yet: its branch is made here or not needed")),
+            (BoardKind::WorkInProgress | BoardKind::Review | BoardKind::Agent { .. }, BranchNeed::NotNeeded | BranchNeed::MadeHere) => {
+                Some(format!("{name}'s agent works in the card's worktree: it needs the branch first"))
+            }
+            _ => None,
+        }
     }
 
     /// `col:<name in lowercase, dashes for spaces>`.
@@ -450,6 +583,17 @@ pub struct CardMeta {
     /// When it was archived (PLAN-39): set only while its folder is in `archive/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_at: Option<u64>,
+    /// The boards it was moved off, for a board's "never once it has left".
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_boards: Vec<BoardId>,
+    /// Who works on the column it is on, when that isn't the agent the column's kind has
+    /// (kept in step with the boards by `ProjectState`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_agent: Option<AgentRole>,
+    /// The job each agent last did here, where it wasn't its own: one given another column's
+    /// job is told its new instructions when it goes on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub jobs: BTreeMap<AgentRole, AgentRole>,
 }
 
 /// An editor window on a card's worktree.
@@ -1101,7 +1245,11 @@ impl CardMeta {
     /// Whether the card is where this agent works on it: its own board, or the one it was
     /// given the card on.
     pub fn works_here(&self, role: AgentRole) -> bool {
-        self.home_board == role.board() || self.guest_here().is_some_and(|g| g.role == role)
+        let own = match self.board_agent {
+            Some(agent) => agent == role,
+            None => self.home_board == role.board(),
+        };
+        own || self.guest_here().is_some_and(|g| g.role == role)
     }
 
     /// Done (PLAN-30.md, decision 14): on Ready to merge or a destination branch's column, or
@@ -1669,6 +1817,7 @@ mod tests {
             kind: BoardKind::Destination { branch: "financfy-dev".into(), stage: Stage::Dev },
             card_ids: vec![],
             minimized: false,
+            setup: Default::default(),
         };
         let json = serde_json::to_string(&b).unwrap();
         assert!(json.contains(r#""kind":"destination""#) && json.contains(r#""stage":"dev""#));

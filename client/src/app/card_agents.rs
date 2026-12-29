@@ -426,7 +426,7 @@ mod tests {
     fn on_a_finished_card_enter_shows_the_session_and_going_back_asks_first() {
         for board in [tasktrail_core::model::READY, "dev"] {
             let (mut app, mut p) = open_app(&["a"]);
-            p.boards.push(tasktrail_core::model::Board { id: "dev".into(), name: "Dev".into(), kind: tasktrail_core::model::BoardKind::Destination { branch: "dev".into(), stage: tasktrail_proto::Stage::Dev }, card_ids: vec![], minimized: false });
+            p.boards.push(tasktrail_core::model::Board { id: "dev".into(), name: "Dev".into(), kind: tasktrail_core::model::BoardKind::Destination { branch: "dev".into(), stage: tasktrail_proto::Stage::Dev }, card_ids: vec![], minimized: false, setup: Default::default() });
             let card = app.selected_card().unwrap();
             let c = p.cards.get_mut(&card).unwrap();
             c.stage = tasktrail_proto::CardStage::WorkInProgress;

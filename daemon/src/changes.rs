@@ -216,6 +216,14 @@ impl Daemon {
         if answer == Answer::No {
             bail!("{}", cardwork::no(role, group));
         }
+        // The column's restrictions hold too: the stricter answer counts.
+        if let Some(column) = guard.column()? {
+            let limit = column.setup.rules.as_deref().map_or(Answer::Yes, |r| cardwork::limit(&r.cards, group));
+            if limit == Answer::No {
+                bail!("{}", cardwork::no(role, group).replacen("The user's rules don't", &format!("The {} column's rules don't", column.name), 1));
+            }
+            answer = answer.min(limit);
+        }
         if new.is_some() || !uses(&msg).is_empty() {
             answer = Answer::Ask;
         }

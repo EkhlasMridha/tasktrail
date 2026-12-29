@@ -285,10 +285,11 @@ impl Daemon {
         if let Some(open) = c.placements.iter().find(|pl| pl.state.is_open()) {
             bail!("the merge into {} is still open: finish (C) or cancel (X) it on the card first", open.branch);
         }
-        if c.agent(AgentRole::Worker).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(card, AgentRole::Worker).is_some() {
+        let (worker, reviewer) = (self.agent_for(project, AgentRole::Worker), self.agent_for(project, AgentRole::Reviewer));
+        if c.agent(worker).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(card, worker).is_some() {
             bail!("the Worker is still working on {card}: wait for it, or stop it (c, then Ctrl+C), then move the card again");
         }
-        if c.agent(AgentRole::Reviewer).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(card, AgentRole::Reviewer).is_some() {
+        if c.agent(reviewer).is_some_and(|a| a.status == AgentStatus::Working) && self.agent_session(card, reviewer).is_some() {
             bail!("the Reviewer is still reviewing {card}: wait for it, or stop it, then move the card again");
         }
         let ctx = self.merge_ctx(project)?;
@@ -352,12 +353,13 @@ impl Daemon {
         // The Worker and Reviewer (idle) and the dev server stop before a merge (rule 2);
         // a queued one stops waiting.
         self.dequeue(project, card, true);
-        self.stop_agent(card, AgentRole::Worker);
-        self.stop_agent(card, AgentRole::Reviewer);
+        let (worker, reviewer) = (self.agent_for(project, AgentRole::Worker), self.agent_for(project, AgentRole::Reviewer));
+        self.stop_agent(card, worker);
+        self.stop_agent(card, reviewer);
         for s in &carry {
             self.dequeue(project, &s.id, true);
-            self.stop_agent(&s.id, AgentRole::Worker);
-            self.stop_agent(&s.id, AgentRole::Reviewer);
+            self.stop_agent(&s.id, worker);
+            self.stop_agent(&s.id, reviewer);
         }
         let dev_pid = self.dev_pid(card);
         // The first merge removes the worktree TaskTrail made (rule 6, 6.1 #2), once no

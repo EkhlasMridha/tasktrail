@@ -493,6 +493,31 @@ enum BoardAction {
         #[arg(long, default_value = "arrival", value_parser = ["arrival", "hand"])]
         start: String,
     },
+    /// Change a column's settings. What you leave out stays as it is.
+    Set {
+        /// The column's name.
+        board: String,
+        /// Its new name (To do, Planning, Work in Progress, Review, Ready to merge and your columns).
+        #[arg(long)]
+        name: Option<String>,
+        /// Planning, Work in Progress and Review: the agent that does the column's job, or
+        /// `default` for its own.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Whether work on a task here needs a branch of its own.
+        #[arg(long, value_parser = ["not-needed", "made-here", "required"])]
+        branch: Option<String>,
+        /// Whether a task that is elsewhere can be moved back here.
+        #[arg(long = "return", value_parser = ["always", "until-branched", "never"])]
+        returns: Option<String>,
+        /// Restrictions for any agent here, from a TOML file with `[permissions]`,
+        /// `[cards]` and `[[rules]]` as in rules.toml.
+        #[arg(long, value_name = "FILE", conflicts_with = "default_rules")]
+        rules: Option<std::path::PathBuf>,
+        /// Back to the restrictions the column starts with.
+        #[arg(long)]
+        default_rules: bool,
+    },
     /// Remove a destination branch's board (it must be empty).
     Remove { branch: String },
 }
@@ -585,6 +610,15 @@ enum DaemonAction {
 }
 
 fn main() {
+    // Windows gives the main thread 1 MB, which the commands' futures (they hold whole
+    // cards) can outgrow: they run on a thread with more.
+    let worker = std::thread::Builder::new().name("main".into()).stack_size(8 * 1024 * 1024).spawn(run).expect("starting a thread");
+    if let Err(panic) = worker.join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+fn run() {
     // The version names the build the installer stamped (tasktrail_core::version).
     let version: &'static str = Box::leak(tasktrail_core::version().into_boxed_str());
     // `-v` as well as clap's `-V` / `--version`.
@@ -603,6 +637,9 @@ fn main() {
         Some(Command::Board { action: BoardAction::Add { branch, stage } }) => project::board_add(branch, stage.as_deref()),
         Some(Command::Board { action: BoardAction::Agent { board, agent, start } }) => project::board_agent(&board, &agent, start == "arrival"),
         Some(Command::Board { action: BoardAction::Remove { branch } }) => project::board_remove(branch),
+        Some(Command::Board { action: BoardAction::Set { board, name, agent, branch, returns, rules, default_rules } }) => {
+            project::board_set(&board, project::BoardChange { name, agent, branch, returns, rules, default_rules })
+        }
         Some(Command::Version) => {
             println!("tasktrail {}", tasktrail_core::version());
             Ok(())

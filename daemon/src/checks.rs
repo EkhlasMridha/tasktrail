@@ -441,7 +441,7 @@ impl Daemon {
         if auto && self.approval_checked(&project, &card, &checks) {
             return;
         }
-        let worker = self.agent_session(&card, AgentRole::Worker);
+        let worker = self.agent_session(&card, self.agent_for(&project, AgentRole::Worker));
         let key = format!("{project}/{card}");
         let mut text = match checks.state {
             CheckState::Passed => format!("The Worker finished and the checks passed ({size}): ready for review"),

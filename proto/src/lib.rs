@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub use tasktrail_core::archive::ArchivedCard;
 pub use tasktrail_core::groups::{Group, GroupRepo, Groups};
 pub use tasktrail_core::model::{
-    AgentAction, AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
+    AgentAction, AgentRecord, AgentRole, AgentStatus, CheckState, CliSwitch, SwitchReason, UsageLimit, Checks, duration_text, Provider, CommitLine, Linked, MergeMode, Picked, Priority, Placement, TaskKind, Tracker, PlacementState, Board, BoardId, BoardKind, BoardSetup, BranchNeed, ReturnRule, BranchEntry, BranchList, CardId, CardMeta, CardStage, ForkPoint, ProjectId,
     ProjectMeta, Stage, TimelineEvent, Workspace, WorkspaceOrigin,
 };
 pub use tasktrail_core::tasktime::{self, SizeSet, TaskSize, TaskTime};
@@ -22,7 +22,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 24;
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -187,6 +187,9 @@ pub enum ClientMsg {
     /// The repo's branches, to pick one for a new branch column (answered with RepoBranches).
     ListBranches { project: ProjectId },
     RemoveBoard { project: ProjectId, board: BoardId },
+    /// Renames a board and sets what it does about branches and cards coming back
+    /// (PLAN-47). `setup` replaces what was set before.
+    SetBoard { project: ProjectId, board: BoardId, name: String, setup: BoardSetup },
     /// Show a column as a thin strip (or full width again); kept with the boards.
     MinimizeBoard { project: ProjectId, board: BoardId, minimized: bool },
     /// Change the project's shown name (its id stays).
@@ -219,10 +222,11 @@ pub enum ClientMsg {
     GetBranches { project: ProjectId, card: CardId },
     /// Make the card's workspace; a card in Planning then moves to Work in Progress.
     StartWork { project: ProjectId, card: CardId, choice: WorkChoice },
-    /// Clone the card onto Planning, to do the same task again on another branch (another
-    /// client's version of the project): the clone's worktree is made now, from `choice`,
-    /// and it stays on Planning. Its agents get the original's work as context.
-    CloneCard { project: ProjectId, card: CardId, choice: WorkChoice },
+    /// Clone the card onto `board`, to do the same task again on another branch (another
+    /// client's version of the project): the clone's worktree is made now, from `choice`
+    /// (`None` on a board that needs none), and it stays there. Its agents get the
+    /// original's work as context.
+    CloneCard { project: ProjectId, card: CardId, board: BoardId, choice: Option<WorkChoice> },
     /// Make the worktree of a card on Planning from `choice`: it stays on Planning, and its
     /// Planner starts there (the Planner plans from the code as it is).
     PrepareWork { project: ProjectId, card: CardId, choice: WorkChoice, cols: u16, rows: u16 },
