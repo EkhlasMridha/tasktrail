@@ -130,6 +130,7 @@ impl Daemon {
             | ClientMsg::ListProviders { .. }
             | ClientMsg::OpenAgentFile { .. }
             | ClientMsg::SetCardPrompt { .. }
+            | ClientMsg::PreviewPrompt { .. }
             | ClientMsg::SetCardPriority { .. }
             | ClientMsg::SetCardGate { .. }
             | ClientMsg::AcceptFinding { .. }
@@ -645,6 +646,7 @@ impl Daemon {
         // and its agents carry on as they were.
         let kind = p.state.board(&meta.home_board).map(|b| b.kind.clone());
         let home = meta.home_board.clone();
+        let has_ws = meta.workspace.is_some();
         let to_wip = kind == Some(BoardKind::WorkInProgress);
         if to_wip && was_merged {
             timeline(&store, project, card, at, "reopened", "back to Work in Progress in its worktree");
@@ -662,6 +664,10 @@ impl Daemon {
         }
         if from != home {
             self.on_moved(project, card, &from, &home);
+            // Back for more work: the review rounds start again, as when it is planned again.
+            if has_ws && matches!(kind, Some(BoardKind::Todo | BoardKind::Planning)) {
+                self.reset_rounds(project, card);
+            }
             self.look_at_review(project, card);
             if home == tasktrail_core::model::REVIEW {
                 self.sync_testing_rule(project, card);

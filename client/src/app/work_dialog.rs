@@ -272,7 +272,9 @@ impl App {
         use tasktrail_proto::{BoardKind, CardStage};
         let m = self.model()?;
         let to_wip = m.boards.iter().any(|b| b.id == board && b.kind == BoardKind::WorkInProgress);
-        let c = m.cards.get(card).filter(|c| to_wip && c.stage == CardStage::Planning)?;
+        // One that went back to Planning has its work in its worktree: nothing to join.
+        let unused = |c: &tasktrail_core::model::CardMeta| c.commits.is_empty() && c.agent(tasktrail_proto::AgentRole::Worker).is_none();
+        let c = m.cards.get(card).filter(|c| to_wip && c.stage == CardStage::Planning && unused(c))?;
         let ws = c.workspace.as_ref().filter(|w| !w.missing && !w.in_primary)?;
         let alone = !m.cards.values().any(|o| o.id != card && o.workspace.as_ref().is_some_and(|w| w.same_worktree(ws)));
         let shares: Vec<_> = share_options(m, card).into_iter().filter(|o| o.branch != ws.branch).collect();

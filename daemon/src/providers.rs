@@ -164,6 +164,8 @@ pub(crate) fn command(launch: &AgentLaunch, session: &str) -> Result<CommandBuil
         Some(p) if through_cmd && p.contains(['\r', '\n', '&', '|', '<', '>', '^', '%', '"']) => {
             AgentLaunch { prompt: Some(prompt_file(session, p)?), ..launch.clone() }
         }
+        // The user's text, a story and a plan can add up to more than a command line holds.
+        Some(p) if p.encode_utf16().count() > PROMPT_ON_LINE => AgentLaunch { prompt: Some(prompt_file(session, p)?), ..launch.clone() },
         _ => launch.clone(),
     };
     write_guard(launch, session)?;
@@ -271,6 +273,10 @@ fn write_guard(launch: &AgentLaunch, session: &str) -> Result<()> {
         },
     }
 }
+
+/// The longest prompt given on the command line, which Windows caps at 32K characters with
+/// everything else on it.
+const PROMPT_ON_LINE: usize = 26_000;
 
 /// Writes a prompt to the session's folder; returns the one-line prompt that points to it.
 fn prompt_file(session: &str, prompt: &str) -> Result<String> {

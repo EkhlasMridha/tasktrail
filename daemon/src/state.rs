@@ -29,7 +29,8 @@ pub enum Event {
     Disconnected { client: ClientId },
     PtyOutput { session: SessionId, bytes: Vec<u8> },
     PtyExited { session: SessionId, code: u32 },
-    Flush { session: SessionId },
+    /// `turn`: the session's `flush_turn` when it was asked for; an older one is void.
+    Flush { session: SessionId, turn: u64 },
     NotificationClicked { session: SessionId },
     IdleCheck { generation: u64 },
     /// The watchdog's tick: stalled agents, missing worktrees.
@@ -191,7 +192,11 @@ pub(crate) struct Session {
     pub(crate) last_sign: Instant,
     /// Since when it works, to add the time to its card.
     pub(crate) working_since: Option<Instant>,
-    flush_pending: bool,
+    /// When the update on its way goes out, and which one it is: an earlier one voids it.
+    flush_at: Option<Instant>,
+    flush_turn: u64,
+    /// That update already waited for the rest of a half-painted frame.
+    frame_waited: bool,
     last_flush: Instant,
     subscribers: HashSet<ClientId>,
     /// For an agent under the user's rules: whether the rule check is running.
@@ -321,6 +326,7 @@ pub struct Daemon {
     order: Vec<SessionId>,
     next_session: u64,
     idle_generation: u64,
+    fine_timer: tasktrail_core::timer::FineTimer,
     started: Instant,
     pub(crate) watch_ticks: u64,
     /// The Commit & log session per `project/card`, so one runs at a time.
@@ -415,6 +421,7 @@ impl Daemon {
             order: Vec::new(),
             next_session: 1,
             idle_generation: 0,
+            fine_timer: Default::default(),
             started: Instant::now(),
             watch_ticks: 0,
             commit_runs: HashMap::new(),
@@ -546,35 +553,16 @@ impl Daemon {
                         raw.write(&bytes);
                     }
                     process_output(s, &bytes);
-                    if !s.flush_pending {
-                        s.flush_pending = true;
-                        let since = s.last_flush.elapsed();
-                        if since >= FLUSH_DELAY {
-                            // Quiet before: update right after the output already queued,
-                            // with no timer (Windows timers tick only every ~15.6 ms).
-                            if let Err(e) = self.events.try_send(Event::Flush { session }) {
-                                let events = self.events.clone();
-                                let event = match e {
-                                    mpsc::error::TrySendError::Full(ev)
-                                    | mpsc::error::TrySendError::Closed(ev) => ev,
-                                };
-                                tokio::spawn(async move {
-                                    let _ = events.send(event).await;
-                                });
-                            }
-                        } else {
-                            // A burst: merge it into one update a little later.
-                            let events = self.events.clone();
-                            let delay = FLUSH_DELAY - since;
-                            tokio::spawn(async move {
-                                tokio::time::sleep(delay).await;
-                                let _ = events.send(Event::Flush { session }).await;
-                            });
-                        }
+                    // With nobody watching there is nothing to send: attaching sends it all.
+                    if !s.subscribers.is_empty() {
+                        // Quiet before: right after the output already queued, with no
+                        // timer. A burst: merged into one update a little later.
+                        let wait = FLUSH_DELAY.saturating_sub(s.last_flush.elapsed());
+                        self.flush_in(&session, wait);
                     }
                 }
             }
-            Event::Flush { session } => self.flush(&session),
+            Event::Flush { session, turn } => self.flush_due(&session, turn),
             Event::PtyExited { session, code } => {
                 self.flush(&session);
                 if let Some(s) = self.sessions.get_mut(&session) {
@@ -744,6 +732,7 @@ impl Daemon {
                 if let Some(c) = self.clients.get_mut(&client) {
                     c.attached.remove(&session);
                 }
+                self.fit_timer();
             }
             ClientMsg::GetTermHistory { session } => {
                 // The screen it is matched with first, so both are of the same moment.
@@ -885,7 +874,9 @@ impl Daemon {
                 sent_cursor: Cursor::default(),
                 last_sign: Instant::now(),
                 working_since: None,
-                flush_pending: false,
+                flush_at: None,
+                flush_turn: 0,
+                frame_waited: false,
                 last_flush: Instant::now() - FLUSH_DELAY,
                 subscribers: HashSet::new(),
                 guard: crate::guard::GuardWatch::new(guarded),
@@ -911,6 +902,7 @@ impl Daemon {
         if let Some(c) = self.clients.get_mut(&client) {
             c.attached.insert(session.clone());
         }
+        self.fit_timer();
         self.send(client, &msg);
     }
 
@@ -929,10 +921,59 @@ impl Daemon {
         self.send_to(&subscribers, &msg);
     }
 
+    /// Sends an update after `wait`, unless one is on its way that goes out no later.
+    fn flush_in(&mut self, session: &SessionId, wait: Duration) {
+        let Some(s) = self.sessions.get_mut(session) else { return };
+        let at = Instant::now() + wait;
+        if s.flush_at.is_some_and(|t| t <= at) {
+            return;
+        }
+        s.flush_at = Some(at);
+        s.flush_turn += 1;
+        let event = Event::Flush { session: session.clone(), turn: s.flush_turn };
+        let events = self.events.clone();
+        if wait.is_zero() {
+            // No task when the queue has room: the usual case, a key's echo.
+            if let Err(mpsc::error::TrySendError::Full(event)) = events.try_send(event) {
+                tokio::spawn(async move {
+                    let _ = events.send(event).await;
+                });
+            }
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            let _ = events.send(event).await;
+        });
+    }
+
+    /// An update's time has come. ConPTY and most programs hide the cursor while they paint
+    /// a frame: when that is where the output stopped, the rest is waited for once, so a big
+    /// frame that came in pieces isn't shown half painted.
+    fn flush_due(&mut self, session: &SessionId, turn: u64) {
+        let Some(s) = self.sessions.get_mut(session) else { return };
+        if s.flush_at.is_none() || s.flush_turn != turn {
+            return;
+        }
+        // A cursor hidden in the last update too is hidden for good, not for a frame.
+        if s.parser.screen().hide_cursor() && s.sent_cursor.visible && !s.frame_waited {
+            s.frame_waited = true;
+            s.flush_at = None;
+            return self.flush_in(session, FLUSH_DELAY);
+        }
+        self.flush(session);
+    }
+
+    /// Short waits are exact only while a live window is open.
+    fn fit_timer(&mut self) {
+        self.fine_timer.set(self.clients.values().any(|c| !c.attached.is_empty()));
+    }
+
     /// Sends the rows that changed since the last update to everyone watching.
     fn flush(&mut self, session: &SessionId) {
         let Some(s) = self.sessions.get_mut(session) else { return };
-        s.flush_pending = false;
+        s.flush_at = None;
+        s.frame_waited = false;
         s.last_flush = Instant::now();
         if s.subscribers.is_empty() {
             // Nobody watching: the next attach sends a full screen anyway.
@@ -1006,6 +1047,12 @@ impl Daemon {
             warn!(session, event, "hook for an unknown session");
             return;
         };
+        // Its last hooks can come after it ended. They would show it as running for good: the
+        // card then can't be archived, and its worktree seems in use.
+        if s.pty.is_none() {
+            info!(session, event, "hook of an ended session: left out");
+            return;
+        }
         let mut notify_text = None;
         let old = s.info.status.clone();
         s.last_sign = Instant::now();
@@ -1235,6 +1282,7 @@ impl Daemon {
                 }
             }
         }
+        self.fit_timer();
         self.schedule_idle_check();
     }
 

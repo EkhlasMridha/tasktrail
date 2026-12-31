@@ -354,6 +354,29 @@ impl TextArea {
         TextArea { lines, row, ..TextArea::default() }
     }
 
+    /// Puts the cursor at character `at` of line `row`.
+    pub fn set_cursor(&mut self, row: usize, at: usize) {
+        self.anchor = None;
+        self.row = row.min(self.lines.len() - 1);
+        let line = &mut self.lines[self.row];
+        line.cursor = at.min(line.chars.len());
+    }
+
+    /// Puts `text` (one line) in place of the characters `start` to `end` of line `row`, the
+    /// cursor after it.
+    pub fn replace_in_line(&mut self, row: usize, start: usize, end: usize, text: &str) {
+        self.set_cursor(row, end);
+        self.anchor = Some((self.row, start.min(self.cursor().1)));
+        self.insert_str(text);
+    }
+
+    /// Whether the cursor is on the first row on screen (`last`: on the last one).
+    pub fn at_edge(&self, last: bool) -> bool {
+        let width = if self.width.get() == 0 { usize::MAX } else { self.width.get() };
+        let (rows, (row, _)) = self.layout(width);
+        if last { row + 1 == rows.len() } else { row == 0 }
+    }
+
     /// The width the box wraps at; the drawing code tells it each time it draws.
     pub fn set_width(&self, width: usize) {
         self.width.set(width);

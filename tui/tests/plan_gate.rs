@@ -221,6 +221,32 @@ fn a_plan_waits_for_approval_then_the_worker_starts_by_itself() {
         assert!(ok);
         hook(&planner.id, r#"{"hook_event_name":"Stop"}"#);
         next(&mut c, "the Worker returns", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.role == Some(AgentRole::Worker) && info.id != worker.id && info.status.is_running())).await;
+
+        // (The re-plan's Planner is told to stop; until it has, a start would give it back.)
+        next(&mut c, "the re-plan's Planner stops", |m| matches!(m, DaemonMsg::SessionChanged { info } if info.id == planner.id && !info.status.is_running())).await;
+
+        // Something was missed: the user moves the card back to Planning, in its worktree.
+        let mine = id.clone();
+        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "planning".into(), index: None });
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "back on Planning", move |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.home_board == "planning")).await else { unreachable!() };
+        assert_eq!(card.workspace.map(|w| w.worktree), Some(ws.worktree.clone()), "it keeps its worktree");
+        c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
+        let DaemonMsg::SessionStarted { info } = next(&mut c, "the Planner again", |m| matches!(m, DaemonMsg::SessionStarted { info } if info.role == Some(AgentRole::Planner))).await else { unreachable!() };
+        std::fs::write(card_dir.join("plan.md"), "1. Add the export\n2. Also PDF\n").unwrap();
+        c.link.send(ClientMsg::AgentEvent { session: info.id.clone(), action: tasktrail_proto::AgentAction::Done, stamp: None });
+        let DaemonMsg::AgentAnswer { ok, text } = next(&mut c, "AgentAnswer", |m| matches!(m, DaemonMsg::AgentAnswer { .. })).await else { unreachable!() };
+        assert!(ok, "{text}");
+        hook(&info.id, r#"{"hook_event_name":"Stop"}"#);
+        // The plan waits for approval again, and the Worker will be told that it changed.
+        let mine = id.clone();
+        let DaemonMsg::CardChanged { card, .. } = next(&mut c, "plan ready again", move |m| {
+            matches!(m, DaemonMsg::CardChanged { card, .. } if card.id == mine && card.waits.as_deref().is_some_and(|w| w.starts_with("plan ready")))
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        assert!(card.next_steps.get(&AgentRole::Worker).is_some_and(|s| s.contains("changed the plan")), "{:?}", card.next_steps);
     });
 }
 

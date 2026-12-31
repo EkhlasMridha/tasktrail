@@ -16,6 +16,7 @@ mod hooks;
 mod mem;
 mod notify;
 mod projects;
+mod prompt;
 mod pty;
 mod replies;
 mod resolve;

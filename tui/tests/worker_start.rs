@@ -176,8 +176,8 @@ impl World {
         let DaemonMsg::CardChanged { card, .. } = m else { unreachable!() };
         let id = card.id;
         let dir = self.data.join("projects").join(&p).join("cards").join(&id);
-        self.c.link.send(ClientMsg::SetCardPrompt { project: p.clone(), card: id.clone(), instruction: Some(KEEP.into()), template: None });
-        card_when(&mut self.c, &p, &id, "its instruction", |m| m.instruction.is_some()).await;
+        self.c.link.send(ClientMsg::SetCardPrompt { project: p.clone(), card: id.clone(), prompt: tasktrail_core::prompt::with_words(KEEP), template: None });
+        card_when(&mut self.c, &p, &id, "its instruction", |m| m.prompt.is_some()).await;
         let planner = self.start(&id, AgentRole::Planner).await;
         let uuid = planner.agent_session_id.clone().unwrap();
         std::fs::write(dir.join("plan.md"), "1. Do X\n").unwrap();

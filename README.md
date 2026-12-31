@@ -345,7 +345,7 @@ By default, TaskTrail keeps its data (tasks, plans, agent sessions) in a `data` 
 | `tasktrail` is not recognized | Open a new terminal after installing. |
 | "restart the daemon" message | Run `tasktrail daemon stop`, then open TaskTrail again. |
 | An agent won't start or sign in | Open that AI tool once in a normal terminal and sign in. |
-| A card won't go back to Planning | Once a task has its branch, it can only move between Work in Progress, Review, Ready to merge and the branch columns. |
+| A card won't go back to To do or Planning | Its worktree folder is gone. Press **`w`** on the card to make it again, then move it. |
 | Anything else | Look at the log in the `data\daemon` folder and run `tasktrail daemon status`. |
 
 ## Learn more

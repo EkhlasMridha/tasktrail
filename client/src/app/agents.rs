@@ -2,22 +2,24 @@
 //! prompt in one place), opening a running agent, and the prompt templates kept in the
 //! global settings.
 //!
-//! A card's prompt is [instruction (optional)][template][story] (PLAN.md, section 20):
-//! saved with a template on a card with a story, the card shows as ready.
+//! A card's prompt is one text with `{{card.template}}`, `{{card.story}}` and more in it
+//! (PLAN.md, section 58): saved on a card with a story, the card shows as ready.
 
+use tasktrail_core::prompt;
 use tasktrail_proto::{AgentRole, CardId, CardMeta, CardStage, ClientMsg, GlobalSettings, PromptTemplate, Provider, ProviderInfo, SessionInfo, TaskKind, TemplateKind};
 
 use super::busy::Until;
 use super::{App, Dialog, Effect};
 use crate::keys::{Key, KeyCode, Mods};
+use crate::prompt_box::PromptBox;
 use crate::text::{TextArea, TextInput};
 
 /// The Run agent panel's fields, top to bottom.
 pub const PANEL_PROVIDER: usize = 0;
 pub const PANEL_MODEL: usize = 1;
 pub const PANEL_EFFORT: usize = 2;
-/// The prompt's parts in its own order: instruction, then template (then the story).
-pub const PANEL_INSTRUCTION: usize = 3;
+pub const PANEL_PROMPT: usize = 3;
+/// What `{{card.template}}` stands for.
 pub const PANEL_TEMPLATE: usize = 4;
 const PANEL_FIELDS: usize = 5;
 
@@ -44,10 +46,13 @@ pub struct AgentForm {
     pub query: String,
     /// How hard the model thinks, for this card only; empty: as the settings say.
     pub effort: String,
-    /// The prompt's template; `None`: none chosen (the card isn't ready).
+    /// The template `{{card.template}}` stands for; `None`: none chosen.
     pub template: Option<String>,
-    /// The prompt's first part, the user's own words (optional).
-    pub instruction: TextArea,
+    pub prompt: PromptBox,
+    /// The prompt as the agent gets it (Ctrl+P), over the panel.
+    pub preview: Option<Preview>,
+    /// The earlier prompt ↑ brought into the box: which one, and its text.
+    recalled: Option<(usize, String)>,
     /// A template being written or changed (Ctrl+T, Ctrl+E).
     pub editor: Option<TemplateEditor>,
     /// Delete was pressed once on the template.
@@ -58,9 +63,17 @@ pub struct AgentForm {
     provider0: Provider,
     model0: String,
     effort0: String,
-    instruction0: String,
+    prompt0: String,
     template0: Option<String>,
     ready0: bool,
+}
+
+/// The prompt with everything filled in; `text` is `None` until the daemon answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Preview {
+    pub text: Option<TextArea>,
+    /// The first row shown; the drawing code keeps it within the text.
+    pub scroll: std::cell::Cell<usize>,
 }
 
 /// Writing a prompt template, in the Run agent panel.
@@ -70,7 +83,7 @@ pub struct TemplateEditor {
     pub original: Option<String>,
     pub name: TextInput,
     pub kind: TemplateKind,
-    pub text: TextArea,
+    pub text: PromptBox,
     pub field: usize,
 }
 
@@ -79,7 +92,29 @@ impl AgentForm {
     pub const SAVE: Key = Key { code: KeyCode::Char('s'), mods: Mods { ctrl: true, alt: false, shift: false } };
     pub const NEW_TEMPLATE: Key = Key { code: KeyCode::Char('t'), mods: Mods { ctrl: true, alt: false, shift: false } };
     pub const EDIT_TEMPLATE: Key = Key { code: KeyCode::Char('e'), mods: Mods { ctrl: true, alt: false, shift: false } };
+    pub const PREVIEW: Key = Key { code: KeyCode::Char('p'), mods: Mods { ctrl: true, alt: false, shift: false } };
     pub const DEFAULT: Key = Key { code: KeyCode::Char('d'), mods: Mods { ctrl: true, alt: false, shift: false } };
+
+    /// The box being typed in: the prompt, or a template's text.
+    pub(super) fn typed_box(&mut self) -> Option<&mut PromptBox> {
+        match &mut self.editor {
+            Some(e) => (e.field == EDIT_TEXT).then_some(&mut e.text),
+            None => (self.field == PANEL_PROMPT).then_some(&mut self.prompt),
+        }
+    }
+
+    /// Whether the list of variables is open.
+    pub fn suggesting(&self) -> bool {
+        match &self.editor {
+            Some(e) => e.field == EDIT_TEXT && !e.text.suggestions().is_empty(),
+            None => self.field == PANEL_PROMPT && !self.prompt.suggestions().is_empty(),
+        }
+    }
+
+    /// Whether the prompt is as the card has it.
+    pub fn prompt_unchanged(&self) -> bool {
+        self.prompt.saved_text() == self.prompt0 && self.template == self.template0
+    }
 
     /// The model asked for; `None`: the provider's default.
     pub fn model_name(&self) -> Option<String> {
@@ -187,10 +222,91 @@ impl App {
         self.config.as_ref()?.settings.default_template(kind)
     }
 
-    /// The card's prompt is ready: saved with a template that still exists, and a story.
+    /// The card's prompt is ready: saved, with a story, and the template it uses exists.
     pub fn prompt_ready(&self, card: &CardMeta) -> bool {
-        card.prompt_ready
-            && card.template.as_deref().is_some_and(|t| self.config.is_none() || self.templates().iter().any(|x| x.name == t))
+        let there = |t: &str| self.config.is_none() || self.templates().iter().any(|x| x.name == t);
+        card.prompt_ready && (card.template.as_deref().is_none_or(there) || !prompt::uses(&card.prompt_text(), prompt::TEMPLATE))
+    }
+
+    /// The variables that are empty for the card now, of those the prompt uses.
+    pub fn empty_vars(&self, f: &AgentForm) -> Vec<&'static str> {
+        let Some(c) = self.model().and_then(|m| m.cards.get(&f.card)) else { return vec![] };
+        let text = f.prompt.text();
+        let empty = |name: &str| match name {
+            prompt::STORY => !c.has_story,
+            // At the end, as in the default prompt, it is just there in case one is chosen.
+            prompt::TEMPLATE => prompt::own_words(&text).len() == text.trim().len() && self.config.is_some() && f.template.is_none() && self.default_template(f.kind).is_none(),
+            prompt::PLAN => c.plan_seen.is_none() && !c.sessions.iter().any(|s| s.role == AgentRole::Planner),
+            prompt::BRANCH => c.workspace.is_none(),
+            _ => false,
+        };
+        prompt::VARS.iter().map(|v| v.name).filter(|n| empty(n) && prompt::uses(&text, n)).collect()
+    }
+
+    /// The prompts the user wrote for the project's other cards, the latest first.
+    fn earlier_prompts(&self, card: &str) -> Vec<String> {
+        let Some(m) = self.model() else { return vec![] };
+        let mut cards: Vec<&CardMeta> = m.cards.values().filter(|c| c.id != card && (c.prompt.is_some() || c.instruction.is_some())).collect();
+        cards.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        let mut out: Vec<String> = Vec::new();
+        for text in cards.into_iter().map(CardMeta::prompt_text) {
+            if text != prompt::DEFAULT && !out.contains(&text) {
+                out.push(text);
+            }
+        }
+        out
+    }
+
+    /// ↑ ↓ through the earlier prompts, as in a shell. Only from a box nothing was written
+    /// in, or one that has such a prompt unchanged. False: the key moves the cursor.
+    fn recall(&mut self, up: bool) -> bool {
+        let Some(Dialog::Agent(f)) = &self.dialog else { return false };
+        let now = f.prompt.saved_text();
+        let at = f.recalled.as_ref().filter(|(_, t)| *t == now).map(|(i, _)| *i);
+        if !f.prompt.area.at_edge(!up) || (at.is_none() && (!up || now != prompt::DEFAULT)) {
+            return false;
+        }
+        let list = self.earlier_prompts(&f.card);
+        let next = match (at, up) {
+            (None, _) => Some(0),
+            (Some(i), true) => Some((i + 1).min(list.len().saturating_sub(1))),
+            (Some(i), false) => i.checked_sub(1),
+        };
+        let text = match next {
+            Some(i) => match list.get(i) {
+                Some(t) => t.clone(),
+                None => return false,
+            },
+            None => prompt::DEFAULT.to_string(),
+        };
+        let Some(Dialog::Agent(f)) = &mut self.dialog else { return false };
+        // Its cursor: at the top for the next ↑, at the end for the next ↓.
+        f.prompt.replace(&text);
+        if up {
+            f.prompt.area.set_cursor(0, 0);
+        }
+        f.recalled = next.map(|i| (i, text));
+        true
+    }
+
+    /// Asks for the prompt as the agent gets it.
+    fn preview_prompt(&mut self) -> Vec<Effect> {
+        let Some(project) = self.project_id() else { return vec![] };
+        let Some(Dialog::Agent(f)) = &mut self.dialog else { return vec![] };
+        if let Some(why) = f.prompt.problem() {
+            self.message = Some(why);
+            return vec![];
+        }
+        f.preview = Some(Preview::default());
+        vec![Effect::Send(ClientMsg::PreviewPrompt { project, card: f.card.clone(), role: f.role, prompt: f.prompt.saved_text(), template: f.template.clone() })]
+    }
+
+    pub(super) fn prompt_preview_came(&mut self, card: &str, text: &str) {
+        if let Some(Dialog::Agent(f)) = &mut self.dialog {
+            if let Some(p) = f.preview.as_mut().filter(|_| f.card == card) {
+                p.text = Some(TextArea::new(text));
+            }
+        }
     }
 
     /// The provider that runs the card's agent for the role: the card's own, else the
@@ -324,7 +440,7 @@ impl App {
             .clone()
             .filter(|t| known || self.templates().iter().any(|x| x.name == *t))
             .or_else(|| self.default_template(kind).map(str::to_string));
-        let instruction = meta.instruction.clone().unwrap_or_default();
+        let prompt = meta.prompt_text();
         self.dialog = Some(Dialog::Agent(Box::new(AgentForm {
             card,
             role,
@@ -335,14 +451,16 @@ impl App {
             query: String::new(),
             effort: effort.clone(),
             template,
-            instruction: TextArea::new(&instruction),
+            prompt: PromptBox::prompt(&prompt),
+            preview: None,
+            recalled: None,
             editor: None,
             confirm_delete: false,
             blocked,
             provider0: provider,
             model0: model,
             effort0: effort,
-            instruction0: instruction,
+            prompt0: prompt.trim().to_string(),
             template0: meta.template.clone(),
             ready0: meta.prompt_ready,
         })));
@@ -367,7 +485,28 @@ impl App {
     }
 
     pub(super) fn on_key_agent_panel(&mut self, key: Key) -> Vec<Effect> {
+        // What the last key was told is over with this one.
+        self.message = None;
         let Some(Dialog::Agent(f)) = self.dialog.as_mut() else { return vec![] };
+        if let Some(p) = &mut f.preview {
+            let at = p.scroll.get();
+            match key.code {
+                KeyCode::Up => p.scroll.set(at.saturating_sub(1)),
+                KeyCode::Down => p.scroll.set(at + 1),
+                KeyCode::PageUp => p.scroll.set(at.saturating_sub(10)),
+                KeyCode::PageDown => p.scroll.set(at + 10),
+                KeyCode::Home => p.scroll.set(0),
+                KeyCode::End => p.scroll.set(usize::MAX / 2),
+                KeyCode::Esc | KeyCode::Enter => f.preview = None,
+                _ if key == AgentForm::PREVIEW => f.preview = None,
+                _ => {}
+            }
+            return vec![];
+        }
+        // The list of variables first: its Enter and Esc are not the panel's.
+        if f.typed_box().is_some_and(|b| b.on_list_key(&key)) {
+            return vec![];
+        }
         if f.editor.is_some() {
             return self.on_key_template_editor(key);
         }
@@ -381,9 +520,10 @@ impl App {
         match key {
             k if k == AgentForm::RUN => return self.finish_agent_panel(true),
             k if k == AgentForm::SAVE => return self.finish_agent_panel(false),
+            k if k == AgentForm::PREVIEW => return self.preview_prompt(),
             k if k == AgentForm::NEW_TEMPLATE => {
                 let kind = TemplateKind::of(kind);
-                f.editor = Some(TemplateEditor { original: None, name: TextInput::new(""), kind, text: TextArea::new(""), field: EDIT_NAME });
+                f.editor = Some(TemplateEditor { original: None, name: TextInput::new(""), kind, text: PromptBox::template(""), field: EDIT_NAME });
                 return vec![];
             }
             k if k == AgentForm::EDIT_TEMPLATE => {
@@ -395,7 +535,7 @@ impl App {
                     original: Some(t.name.clone()),
                     name: TextInput::new(&t.name),
                     kind: t.kind,
-                    text: TextArea::new(&t.text),
+                    text: PromptBox::template(&t.text),
                     field: EDIT_TEXT,
                 });
                 return vec![];
@@ -429,9 +569,19 @@ impl App {
             KeyCode::Esc => self.dialog = None,
             KeyCode::Tab => f.field = (f.field + 1) % PANEL_FIELDS,
             KeyCode::BackTab => f.field = (f.field + PANEL_FIELDS - 1) % PANEL_FIELDS,
-            KeyCode::Enter if f.field != PANEL_INSTRUCTION => return self.finish_agent_panel(true),
-            KeyCode::Up if f.field != PANEL_INSTRUCTION => f.field = f.field.saturating_sub(1),
-            KeyCode::Down if f.field != PANEL_INSTRUCTION => f.field = (f.field + 1).min(PANEL_FIELDS - 1),
+            // As in the CLIs: Enter sends, with a modifier (or Ctrl+J) it adds a line.
+            KeyCode::Enter if f.field == PANEL_PROMPT && key.mods != Mods::default() => f.prompt.insert("\n"),
+            KeyCode::Char('j') if f.field == PANEL_PROMPT && key.mods.ctrl => f.prompt.insert("\n"),
+            KeyCode::Enter => return self.finish_agent_panel(true),
+            KeyCode::Up | KeyCode::Down if f.field == PANEL_PROMPT && key.mods == Mods::default() => {
+                if !self.recall(key.code == KeyCode::Up) {
+                    if let Some(Dialog::Agent(f)) = self.dialog.as_mut() {
+                        f.prompt.on_key(&key);
+                    }
+                }
+            }
+            KeyCode::Up if f.field != PANEL_PROMPT => f.field = f.field.saturating_sub(1),
+            KeyCode::Down if f.field != PANEL_PROMPT => f.field = (f.field + 1).min(PANEL_FIELDS - 1),
             KeyCode::Left | KeyCode::Right if f.field == PANEL_PROVIDER => {
                 let back = key.code == KeyCode::Left;
                 let provider = f.provider.cycle(back);
@@ -512,8 +662,9 @@ impl App {
                     }
                 });
             }
-            _ if f.field == PANEL_INSTRUCTION => {
-                f.instruction.on_key(&key);
+            _ if f.field == PANEL_PROMPT => {
+                let edit = f.prompt.on_key(&key);
+                return self.after_edit(edit);
             }
             _ => {}
         }
@@ -529,6 +680,10 @@ impl App {
             let text = e.text.text().trim().to_string();
             if name.is_empty() || text.is_empty() {
                 self.message = Some("a template needs a name and some text".into());
+                return vec![];
+            }
+            if let Some(why) = e.text.problem() {
+                self.message = Some(why);
                 return vec![];
             }
             let taken = e.original.as_deref() != Some(name.as_str()) && self.templates().iter().any(|t| t.name.eq_ignore_ascii_case(&name));
@@ -577,7 +732,8 @@ impl App {
                 e.name.on_key(&key);
             }
             _ if e.field == EDIT_TEXT => {
-                e.text.on_key(&key);
+                let edit = e.text.on_key(&key);
+                return self.after_edit(edit);
             }
             _ => {}
         }
@@ -619,6 +775,13 @@ impl App {
             }
             return vec![];
         }
+        if let Some(why) = f.prompt.problem() {
+            self.message = Some(why);
+            if let Some(Dialog::Agent(f)) = &mut self.dialog {
+                f.field = PANEL_PROMPT;
+            }
+            return vec![];
+        }
         let f = f.clone();
         let mut out = Vec::new();
         // A running agent's CLI changed: switch it now? (PLAN-30.md, 30.17a)
@@ -646,15 +809,15 @@ impl App {
                 _ => None,
             }).collect();
         }
-        // The prompt: saving it (or running) confirms the template, which makes it ready.
-        let instruction = f.instruction.text().trim().to_string();
-        let changed = instruction != f.instruction0.trim() || f.template != f.template0;
-        let prompt_sent = changed || (!f.ready0 && f.template.is_some());
+        // The prompt: saving it from its own part of the panel makes the card ready as it
+        // is, and so does running with a template.
+        let confirms = !f.ready0 && (f.template.is_some() || (!run && f.field >= PANEL_PROMPT));
+        let prompt_sent = !f.prompt_unchanged() || confirms;
         if prompt_sent {
             out.push(Effect::Send(ClientMsg::SetCardPrompt {
                 project: project.clone(),
                 card: f.card.clone(),
-                instruction: (!instruction.is_empty()).then_some(instruction),
+                prompt: f.prompt.saved_text(),
                 template: f.template.clone(),
             }));
         }
@@ -694,7 +857,7 @@ impl App {
                 _ if !prompt_sent => format!("{}: saved", f.card),
                 // The daemon says so when the card has no story (it alone knows for sure).
                 Some(t) => format!("{}: prompt saved with \"{t}\"", f.card),
-                None => format!("{}: prompt saved; choose a template to make it ready", f.card),
+                None => format!("{}: prompt saved", f.card),
             });
         }
         out
@@ -793,9 +956,9 @@ mod tests {
         let (mut app, mut p) = open_app(&["a"]);
         let card = app.selected_card().unwrap();
         config(&mut app, &[("Story plan", "Plan it in steps.", TemplateKind::Story), ("Bug fix", "Reproduce first.", TemplateKind::Issue)], Some("Story plan"));
-        // p: the instruction first; the story default is chosen already.
+        // p: the prompt first; the story default is chosen already.
         app.on_key(Key::plain(KeyCode::Char('p')));
-        assert_eq!((panel(&app).field, panel(&app).template.as_deref()), (PANEL_INSTRUCTION, Some("Story plan")));
+        assert_eq!((panel(&app).field, panel(&app).template.as_deref()), (PANEL_PROMPT, Some("Story plan")));
         // Only story templates are offered for a story: (none) and "Story plan".
         app.on_key(Key::plain(KeyCode::Tab));
         assert_eq!(panel(&app).field, PANEL_TEMPLATE);
@@ -806,17 +969,97 @@ mod tests {
         app.on_key(Key::plain(KeyCode::BackTab));
         app.on_paste("Keep the API.".into());
         let effects = app.on_key(AgentForm::SAVE);
-        let [ClientMsg::SetCardPrompt { instruction, template, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
-        assert_eq!((instruction.as_deref(), template.as_deref()), (Some("Keep the API."), Some("Story plan")));
+        let [ClientMsg::SetCardPrompt { prompt, template, .. }] = sent(&effects)[..] else { panic!("{effects:?}") };
+        assert_eq!((prompt.as_str(), template.as_deref()), ("Keep the API.\n\n{{card.template}}\n\n{{card.story}}", Some("Story plan")));
         assert!(app.dialog.is_none());
 
         // The daemon says it is ready: the tile shows it, while the template exists.
         let c = p.cards.get_mut(&card).unwrap();
-        (c.template, c.instruction, c.prompt_ready) = (Some("Story plan".into()), Some("Keep the API.".into()), true);
+        (c.template, c.prompt, c.prompt_ready) = (Some("Story plan".into()), Some("{{card.template}}".into()), true);
         app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
         assert!(app.columns()[0].cards[0].ready);
         config(&mut app, &[], None);
         assert!(!app.columns()[0].cards[0].ready, "its template was removed");
+        p.cards.get_mut(&card).unwrap().prompt = Some("Only {{card.story}}".into());
+        app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: p.cards[&card].clone() });
+        assert!(app.columns()[0].cards[0].ready, "it doesn't use one");
+    }
+
+    fn typed(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            app.on_key(Key::plain(KeyCode::Char(ch)));
+        }
+    }
+
+    #[test]
+    fn enter_runs_and_a_modifier_or_ctrl_j_adds_a_line() {
+        let (mut app, _) = open_app(&["a"]);
+        config(&mut app, &[], None);
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        app.on_key(Key::ctrl('a'));
+        typed(&mut app, "One");
+        app.on_key(Key { code: KeyCode::Enter, mods: Mods { shift: true, ..Mods::default() } });
+        typed(&mut app, "two");
+        app.on_key(Key::ctrl('j'));
+        // Enter with the list open takes the suggestion; the next one runs.
+        typed(&mut app, "{{sto");
+        assert!(panel(&app).suggesting() && app.on_key(Key::plain(KeyCode::Enter)).is_empty());
+        let effects = app.on_key(Key::plain(KeyCode::Enter));
+        let msgs = sent(&effects);
+        assert!(matches!(&msgs[..], [ClientMsg::SetCardPrompt { prompt, .. }, ClientMsg::StartAgent { .. }] if prompt == "One\ntwo\n{{card.story}}"), "{msgs:?}");
+    }
+
+    #[test]
+    fn a_wrong_variable_is_neither_saved_nor_run() {
+        let (mut app, _) = open_app(&["a"]);
+        config(&mut app, &[], None);
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        app.on_paste("{{card.stroy}}".into());
+        for key in [AgentForm::SAVE, AgentForm::RUN, AgentForm::PREVIEW] {
+            app.message = None;
+            assert!(app.on_key(key).is_empty() && app.dialog.is_some());
+            assert!(app.message.as_deref().unwrap().contains("did you mean {{card.story}}?"), "{:?}", app.message);
+        }
+        app.on_key(Key::ctrl('z'));
+        assert!(!app.on_key(AgentForm::SAVE).is_empty(), "saving makes the card ready, a template or not");
+    }
+
+    #[test]
+    fn up_brings_back_earlier_prompts() {
+        let (mut app, mut p) = open_app(&["a", "b", "c"]);
+        config(&mut app, &[], None);
+        let here = app.selected_card().unwrap();
+        let others: Vec<String> = p.cards.keys().filter(|id| **id != here).cloned().collect();
+        for (i, id) in others.iter().enumerate() {
+            let c = p.cards.get_mut(id).unwrap();
+            (c.prompt, c.updated_at) = (Some(format!("Prompt {i}")), 10 + i as u64);
+            app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card: c.clone() });
+        }
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        let up = Key::plain(KeyCode::Up);
+        let down = Key::plain(KeyCode::Down);
+        for (key, want) in [(up, "Prompt 1"), (up, "Prompt 0"), (up, "Prompt 0"), (down, "Prompt 1"), (down, prompt::DEFAULT)] {
+            app.on_key(key);
+            assert_eq!(panel(&app).prompt.saved_text(), want);
+        }
+        app.on_key(up);
+        typed(&mut app, "x");
+        app.on_key(up);
+        assert_eq!(panel(&app).prompt.saved_text(), "xPrompt 1", "changed: ↑ only moves");
+    }
+
+    #[test]
+    fn the_preview_asks_the_daemon_and_esc_goes_back() {
+        let (mut app, _) = open_app(&["a"]);
+        config(&mut app, &[], None);
+        let card = app.selected_card().unwrap();
+        app.on_key(Key::plain(KeyCode::Char('p')));
+        let effects = app.on_key(AgentForm::PREVIEW);
+        assert!(matches!(sent(&effects)[..], [ClientMsg::PreviewPrompt { role: AgentRole::Planner, .. }]), "{effects:?}");
+        app.on_daemon(tasktrail_proto::DaemonMsg::PromptPreview { card, text: "## Story".into() });
+        assert_eq!(panel(&app).preview.as_ref().unwrap().text.as_ref().unwrap().text(), "## Story");
+        app.on_key(Key::plain(KeyCode::Esc));
+        assert!(panel(&app).preview.is_none());
     }
 
     #[test]
@@ -849,7 +1092,7 @@ mod tests {
         assert_eq!((s.templates.len(), s.default_story.as_deref()), (1, Some("Story plan v2")));
 
         // Delete twice on the Template row removes it, and the default with it.
-        app.on_key(Key::plain(KeyCode::Tab)); // template (from the instruction)
+        app.on_key(Key::plain(KeyCode::Tab)); // template (from the prompt)
         assert!(app.on_key(Key::plain(KeyCode::Delete)).is_empty());
         let s = settings_sent(&app.on_key(Key::plain(KeyCode::Delete)));
         assert!(s.templates.is_empty() && s.default_story.is_none());
@@ -887,14 +1130,14 @@ mod tests {
         for ch in "Keep the API".chars() {
             app.on_key(Key::plain(KeyCode::Char(ch)));
         }
-        app.on_key(Key::plain(KeyCode::Down)); // instruction
+        app.on_key(Key::plain(KeyCode::Down)); // effort
         assert!(app.on_key(AgentForm::SAVE).is_empty());
         assert_eq!(panel(&app).field, PANEL_MODEL, "back on the model");
         assert!(app.message.as_deref().is_some_and(|m| m.contains("isn't a model name")), "{:?}", app.message);
     }
 
     #[test]
-    fn the_panel_sets_model_and_instruction_then_runs() {
+    fn the_panel_sets_model_and_prompt_then_runs() {
         let (mut app, _) = open_app(&["a"]);
         config(&mut app, &[], None);
         app.on_key(Key::plain(KeyCode::Char('p')));
@@ -907,7 +1150,7 @@ mod tests {
         let effects = app.on_key(AgentForm::RUN);
         let msgs = sent(&effects);
         assert!(matches!(msgs[0], ClientMsg::SetCardModel { model: Some(m), .. } if m == "opus"), "{msgs:?}");
-        assert!(matches!(msgs[1], ClientMsg::SetCardPrompt { instruction: Some(b), template: None, .. } if b == "Keep the API."), "{msgs:?}");
+        assert!(matches!(msgs[1], ClientMsg::SetCardPrompt { prompt, template: None, .. } if prompt.starts_with("Keep the API.\n")), "{msgs:?}");
         assert!(matches!(msgs[2], ClientMsg::StartAgent { .. }), "{msgs:?}");
     }
 

@@ -149,6 +149,7 @@ impl ProjectState {
             placements: Vec::new(),
             tracker,
             linked: Vec::new(),
+            prompt: None,
             instruction: None,
             template: None,
             prompt_ready: false,
@@ -184,6 +185,7 @@ impl ProjectState {
         let original = self.cards.get(from).with_context(|| format!("no card {from}"))?.clone();
         let mut card = self.create_card(&original.title, at)?;
         card.cloned_from = Some(original.id.clone());
+        card.prompt = original.prompt.clone();
         card.instruction = original.instruction.clone();
         card.template = original.template.clone();
         card.prompt_ready = original.prompt_ready;
@@ -283,10 +285,8 @@ impl ProjectState {
         let to_i = self.board_index(to)?;
         let card = self.cards.get(id).with_context(|| format!("no card {id}"))?;
         let from = card.home_board.clone();
-        // A card that went to Work in Progress has its branch: it doesn't go back to
-        // planning, it goes to Review (PLAN.md, section 21).
-        if matches!(self.boards[to_i].kind, BoardKind::Planning | BoardKind::Todo) && from != to && card.workspace.is_some() {
-            bail!("{id} has been in Work in Progress (it has its branch): it can't go back to {}; move it to Review instead", self.boards[to_i].name);
+        if from != to && card.lost_its_way_back(&self.boards[to_i].kind) {
+            bail!("{id}'s worktree folder is gone: w makes it again, then it can go back to {}", self.boards[to_i].name);
         }
         let stays = self.boards[to_i].card_ids.iter().position(|c| c == id);
         for b in &mut self.boards {
@@ -678,7 +678,7 @@ mod tests {
         let a = p.create_card("Invoice export", 1).unwrap();
         let b = p.create_card("other", 1).unwrap();
         let o = p.card_mut(&a.id).unwrap();
-        o.instruction = Some("Keep the API.".into());
+        o.prompt = Some("Keep the API.".into());
         o.template = Some("Story plan".into());
         o.prompt_ready = true;
         o.models.insert(crate::model::AgentRole::Worker, "opus".into());
@@ -687,7 +687,7 @@ mod tests {
         let c = p.clone_card(&a.id, 5).unwrap();
         assert_ne!(c.id, a.id);
         assert_eq!((c.title.as_str(), c.cloned_from.as_deref(), c.stage), ("Invoice export", Some(a.id.as_str()), crate::model::CardStage::Planning));
-        assert_eq!((c.instruction.as_deref(), c.template.as_deref(), c.prompt_ready), (Some("Keep the API."), Some("Story plan"), true));
+        assert_eq!((c.prompt.as_deref(), c.template.as_deref(), c.prompt_ready), (Some("Keep the API."), Some("Story plan"), true));
         assert_eq!(c.models.get(&crate::model::AgentRole::Worker).map(String::as_str), Some("opus"));
         assert!(c.tracker.is_none() && c.workspace.is_none() && c.agents.is_empty() && c.review_rounds == 0);
         assert_eq!(p.cards[&c.id], c);
@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_with_its_branch_never_goes_back_to_planning() {
+    fn a_card_goes_back_to_planning_while_its_worktree_is_there() {
         let mut p = project();
         let c = p.create_card("task", 1).unwrap();
         p.move_card(&c.id, WIP, None, 2).unwrap();
@@ -724,12 +724,24 @@ mod tests {
             missing: false,
             deps: None,
         });
-        let e = p.move_card(&c.id, PLANNING, None, 3).unwrap_err();
-        assert!(e.to_string().contains("Review"), "{e}");
-        assert_eq!(p.cards[&c.id].home_board, WIP, "nothing moved");
-        // Review and back are fine.
-        p.move_card(&c.id, REVIEW, None, 4).unwrap();
-        p.move_card(&c.id, WIP, None, 5).unwrap();
+        p.add_destination("dev", Stage::Dev).unwrap();
+        for from in [WIP, REVIEW, READY, "dest:dev"] {
+            for to in [TODO, PLANNING] {
+                p.move_card(&c.id, from, None, 3).unwrap();
+                let (m, _) = p.move_card(&c.id, to, None, 4).unwrap();
+                assert_eq!((m.home_board.as_str(), m.stage), (to, CardStage::Planning), "from {from}");
+                assert!(m.workspace.is_some(), "it keeps its worktree");
+            }
+        }
+        // The worktree folder is gone: not back, but on to the boards that make it again.
+        p.move_card(&c.id, REVIEW, None, 5).unwrap();
+        p.card_mut(&c.id).unwrap().workspace.as_mut().unwrap().missing = true;
+        for to in [TODO, PLANNING] {
+            let e = p.move_card(&c.id, to, None, 6).unwrap_err();
+            assert!(e.to_string().contains("worktree folder is gone"), "{e}");
+        }
+        assert_eq!(p.cards[&c.id].home_board, REVIEW, "nothing moved");
+        p.move_card(&c.id, WIP, None, 7).unwrap();
     }
 
     #[test]
@@ -916,7 +928,7 @@ mod tests {
         let (m, from) = p.move_card(&a.id, PLANNING, None, 2).unwrap();
         assert_eq!((from.as_str(), m.stage), (TODO, CardStage::Planning));
         p.move_card(&a.id, TODO, None, 3).unwrap();
-        // Once it has its branch, it can't go back to To do either.
+        // With its worktree it can still go back to To do.
         let c = p.card_mut(&a.id).unwrap();
         c.workspace = Some(Workspace {
             branch: "feature/a".into(),
@@ -936,8 +948,7 @@ mod tests {
             deps: None,
         });
         p.move_card(&a.id, WIP, None, 4).unwrap();
-        let e = p.move_card(&a.id, TODO, None, 5).unwrap_err();
-        assert!(e.to_string().contains("To do"), "{e}");
+        p.move_card(&a.id, TODO, None, 5).unwrap();
         assert!(p.remove_board(TODO).is_err());
     }
 

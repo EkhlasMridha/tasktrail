@@ -1,6 +1,6 @@
 //! The card's prompt (PLAN.md, section 20), end to end against a real daemon: saving it
 //! with a template on a card with a story makes the card ready, an empty story makes it
-//! not ready, and the Planner starts with [instruction][template][story].
+//! not ready, and the Planner starts with the user's text, the story and template where they put them.
 //!
 //! Claude is a fake script (`TASKTRAIL_CLAUDE`) that logs its arguments and waits; a
 //! prompt with line breaks reaches a `.cmd` through a file, which the test reads.
@@ -22,6 +22,8 @@ impl Drop for Daemon {
         let _ = self.child.wait();
     }
 }
+
+const PROMPT: &str = "Keep the API of {{card.title}}.\n\n{{card.story}}\n\nMobile first.\n\n{{card.template}}";
 
 fn exe(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_tasktrail")).with_file_name(format!("{name}{}", std::env::consts::EXE_SUFFIX))
@@ -117,12 +119,16 @@ fn the_prompt_makes_the_card_ready_and_starts_the_planner() {
         assert!(!card.prompt_ready);
 
         // An unknown template is refused.
-        c.link.send(ClientMsg::SetCardPrompt { project: p.clone(), card: id.clone(), instruction: None, template: Some("Nope".into()) });
+        c.link.send(ClientMsg::SetCardPrompt { project: p.clone(), card: id.clone(), prompt: "{{card.story}}".into(), template: Some("Nope".into()) });
         next(&mut c, "error: unknown template", |m| matches!(m, DaemonMsg::Error { message } if message.contains("no prompt template"))).await;
 
-        // Saved with a template on a card with a story: ready.
-        c.link.send(ClientMsg::SetCardPrompt { project: p.clone(), card: id.clone(), instruction: Some("Keep the API.".into()), template: Some("Story plan".into()) });
-        next(&mut c, "ready", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.prompt_ready && card.instruction.as_deref() == Some("Keep the API."))).await;
+        // So is a variable there is none of.
+        c.link.send(ClientMsg::SetCardPrompt { project: p.clone(), card: id.clone(), prompt: "{{card.stroy}}".into(), template: None });
+        next(&mut c, "error: wrong variable", |m| matches!(m, DaemonMsg::Error { message } if message.contains("did you mean {{card.story}}?"))).await;
+
+        // Saved on a card with a story: ready.
+        c.link.send(ClientMsg::SetCardPrompt { project: p.clone(), card: id.clone(), prompt: PROMPT.into(), template: Some("Story plan".into()) });
+        next(&mut c, "ready", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.prompt_ready && card.prompt.as_deref() == Some(PROMPT))).await;
 
         // No story, not ready; the story back, ready again.
         c.link.send(ClientMsg::UpdateCard { project: p.clone(), card: id.clone(), title: None, story: Some("  ".into()) });
@@ -130,7 +136,12 @@ fn the_prompt_makes_the_card_ready_and_starts_the_planner() {
         c.link.send(ClientMsg::UpdateCard { project: p.clone(), card: id.clone(), title: None, story: Some("As a user I want to log in.".into()) });
         next(&mut c, "ready again", |m| matches!(m, DaemonMsg::CardChanged { card, .. } if card.prompt_ready)).await;
 
-        // The Planner starts with [instruction][template][story], then its own job.
+        // The preview is the prompt up to TaskTrail's part.
+        c.link.send(ClientMsg::PreviewPrompt { project: p.clone(), card: id.clone(), role: AgentRole::Planner, prompt: PROMPT.into(), template: Some("Story plan".into()) });
+        let DaemonMsg::PromptPreview { text: preview, .. } = next(&mut c, "PromptPreview", |m| matches!(m, DaemonMsg::PromptPreview { .. })).await else { unreachable!() };
+
+        // The Planner starts with the user's text, the story and template where they put them,
+        // then its own job.
         c.link.send(ClientMsg::StartAgent { project: p.clone(), card: id.clone(), role: AgentRole::Planner, cols: 100, rows: 30 });
         let DaemonMsg::SessionStarted { info } = next(&mut c, "SessionStarted", |m| matches!(m, DaemonMsg::SessionStarted { .. })).await else { unreachable!() };
         let file = data.join("daemon").join("sessions").join(&info.id).join("prompt.md");
@@ -141,9 +152,10 @@ fn the_prompt_makes_the_card_ready_and_starts_the_planner() {
         }
         let prompt = std::fs::read_to_string(&file).unwrap();
         let at = |s: &str| prompt.find(s).unwrap_or_else(|| panic!("{s:?} not in the prompt:\n{prompt}"));
-        assert!(at("Keep the API.") < at("Plan it in small steps.") && at("Plan it in small steps.") < at("As a user I want to log in."), "{prompt}");
-        assert!(at("As a user I want to log in.") < at("You are the Planner"), "{prompt}");
-        assert!(prompt.starts_with("Keep the API.\n\n---\n\nPlan it in small steps.\n\n---\n\n## Story"), "{prompt}");
+        assert_eq!(preview, "Keep the API of Login.\n\n---\n\n## Story\n\nAs a user I want to log in.\n\n---\n\nMobile first.\n\n---\n\nPlan it in small steps.");
+        assert!(prompt.starts_with(&preview), "{prompt}");
+        assert!(at("Plan it in small steps.") < at("You are the Planner"), "{prompt}");
+        assert_eq!(prompt.matches("As a user I want to log in.").count(), 1, "the story once: {prompt}");
     });
     let _ = std::fs::remove_dir_all(&root);
 }

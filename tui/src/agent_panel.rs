@@ -1,7 +1,7 @@
 //! The Run agent panel: who runs on a card, with which CLI (Claude, opencode, Codex) and
-//! model, and the card's prompt, laid out in the prompt's own order: [instruction]
-//! [template][story] (PLAN.md, section 20). The actions are buttons that act as their
-//! keys; a template is written in an editor drawn over the panel.
+//! model, and the card's prompt: one box, with `{{card.…}}` where the story, the template
+//! and the rest go (PLAN.md, section 58). The actions are buttons that act as their keys; a
+//! template is written in an editor drawn over the panel, as is the preview.
 
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -9,21 +9,26 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Clear, Paragraph};
 use ratatui::Frame;
 use tasktrail_client::app::agents::{
-    AgentForm, RunKind, TemplateEditor, EDIT_KIND, EDIT_NAME, EDIT_TEXT, PANEL_EFFORT, PANEL_INSTRUCTION, PANEL_MODEL, PANEL_PROVIDER, PANEL_TEMPLATE,
+    AgentForm, Preview, RunKind, TemplateEditor, EDIT_KIND, EDIT_NAME, EDIT_TEXT, PANEL_EFFORT, PANEL_MODEL, PANEL_PROMPT, PANEL_PROVIDER, PANEL_TEMPLATE,
 };
 use tasktrail_client::app::App;
 use tasktrail_client::keys::Key;
 use tasktrail_client::mouse::Target;
-use tasktrail_client::text::TextArea;
+use tasktrail_client::prompt_box::PromptBox;
 use tasktrail_client::width as tw;
+use tasktrail_core::prompt::{self, TokenKind};
 use tasktrail_proto::{AgentRole, Provider, TaskKind};
 
 use crate::hits::Hits;
-use crate::ui::{centered, choice_hits, clip, dialog_block, set_cursor, ACCENT, DIM, FAINT, KEY_BG, SELECTED_BG};
+use crate::ui::{centered, choice_hits, clip, dialog_block, paint_typed, set_cursor, ACCENT, DIM, FAINT, KEY_BG, SELECTED_BG};
 
 /// Width of the field labels.
 const LABEL: usize = 15;
 const READY: Color = Color::Green;
+/// The box's text starts after its `> `.
+const MARK: u16 = 2;
+/// The rows of the panel that aren't the prompt's box.
+const OTHER_ROWS: u16 = 15;
 
 pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut Hits) {
     let width = area.width.saturating_sub(8).clamp(50, 100);
@@ -53,7 +58,10 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     };
     let is_default = f.template.is_some() && f.template.as_deref() == app.default_template(f.kind);
 
-    let [head, _, role, provider_row, model_row, effort_row, run_row, _, prompt_head, label, text, template_row, preview, story_row, _, note, buttons] =
+    // The box grows with its text, down to the buttons.
+    let rows = f.prompt.area.layout(box_width(inner)).0.len() as u16;
+    let box_rows = rows.max(4).min(inner.height.saturating_sub(OTHER_ROWS)).max(3);
+    let [head, _, role, provider_row, model_row, effort_row, run_row, _, prompt_head, text, _, template_row, preview, note, _, buttons] =
         Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -64,13 +72,12 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
+            Constraint::Length(box_rows),
             Constraint::Length(1),
-            Constraint::Min(3),
             Constraint::Length(1),
             Constraint::Length(2),
             Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
+            Constraint::Min(0),
             Constraint::Length(1),
         ])
         .areas(inner);
@@ -188,32 +195,25 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     };
     frame.render_widget(Paragraph::new(run_line), run_row);
 
-    // --- the prompt, in its own order ---
-    let rule = "─".repeat(w.saturating_sub(40));
+    // --- the prompt ---
+    let prompt_focus = f.field == PANEL_PROMPT && !editing;
+    let head_style = if prompt_focus { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().add_modifier(Modifier::BOLD) };
+    let hint = "what the agent is told · {{ inserts the story, the template… ";
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled(" Prompt ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)),
-            Span::styled("[instruction] [template] [story] ", Style::default().fg(DIM)),
-            Span::styled(rule, Style::default().fg(FAINT)),
+            Span::styled(" Prompt ", head_style),
+            Span::styled(hint, Style::default().fg(DIM)),
+            Span::styled("─".repeat(w.saturating_sub(tw::width(hint) + 9)), Style::default().fg(FAINT)),
         ])),
         prompt_head,
     );
+    hits.add(prompt_head, Target::Field { index: PANEL_PROMPT, step: 0 });
 
-    // 1. The instruction.
-    let focused = f.field == PANEL_INSTRUCTION && !editing;
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            label_span(" 1 Instruction", focused),
-            Span::styled("optional · your own words, read first", Style::default().fg(DIM)),
-        ])),
-        label,
-    );
-    hits.add(label.union(text), Target::Field { index: PANEL_INSTRUCTION, step: 0 });
-    draw_text_area(frame, &f.instruction, text, focused, " e.g. \"Keep the public API. Ask before adding a dependency.\"");
-
-    // 2. The template, with the start of its text.
-    let mut t = vec![label_span(" 2 Template", f.field == PANEL_TEMPLATE && !editing), choice(PANEL_TEMPLATE, &template)];
-    if is_default {
+    // The template, with the start of its text.
+    let mut t = vec![label_span(" Template", f.field == PANEL_TEMPLATE && !editing), choice(PANEL_TEMPLATE, &template)];
+    if !prompt::uses(&f.prompt.text(), prompt::TEMPLATE) {
+        t.push(Span::styled("  not used: {{card.template}} isn't in the prompt", Style::default().fg(FAINT)));
+    } else if is_default {
         t.push(Span::styled(format!("  ★ default for {}", if kind_word == "story" { "stories" } else { "issues" }), Style::default().fg(Color::Yellow)));
     } else if f.template.is_some() {
         t.push(Span::styled("  Ctrl+D make it the default", Style::default().fg(FAINT)));
@@ -230,35 +230,27 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     };
     frame.render_widget(Paragraph::new(preview_lines), preview);
 
-    // 3. The story.
-    let source = match card.and_then(|c| c.tracker.as_ref()) {
-        Some(t) => format!("from {} {}", t.adapter.to_uppercase().replace("VIVAOS", "VivaOS"), t.code),
-        None => "the card's own story".into(),
-    };
-    let story = app.card.as_ref().filter(|v| v.id == f.card).and_then(|v| v.story.as_deref());
-    let (detail, warn) = match story.map(|s| s.split_whitespace().count()) {
-        Some(0) => (" · ⚠ no story yet: the card can't be ready".to_string(), true),
-        Some(n) => (format!(" · {n} words"), false),
-        None => (String::new(), false),
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            label_span(" 3 Story", false),
-            Span::raw(source),
-            Span::styled(detail, Style::default().fg(if warn { Color::Yellow } else { DIM })),
-        ])),
-        story_row,
-    );
-
-    // Ready, or what is missing; or why it can't run.
-    let unchanged = f.template.as_deref() == card.and_then(|c| c.template.as_deref())
-        && f.instruction.text().trim() == card.and_then(|c| c.instruction.as_deref()).unwrap_or("").trim();
-    let ready_now = card.is_some_and(|c| app.prompt_ready(c)) && unchanged;
-    let line = match (&f.blocked, &f.template) {
-        (Some(why), _) => Line::styled(format!(" ⚠ The {} can't start: {why}", f.role.name()), Style::default().fg(Color::Yellow)),
-        (None, _) if ready_now => Line::styled(" ● Ready: the prompt is saved", Style::default().fg(READY).add_modifier(Modifier::BOLD)),
-        (None, Some(_)) => Line::styled(" ○ Ctrl+S saves the prompt and marks the card ready", Style::default().fg(ACCENT)),
-        (None, None) => Line::styled(" ○ A template is optional: Ctrl+R runs with the story as it is", Style::default().fg(DIM)),
+    // What is wrong or missing, else whether it is saved.
+    let ready_now = card.is_some_and(|c| app.prompt_ready(c)) && f.prompt_unchanged();
+    let template_text = chosen.map(|t| t.text.as_str()).unwrap_or("");
+    let has_story = prompt::uses(&f.prompt.text(), prompt::STORY) || (prompt::uses(&f.prompt.text(), prompt::TEMPLATE) && prompt::uses(template_text, prompt::STORY));
+    let warn = |t: String| Line::styled(clip(&format!(" ⚠ {t}"), w), Style::default().fg(Color::Yellow));
+    let line = if let Some(why) = &f.blocked {
+        warn(format!("The {} can't start: {why}", f.role.name()))
+    } else if let Some(why) = f.prompt.problem().filter(|_| !(prompt_focus && f.suggesting())) {
+        Line::styled(clip(&format!(" ✗ {why}"), w), Style::default().fg(Color::Red))
+    } else if let Some((it, ours)) = prompt::near(&f.prompt.text()) {
+        warn(format!("{it} is sent as it is: did you mean {{{{{ours}}}}}?"))
+    } else if card.is_some_and(|c| !c.has_story) {
+        warn("no story yet: the card can't be ready".into())
+    } else if let Some(name) = app.empty_vars(f).first() {
+        warn(format!("{{{{{name}}}}} is empty for now: nothing is sent for it"))
+    } else if !has_story {
+        Line::styled(clip(" ○ The story isn't in your text: TaskTrail gives it after it", w), Style::default().fg(DIM))
+    } else if ready_now {
+        Line::styled(" ● Ready: the prompt is saved", Style::default().fg(READY).add_modifier(Modifier::BOLD))
+    } else {
+        Line::styled(" ○ Ctrl+S saves the prompt and marks the card ready", Style::default().fg(ACCENT))
     };
     frame.render_widget(Paragraph::new(line), note);
 
@@ -271,8 +263,9 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
     for (text, key, style) in [
         (format!(" ▶ Run the {}  Ctrl+R ", f.role.name()), AgentForm::RUN, run_style),
         (" Save prompt  Ctrl+S ".to_string(), AgentForm::SAVE, key_style),
+        (" Preview  Ctrl+P ".to_string(), AgentForm::PREVIEW, key_style),
         (" New template  Ctrl+T ".to_string(), AgentForm::NEW_TEMPLATE, key_style),
-        (" Edit template  Ctrl+E ".to_string(), AgentForm::EDIT_TEMPLATE, key_style),
+        (" Edit  Ctrl+E ".to_string(), AgentForm::EDIT_TEMPLATE, key_style),
     ] {
         let n = text.chars().count() as u16;
         if x + n > buttons.right() {
@@ -301,6 +294,13 @@ pub fn draw(frame: &mut Frame, app: &App, f: &AgentForm, area: Rect, hits: &mut 
         );
     }
 
+    // Last, as the list of variables goes over what is below the box.
+    let facts = |name: &str| fact(app, f, name);
+    let example = " e.g. Keep the public API. {{ inserts the story";
+    draw_box(frame, &f.prompt, text, inner, prompt_focus && f.preview.is_none(), example, PANEL_PROMPT, &facts, hits);
+    if let Some(p) = &f.preview {
+        draw_preview(frame, p, rect.inner(Margin { horizontal: 2, vertical: 2 }), hits);
+    }
     if let Some(e) = &f.editor {
         draw_editor(frame, e, rect.inner(Margin { horizontal: 3, vertical: 3 }), hits);
     }
@@ -343,33 +343,152 @@ fn draw_editor(frame: &mut Frame, e: &TemplateEditor, area: Rect, hits: &mut Hit
     );
     let text_focus = e.field == EDIT_TEXT;
     frame.render_widget(
-        Paragraph::new(Line::from(vec![label_span(" Text", text_focus), Span::styled("goes between your instruction and the story", Style::default().fg(DIM))])),
+        Paragraph::new(Line::from(vec![label_span(" Text", text_focus), Span::styled("goes where the prompt has {{card.template}} · {{ inserts the title, story…", Style::default().fg(DIM))])),
         label,
     );
     for (i, r) in [name_row, kind_row].into_iter().enumerate() {
         hits.add(r, Target::Field { index: i, step: 0 });
     }
-    hits.add(label.union(text), Target::Field { index: EDIT_TEXT, step: 0 });
-    draw_text_area(frame, &e.text, text, text_focus, " e.g. \"Plan this story in small steps; list the files you will touch and the tests to add.\"");
-    frame.render_widget(Paragraph::new(" Ctrl+S save the template · Tab next field · Esc back").fg(DIM), note);
+    hits.add(label, Target::Field { index: EDIT_TEXT, step: 0 });
+    let line = match e.text.problem().filter(|_| e.text.suggestions().is_empty()) {
+        Some(why) => Line::styled(clip(&format!(" ✗ {why}"), inner.width as usize), Style::default().fg(Color::Red)),
+        None => Line::styled(" Ctrl+S save the template · Tab next field · Esc back", Style::default().fg(DIM)),
+    };
+    frame.render_widget(Paragraph::new(line), note);
+    let example = " e.g. Plan this story in small steps; list the files you will touch and the tests to add.";
+    draw_box(frame, &e.text, text, inner, text_focus, example, EDIT_TEXT, &|_| None, hits);
 }
 
-/// A multi-line text box with its cursor, or a dim example while empty.
-/// Long lines wrap at the box's edge.
-fn draw_text_area(frame: &mut Frame, area: &TextArea, rect: Rect, focused: bool, example: &str) {
-    let width = crate::ui::wrap_width(rect);
-    area.set_width(width);
-    let (rows, (row, col)) = area.layout(width);
-    let skip = row.saturating_sub(rect.height.saturating_sub(1) as usize);
-    let body: Vec<Line> = if area.text().is_empty() && !focused {
-        vec![Line::styled(example.to_string(), Style::default().fg(FAINT))]
-    } else {
-        rows.into_iter().skip(skip).map(|r| Line::raw(format!(" {}", r.text))).collect()
+/// The prompt as the agent gets it, over the panel.
+fn draw_preview(frame: &mut Frame, p: &Preview, area: Rect, hits: &mut Hits) {
+    hits.add(area, Target::Dialog);
+    frame.render_widget(Clear, area);
+    let block = dialog_block("What the agent gets");
+    let inner = block.inner(area).inner(Margin { horizontal: 1, vertical: 0 });
+    frame.render_widget(block, area);
+    let [body, note] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
+    let Some(text) = &p.text else {
+        frame.render_widget(Paragraph::new("…").fg(DIM), body);
+        return;
     };
-    frame.render_widget(Paragraph::new(Text::from(body)).bg(Color::Indexed(235)), rect);
-    if focused {
-        set_cursor(frame, rect, 1 + col as u16, (row - skip) as u16);
+    let rows = text.layout(body.width.max(1) as usize).0;
+    let top = p.scroll.get().min(rows.len().saturating_sub(body.height as usize));
+    p.scroll.set(top);
+    let below = rows.len().saturating_sub(top + body.height as usize);
+    let lines: Vec<Line> = rows.into_iter().skip(top).take(body.height as usize).map(|r| Line::raw(r.text)).collect();
+    frame.render_widget(Paragraph::new(Text::from(lines)), body);
+    let more = if below > 0 { format!("↓ {below} more rows · ") } else { String::new() };
+    frame.render_widget(Paragraph::new(format!("{more}then its job and rules, from TaskTrail · Esc back")).fg(DIM), note);
+}
+
+/// What a variable stands for on this card, for the list.
+fn fact(app: &App, f: &AgentForm, name: &str) -> Option<String> {
+    let card = app.model()?.cards.get(&f.card)?;
+    match name {
+        prompt::STORY => {
+            let from = match &card.tracker {
+                Some(t) => format!("from {} {}", t.adapter.to_uppercase().replace("VIVAOS", "VivaOS"), t.code),
+                None => "the card's own".into(),
+            };
+            let words = app.card.as_ref().filter(|v| v.id == f.card).and_then(|v| v.story.as_deref()).map(|s| s.split_whitespace().count());
+            Some(match words {
+                _ if !card.has_story => "no story yet".into(),
+                Some(n) => format!("{n} words, {from}"),
+                None => from,
+            })
+        }
+        prompt::TEMPLATE => Some(f.template.clone().or_else(|| app.default_template(f.kind).map(str::to_string)).unwrap_or_else(|| "none chosen".into())),
+        prompt::TITLE => Some(card.title.clone()),
+        prompt::CODE => Some(card.code().to_string()),
+        prompt::BRANCH => Some(card.workspace.as_ref().map(|w| w.branch.clone()).unwrap_or_else(|| "no branch yet".into())),
+        _ => None,
     }
+}
+
+/// The columns the box's text wraps at: its mark, and a cell for the cursor at the end.
+fn box_width(rect: Rect) -> usize {
+    rect.width.saturating_sub(MARK + 1).max(1) as usize
+}
+
+/// A box to write a prompt in, like a CLI's: `> `, the variables coloured, and the list of
+/// them while one is typed. `within`: where the list may go.
+#[allow(clippy::too_many_arguments)]
+fn draw_box(frame: &mut Frame, b: &PromptBox, rect: Rect, within: Rect, focused: bool, example: &str, index: usize, facts: &dyn Fn(&str) -> Option<String>, hits: &mut Hits) {
+    let width = box_width(rect);
+    b.area.set_width(width);
+    let (rows, (row, col)) = b.area.layout(width);
+    let skip = b.area.first_row(row, rows.len(), rect.height.max(1) as usize);
+    let mark = Style::default().fg(if focused { ACCENT } else { DIM }).add_modifier(Modifier::BOLD);
+    let empty = b.text().is_empty();
+    let source = b.area.lines();
+    let tokens: Vec<Vec<prompt::Token>> = source.iter().map(|l| prompt::tokens(l)).collect();
+    let mut body: Vec<Line> = Vec::new();
+    for (i, r) in rows.iter().enumerate().skip(skip).take(rect.height as usize) {
+        let mut spans = vec![Span::styled(if i == 0 { "> " } else { "  " }, mark)];
+        // Runs of letters of one style; a variable may go on from the row above.
+        let style_at = |c: usize| {
+            tokens[r.line].iter().find(|t| (t.start..t.end).contains(&c)).map_or(Style::default(), |t| match t.kind {
+                TokenKind::Known(_) => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                TokenKind::Near { .. } => Style::default().fg(Color::Yellow),
+                TokenKind::Open if focused && !b.suggestions().is_empty() => Style::default().fg(ACCENT),
+                TokenKind::Wrong { .. } | TokenKind::Open => Style::default().fg(Color::Red).add_modifier(Modifier::UNDERLINED),
+            })
+        };
+        let mut run = String::new();
+        let mut style = Style::default();
+        for (k, ch) in r.text.chars().enumerate() {
+            let s = style_at(r.start + k);
+            if s != style && !run.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut run), style));
+            }
+            style = s;
+            run.push(ch);
+        }
+        spans.push(Span::styled(run, style));
+        if empty {
+            spans.push(Span::styled(example.trim_start().to_string(), Style::default().fg(FAINT)));
+        }
+        body.push(Line::from(spans));
+    }
+    frame.render_widget(Paragraph::new(Text::from(body)).bg(Color::Indexed(235)), rect);
+    for (y, r) in rows.iter().skip(skip).take(rect.height as usize).enumerate() {
+        if let Some(cells) = b.area.selection_cells(r) {
+            paint_typed(frame, Rect { x: rect.x + MARK - 1, y: rect.y + y as u16, width: rect.width - (MARK - 1), height: 1 }, cells);
+        }
+    }
+    hits.add(Rect { x: rect.x + MARK, width: rect.width.saturating_sub(MARK), ..rect }, Target::Typed { index, row: skip, col: 0 });
+    if !focused {
+        return;
+    }
+    set_cursor(frame, rect, MARK + col as u16, (row - skip) as u16);
+    draw_suggestions(frame, b, rect.y + (row - skip) as u16, rect.x + MARK + col as u16, within, facts);
+}
+
+/// The variables that fit, under the cursor's row (over it when there is no room).
+fn draw_suggestions(frame: &mut Frame, b: &PromptBox, y: u16, x: u16, within: Rect, facts: &dyn Fn(&str) -> Option<String>) {
+    let list = b.suggestions();
+    if list.is_empty() {
+        return;
+    }
+    let name_w = list.iter().map(|v| v.name.len() + 4).max().unwrap_or(0);
+    let lines: Vec<(String, String)> = list.iter().map(|v| (format!(" {:<name_w$}", format!("{{{{{}}}}}", v.name)), facts(v.name).map_or(v.what.to_string(), |f| format!("{} · {f}", v.what)))).collect();
+    let width = lines.iter().map(|(n, w)| tw::width(n) + tw::width(w) + 3).max().unwrap_or(0).min(within.width as usize) as u16;
+    let height = (lines.len() as u16).min(within.height);
+    let x = x.min(within.right().saturating_sub(width)).max(within.x);
+    let y = if y + 1 + height <= within.bottom() { y + 1 } else { y.saturating_sub(height).max(within.y) };
+    let rect = Rect { x, y, width, height };
+    frame.render_widget(Clear, rect);
+    let picked = b.picked();
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, what))| {
+            let what = clip(&what, (width as usize).saturating_sub(tw::width(&name) + 3));
+            let line = Line::from(vec![Span::styled(name, Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)), Span::styled(format!("  {what}"), Style::default().fg(DIM))]);
+            if i == picked { line.style(Style::default().bg(SELECTED_BG)) } else { line }
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(Text::from(shown)).bg(KEY_BG), rect);
 }
 
 fn label_span(text: &str, focused: bool) -> Span<'static> {

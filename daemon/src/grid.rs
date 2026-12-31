@@ -75,11 +75,14 @@ fn modes(screen: &vt100::Screen) -> TermModes {
     }
 }
 
-/// One letter on the agent's screen: its text, style and the cells `vt100` gave it.
+/// One letter on the agent's screen, or a run of plain ones: its text, style and the cells
+/// `vt100` gave it.
 struct Letter {
     text: String,
     style: CellStyle,
     cells: u16,
+    /// Only printable ASCII.
+    plain: bool,
 }
 
 fn line(screen: &vt100::Screen, row: u16, cols: u16) -> Line {
@@ -94,15 +97,35 @@ fn line(screen: &vt100::Screen, row: u16, cols: u16) -> Line {
         if cell.is_wide_continuation() {
             continue;
         }
-        let contents = cell.contents();
+        let contents = if cell.has_contents() { cell.contents() } else { String::new() };
         let text = if contents.is_empty() { " " } else { contents.as_str() };
         let cells = if cell.is_wide() { 2 } else { 1 };
-        match letters.last_mut() {
+        let style = style(cell);
+        // Nearly every cell: plain ASCII after plain ASCII is a letter of its own, one cell
+        // wide, and goes straight on the run (this is done for the whole screen at every
+        // update, and the general way below costs many times more).
+        if let ([b' '..=b'~'], Some(last)) = (text.as_bytes(), letters.last_mut()) {
+            if last.plain && last.style == style {
+                last.text.push_str(text);
+                last.cells += 1;
+                continue;
+            }
+        }
+        let plain = matches!(text.as_bytes(), [b' '..=b'~']);
+        match letters.last_mut().filter(|l| !(plain && l.plain)) {
             Some(last) if continues(&last.text, text) => {
+                // Of a plain run, only the last letter goes on.
+                if last.plain && last.cells > 1 {
+                    let letter = last.text.split_off(last.text.len() - 1);
+                    last.cells -= 1;
+                    letters.push(Letter { text: letter + text, style: letters[letters.len() - 1].style, cells: 1 + cells, plain: false });
+                    continue;
+                }
                 last.text.push_str(text);
                 last.cells += cells;
+                last.plain = false;
             }
-            _ => letters.push(Letter { text: text.to_string(), style: style(cell), cells }),
+            _ => letters.push(Letter { text: text.to_string(), style, cells, plain }),
         }
     }
     let mut spans: Line = Vec::new();
@@ -235,6 +258,24 @@ mod tests {
         assert_eq!(taken, usize::from(bar) + 1);
         // The letter is never split from its vowel sign.
         assert!(l[0].iter().all(|s| !s.text.starts_with('\u{9bf}')));
+    }
+
+    #[test]
+    fn a_sign_after_plain_text_leaves_the_rest_of_the_row_in_place() {
+        // A vowel sign, Thai am, a half-width voicing mark and a skin tone: some share the
+        // letter's cell, some take cells of their own and join the letter before.
+        for sign in ['\u{9bf}', '\u{e33}', '\u{ff9e}', '\u{1f3fb}'] {
+            let mut p = vt100::Parser::new(1, 20, 0);
+            p.process(format!("ab ok{sign}|").as_bytes());
+            let screen = p.screen();
+            let bar = (0..20).find(|c| screen.cell(0, *c).is_some_and(|x| x.contents() == "|")).unwrap();
+            let l = lines(screen);
+            let text: String = l[0].iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(text, format!("ab ok{sign}|"));
+            let taken: usize = l[0].iter().map(|s| if s.cells > 0 { usize::from(s.cells) } else { s.text.width() }).sum();
+            assert_eq!(taken, usize::from(bar) + 1, "{sign:?}: {:?}", l[0]);
+            assert!(l[0][0].cells == 0 && l[0][0].text.starts_with("ab o"), "the plain letters stay one run: {:?}", l[0]);
+        }
     }
 
     #[test]

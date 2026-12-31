@@ -22,7 +22,7 @@ pub use tasktrail_vivaos::{Hit as CardHit, ItemRef as TrackerRef, Rules as Statu
 pub use tasktrail_vivaos::{is_code as is_tracker_code, tracker::code_list as tracker_codes};
 
 /// Bumped when a message changes incompatibly.
-pub const PROTOCOL_VERSION: u32 = 25;
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// A card's dev server session is titled this, then the card id.
 pub const DEV_TITLE: &str = "dev · ";
@@ -283,10 +283,12 @@ pub enum ClientMsg {
     ResumeSession { project: ProjectId, card: CardId, n: u32, cols: u16, rows: u16 },
     /// The text of an agent session's output (answered with SessionLog).
     GetSessionLog { project: ProjectId, card: CardId, n: u32 },
-    /// The card's prompt (PLAN.md, section 20): the user's instruction (optional) and the
-    /// template (`None`: the default for the card's kind), used from its agent's next
-    /// start. Saving it with a template on a card with a story makes the card ready.
-    SetCardPrompt { project: ProjectId, card: CardId, instruction: Option<String>, template: Option<String> },
+    /// The card's prompt (PLAN.md, section 58): the text with its `{{card.…}}`, and the
+    /// template `{{card.template}}` stands for (`None`: the default for the card's kind),
+    /// used from its agent's next start. Saving it on a card with a story makes it ready.
+    SetCardPrompt { project: ProjectId, card: CardId, prompt: String, template: Option<String> },
+    /// What `role` would be given for this prompt, before it is saved (PromptPreview).
+    PreviewPrompt { project: ProjectId, card: CardId, role: AgentRole, prompt: String, template: Option<String> },
     /// The card's model for a role (`None`: the default); it also becomes the default.
     SetCardModel { project: ProjectId, card: CardId, role: AgentRole, model: Option<String> },
     /// How hard the card's agent thinks on a CLI (`None`: as the settings say), from its next
@@ -551,6 +553,8 @@ pub enum DaemonMsg {
     ArchiveChanged { project: ProjectId },
     /// The card's addresses (`GetDevUrl`); `why` it has none (PLAN-29, 29.10).
     DevUrl { project: ProjectId, card: CardId, urls: Option<tasktrail_core::urls::TaskUrls>, why: Option<String> },
+    /// The answer to PreviewPrompt: the prompt up to TaskTrail's own part.
+    PromptPreview { card: CardId, text: String },
     CardDetail {
         project: ProjectId,
         card: CardMeta,

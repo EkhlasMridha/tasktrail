@@ -121,8 +121,8 @@ impl App {
             let Some(c) = m.cards.get(card) else { continue };
             let code = c.code().to_string();
             let leaves = c.home_board != board;
-            if leaves && c.workspace.is_some() && matches!(kind, BoardKind::Planning | BoardKind::Todo) {
-                stay.push(format!("{code} has its branch, so it can't go back to {name}"));
+            if leaves && c.lost_its_way_back(&kind) {
+                stay.push(format!("{code}'s worktree folder is gone (w makes it again)"));
             } else if kind.is_work() && c.workspace.is_none() && c.parts.is_empty() {
                 stay.push(format!("{code} needs its branch first (w)"));
             } else {
@@ -313,6 +313,21 @@ mod tests {
         assert!(matches!(&sent(&effects)[..], [ClientMsg::MoveCards { cards, .. }] if *cards == vec![with.clone()]), "{effects:?}");
         let msg = app.message.clone().unwrap();
         assert!(msg.contains("needs its branch first"), "{msg}");
+    }
+
+    #[test]
+    fn several_go_back_but_those_whose_worktree_is_gone() {
+        let (mut app, mut p) = open_app(&["a", "b", "c"]);
+        let ids: Vec<CardId> = app.columns()[app.col].cards.iter().map(|c| c.id.clone()).collect();
+        for (i, id) in ids.iter().enumerate() {
+            with_workspace(&mut app, &mut p, id);
+            let (mut card, _) = p.move_card(id, "wip", None, 1).unwrap();
+            card.workspace.as_mut().unwrap().missing = i == 1;
+            app.on_daemon(tasktrail_proto::DaemonMsg::CardChanged { project: "p".into(), card });
+        }
+        let effects = app.move_many(ids.clone(), "planning".into());
+        assert!(matches!(&sent(&effects)[..], [ClientMsg::MoveCards { cards, .. }] if *cards == [ids[0].clone(), ids[2].clone()]), "{effects:?}");
+        assert!(app.message.as_deref().unwrap().contains("worktree folder is gone"), "{:?}", app.message);
     }
 
     #[test]

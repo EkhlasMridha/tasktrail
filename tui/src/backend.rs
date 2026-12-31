@@ -13,12 +13,47 @@
 //! cell has those cells cleared first, so nothing old shows beside it. The shaped text
 //! itself still looks however the terminal and font draw it.
 
-use std::io;
+use std::cell::RefCell;
+use std::io::{self, Write};
+use std::rc::Rc;
 
 use ratatui::backend::{Backend, ClearType, WindowSize};
 use ratatui::buffer::Cell;
 use ratatui::layout::{Position, Size};
 use tasktrail_client::width;
+
+/// Collects a frame, so that it reaches the terminal in one write. Ratatui writes the
+/// cells, the cursor and its place one by one, each flushed: on a slow terminal the cursor
+/// is then seen running over the screen. Clones share the frame.
+#[derive(Clone, Default)]
+pub struct FrameOut(Rc<RefCell<Vec<u8>>>);
+
+impl FrameOut {
+    /// Writes the frame, if there is one, as one the terminal shows all at once (terminals
+    /// that don't know synchronized output skip its marks), the cursor hidden meanwhile.
+    pub fn send(&self, out: &mut impl Write) -> io::Result<()> {
+        let mut frame = self.0.borrow_mut();
+        if frame.is_empty() {
+            return Ok(());
+        }
+        let bytes = [b"\x1b[?2026h\x1b[?25l", frame.as_slice(), b"\x1b[?2026l"].concat();
+        frame.clear();
+        out.write_all(&bytes)?;
+        out.flush()
+    }
+}
+
+impl Write for FrameOut {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// The frame goes out with [`FrameOut::send`].
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 pub struct Pinned<B: Backend> {
     inner: B,
@@ -138,6 +173,36 @@ mod tests {
         // Plain text still goes out in one run, with no move between letters.
         let s = sent(&["plain"], 9);
         assert!(s.contains("plain"), "{s:?}");
+    }
+
+    #[test]
+    fn a_frame_goes_out_in_one_write() {
+        #[derive(Default)]
+        struct Writes(Vec<String>);
+        impl Write for Writes {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.push(String::from_utf8(b.to_vec()).unwrap());
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let frame = FrameOut::default();
+        let area = Rect::new(0, 0, 20, 2);
+        let options = ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(area) };
+        let mut t = Terminal::with_options(Pinned::new(CrosstermBackend::new(frame.clone())), options).unwrap();
+        t.draw(|f| {
+            f.render_widget(Paragraph::new("one"), area);
+            f.set_cursor_position((3, 0));
+        })
+        .unwrap();
+        let mut out = Writes::default();
+        frame.send(&mut out).unwrap();
+        frame.send(&mut out).unwrap();
+        let [one] = &out.0[..] else { panic!("{:?}", out.0) };
+        assert!(one.starts_with("\x1b[?2026h\x1b[?25l") && one.ends_with("\x1b[?2026l"), "{one:?}");
+        assert!(one.contains("one") && one.contains("\x1b[?25h") && one.contains("\x1b[1;4H"), "{one:?}");
     }
 
     #[test]

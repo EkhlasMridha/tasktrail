@@ -69,7 +69,7 @@ impl App {
         match &self.dialog {
             Some(Dialog::Task(f)) => !f.loading && !f.asking_code,
             Some(Dialog::AddColumn(_) | Dialog::Fetch(_) | Dialog::RenameProject { .. } | Dialog::SettingsSearch { .. }) => true,
-            Some(Dialog::Agent(f)) => f.editor.is_some() || f.field == agents::PANEL_INSTRUCTION,
+            Some(Dialog::Agent(f)) => f.preview.is_none() && (f.editor.is_some() || f.field == agents::PANEL_PROMPT),
             Some(Dialog::Changes(f)) => f.edit.is_some() || f.comment.is_some(),
             Some(Dialog::SettingEdit(e)) => matches!(e.editor, settings_edit::Editor::Text(_)),
             Some(Dialog::Give(f)) => f.what == give::GiveFor::Card && f.field == give::GiveField::Note,
@@ -104,6 +104,25 @@ impl App {
             self.select_field(index);
         }
         let copies = self.config.as_ref().is_some_and(|c| c.settings.copy_on_select);
+        if let Some(Dialog::Agent(f)) = &mut self.dialog {
+            let Some(b) = f.typed_box() else { return Some(vec![]) };
+            match m.kind {
+                MouseKind::Down if m.triple => b.area.select_all(),
+                MouseKind::Down => {
+                    b.area.click(row, col, false);
+                    if m.double {
+                        b.area.select_word();
+                    }
+                }
+                MouseKind::Drag => b.area.click(row, col, true),
+                _ => {
+                    if let Some(text) = b.area.selected().filter(|_| copies) {
+                        return Some(self.copy_text(text));
+                    }
+                }
+            }
+            return Some(vec![]);
+        }
         let Some(Dialog::Task(form)) = &mut self.dialog else { return Some(vec![]) };
         match m.kind {
             MouseKind::Down if m.triple => form.field().select_all(),
@@ -131,6 +150,13 @@ impl App {
             return vec![];
         }
         self.select_field(index);
+        if let Some(Dialog::Agent(f)) = &mut self.dialog {
+            let Some(text) = f.typed_box().and_then(|b| b.area.selected()) else { return vec![Effect::Paste] };
+            if let Some(b) = f.typed_box() {
+                b.area.clear_selection();
+            }
+            return self.copy_text(text);
+        }
         let Some(Dialog::Task(form)) = &mut self.dialog else { return vec![] };
         if let Some(text) = form.field().selected() {
             form.field().clear_selection();

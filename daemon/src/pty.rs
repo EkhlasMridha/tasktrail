@@ -79,7 +79,11 @@ pub fn spawn(
 
     let (input, input_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::Builder::new().name(format!("pty-write-{session}")).spawn(move || {
-        for bytes in input_rx {
+        while let Ok(mut bytes) = input_rx.recv() {
+            // A paste comes as many keys: what already waits goes in one write.
+            while let Some(more) = (bytes.len() < 4096).then(|| input_rx.try_recv().ok()).flatten() {
+                bytes.extend(more);
+            }
             if writer.write_all(&bytes).and_then(|_| writer.flush()).is_err() {
                 break;
             }

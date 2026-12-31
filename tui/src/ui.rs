@@ -842,7 +842,7 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         }
     }
     lines.push(Line::raw(""));
-    // The prompt, in its order: [instruction][template][story] (PLAN.md, section 20).
+    // The prompt: the user's words, and what `{{card.…}}` stands for (PLAN.md, section 58).
     let ready = app.prompt_ready(card);
     let state = if ready {
         Span::styled("  ● ready", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
@@ -850,10 +850,12 @@ fn draw_card(frame: &mut Frame, app: &App, area: Rect, hits: &mut Hits) {
         Span::styled("  not ready · p prepares it", Style::default().fg(DIM))
     };
     lines.push(Line::from(vec![Span::styled(" Prompt", heading), state]));
-    let instruction = card.instruction.as_deref().map(str::trim).filter(|i| !i.is_empty());
-    let first = instruction.map(|i| clip(i.lines().next().unwrap_or(""), 70)).unwrap_or_else(|| "—".into());
-    lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Instruction"), Style::default().fg(DIM)), Span::raw(first)]));
+    let text = card.prompt_text();
+    let words = tasktrail_core::prompt::own_words(&text);
+    let first = if words.is_empty() { "— (the template, then the story)".into() } else { clip(words.lines().next().unwrap_or(""), 70) };
+    lines.push(Line::from(vec![Span::styled(format!(" {:<12}", "Text"), Style::default().fg(DIM)), Span::raw(first)]));
     let template = match card.template.as_deref() {
+        _ if !tasktrail_core::prompt::uses(&text, tasktrail_core::prompt::TEMPLATE) => "not used".into(),
         Some(t) if app.config.is_none() || app.templates().iter().any(|x| x.name == t) => t.to_string(),
         Some(t) => format!("{t} (removed)"),
         None => match app.default_template(card.kind()) {
@@ -3335,7 +3337,7 @@ pub(crate) fn wrap_width(rect: Rect) -> usize {
 }
 
 /// Shows the selected `cells` of a field's row; the text starts one cell in.
-fn paint_typed(frame: &mut Frame, row: Rect, (from, to): (usize, usize)) {
+pub(crate) fn paint_typed(frame: &mut Frame, row: Rect, (from, to): (usize, usize)) {
     let cell = |c: usize| row.x + (1 + c).min(row.width as usize) as u16;
     let rect = Rect { x: cell(from), width: cell(to) - cell(from), ..row };
     frame.buffer_mut().set_style(rect, Style::default().add_modifier(Modifier::REVERSED));
@@ -4859,7 +4861,7 @@ mod tests {
         });
         let c = p.create_card("Login", 0).unwrap();
         let card = p.cards.get_mut(&c.id).unwrap();
-        (card.instruction, card.template, card.prompt_ready) = (Some("Keep the API.".into()), Some("Story plan".into()), true);
+        (card.prompt, card.template, card.prompt_ready) = (Some("Keep the API.\n{{card.template}}".into()), Some("Story plan".into()), true);
         let mut app = App::new(Some("/r".into()), None);
         app.on_daemon(DaemonMsg::ProjectOpened {
             project: ProjectView { meta: p.meta.clone(), boards: p.boards.clone(), cards: p.cards.values().cloned().collect() },
@@ -5004,8 +5006,8 @@ mod tests {
         assert!(screen(&app, 110, 30).contains("making the worktree"));
         app.on_key(Key::plain(KeyCode::Char('p')));
         let (s, hits) = drawn(&app, 110, 30);
-        assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("‹ default (its own) ›  low medium high") && s.contains("[instruction] [template] [story]"), "{s}");
-        assert!(s.contains("1 Instruction") && s.contains("2 Template") && s.contains("3 Story") && s.contains("A template is optional"), "{s}");
+        assert!(s.contains("Run the Planner") && s.contains("‹ default (opus) ›") && s.contains("‹ default (its own) ›  low medium high") && s.contains("{{ inserts the story"), "{s}");
+        assert!(s.contains("> ") && s.contains("{{card.template}}") && s.contains("‹ (no story templates yet: Ctrl+T writes one) ›") && s.contains("⚠ no story yet"), "{s}");
         let (x, y) = find(&s, "▶ Run the Planner");
         assert_eq!(hits.at(x + 1, y).map(|(_, t)| t), Some(Target::Key(AgentForm::RUN)), "{s}");
         let (x, y) = find(&s, "New template");
@@ -5178,8 +5180,25 @@ mod tests {
         app.on_key(Key::plain(KeyCode::Up));
         app.on_key(Key::plain(KeyCode::Char('#')));
         let Some(tasktrail_client::app::Dialog::Agent(f)) = &app.dialog else { panic!() };
-        let typed = f.instruction.text();
-        assert!(!typed.contains('\n') && typed.contains('#') && !typed.ends_with('#'), "{typed}");
+        let typed = f.prompt.text();
+        let typed = typed.lines().next().unwrap();
+        assert!(typed.ends_with("sidebar.") && typed.contains('#') && !typed.ends_with('#'), "{typed}");
+        // The variables: listed while one is typed, a wrong one is said.
+        assert!(s.contains("> Production") && s.contains("{{card.template}}") && s.contains("{{card.story}}"), "{s}");
+        app.on_key(Key::ctrl('a'));
+        app.on_paste("Do {{card.".into());
+        let s = screen(&app, 100, 34);
+        assert!(s.contains("the task's title · Production stages") && s.contains("no branch yet"), "{s}");
+        app.on_paste("stroy}}".into());
+        let s = screen(&app, 100, 34);
+        assert!(s.contains("did you mean {{card.story}}?") && !s.contains("no branch yet"), "{s}");
+        app.on_key(Key::ctrl('z'));
+        app.on_key(Key::ctrl('z'));
+        app.on_key(tasktrail_client::app::agents::AgentForm::PREVIEW);
+        let id = p.cards.keys().next().unwrap().clone();
+        app.on_daemon(DaemonMsg::PromptPreview { card: id, text: "## Story\n\nAs a user.".into() });
+        let s = screen(&app, 100, 34);
+        assert!(s.contains("What the agent gets") && s.contains("As a user.") && s.contains("then its job and rules"), "{s}");
     }
 
     #[test]

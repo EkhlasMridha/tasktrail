@@ -298,16 +298,19 @@ pub struct CardMeta {
     /// PLAN.md 6.1 #3): same branch, same port block, merged along with this repo.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked: Vec<Linked>,
-    /// The prompt's first part: the user's own instruction (optional), before the
-    /// template and the story (PLAN.md, section 20). Was the card's "brief".
+    /// The card's prompt as the user wrote it, with `{{card.…}}` for the story, the
+    /// template and the rest (PLAN.md, section 58). See [`CardMeta::prompt_text`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// From before `prompt`: the user's words, ahead of the template and the story. Read
+    /// while the card has no `prompt`. Was the card's "brief".
     #[serde(default, alias = "brief", skip_serializing_if = "Option::is_none")]
     pub instruction: Option<String>,
     /// The prompt's template, by name (global settings); `None`: the default one for the
     /// card's kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
-    /// The user saved the prompt with a template, and the card has a story: it shows as
-    /// ready on Planning.
+    /// The user saved the prompt, and the card has a story: it shows as ready on Planning.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_ready: bool,
     /// The last checks run in the worktree when the Worker finished (or by hand).
@@ -715,6 +718,16 @@ pub struct CommitRecord {
 }
 
 impl CardMeta {
+    /// The card's prompt: what the user wrote, else the default one.
+    pub fn prompt_text(&self) -> String {
+        self.prompt.clone().unwrap_or_else(|| crate::prompt::with_words(self.instruction.as_deref().unwrap_or("")))
+    }
+
+    /// The user saved a prompt for the card.
+    pub fn prompt_saved(&self) -> bool {
+        self.prompt.is_some() || self.template.is_some()
+    }
+
     /// The number the next session gets.
     pub fn next_session(&self) -> u32 {
         self.sessions.iter().map(|s| s.n).max().unwrap_or(0) + 1
@@ -1110,6 +1123,12 @@ impl CardMeta {
         self.stage == CardStage::Merged
             || self.placements.iter().any(|p| matches!(p.state, PlacementState::Merged { .. } | PlacementState::Pushed { .. } | PlacementState::Found))
             || boards.iter().any(|b| b.id == self.home_board && matches!(b.kind, BoardKind::ReadyToMerge | BoardKind::Destination { .. }))
+    }
+
+    /// Whether the card can't go to this board because its worktree folder is gone: To do and
+    /// Planning take a card back for more work only while its worktree is there (PLAN.md, 57).
+    pub fn lost_its_way_back(&self, to: &BoardKind) -> bool {
+        matches!(to, BoardKind::Todo | BoardKind::Planning) && self.workspace.as_ref().is_some_and(|w| w.missing)
     }
 
     /// An agent given the card that only reads its code.

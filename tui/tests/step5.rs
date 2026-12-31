@@ -260,10 +260,12 @@ fn planner_and_worker_run_as_card_agents() {
             matches!(m, DaemonMsg::SessionChanged { info } if info.id == gone && matches!(info.status, AgentStatus::Exited { .. }))
         })
         .await;
-        // With its branch made, the card never goes back to Planning.
-        c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: "planning".into(), index: None });
-        let DaemonMsg::Error { message } = next(&mut c, "error: not to Planning", |m| matches!(m, DaemonMsg::Error { .. })).await else { unreachable!() };
-        assert!(message.contains("can't go back to Planning"), "{message}");
+        // While it has its worktree, the card can go back to Planning and To do.
+        for board in ["planning", "todo", "review"] {
+            c.link.send(ClientMsg::MoveCard { project: p.clone(), card: id.clone(), board: board.into(), index: None });
+            let DaemonMsg::CardChanged { card, .. } = next(&mut c, board, on(board)).await else { unreachable!() };
+            assert!(card.workspace.is_some(), "it keeps its worktree on {board}");
+        }
         (p, id, worker.agent_session_id.unwrap())
     });
 

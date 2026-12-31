@@ -42,8 +42,8 @@ pub async fn listen() -> Result<Option<Listener>> {
 }
 
 /// The event loop's two ways in (PLAN-34 34.3.5 item 4): `control` carries what an agent
-/// waits on (connections, hooks, `tasktrail agent`) and is always read first; `events`
-/// carries the rest, terminal output included.
+/// waits on (connections, hooks, `tasktrail agent`) and the keys typed into a live window, and is
+/// always read first; `events` carries the rest, terminal output included.
 #[derive(Clone)]
 pub struct Lanes {
     pub events: mpsc::Sender<Event>,
@@ -107,7 +107,8 @@ async fn serve(conn: Stream, client: ClientId, lanes: Lanes) {
             }
             Ok(_) => match proto::decode::<ClientMsg>(&line) {
                 Ok(msg) => {
-                    let control = matches!(msg, ClientMsg::Hello { .. } | ClientMsg::HookEvent { .. } | ClientMsg::AgentEvent { .. });
+                    // Keys too: Ctrl+C must not wait behind the output it is to stop.
+                    let control = matches!(msg, ClientMsg::Hello { .. } | ClientMsg::HookEvent { .. } | ClientMsg::AgentEvent { .. } | ClientMsg::TermInput { .. });
                     // "Got it" at once: the answer follows once the loop has handled it.
                     if matches!(msg, ClientMsg::AgentEvent { .. }) {
                         let _ = received.send(proto::encode(&tasktrail_proto::DaemonMsg::Received).into()).await;

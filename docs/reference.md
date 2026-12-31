@@ -52,7 +52,7 @@ TaskTrail keeps each task as a card that moves from **To do** through **Planning
 - **One workspace per task.** A branch and a git worktree for each task, with its own env file, port block and dev server. Tasks never get in each other's way.
 - **AI agents on the cards.** A *Planner* turns a story into a plan without changing code. A *Worker* then does the work in the task's worktree, and a *Reviewer* checks it against the plan and the story. Agents run in a real terminal you can watch and type into.
 - **Your choice of AI provider.** Claude Code, opencode or Codex, set as a default and changeable for each card and role. Different tasks can use different providers at the same time.
-- **Structured prompts.** Each card's prompt is built as `[your instruction][template][story]`, from reusable templates for stories and issues. Cards whose prompt is prepared show **● ready**.
+- **Structured prompts.** Each card's prompt is one text you write in any order, with `{{card.story}}`, `{{card.template}}` and more filled in when an agent starts. Cards whose prompt is prepared show **● ready**.
 - **One board for each agent.** Every agent works only on its own column: the Planner on Planning, the Worker on Work in Progress, the Reviewer on Review. When a card leaves a column, that column's agent stops.
 - **Automatic Review.** When the Worker says it is done and the checks pass, its card moves to Review and the Reviewer reviews it. It sends the card back with its findings, or approves it to Ready to merge.
 - **Any agent on any card.** **`@`** gives a card to one of your agents where the card is: split it, research it, write its story. The agent proposes changes to cards, and you apply them from one list.
@@ -277,29 +277,44 @@ To do ──► Planning ──► Work in Progress ◄──► Review ──�
 4. **Ready to merge.** A card the Reviewer approved waits here.
 5. **Merge.** Move the card onto a destination branch column to merge its branch there.
 
-> **Note:** Once a task has its branch, it can't return to Planning. Move it to Review instead. A task that never got a branch can move anywhere.
+> **Note:** While a task has its worktree, you can move it to any agent's board or back to To do or Planning, also after its review or merge, to do something that was missed. It keeps its branch and worktree, and its review rounds start again. On Planning, **`c`** goes back to its Planner; when the new plan is approved, the Worker goes on in its own conversation and is told to read it. If the worktree folder is gone, press **`w`** to make it again first.
 
 **Changing the plan after the work has started.** Press **`c`** on the card, then **`p`** (plan again), once its Worker is stopped. The Planner runs in the worktree and sends a new plan without touching the code. The card stays on Work in Progress. When the Planner is done, the Worker is started again and told to read the new plan.
 
 ### Preparing a card's prompt
 
-Every agent prompt is assembled in this order, with parts separated by `---`:
+Press **`p`** on a card to open its prompt: one box for everything you want to tell the agent. Write in any order, and put a variable where the card's own text should go:
 
-| Part | What it is |
+```
+Keep the public API.
+{{card.story}}
+Focus on the mobile layout.
+{{card.template}}
+```
+
+| Variable | What the agent gets |
 |---|---|
-| **1. Instruction** | Optional. Your own words for this card, read first. Example: *"Keep the public API. Ask before adding a dependency."* |
-| **2. Template** | A reusable template, written for stories, for issues, or for both. |
-| **3. Story** | The card's story, either written in TaskTrail or loaded from VivaOS. Long stories are passed as a file reference. |
+| `{{card.story}}` | The story's text, written in TaskTrail or loaded from VivaOS |
+| `{{card.template}}` | The template chosen on the **Template** row, else the default for the card's kind |
+| `{{card.plan}}` | The plan's text |
+| `{{card.title}}` | The task's title |
+| `{{card.code}}` | The task's code |
+| `{{card.branch}}` | The task's branch |
 
-TaskTrail's own instructions for the role come after these parts, for example where the Planner should write its plan.
+A card you haven't written a prompt for has `{{card.template}}`, then `{{card.story}}`. Cards from before this keep their instruction, ahead of those two.
 
-Press **`p`** on a card to open the prompt panel:
-
-- Type the **instruction**, then **Tab** to the **template** and choose one with **← →**. Only templates that fit the card's kind (story or issue) are offered, and the default for that kind is selected for you.
-- **Ctrl+T** writes a new template, **Ctrl+E** edits the chosen one, **Ctrl+D** makes it the default for stories or issues, and **Delete** pressed twice removes it.
+- **Suggestions.** Type `{{` to see the variables and what they hold on this card. Keep typing to narrow the list, **↑ ↓** to choose, **Tab** or **Enter** to insert, **Esc** to close it.
+- **Checks.** A variable that doesn't exist turns red, and the prompt can't be saved or run until it is fixed. One that is empty for now (no plan yet, for example) is pointed out, and nothing is sent for it. Other `{{ }}` text, such as code, is sent as it is; write `\{{` to send something that looks like a variable.
+- **Alone or in a sentence.** A variable alone on its line becomes a part of its own, separated by `---`. Inside a sentence, its text goes in place. A story or plan over 8,000 characters is given as a reference to read.
+- **Keys.** **Enter** runs the agent. **Shift+Enter** or **Ctrl+J** adds a line (use **Ctrl+J** where the terminal doesn't pass on Shift+Enter). **Ctrl+Z** and **Ctrl+Y** undo and redo. **↑** in a box you haven't changed brings back prompts from the project's other cards.
+- **Ctrl+P** previews the prompt as the agent gets it, up to TaskTrail's own part.
 - **Ctrl+S** saves the prompt. **Ctrl+R** saves it and runs the agent.
 
-A card is **● ready** once its prompt has been saved with a template and the card has a story. Clearing the story, or deleting the card's template, makes it not ready again. The card view (**Enter**) shows the prompt's instruction, template, story length and ready state.
+**What TaskTrail adds.** After your text come the agent's job and rules. If your text doesn't have the story, the story comes there too. The Worker and the Reviewer work from the plan: when your prompt ends with `{{card.story}}`, they get the plan first and the story under it. An agent's own file (see [Your instructions for each agent](#your-instructions-for-each-agent)) still opens the prompt; in it, `{story}` in single braces is the story *file*.
+
+**Templates.** **Tab** goes to the **Template** row, where **← →** choose one. Only templates that fit the card's kind (story or issue) are offered, and the default for that kind is selected for you. **Ctrl+T** writes a new template, **Ctrl+E** edits the chosen one, **Ctrl+D** makes it the default for stories or issues, and **Delete** pressed twice removes it. A template can use the variables too, except `{{card.template}}`.
+
+A card is **● ready** once its prompt has been saved and the card has a story. Clearing the story, or deleting a template the prompt uses, makes it not ready again. The card view (**Enter**) shows the start of the prompt, its template, the story's length and the ready state.
 
 ### Running agents
 
@@ -916,6 +931,11 @@ The dev server opens at `http://<subdomain>.<environment's domain>:<port>`, for 
 |---|---|
 | `Tab` / `↑ ↓` | Next / previous field |
 | `← →` | Choose the provider, model, effort or template |
+| `{{` | In the prompt: insert the story, the template and more |
+| `Shift+Enter` / `Ctrl+J` | In the prompt: a new line |
+| `Ctrl+Z` / `Ctrl+Y` | In the prompt: undo / redo |
+| `↑` | In a prompt you haven't changed: earlier prompts of the project |
+| `Ctrl+P` | Preview the prompt as the agent gets it |
 | `Ctrl+S` | Save the prompt |
 | `Ctrl+R` / `Enter` | Save and run the agent |
 | `Ctrl+T` / `Ctrl+E` | New template / edit the chosen template |
@@ -1100,7 +1120,7 @@ Updating TaskTrail keeps this folder. `tasktrail uninstall` asks before deleting
 | Codex doesn't report its status, or is stopped right after it starts | Run `tasktrail codex-hooks` and trust TaskTrail's hooks with `/hooks`. |
 | An agent won't start: *"the agent rules need fixing first"* | Fix the rule it names under **`s`** → **Agent rules**, or in the file `tasktrail rules path` shows. |
 | An agent keeps being stopped by a rule | Its card's timeline lists each stopped call. Change the rule, or tell the agent another way to do the job. |
-| A card won't go back to Planning | Once a task has its branch, it can only move between Work in Progress, Review, Ready to merge and the branch columns. |
+| A card won't go back to To do or Planning | Its worktree folder is gone. Press **`w`** on the card to make it again, then move it. |
 | *"isn't a model name"* | Model names contain no spaces, for example `opus` or `openai/gpt-5`. Clear the Model field to use the default. |
 | Bangla (or Hindi, Thai, Arabic…) letters look broken: vowel signs on dotted circles, letters not joined | The terminal draws these letters, not TaskTrail. Use an up-to-date [Windows Terminal](https://aka.ms/terminal) rather than the old console window (conhost), which can't join them at all, and leave its **Text measurement** setting on *Grapheme clusters*. Windows Terminal takes the letters from a font that has them (Nirmala UI comes with Windows). TaskTrail measures such text by letter and puts everything after it back in its own column, so borders and columns stay lined up even when the terminal draws a letter wider or narrower than expected. |
 | The installer can't replace a file | Close TaskTrail and any running agents, then run the installer again. |

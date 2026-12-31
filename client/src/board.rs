@@ -135,9 +135,9 @@ pub struct CardRow {
     /// Its tracker project (VivaOS's `Financfy`), shown as `P: Financfy` on a line of its
     /// own on every tile, so a mixed batch can be told apart (PLAN-29 29.2, PLAN-38).
     pub tracker_project: Option<String>,
-    /// The card has a saved prompt (instruction or template).
+    /// The card has a saved prompt.
     pub prompt: bool,
-    /// Its prompt is ready: saved with a template, and the card has a story (PLAN.md,
+    /// Its prompt is ready: saved, and the card has a story (PLAN.md,
     /// section 20).
     pub ready: bool,
     /// The card has no story: the Planner works from its title alone.
@@ -319,7 +319,7 @@ impl ProjectModel {
             issue: c.tracker.as_ref().is_some_and(|t| t.kind == tasktrail_proto::TaskKind::Issue),
             clone_of: c.cloned_from.as_ref().map(|f| self.cards.get(f).map(|o| o.code().to_string()).unwrap_or_else(|| f.clone())),
             tracker_project: c.tracker.as_ref().map(|t| t.project.trim().to_string()).filter(|p| !p.is_empty()),
-            prompt: c.template.is_some() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
+            prompt: c.prompt_saved() || c.instruction.as_deref().is_some_and(|b| !b.trim().is_empty()),
             ready: c.prompt_ready,
             no_story: !c.has_story,
             target: c.target.clone(),

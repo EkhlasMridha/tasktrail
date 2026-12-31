@@ -997,6 +997,7 @@ impl App {
                 ));
             }
             DaemonMsg::Queue { list } => self.queue = list,
+            DaemonMsg::PromptPreview { card, text } => self.prompt_preview_came(&card, &text),
             DaemonMsg::Providers { list } => {
                 self.providers = Some(list);
                 self.refresh_effort_edit();
@@ -1361,14 +1362,14 @@ impl App {
 
     pub(super) fn move_card_to(&mut self, card: CardId, board: BoardId, index: Option<u32>) -> Vec<Effect> {
         let Some(project) = self.project_id() else { return vec![] };
-        // A card with its branch doesn't go back to Planning (PLAN.md, section 21); the
+        // Back to To do or Planning only while its worktree is there (PLAN.md, 57); the
         // daemon refuses it too, this just says so at once.
-        let back_to_planning = self.model().is_some_and(|m| {
-            m.boards.iter().any(|b| b.id == board && matches!(b.kind, tasktrail_proto::BoardKind::Planning | tasktrail_proto::BoardKind::Todo))
-                && m.cards.get(&card).is_some_and(|c| c.workspace.is_some() && c.home_board != board)
+        let gone = self.model().and_then(|m| {
+            let to = m.boards.iter().find(|b| b.id == board)?;
+            m.cards.get(&card).filter(|c| c.home_board != board && c.lost_its_way_back(&to.kind)).map(|_| to.name.clone())
         });
-        if back_to_planning {
-            self.message = Some(format!("{card} has its branch: it can't go back to Planning; move it to Review instead"));
+        if let Some(to) = gone {
+            self.message = Some(format!("{card}'s worktree folder is gone: w makes it again, then it can go back to {to}"));
             return vec![];
         }
         // To Work in Progress (or Review) without a workspace: choose the branch and
@@ -1566,7 +1567,7 @@ impl App {
             'Q' => self.stop_key(card),
             'Y' => self.open_clone(card),
             't' => self.open_target(card),
-            'p' => self.open_agent_panel(card, agents::PANEL_INSTRUCTION),
+            'p' => self.open_agent_panel(card, agents::PANEL_PROMPT),
             'M' => self.open_agent_panel(card, agents::PANEL_MODEL),
             'w' | 'W' | 'r' | 'x' | 'o' | 'v' | 'V' => self.on_key_workspace(key),
             'U' => self.open_log_work(card),
@@ -1994,11 +1995,11 @@ impl App {
                 Some(e) if e.field == agents::EDIT_NAME => e.name.insert_str(&form_text::one_line(&text)),
                 Some(e) => {
                     e.field = agents::EDIT_TEXT;
-                    e.text.insert_str(&text);
+                    e.text.insert(&text);
                 }
                 None => {
-                    f.field = agents::PANEL_INSTRUCTION;
-                    f.instruction.insert_str(&text);
+                    f.field = agents::PANEL_PROMPT;
+                    f.prompt.insert(&text);
                 }
             },
             Some(Dialog::RenameProject { name }) => name.insert_str(&form_text::one_line(&text)),
@@ -2240,9 +2241,11 @@ impl App {
             Some(Dialog::MakeTask(_)) => return "↑↓ field · ←→ change · Enter create it in VivaOS · Esc cancel",
             Some(Dialog::LogWork(_)) => return "Tab time · note · Enter log it in VivaOS · Esc cancel",
             Some(Dialog::Projects { .. }) => return "↑↓ choose · Enter or 1-9 open it here · Esc cancel",
+            Some(Dialog::Agent(f)) if f.preview.is_some() => return "↑↓ PgUp PgDn scroll · Esc back to the prompt",
+            Some(Dialog::Agent(f)) if f.suggesting() => return "↑↓ choose · Tab or Enter insert · Esc close the list",
             Some(Dialog::Agent(f)) if f.editor.as_ref().is_some_and(|e| e.field == agents::EDIT_KIND) => return "←→ stories · issues · both · Tab next · Ctrl+S save the template · Esc back",
-            Some(Dialog::Agent(f)) if f.editor.is_some() => return "Tab name · for · text · Ctrl+S save the template · Esc back",
-            Some(Dialog::Agent(f)) if f.field == agents::PANEL_INSTRUCTION => return "your own words, first in the prompt (optional) · Tab template · Ctrl+S save prompt · Ctrl+R run · Esc cancel",
+            Some(Dialog::Agent(f)) if f.editor.is_some() => return "Tab name · for · text · {{ insert the title, story… · Ctrl+S save the template · Esc back",
+            Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROMPT => return "Enter run · Shift+Enter or Ctrl+J new line · {{ insert · Ctrl+P preview · ↑ earlier prompts · Ctrl+S save · Esc cancel",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_TEMPLATE => return "←→ choose · Ctrl+E edit · Ctrl+T new · Ctrl+D default · Del remove · Ctrl+S save prompt · Enter run",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_PROVIDER => return "←→ Claude · opencode · Codex · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
             Some(Dialog::Agent(f)) if f.field == agents::PANEL_EFFORT => return "←→ how hard the model thinks, for this card · default: as the settings say · ↑↓ field · Enter run · Ctrl+S save · Esc cancel",
@@ -2359,7 +2362,7 @@ pub const HELP: &[(&str, &[(&str, &str)])] = &[
     ]),
     ("Agents", &[
         ("$", "everything TaskTrail ran for the task (git commands and their output), for when something goes wrong"),
-        ("p", "write what the agent is told: your own words, a template and the story. Ctrl+S saves it (the task shows ● ready); Ctrl+T / Ctrl+E write templates"),
+        ("p", "write what the agent is told, with {{card.template}} and {{card.story}} where you want them. Ctrl+S saves it (the task shows ● ready); Ctrl+P previews it; Ctrl+T / Ctrl+E write templates"),
         ("M", "the model and the effort (how hard it thinks) of the task's agent: Ctrl+S saves them, Enter also runs it. The effort is this task's only; a picked model also becomes the default"),
         ("c  (again)", "once a task has had an agent, c lists them: Enter opens one (a stopped one carries on), n opens the run panel to change provider or model, p plans again once the work has started (stop the Worker first), x stops one, H lists earlier runs"),
         ("@", "give the task to one of your own agents, for a job of its own (To do, Ready to merge, your columns and branch columns): it reads the code, does its job and leaves a report; the task stays. It can also take every card that comes to the column. Where an agent proposes changes to cards (new parts, stories, priorities), the same key lists them for you to apply"),
@@ -3043,7 +3046,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_card_with_its_branch_goes_to_review_not_planning() {
+    fn a_card_goes_back_to_planning_only_with_its_worktree() {
         let (mut app, mut p) = open_app(&["a"]);
         let a = app.selected_card().unwrap();
         with_workspace(&mut app, &mut p, &a);
@@ -3051,11 +3054,16 @@ pub(crate) mod tests {
         app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
         app.on_daemon(DaemonMsg::BoardsChanged { project: "p".into(), boards: p.boards.clone() });
         app.on_key(Key::plain(KeyCode::Right));
-        assert_eq!(app.selected_card(), Some(a));
-        // Shift+← to Planning: refused, with the reason.
+        assert_eq!(app.selected_card(), Some(a.clone()));
+        // Shift+← to Planning: a move.
         let left = Key { code: KeyCode::Left, mods: crate::keys::Mods { shift: true, ..Default::default() } };
+        assert!(matches!(sent(&app.on_key(left))[..], [ClientMsg::MoveCard { board, .. }] if board == "planning"));
+        // Its worktree folder is gone: refused, with the reason.
+        let mut meta = p.cards[&a].clone();
+        meta.workspace.as_mut().unwrap().missing = true;
+        app.on_daemon(DaemonMsg::CardChanged { project: "p".into(), card: meta });
         assert!(app.on_key(left).is_empty());
-        assert!(app.message.as_deref().is_some_and(|m| m.contains("Review")), "{:?}", app.message);
+        assert!(app.message.as_deref().is_some_and(|m| m.contains("worktree folder is gone")), "{:?}", app.message);
         // Shift+→ to Review: a move.
         let right = Key { code: KeyCode::Right, mods: crate::keys::Mods { shift: true, ..Default::default() } };
         assert!(matches!(sent(&app.on_key(right))[..], [ClientMsg::MoveCard { board, .. }] if board == "review"));

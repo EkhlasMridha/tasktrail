@@ -286,7 +286,7 @@ impl Daemon {
                 }
                 let to_planning = self.projects.get(&link.project).and_then(|p| p.state.board(&target)).is_some_and(|b| b.kind == BoardKind::Planning);
                 if to_planning && meta.workspace.is_some() {
-                    bail!("Not moved: {code} has its branch already, so it can't go back to Planning. End your turn and tell the user.");
+                    bail!("Not moved: {code} has its branch already, so only the user can move it back to Planning. End your turn and tell the user.");
                 }
                 if findings.as_ref().is_some_and(|f| f.trim().is_empty()) {
                     bail!("The findings are empty: say what needs fixing.");
@@ -532,7 +532,13 @@ impl Daemon {
         let Some(p) = self.projects.get(&link.project) else { return };
         let Some(meta) = p.state.cards.get(&link.card).cloned() else { return };
         let source = p.state.meta.settings.default_source.clone().filter(|s| !s.trim().is_empty());
-        if !p.state.meta.settings.auto_approve_plan {
+        let auto_approve = p.state.meta.settings.auto_approve_plan;
+        // The card came back to Planning after its Worker had begun: that conversation goes
+        // on with the new plan.
+        if meta.agent(AgentRole::Worker).is_some() {
+            self.keep_step(&link.project, &link.card, AgentRole::Worker, &plan_changed());
+        }
+        if !auto_approve {
             timeline(&store, &link.project, &link.card, now(), "agent", "the plan is ready: waiting for your approval");
             let wait = format!("{}: W approves it and starts the Worker", tasktrail_core::model::PLAN_READY);
             self.set_waits(&link.project, &link.card, Some(wait));
@@ -568,10 +574,8 @@ impl Daemon {
     /// so).
     fn replan_done(&mut self, link: &AgentLink) {
         let store = self.store.clone();
-        let exe = crate::review::slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
-        let show = tasktrail_core::channel::show(&exe, "plan");
         timeline(&store, &link.project, &link.card, now(), "agent", "the plan was updated: the Worker is told to read it");
-        let text = format!("The user changed the plan. Run `{show}` to read it before you go on, and follow it where it differs from what you had.");
+        let text = plan_changed();
         self.toast(crate::watch::Toast::Finished, &self.agent_session_of(link).unwrap_or_default(), "The plan is updated: the Worker will read it");
         // Its job is done: it stops, so one agent works on the card at a time again.
         self.leave_board(&link.project, &link.card, AgentRole::Planner);
@@ -889,6 +893,13 @@ impl Daemon {
         self.set_waits(project, card, Some(format!("plan ready, but its branch wasn't made ({why}): make it with W")));
         self.broadcast_ui(&DaemonMsg::Notice { text: format!("{card}: the plan is ready, but its branch wasn't made: {why}") });
     }
+}
+
+/// What a Worker whose work has begun is told when the plan is a new one.
+fn plan_changed() -> String {
+    let exe = crate::review::slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
+    let show = tasktrail_core::channel::show(&exe, "plan");
+    format!("The user changed the plan. Run `{show}` to read it before you go on, and follow it where it differs from what you had.")
 }
 
 /// Where a worktree made by itself starts: the first wanted branch that is here, else

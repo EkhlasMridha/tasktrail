@@ -59,7 +59,7 @@ pub(crate) struct Facts {
     pub(crate) record: SessionRecord,
     /// The earlier run whose conversation this one goes on with.
     pub(crate) carries_on: Option<(u32, AgentRole)>,
-    /// The card's instruction, and its template's name and text: the user's own words.
+    /// The card's prompt as set, and its template's name and text: the user's own words.
     pub(crate) instruction: Option<String>,
     pub(crate) template: Option<(String, String)>,
     /// The card's commits made while it ran: short hash and subject.
@@ -85,7 +85,7 @@ impl Facts {
             worktree: meta.workspace.as_ref().map(|w| w.worktree.clone()),
             record,
             carries_on,
-            instruction: meta.instruction.clone().filter(|i| !i.trim().is_empty()),
+            instruction: Some(tasktrail_core::prompt::own_words(&meta.prompt_text()).to_string()).filter(|i| !i.is_empty()),
             template: template.filter(|(_, t)| !t.trim().is_empty()),
             commits,
             card_dir,
@@ -275,7 +275,7 @@ fn render(f: &Facts, run: &RunContext, note: Option<&str>) -> String {
         let files = if run.asked.is_empty() { String::new() } else { format!(" (the files it named: {})", run.asked.join(", ")) };
         out.push_str(&format!("TaskTrail's {role} prompt{files}.\n"));
         if let Some(i) = &f.instruction {
-            out.push_str(&format!("The task's instruction (your own words, as set on the card):\n{}\n", quote(i)));
+            out.push_str(&format!("The task's prompt (your own words, as set on the card):\n{}\n", quote(i)));
         }
         if let Some((name, text)) = &f.template {
             out.push_str(&format!("The prompt's template \"{name}\" (your own words):\n{}\n", quote(text)));
@@ -640,7 +640,7 @@ impl Daemon {
         let template = {
             let global = self.store.global_settings();
             let name = meta.template.clone().or_else(|| global.default_template(meta.kind()).map(str::to_string));
-            name.and_then(|n| global.template(&n).map(|t| (t.name.clone(), t.text.clone())))
+            name.filter(|_| tasktrail_core::prompt::uses(&meta.prompt_text(), tasktrail_core::prompt::TEMPLATE)).and_then(|n| global.template(&n).map(|t| (t.name.clone(), t.text.clone())))
         };
         let facts = Facts::of(meta, link.run, &p.state.meta.name, template, self.store.card_dir(&link.project, &link.card), self.store.sessions_dir(&link.project, &link.card));
         let Some(facts) = facts else { return };

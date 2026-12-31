@@ -170,6 +170,12 @@ async fn sessions_outlive_windows_hooks_update_status_and_the_daemon_exits() {
     // 5. Nothing running and no window: the daemon exits by itself (idle exit set to 2 s).
     b.link.send(ClientMsg::KillSession { session: id.clone() });
     next(&mut b, "session exit", |m| matches!(m, DaemonMsg::SessionChanged { info } if !info.status.is_running())).await;
+    // A hook that was still on its way then doesn't bring it back: a card whose agent looked
+    // alive for good could not be archived.
+    hook("Notification");
+    b.link.send(ClientMsg::ListSessions);
+    let DaemonMsg::Sessions { list } = next(&mut b, "sessions after a late hook", |m| matches!(m, DaemonMsg::Sessions { .. })).await else { unreachable!() };
+    assert!(!list[0].status.is_running(), "a late hook revived an ended session: {:?}", list[0].status);
     // A finished session is left out of the list.
     b.link.send(ClientMsg::Status);
     let DaemonMsg::Status(status) = next(&mut b, "status after exit", |m| matches!(m, DaemonMsg::Status(_))).await else { unreachable!() };

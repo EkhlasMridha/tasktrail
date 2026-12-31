@@ -210,7 +210,8 @@ impl Daemon {
             ClientMsg::LeaveQueue { project, card } => self.leave_queue(&project, &card),
             ClientMsg::SetCardModel { project, card, role, model } => self.set_card_model(&project, &card, role, model),
             ClientMsg::SetCardEffort { project, card, role, provider, effort } => self.set_card_effort(&project, &card, role, provider, effort),
-            ClientMsg::SetCardPrompt { project, card, instruction, template } => self.set_card_prompt(&project, &card, instruction, template),
+            ClientMsg::SetCardPrompt { project, card, prompt, template } => self.set_card_prompt(&project, &card, &prompt, template),
+            ClientMsg::PreviewPrompt { project, card, role, prompt, template } => self.preview_prompt(client, &project, &card, role, &prompt, template.as_deref()),
             ClientMsg::SetCardProvider { project, card, role, provider } => self.set_card_provider(&project, &card, role, provider),
             ClientMsg::SwitchAgent { project, card, role, all, provider, model, now } => {
                 self.switch_agent(&project, &card, role, all, provider, model, now, tasktrail_core::model::SwitchReason::User).map(|text| {
@@ -480,18 +481,28 @@ impl Daemon {
         let own_raw = tasktrail_core::agent_files::read(store.data_dir(), role).map(|(_, text)| text);
         let exe = crate::review::slashes(&tasktrail_core::paths::sibling_exe("tasktrail"));
         // What the agents after the Planner work from, out of the card's channel.
-        let brief = || brief_part(&meta.title, store.read_plan(project, card).as_deref(), &store.read_story(project, card), &dir, &exe);
+        let (story, plan_text) = (store.read_story(project, card), store.read_plan(project, card));
+        // The user's own part: the card's prompt, with the template, story and the rest in it.
+        let user = crate::prompt::UserPart::of(
+            &meta.prompt_text(),
+            crate::prompt::template_text(&global, &meta, meta.template.as_deref()),
+            &crate::prompt::Values { meta: &meta, role: &role, story: &story, plan: plan_text.as_deref(), dir: &dir, exe: &exe },
+        );
+        // Carrying on the Planner's conversation, which has it word for word.
+        let has_user = continues && prepared.planner_whole && planner.as_ref().is_some_and(|p| user.in_conversation(&meta, &p.session_id));
+        let above = if has_user { Default::default() } else { user.above };
+        let brief = || brief_part(&meta.title, plan_text.as_deref(), &story, &dir, &exe, above);
         let (cwd, prompt, own) = match role {
             AgentRole::Planner => {
                 if meta.stage != CardStage::Planning && !replan {
                     bail!("planning is locked while {card} is past Planning: the Worker works from the plan as it was");
                 }
-                let story = store.read_story(project, card);
                 // Always in the card's worktree when it has one; before the branch, the checkout.
                 let cwd = meta.workspace.as_ref().filter(|w| std::path::Path::new(&w.worktree).exists()).map(|w| w.worktree.clone()).unwrap_or(repo);
                 let own = own_job(own_raw.as_deref(), role, &meta, &cwd, &checkout, &dir);
                 let job = if replan { replan_prompt(&meta, &dir, &exe, own.is_some()) } else { planner_prompt(&meta, &dir, &exe, own.is_some(), hands_over) };
-                (cwd, format!("{}\n\n---\n\n{}", story_part(&story, &meta.title, &dir), job), own)
+                let job = if above.story { job } else { format!("{}\n\n---\n\n{job}", story_part(&story, &meta.title, &dir)) };
+                (cwd, job, own)
             }
             AgentRole::Worker => {
                 let Some(ws) = meta.workspace.clone() else {
@@ -689,14 +700,11 @@ impl Daemon {
             self.followups.insert(key, text);
         }
         let prompt = format!("{prompt}\n\n{}\n{team}{size}{address}", tasktrail_core::rules::prompt_part(&rules, &guard.places));
-        // [instruction][template][story and the role's job] (PLAN.md, section 20).
-        let template = meta.template.as_deref().and_then(|n| global.template(n)).or_else(|| {
-            global.default_template(meta.kind()).and_then(|n| global.template(n))
-        });
         // What its instructions are made of, to tell a resumed conversation when they change.
-        let parts = Instructions { job: own_raw.as_deref().unwrap_or(&rules.job), instruction: meta.instruction.as_deref().unwrap_or(""), template: template.map_or("", |t| t.text.as_str()) };
-        let whole = |instruction: &str, template: &str| {
-            let prompt = compose(Some(instruction), Some(template), prompt.clone());
+        let parts = Instructions { job: own_raw.as_deref().unwrap_or(&rules.job), user: &user };
+        // [the user's part][the brief and the role's job] (PLAN.md, section 58).
+        let whole = |user: &[String]| {
+            let prompt = compose(user, prompt.clone());
             // The user's own file is who the agent is: it opens the prompt (PLAN-30, 30.18).
             match &own {
                 Some(own) => who_you_are(own, prompt),
@@ -704,16 +712,16 @@ impl Daemon {
             }
         };
         // All of it, to read again after its conversation was compacted.
-        let all = whole(parts.instruction, parts.template);
+        let all = whole(&user.parts);
         tasktrail_core::store::write_atomic(&tasktrail_core::team::prompt_path(&dir, role), all.as_bytes())?;
         let prompt = match (&shared, planner.as_ref().filter(|_| continues)) {
             (Some((code, _)), _) => format!("{}\n\n{all}", next_card(code, role, meta.code())),
-            (None, Some(p)) => {
-                // The Planner was given the card's instruction and template in this conversation.
-                let has = if prepared.planner_whole { parts.in_conversation(&meta, &p.session_id) } else { (false, false) };
-                let still = if has.0 || has.1 { STILL_HOLDS } else { "" };
-                format!("{PLANNER_OVER}{still}\n\n{}", whole(if has.0 { "" } else { parts.instruction }, if has.1 { "" } else { parts.template }))
+            // The Planner was given the card's prompt in this conversation.
+            (None, Some(_)) if has_user => {
+                let still = if user.words.is_empty() && user.template.is_empty() { "" } else { STILL_HOLDS };
+                format!("{PLANNER_OVER}{still}\n\n{}", whole(&[]))
             }
+            (None, Some(_)) => format!("{PLANNER_OVER}\n\n{all}"),
             (None, None) => all,
         };
         let session_id = match (&shared, &planner, &own_talk) {
@@ -1027,13 +1035,15 @@ impl Daemon {
         }
     }
 
-    /// The card's prompt: the instruction (empty: none) and the template (`None`: the
-    /// default for its kind). Saved with a template on a card with a story, the card is
-    /// ready (PLAN.md, section 20).
-    fn set_card_prompt(&mut self, project: &str, card: &str, instruction: Option<String>, template: Option<String>) -> Result<()> {
+    /// The card's prompt (blank: the default one) and its template (`None`: the default for
+    /// its kind). Saved on a card with a story, the card is ready (PLAN.md, section 58).
+    fn set_card_prompt(&mut self, project: &str, card: &str, prompt: &str, template: Option<String>) -> Result<()> {
         let store = self.store.clone();
         let global = store.global_settings();
-        let instruction = instruction.map(|b| b.trim().to_string()).filter(|b| !b.is_empty());
+        let prompt = Some(prompt.trim()).filter(|p| !p.is_empty()).unwrap_or(tasktrail_core::prompt::DEFAULT);
+        if let Some(why) = tasktrail_core::prompt::problem(prompt, false) {
+            bail!("the prompt wasn't saved: {why}");
+        }
         let template = template.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
         if let Some(t) = &template {
             if global.template(t).is_none() {
@@ -1043,37 +1053,36 @@ impl Daemon {
         let has_story = !store.read_story(project, card).trim().is_empty();
         let p = self.project_mut(project)?;
         let c = p.state.cards.get_mut(card).with_context(|| format!("no card {card}"))?;
-        let ready = template.is_some() && has_story;
-        if c.instruction == instruction && c.template == template && c.prompt_ready == ready {
+        if c.prompt.as_deref() == Some(prompt) && c.template == template && c.prompt_ready == has_story {
             return Ok(());
         }
-        c.instruction = instruction;
+        (c.prompt, c.instruction) = (Some(prompt.to_string()), None);
         c.template = template;
-        c.prompt_ready = ready;
+        c.prompt_ready = has_story;
         c.updated_at = now();
         let meta = c.clone();
         store.save_card(project, &meta)?;
-        let what = match (&meta.template, ready) {
+        let what = match (&meta.template, has_story) {
             (Some(t), true) => format!("prompt ready (template \"{t}\")"),
-            (Some(_), false) => "prompt saved; not ready: the card has no story yet".into(),
-            (None, _) => "prompt saved; not ready: no template chosen".into(),
+            (None, true) => "prompt ready".into(),
+            (_, false) => "prompt saved; not ready: the card has no story yet".into(),
         };
         timeline(&store, project, card, meta.updated_at, "prompt", &what);
         let mut msgs = vec![DaemonMsg::CardChanged { project: project.into(), card: meta.clone() }];
-        if meta.template.is_some() && !ready {
+        if !has_story {
             msgs.push(DaemonMsg::Notice { text: format!("{card}: {what}") });
         }
         self.notify(project, &msgs);
         Ok(())
     }
 
-    /// The story changed: a card with a prompt template is ready while it has a story.
+    /// The story changed: a card with a saved prompt is ready while it has a story.
     pub(crate) fn recheck_prompt(&mut self, project: &str, card: &str) {
         let store = self.store.clone();
         let has_story = !store.read_story(project, card).trim().is_empty();
         let Ok(p) = self.project_mut(project) else { return };
         let Some(c) = p.state.cards.get_mut(card) else { return };
-        let ready = c.template.is_some() && has_story;
+        let ready = c.prompt_saved() && has_story;
         if c.prompt_ready == ready {
             return;
         }
@@ -1619,32 +1628,35 @@ fn next_card(before: &str, role: AgentRole, code: &str) -> String {
     )
 }
 
-/// Follows it when the card's instruction or template isn't repeated.
-const STILL_HOLDS: &str = " The user's instruction and template at the start of the Planner's prompt still hold.";
+/// Follows it when the card's prompt isn't repeated.
+const STILL_HOLDS: &str = " The user's own words at the start of the Planner's prompt still hold.";
 
 /// The user's instructions an agent works by, each kept by its hash.
 struct Instructions<'a> {
     /// Its own file, else its job in the rules.
     job: &'a str,
-    /// The card's.
-    instruction: &'a str,
-    template: &'a str,
+    /// The card's prompt, and the template in it.
+    user: &'a crate::prompt::UserPart,
+}
+
+/// The user's words and template as an agent's record keeps them. The story isn't in it.
+fn user_key(user: &crate::prompt::UserPart) -> String {
+    [&user.words, &user.template].map(|t| crate::checks::text_hash(t.trim())).join("-")
+}
+
+impl crate::prompt::UserPart {
+    /// Whether a conversation was given this prompt, word for word. For one that wasn't
+    /// compacted.
+    fn in_conversation(&self, card: &CardMeta, session_id: &str) -> bool {
+        let had = card.sessions.iter().rev().find(|r| r.session_id == session_id).and_then(|r| r.instructions.as_deref());
+        had.and_then(|h| h.split_once('-')).is_some_and(|(_, had)| had == user_key(self))
+    }
 }
 
 impl Instructions<'_> {
     /// The hashes of the parts, in order: what a run's record keeps.
     fn key(&self) -> String {
-        [self.job, self.instruction, self.template].map(|t| crate::checks::text_hash(t.trim())).join("-")
-    }
-
-    /// Whether a conversation still has this card's instruction, and this template, word for
-    /// word. For one that wasn't compacted.
-    fn in_conversation(&self, card: &CardMeta, session_id: &str) -> (bool, bool) {
-        let had = card.sessions.iter().rev().find(|r| r.session_id == session_id).and_then(|r| r.instructions.clone()).unwrap_or_default();
-        let new = self.key();
-        let same: Vec<bool> = had.split('-').zip(new.split('-')).map(|(a, b)| a == b).collect();
-        let holds = |i: usize, text: &str| !text.trim().is_empty() && same.get(i) == Some(&true);
-        (holds(1, self.instruction), holds(2, self.template))
+        format!("{}-{}", crate::checks::text_hash(self.job.trim()), user_key(self.user))
     }
 
     /// The parts that aren't the ones of the key `had`, as the agent reads them. `job`: the
@@ -1652,9 +1664,12 @@ impl Instructions<'_> {
     fn changed_since(&self, had: &str, job: &str) -> String {
         let old: Vec<&str> = had.split('-').collect();
         let new = self.key();
+        // The words changed: all of the user's part, the template in its place in it.
+        let words = old.get(1) != new.split('-').nth(1).as_ref();
+        let user = self.user.parts.join("\n\n");
         let mut out = "# Your instructions, as they are now\n".to_string();
-        for ((i, now), (what, text)) in new.split('-').enumerate().zip([("Who you are and your job", job), ("This card's instruction", self.instruction), ("The prompt template", self.template)]) {
-            if old.get(i) == Some(&now) {
+        for ((i, now), (what, text)) in new.split('-').enumerate().zip([("Who you are and your job", job), ("This card's prompt", user.as_str()), ("The prompt template", self.user.template.as_str())]) {
+            if old.get(i) == Some(&now) || (i == 2 && words) {
                 continue;
             }
             let text = if text.trim().is_empty() { "(The user removed this: go by TaskTrail's messages.)" } else { text.trim() };
@@ -1664,22 +1679,22 @@ impl Instructions<'_> {
     }
 }
 
-/// The prompt in the user's order: [instruction][template][the rest], each part
-/// separated by a rule, empty parts left out (PLAN.md, section 20).
-fn compose(instruction: Option<&str>, template: Option<&str>, rest: String) -> String {
-    let mut parts: Vec<&str> = [instruction, template].into_iter().flatten().map(str::trim).filter(|p| !p.is_empty()).collect();
+/// The user's parts in their order, then the rest, each separated by a rule (PLAN.md,
+/// section 58).
+pub(crate) fn compose(user: &[String], rest: String) -> String {
+    let mut parts: Vec<&str> = user.iter().map(String::as_str).collect();
     parts.push(&rest);
     parts.join("\n\n---\n\n")
 }
 
 /// Longer stories stay in their file: the whole prompt goes on a command line, which
 /// Windows caps at 32K characters.
-const STORY_INLINE: usize = 8000;
+pub(crate) const STORY_INLINE: usize = 8000;
 
 /// The story part of the Planner's prompt: the story itself, or where to read it. A task
 /// with no story is planned from its title, and the Planner is told how: read the code,
 /// ask what the title leaves open, and show what it assumed.
-fn story_part(story: &str, title: &str, dir: &std::path::Path) -> String {
+pub(crate) fn story_part(story: &str, title: &str, dir: &std::path::Path) -> String {
     let file = dir.join("story.md");
     let story = story.trim();
     if story.is_empty() {
@@ -1702,8 +1717,24 @@ fn story_part(story: &str, title: &str, dir: &std::path::Path) -> String {
     }
 }
 
-/// The brief at the top of an agent's task, or how to read it when it is long.
-fn brief_part(title: &str, plan: Option<&str>, story: &str, dir: &std::path::Path, exe: &str) -> String {
+/// The brief at the top of an agent's task, or how to read it when it is long. `above`: what
+/// the user's own part has of it already.
+pub(crate) fn brief_part(title: &str, plan: Option<&str>, story: &str, dir: &std::path::Path, exe: &str, above: crate::prompt::Above) -> String {
+    let has_plan = plan.is_some_and(|p| !p.trim().is_empty());
+    match (above.plan, above.story) {
+        (true, true) => return "## The brief\n\nThe plan above is your brief. It was made from the story above; where they differ, the plan wins.".into(),
+        (true, false) if story.trim().is_empty() => return "## The brief\n\nThe plan above is your brief.".into(),
+        (true, false) => {
+            let story = story_part(story, title, dir).replacen("## Story", "## The original story", 1);
+            return format!("## The brief\n\nThe plan above is your brief. It was made from the story below; where they differ, the plan wins.\n\n{story}");
+        }
+        (false, true) if !has_plan => return "## The brief\n\nThe story above is your brief.".into(),
+        (false, true) => {
+            let plan = brief_part(title, plan, "", dir, exe, Default::default());
+            return format!("{plan}\n\n---\n\nThe plan was made from the story further up; where they differ, the plan wins.");
+        }
+        (false, false) => {}
+    }
     let text = brief_text(title, plan, story);
     if text.chars().count() <= STORY_INLINE {
         return format!("## The brief\n\n{}", text.trim_end());
@@ -1985,22 +2016,25 @@ mod tests {
     use super::{brief_text, compose, story_part, tracker_part, STORY_INLINE};
 
     #[test]
-    fn the_prompt_is_instruction_then_template_then_the_rest() {
-        assert_eq!(compose(Some(" Keep the API. "), Some("Plan in steps."), "Story".into()), "Keep the API.\n\n---\n\nPlan in steps.\n\n---\n\nStory");
-        assert_eq!(compose(Some("  "), Some("Plan in steps."), "Story".into()), "Plan in steps.\n\n---\n\nStory", "no instruction: optional");
-        assert_eq!(compose(None, None, "Story".into()), "Story");
+    fn the_prompt_is_the_users_parts_then_the_rest() {
+        assert_eq!(compose(&["Keep the API.".into(), "Plan in steps.".into()], "Story".into()), "Keep the API.\n\n---\n\nPlan in steps.\n\n---\n\nStory");
+        assert_eq!(compose(&[], "Story".into()), "Story");
+    }
+
+    fn user(words: &str, template: &str) -> crate::prompt::UserPart {
+        let parts = [words, template].iter().filter(|p| !p.is_empty()).map(|p| p.to_string()).collect();
+        crate::prompt::UserPart { parts, words: words.into(), template: template.into(), ..Default::default() }
     }
 
     #[test]
     fn a_continued_conversation_isnt_given_the_template_twice() {
-        let parts = |instruction, template| super::Instructions { job: "x", instruction, template };
-        let was = parts("Keep the API.", "Plan in steps.");
-        let run = serde_json::json!([{"n": 1, "role": "planner", "session_id": "a", "started_at": 1, "instructions": was.key()}]);
+        let was = user("Keep the API.", "Plan in steps.");
+        let run = serde_json::json!([{"n": 1, "role": "planner", "session_id": "a", "started_at": 1, "instructions": super::Instructions { job: "x", user: &was }.key()}]);
         let known = tasktrail_core::model::CardMeta { sessions: serde_json::from_value(run).unwrap(), ..Default::default() };
-        assert_eq!(was.in_conversation(&known, "a"), (true, true));
-        assert_eq!(parts("Another.", "Plan in steps.").in_conversation(&known, "a"), (false, true));
-        assert_eq!(parts("", "").in_conversation(&known, "a"), (false, false));
-        assert_eq!(was.in_conversation(&known, "b"), (false, false), "another conversation");
+        assert!(was.in_conversation(&known, "a"));
+        assert!(!user("Another.", "Plan in steps.").in_conversation(&known, "a"));
+        assert!(!user("", "").in_conversation(&known, "a"));
+        assert!(!was.in_conversation(&known, "b"), "another conversation");
     }
 
     #[test]
@@ -2014,7 +2048,7 @@ mod tests {
     #[test]
     fn the_brief_is_in_the_prompt_unless_it_is_long() {
         let dir = std::path::Path::new("/c/T");
-        let part = |plan: Option<&str>, story: &str| super::brief_part("T", plan, story, dir, "tt");
+        let part = |plan: Option<&str>, story: &str| super::brief_part("T", plan, story, dir, "tt", Default::default());
         let long = "x".repeat(STORY_INLINE + 1);
         let short = part(Some("Do A."), "As a user.");
         assert!(short.starts_with("## The brief\n\nDo A.") && short.contains("As a user."), "{short}");
@@ -2023,6 +2057,11 @@ mod tests {
         let plan = part(Some(&long), "As a user.");
         assert!(plan.contains("`tt channel --only plan`") && plan.contains("/c/T/story.md") && plan.len() < 500, "{plan}");
         assert!(part(None, &long).contains("read it in /c/T/story.md"));
+        // What the user's own part has isn't given again.
+        let above = |story, plan| super::brief_part("T", Some("Do A."), "As a user.", dir, "tt", crate::prompt::Above { story, plan });
+        assert!(above(true, false).starts_with("## The brief\n\nDo A.") && !above(true, false).contains("As a user."));
+        assert!(!above(false, true).contains("Do A.") && above(false, true).contains("## The original story\n\nAs a user."));
+        assert!(!above(true, true).contains("Do A.") && !above(true, true).contains("As a user."));
     }
 
     #[test]
@@ -2121,19 +2160,22 @@ mod tests {
             }
         }
         // The file opens the prompt, ahead of the card's instruction and template.
-        let whole = super::who_you_are("  I am the careful one.\n", compose(Some("Keep the API."), None, super::worker_prompt(&card, &ws, "tt", &commit, &[], true, None)));
+        let whole = super::who_you_are("  I am the careful one.\n", compose(&["Keep the API.".into()], super::worker_prompt(&card, &ws, "tt", &commit, &[], true, None)));
         assert!(whole.starts_with("## Who you are\n\nI am the careful one.\n\n---\n\nKeep the API.\n\n---\n\n## This task (from TaskTrail)"), "{whole}");
     }
 
     #[test]
     fn only_changed_instructions_are_told() {
-        let old = super::Instructions { job: "Be careful. {brief}", instruction: "Keep the API.", template: "" };
+        let (keep, none, both) = (user("Keep the API.", ""), user("", ""), user("Keep the API.", "In steps."));
+        let old = super::Instructions { job: "Be careful. {brief}", user: &keep };
         let same = super::Instructions { job: "Be careful. {brief}\n", ..old };
         assert_eq!(old.key(), same.key(), "spaces at the ends don't count");
-        let new = super::Instructions { job: "Be quick. {brief}", instruction: "", ..old };
+        let new = super::Instructions { job: "Be quick. {brief}", user: &none };
         let text = new.changed_since(&old.key(), "Be quick. /c/brief.md");
-        assert!(text.contains("Be quick. /c/brief.md") && text.contains("## This card's instruction\n\n(The user removed this"), "{text}");
+        assert!(text.contains("Be quick. /c/brief.md") && text.contains("## This card's prompt\n\n(The user removed this"), "{text}");
         assert!(!text.contains("template"), "{text}");
+        let text = super::Instructions { user: &both, ..old }.changed_since(&old.key(), "x");
+        assert!(text.contains("## The prompt template\n\nIn steps.") && !text.contains("This card's prompt"), "{text}");
     }
 
     #[test]

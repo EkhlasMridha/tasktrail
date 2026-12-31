@@ -11,16 +11,19 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use tasktrail_client::app::{App, Effect};
 use tasktrail_client::conn::{self, Link};
-use tasktrail_proto::{ClientKind, SessionId};
+use tasktrail_proto::{ClientKind, ClientMsg, SessionId};
 use tokio::sync::mpsc;
 
-use crate::backend::Pinned;
+use crate::backend::{FrameOut, Pinned};
 use crate::hits::Hits;
 use crate::input::{self, Clicks};
 use crate::{paste, ui};
 
 /// At most one frame per 16 ms (PLAN.md, section 2: draw only on change, max 60 fps).
 const FRAME: Duration = Duration::from_millis(16);
+/// The same with a live agent window open: a key's echo that comes just after a frame of the
+/// agent's spinner shows as soon as it would in a terminal.
+const LIVE_FRAME: Duration = Duration::from_millis(8);
 /// Frames caused only by daemon messages (an agent's status, a queue move) come at most
 /// this often while agents stream; keys and their frames go first and at once (PLAN-34
 /// 34.3.1 step 7).
@@ -61,16 +64,17 @@ fn run_app(mut app: App) -> Result<()> {
             app.message = Some("Started the TaskTrail daemon.".into());
         }
 
-        let mut terminal = setup_terminal()?;
-        let result = event_loop(&mut terminal, &mut app, connected.link, connected.inbox).await;
+        let frame = FrameOut::default();
+        let mut terminal = setup_terminal(frame.clone())?;
+        let result = event_loop(&mut terminal, &frame, &mut app, connected.link, connected.inbox).await;
         restore_terminal();
         result
     })
 }
 
-type Term = Terminal<Pinned<CrosstermBackend<std::io::Stdout>>>;
+type Term = Terminal<Pinned<CrosstermBackend<FrameOut>>>;
 
-fn setup_terminal() -> Result<Term> {
+fn setup_terminal(frame: FrameOut) -> Result<Term> {
     enable_raw_mode()?;
     execute!(stdout(), EnterAlternateScreen)?;
     // Not every Windows console supports it; pasting still works without.
@@ -84,7 +88,7 @@ fn setup_terminal() -> Result<Term> {
         restore_terminal();
         hook(info);
     }));
-    Ok(Terminal::new(Pinned::new(CrosstermBackend::new(stdout())))?)
+    Ok(Terminal::new(Pinned::new(CrosstermBackend::new(frame)))?)
 }
 
 fn restore_terminal() {
@@ -94,6 +98,7 @@ fn restore_terminal() {
 
 async fn event_loop(
     terminal: &mut Term,
+    frame: &FrameOut,
     app: &mut App,
     link: Link,
     mut inbox: mpsc::Receiver<tasktrail_proto::DaemonMsg>,
@@ -117,7 +122,7 @@ async fn event_loop(
     }
 
     let mut dirty = true;
-    // The frame due is for a key, a click or a resize: drawn at the next 16 ms.
+    // The frame due is for a key, a click or a resize: drawn at the next FRAME.
     let mut urgent = true;
     // A live agent window, or a key pressed just now: the daemon's answer is what the key
     // waits for, so it is drawn at once too.
@@ -125,8 +130,15 @@ async fn event_loop(
     let mut last_draw = Instant::now() - DAEMON_FRAME;
     // What the last frame drew where, for the mouse.
     let mut pointer = Pointer::default();
+    let mut timer = tasktrail_core::timer::FineTimer::default();
     loop {
-        let pace = if urgent { FRAME } else { DAEMON_FRAME };
+        let live = app.attached.is_some();
+        timer.set(live);
+        let pace = match (urgent, live) {
+            (true, true) => LIVE_FRAME,
+            (true, false) => FRAME,
+            _ => DAEMON_FRAME,
+        };
         if dirty && last_draw.elapsed() >= pace {
             // Messages taken since the last frame fix the selection once, here (PLAN-34
             // 34.3.1 step 2): one board view per frame, not one per message.
@@ -135,6 +147,7 @@ async fn event_loop(
             app.tiles_built.set(0);
             app.tiles_shown.set(0);
             terminal.draw(|f| pointer.hits = ui::draw(f, app))?;
+            frame.send(&mut stdout().lock())?;
             if let Some(t) = timed {
                 tasktrail_core::metrics::took("draw", t, format_args!(""));
                 // Tiles built against tiles shown (PLAN-34 34.3.9): only what fits is built.
@@ -147,15 +160,20 @@ async fn event_loop(
             dirty = false;
             urgent = false;
         }
-        let next_frame = tokio::time::Instant::from_std(last_draw + if urgent { FRAME } else { DAEMON_FRAME });
+        let next_frame = tokio::time::Instant::from_std(last_draw + pace);
 
         tokio::select! {
             batch = input_rx.recv() => {
                 let Some(batch) = batch else { return Ok(()) };
-                if handle_batch(terminal, app, &link, &mut pointer, batch)? { return Ok(()) }
-                dirty = true;
-                urgent = true;
-                last_input = Instant::now();
+                match handle_batch(terminal, app, &link, &mut pointer, batch)? {
+                    After::Quit => return Ok(()),
+                    After::Same => {}
+                    After::Changed => {
+                        dirty = true;
+                        urgent = true;
+                        last_input = Instant::now();
+                    }
+                }
             }
             msg = inbox.recv() => {
                 let Some(msg) = msg else {
@@ -167,20 +185,23 @@ async fn event_loop(
                 if apply(&link, app, effects) { return Ok(()) }
             }
             _ = tokio::time::sleep_until(next_frame), if dirty => {}
-            // Spinners on the board move while something is in flight.
-            _ = tokio::time::sleep(SPIN), if !dirty && app.animating() => dirty = true,
+            // Spinners on the board move while something is in flight (a live window has none).
+            _ = tokio::time::sleep(SPIN), if !dirty && !live && app.animating() => dirty = true,
             // The open task's time panel counts on while its clock runs.
             _ = tokio::time::sleep(MINUTE), if !dirty && app.time_ticking() => dirty = true,
         }
 
         // Take everything else that is already waiting before drawing once.
         while let Ok(batch) = input_rx.try_recv() {
-            if handle_batch(terminal, app, &link, &mut pointer, batch)? {
-                return Ok(());
+            match handle_batch(terminal, app, &link, &mut pointer, batch)? {
+                After::Quit => return Ok(()),
+                After::Same => {}
+                After::Changed => {
+                    dirty = true;
+                    urgent = true;
+                    last_input = Instant::now();
+                }
             }
-            dirty = true;
-            urgent = true;
-            last_input = Instant::now();
         }
         while let Ok(msg) = inbox.try_recv() {
             let (effects, changed) = app.on_daemon_batched(msg);
@@ -199,20 +220,33 @@ struct Pointer {
     clicks: Clicks,
 }
 
-/// Keys that came together. A live window gets them as they are, paste marks included: its
-/// program looks for pastes itself. Returns true when the app should quit.
-fn handle_batch(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, batch: Vec<Event>) -> Result<bool> {
-    let batch = if app.attached.is_some() { batch } else { paste::events(batch, app.takes_paste()) };
-    for ev in batch {
-        if handle_input(terminal, app, link, pointer, ev)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// What an input event leaves to do.
+#[derive(Debug, PartialEq)]
+enum After {
+    Quit,
+    /// Nothing on the screen: the pointer moved, a key was let go, or a key went to
+    /// the live window's program, whose answer is drawn when it comes. A frame drawn now
+    /// would only make that answer wait for the next one.
+    Same,
+    Changed,
 }
 
-/// Returns true when the app should quit.
-fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, ev: Event) -> Result<bool> {
+/// Keys that came together. A live window gets them as they are, paste marks included: its
+/// program looks for pastes itself.
+fn handle_batch(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, batch: Vec<Event>) -> Result<After> {
+    let batch = if app.attached.is_some() { batch } else { paste::events(batch, app.takes_paste()) };
+    let mut after = After::Same;
+    for ev in batch {
+        match handle_input(terminal, app, link, pointer, ev)? {
+            After::Quit => return Ok(After::Quit),
+            After::Changed => after = After::Changed,
+            After::Same => {}
+        }
+    }
+    Ok(after)
+}
+
+fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, ev: Event) -> Result<After> {
     let timed = tasktrail_core::metrics::start().filter(|_| matches!(ev, Event::Key(_)));
     let key = match &ev {
         Event::Key(k) if timed.is_some() => format!("{:?}", k.code),
@@ -225,15 +259,15 @@ fn handle_input(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut P
     quit
 }
 
-fn handle_input_untimed(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, ev: Event) -> Result<bool> {
+fn handle_input_untimed(terminal: &mut Term, app: &mut App, link: &Link, pointer: &mut Pointer, ev: Event) -> Result<After> {
     let effects = match ev {
         Event::Mouse(m) => match pointer.clicks.mouse(m, &pointer.hits, Instant::now()) {
             Some(mouse) => app.on_mouse(mouse),
-            None => vec![],
+            None => return Ok(After::Same),
         },
         Event::Key(k) => match input::key(k) {
             Some(key) => app.on_key(key),
-            None => vec![],
+            None => return Ok(After::Same),
         },
         Event::Paste(text) => app.on_paste(text),
         Event::Resize(w, h) => {
@@ -243,7 +277,17 @@ fn handle_input_untimed(terminal: &mut Term, app: &mut App, link: &Link, pointer
         }
         _ => vec![],
     };
-    Ok(apply(link, app, effects))
+    let typed = only_typed(&effects);
+    Ok(match apply(link, app, effects) {
+        true => After::Quit,
+        false if typed => After::Same,
+        false => After::Changed,
+    })
+}
+
+/// All it did was send bytes to the live window's program.
+fn only_typed(effects: &[Effect]) -> bool {
+    !effects.is_empty() && effects.iter().all(|e| matches!(e, Effect::Send(ClientMsg::TermInput { .. })))
 }
 
 /// Sends the messages and copies; returns true on `Quit`.
@@ -281,4 +325,17 @@ fn apply(link: &Link, app: &mut App, effects: Vec<Effect>) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_for_the_live_window_draws_no_frame() {
+        let typed = || Effect::Send(ClientMsg::TermInput { session: "s1".into(), data: "a".into() });
+        assert!(only_typed(&[typed()]));
+        assert!(!only_typed(&[]), "a key that sends nothing may have changed the app");
+        assert!(!only_typed(&[typed(), Effect::Send(ClientMsg::Detach { session: "s1".into() })]));
+    }
 }
