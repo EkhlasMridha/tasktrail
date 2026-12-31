@@ -410,7 +410,8 @@ impl Daemon {
             .collect();
         for id in old {
             // A worktree (or merge) under way ends on its card, so the project stays.
-            if self.has_live_agents(&id) || self.busy.iter().any(|k| k.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('/'))) {
+            // So does a background job: its card learns what was removed.
+            if self.has_live_agents(&id) || self.has_open_jobs(&id) || self.busy.iter().any(|k| k.strip_prefix(id.as_str()).is_some_and(|r| r.starts_with('/'))) {
                 if let Some(p) = self.projects.get_mut(&id) {
                     p.idle_since = None;
                 }

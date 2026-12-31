@@ -93,6 +93,20 @@ fn mother_title(card: &str, name: &str, port: Option<u32>) -> String {
     format!("{}{card} · {name}{on}", tasktrail_proto::DEV_TITLE)
 }
 
+/// Ends what is left of the dev servers `kill_dev` killed: the shell's children (node, ...)
+/// don't go with it on Windows. Returns how many programs were stopped.
+pub(crate) fn end_dev(stops: &[(Option<u32>, Option<u32>)]) -> usize {
+    let mut stopped = 0;
+    for (pid, port) in stops {
+        if let Some(pid) = pid {
+            dev::kill_tree(*pid);
+            stopped += 1;
+        }
+        stopped += port.map(dev::stop_port).unwrap_or(0);
+    }
+    stopped
+}
+
 /// The port in a mother's dev server title.
 fn mother_title_port(title: &str) -> Option<u32> {
     title.rsplit_once(" on ").and_then(|(_, p)| p.parse().ok())
@@ -624,16 +638,15 @@ impl Daemon {
             .collect()
     }
 
-    /// Stops the card's dev server, and the mother's started with it.
-    fn stop_dev(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
-        let ws = self.card_workspace(project, card)?;
-        // (pty pid, port) of each server to stop: the card's own first.
-        let mut stops: Vec<(Option<u32>, Option<u32>)> = Vec::new();
+    /// Kills the card's dev server and the mother's started with it. Returns the (pty pid,
+    /// port) of each, the card's own first, for `end_dev` off the event loop.
+    pub(crate) fn kill_dev(&mut self, card: &str, port: Option<u32>) -> Vec<(Option<u32>, Option<u32>)> {
+        let mut stops = Vec::new();
         let own = self.dev_session(card);
         let mothers = self.mother_sessions(card);
         for id in own.iter().chain(&mothers) {
             if let Some(s) = self.sessions.get_mut(id) {
-                let port = if Some(id) == own.as_ref() { ws.port } else { mother_title_port(&s.info.title) };
+                let port = if Some(id) == own.as_ref() { port } else { mother_title_port(&s.info.title) };
                 if let Some(pty) = s.pty.as_mut() {
                     stops.push((pty.pid, port));
                     let _ = pty.killer.kill();
@@ -641,21 +654,20 @@ impl Daemon {
             }
         }
         if own.is_none() {
-            stops.insert(0, (None, ws.port));
+            stops.insert(0, (None, port));
         }
+        stops
+    }
+
+    /// Stops the card's dev server, and the mother's started with it.
+    fn stop_dev(&mut self, client: ClientId, project: &str, card: &str) -> Result<()> {
+        let ws = self.card_workspace(project, card)?;
+        let stops = self.kill_dev(card, ws.port);
         self.write_dev_json(project, card);
         let events = self.events.clone();
         let card = card.to_string();
         tokio::task::spawn_blocking(move || {
-            let mut stopped = 0;
-            for (pid, port) in &stops {
-                // The shell's children (node, ...) don't go with it on Windows.
-                if let Some(pid) = pid {
-                    dev::kill_tree(*pid);
-                    stopped += 1;
-                }
-                stopped += port.map(dev::stop_port).unwrap_or(0);
-            }
+            let stopped = end_dev(&stops);
             let text = match (stopped, stops.len() > 1) {
                 (0, _) => format!("{card}'s dev server wasn't running"),
                 (_, true) => format!("{card}'s dev server and its mother project's stopped"),

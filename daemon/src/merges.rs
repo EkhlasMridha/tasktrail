@@ -359,7 +359,12 @@ impl Daemon {
             self.stop_agent(&s.id, AgentRole::Worker);
             self.stop_agent(&s.id, AgentRole::Reviewer);
         }
-        let dev_pid = self.dev_pid(card);
+        // Every dev server in the worktrees: the card's, its mother's (one left running keeps
+        // the board events from cleaning up) and those of the cards moving with it.
+        let mut stops = self.kill_dev(card, ws.port);
+        for s in &carry {
+            stops.extend(self.kill_dev(&s.id, None));
+        }
         // The first merge removes the worktree TaskTrail made (rule 6, 6.1 #2), once no
         // other card works in it any more.
         let first = !c.placements.iter().any(|pl| pl.state.is_in());
@@ -389,12 +394,7 @@ impl Daemon {
         let shell = self.store.shell_log(&project, &card);
         tokio::task::spawn_blocking(move || {
             let _shell = tasktrail_core::proc::log_to(shell);
-            if let Some(pid) = dev_pid {
-                dev::kill_tree(pid);
-            }
-            if let Some(port) = ws.port {
-                dev::stop_port(port);
-            }
+            crate::work::end_dev(&stops);
             let mut progress = |text: &str| {
                 let _ = events.blocking_send(Event::Merge(MergeEvent::Progress {
                     client,
@@ -444,19 +444,6 @@ impl Daemon {
             let _ = events.blocking_send(Event::Merge(MergeEvent::Done { client, project, card, branch: into, home, picked, result }));
         });
         Ok(())
-    }
-
-    /// The pty pid of the card's running dev server.
-    fn dev_pid(&mut self, card: &str) -> Option<u32> {
-        let id = self
-            .sessions
-            .iter()
-            .find(|(_, s)| s.info.card.as_deref() == Some(card) && s.info.role.is_none() && s.pty.is_some())
-            .map(|(id, _)| id.clone())?;
-        let pty = self.sessions.get_mut(&id)?.pty.as_mut()?;
-        let pid = pty.pid;
-        let _ = pty.killer.kill();
-        pid
     }
 
     pub(crate) fn open_placement(&mut self, project: &str, card: &str, branch: &str) -> Result<Placement> {

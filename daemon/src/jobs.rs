@@ -213,6 +213,11 @@ impl Daemon {
         self.jobs.list.iter().position(|s| s.job.id == id)
     }
 
+    /// A job of the project is still to end (a failed one can be retried).
+    pub(crate) fn has_open_jobs(&self, project: &str) -> bool {
+        self.jobs.list.iter().any(|s| s.job.project == project && s.job.state != JobState::Done)
+    }
+
     /// Starts every step that can start now.
     pub(crate) fn pump_jobs(&mut self) {
         let mut changed = false;
