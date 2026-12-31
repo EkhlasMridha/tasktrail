@@ -1442,7 +1442,7 @@ impl App {
                     return move_only;
                 }
                 // No worktree and no default source: the card goes onto Planning, and the
-                // branch dialog makes its worktree; the Planner starts there.
+                // Workspace dialog makes its worktree; the Planner starts there.
                 if self.planner_needs_branch(&card) {
                     let mut out = move_only;
                     out.extend(self.open_plan_work(card));

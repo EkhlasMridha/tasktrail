@@ -69,7 +69,7 @@ impl App {
         no_default && !self.making.contains_key(card) && m.cards.get(card).is_some_and(|c| c.workspace.is_none() && c.stage == tasktrail_proto::CardStage::Planning)
     }
 
-    /// The branch dialog for a card's worktree on Planning: its Planner starts there.
+    /// The Workspace dialog for a card's worktree on Planning: its Planner starts there.
     pub(super) fn open_plan_work(&mut self, card: CardId) -> Vec<Effect> {
         let out = self.open_work_as(card.clone(), false);
         if let Some(Dialog::Work(f)) = &mut self.dialog {
@@ -513,7 +513,7 @@ mod tests {
         assert!(matches!(sent(&effects)[..], [ClientMsg::StartAgent { role: tasktrail_proto::AgentRole::Planner, .. }]), "{effects:?}");
         assert_eq!(app.columns()[0].cards[0].busy.as_deref(), Some("making the worktree, then the Planner…"));
 
-        // Without one, c opens the branch dialog for planning; Enter makes the worktree on
+        // Without one, c opens the Workspace dialog for planning; Enter makes the worktree on
         // Planning (PrepareWork) and the Planner starts there.
         let (mut app, _) = no_default_source(&["Login page"]);
         let effects = app.on_key(Key::plain(KeyCode::Char('c')));

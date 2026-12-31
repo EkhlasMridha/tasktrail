@@ -187,7 +187,7 @@ impl App {
             Target::Field { index, step } => {
                 self.select_field(index);
                 match step {
-                    // One of the environments in the branch dialog.
+                    // One of the environments in the Workspace dialog.
                     s if s >= CELL => {
                         if let Some(Dialog::Work(f)) = &mut self.dialog {
                             f.env = ((s - CELL) as usize).min(f.environments().len().saturating_sub(1));

@@ -2282,11 +2282,9 @@ fn draw_work(frame: &mut Frame, form: &WorkForm, area: Rect, hits: &mut Hits) {
     hits.add(rect, Target::Dialog);
     frame.render_widget(Clear, rect);
     let title = if form.clone {
-        format!("Clone {} onto Planning: the clone's branch", form.card)
-    } else if form.plan {
-        format!("Where {} works: its worktree comes before the plan", form.card)
+        format!("Workspace for the clone of {}", form.card)
     } else {
-        format!("Where {} works", form.card)
+        format!("Workspace for {}", form.card)
     };
     let block = dialog_block(&title);
     let inner = block.inner(rect);

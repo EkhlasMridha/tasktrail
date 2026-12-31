@@ -304,7 +304,7 @@ impl Daemon {
         self.start_work(client, project, id, choice, true)
     }
 
-    /// The worktree of a card on Planning, chosen in the branch dialog: it stays on
+    /// The worktree of a card on Planning, chosen in the Workspace dialog: it stays on
     /// Planning, and its Planner starts there once the worktree is made.
     fn prepare_work(&mut self, client: ClientId, project: ProjectId, card: CardId, choice: WorkChoice, cols: u16, rows: u16) -> Result<()> {
         let c = self.projects.get(&project).and_then(|p| p.state.cards.get(&card)).with_context(|| format!("no card {card}"))?;

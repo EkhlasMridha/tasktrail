@@ -189,7 +189,7 @@ impl App {
             } else {
                 let (cols, rows) = self.term_area;
                 for card in planners {
-                    // No worktree and no default source: its branch dialog is one card's
+                    // No worktree and no default source: its Workspace dialog is one card's
                     // question, so it waits for c on the card.
                     if self.planner_needs_branch(&card) {
                         notes.push(format!("{card} needs its branch before the Planner: c on it"));

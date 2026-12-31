@@ -980,7 +980,7 @@ impl Daemon {
         let key = format!("{project}/{card}");
         let client = self.after_remake.get(&key).and_then(|a| a.client);
         self.after_remake.insert(key.clone(), AfterRemake { role: AgentRole::Planner, cols, rows, client });
-        // Already being made (by the branch dialog, or an earlier start): the Planner waits.
+        // Already being made (by the Workspace dialog, or an earlier start): the Planner waits.
         if !self.busy.contains(&key) {
             if let Err(e) = self.auto_workspace(project, card, None, true) {
                 self.after_remake.remove(&key);
