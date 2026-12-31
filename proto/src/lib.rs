@@ -239,7 +239,7 @@ pub enum ClientMsg {
 
     // --- card agents (build step 5) ---
     /// Start the card's agent for the role, resume it, or return the running one
-    /// (answered with SessionStarted, which opens it). A Worker over the "agents at once"
+    /// (answered with SessionStarted; it works in the background, no window opens it). A Worker over the "agents at once"
     /// limit waits in the queue instead (answered with AgentQueued; PLAN.md, section 22).
     StartAgent { project: ProjectId, card: CardId, role: AgentRole, cols: u16, rows: u16 },
     /// Give the card to one of the user's agents, on a board with no agent of its own

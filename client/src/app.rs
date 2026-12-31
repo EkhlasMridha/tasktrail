@@ -415,9 +415,6 @@ pub struct App {
     pub help_groups: std::cell::RefCell<Vec<u16>>,
     /// The screen the live window was opened from: leaving it (Ctrl+]) goes back there.
     return_to: Option<Screen>,
-    /// Cards whose agent was started in a batch: its session opens in the background,
-    /// and the board stays in front.
-    stay_on_board: std::collections::HashSet<CardId>,
     pub term: TermView,
     /// Size the front end can give the live window: (cols, rows).
     term_area: (u16, u16),
@@ -896,14 +893,11 @@ impl App {
             }
             DaemonMsg::SessionStarted { info } => {
                 let id = info.id.clone();
-                let card = info.card.clone();
-                let info_role = info.role;
+                let is_agent = info.role.is_some();
                 self.upsert(info);
-                // A session this front end just asked for: open it, unless it came from a batch,
-                // or it is an agent and agents stay on the board (`agents.open_on_start` off).
-                let batch = card.as_ref().is_some_and(|c| self.stay_on_board.remove(c));
-                let agent_stays = info_role.is_some() && !self.config.as_ref().is_some_and(|c| c.settings.agents.open_on_start);
-                if !batch && !agent_stays {
+                // A session this front end just asked for opens (a shell, Commit & log). An
+                // agent always works in the background: Enter or `a` opens it when wanted.
+                if !is_agent {
                     effects.extend(self.open_session(id));
                 }
             }
@@ -943,7 +937,6 @@ impl App {
                 self.message = Some(message);
                 self.setting_up = None;
                 self.quick_form = None;
-                self.stay_on_board.clear();
                 if let Some(Dialog::Task(form)) = &mut self.dialog {
                     form.loading = false;
                 }
@@ -2862,31 +2855,25 @@ pub(crate) mod tests {
         }
     }
 
-    fn open_agents_on_start(app: &mut App) {
-        let mut cfg = app.config.clone().unwrap_or_default();
-        cfg.settings.agents.open_on_start = true;
-        app.config = Some(cfg);
-    }
-
     #[test]
-    fn a_started_agent_leaves_the_board_in_front_by_default() {
+    fn a_started_agent_leaves_the_board_in_front() {
         let (mut app, _) = open_app(&["a"]);
         let card = app.selected_card().unwrap();
         app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s1", &card) });
         assert!(app.attached.is_none() && app.screen == Screen::Board, "the agent's terminal didn't open");
         assert!(app.sessions.iter().any(|s| s.id == "s1"), "but its session is known, for Enter or a");
-        open_agents_on_start(&mut app);
-        app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s2", &card) });
-        assert!(app.attached.is_some(), "with open_on_start on it opens");
+        // A session that is no agent (a shell) still opens.
+        app.on_daemon(DaemonMsg::SessionStarted { info: SessionInfo { role: None, card: None, ..planner_info("s2", &card) } });
+        assert_eq!(app.attached.as_deref(), Some("s2"));
     }
 
     #[test]
     fn leaving_an_agents_window_goes_back_to_the_board() {
         let ctrl_close = Key { code: KeyCode::Char(']'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
         let (mut app, _) = open_app(&["a"]);
-        open_agents_on_start(&mut app);
         let card = app.selected_card().unwrap();
         app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s1", &card) });
+        app.open_session("s1".into());
         assert!(app.attached.is_some() && app.screen == Screen::Sessions);
         app.on_key(ctrl_close);
         assert!(app.attached.is_none());
@@ -2905,7 +2892,6 @@ pub(crate) mod tests {
     fn a_batch_of_planners_leaves_the_board_in_front() {
         let ctrl_p = Key { code: KeyCode::Char('p'), mods: crate::keys::Mods { ctrl: true, ..Default::default() } };
         let (mut app, _) = open_app_with_todo(&["a", "b"]);
-        open_agents_on_start(&mut app);
         app.on_key(ctrl_p);
         let effects = app.on_key(Key::plain(KeyCode::Enter));
         let cards: Vec<String> = sent(&effects).iter().filter_map(|m| if let ClientMsg::StartAgent { card, .. } = m { Some(card.clone()) } else { None }).collect();
@@ -2914,9 +2900,6 @@ pub(crate) mod tests {
             app.on_daemon(DaemonMsg::SessionStarted { info: planner_info(&format!("s{i}"), c) });
         }
         assert!(app.attached.is_none() && app.screen == Screen::Board, "neither window opened");
-        // A single `c` afterwards still opens its agent.
-        app.on_daemon(DaemonMsg::SessionStarted { info: planner_info("s9", &cards[0]) });
-        assert!(app.attached.is_some());
     }
 
     #[test]

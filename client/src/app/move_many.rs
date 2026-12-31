@@ -195,7 +195,6 @@ impl App {
                         notes.push(format!("{card} needs its branch before the Planner: c on it"));
                         continue;
                     }
-                    self.stay_on_board.insert(card.clone());
                     self.set_busy(&card, "starting the Planner…", super::busy::Until::Session);
                     out.push(Effect::Send(ClientMsg::StartAgent { project: project.clone(), card, role: tasktrail_proto::AgentRole::Planner, cols, rows }));
                 }

@@ -1058,7 +1058,6 @@ tasktrail config show
 | `ask.per_run` | `3` | Questions an agent may ask in one session (one round of its work). `0` means no limit. |
 | `agents.at_limit` | `ask` | What happens when an agent's CLI hits its usage limit: `ask` (the banner, and **`O`** switches it), `switch` (to another CLI by itself, and you're told) or `wait` (for the reset). |
 | `agents.back_after_reset` | `false` | After the reset, agents switched away at a usage limit go back to their CLI by themselves, between turns. Off: TaskTrail offers it. |
-| `agents.open_on_start` | `false` | Starting an agent with **`c`** or **`W`** opens its terminal in that window. Off: the board stays in front, and **Enter** or **`a`** opens the agent. |
 
 Examples:
 
